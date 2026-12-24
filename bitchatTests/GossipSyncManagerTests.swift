@@ -1546,69 +1546,61 @@ struct GossipSyncManagerTests {
         #expect(delegate.packets.allSatisfy { $0.isRSR && BLEIngressPacketGuard.isPermittedRSRPacket($0) })
     }
 
-    @Test func handleRequestSyncSkipsRequestersOwnAnnounceAndPackets() async throws {
-        var config = GossipSyncManager.Config()
-        config.seenCapacity = 10
-        config.messageSyncIntervalSeconds = 0
-        config.fragmentSyncIntervalSeconds = 0
-        config.fileTransferSyncIntervalSeconds = 0
-        config.prekeyBundleSyncIntervalSeconds = 0
-
-        let requestSyncManager = RequestSyncManager()
-        let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: requestSyncManager)
+    @Test func handleRequestSyncReturnsOnlyOwnMessagesAndBoardPostsToTheirAuthor() throws {
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: silentSyncConfig(), requestSyncManager: RequestSyncManager())
         let delegate = RecordingDelegate()
         manager.delegate = delegate
 
-        let requesterID = PeerID(str: "aabbccddeeff0011")
-        let requesterBytes = try #require(Data(hexString: requesterID.id))
-        let otherPeerBytes = try #require(Data(hexString: "1122334455667788"))
-        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let requesterKey = Data(repeating: 0xAB, count: 32)
+        let requesterID = PeerID(publicKey: requesterKey)
+        let requesterPackets = try makeOnePacketPerServedType(noiseKey: requesterKey)
+        let otherPackets = try makeOnePacketPerServedType(noiseKey: Data(repeating: 0xCD, count: 32))
+        let all = requesterPackets + otherPackets
+        for packet in all {
+            manager.onPublicPacketSeen(packet)
+        }
+        manager.boardPacketsProvider = { all.filter { $0.type == MessageType.boardPost.rawValue } }
 
-        manager.onPublicPacketSeen(BitchatPacket(
-            type: MessageType.announce.rawValue,
-            senderID: requesterBytes,
-            recipientID: nil,
-            timestamp: nowMs - 10_000,
-            payload: Data([0x01]),
-            signature: nil,
-            ttl: 1
-        ))
-        manager.onPublicPacketSeen(BitchatPacket(
-            type: MessageType.message.rawValue,
-            senderID: requesterBytes,
-            recipientID: nil,
-            timestamp: nowMs - 5_000,
-            payload: Data([0x02]),
-            signature: nil,
-            ttl: 1
-        ))
-        manager.onPublicPacketSeen(BitchatPacket(
-            type: MessageType.announce.rawValue,
-            senderID: otherPeerBytes,
-            recipientID: nil,
-            timestamp: nowMs - 8_000,
-            payload: Data([0x03]),
-            signature: nil,
-            ttl: 1
-        ))
-        manager.onPublicPacketSeen(BitchatPacket(
-            type: MessageType.message.rawValue,
-            senderID: otherPeerBytes,
-            recipientID: nil,
-            timestamp: nowMs - 4_000,
-            payload: Data([0x04]),
-            signature: nil,
-            ttl: 1
-        ))
-
-        let emptyFilterRequest = RequestSyncPacket(p: 7, m: 1, data: Data(), types: .publicMessages)
-        manager.handleRequestSync(from: requesterID, request: emptyFilterRequest)
+        let request = RequestSyncPacket(p: 7, m: 1, data: Data(), types: SyncTypeFlags(messageTypes: Self.servedTypes))
+        manager.handleRequestSync(from: requesterID, request: request)
         manager._performMaintenanceSynchronously(now: Date())
 
-        let sent = delegate.packets
-        #expect(sent.count == 2)
-        #expect(sent.allSatisfy { $0.senderID == otherPeerBytes })
-        #expect(!sent.contains { $0.senderID == requesterBytes })
+        let requesterBytes = try #require(requesterID.routingData)
+        let returned = delegate.packets.filter { $0.senderID == requesterBytes }.map(\.type)
+        let fromOthers = delegate.packets.filter { $0.senderID != requesterBytes }.map(\.type)
+        #expect(Set(returned) == [MessageType.message.rawValue, MessageType.boardPost.rawValue])
+        #expect(returned.count == 2)
+        #expect(Set(fromOthers) == Set(Self.servedTypes.map(\.rawValue)))
+        #expect(fromOthers.count == Self.servedTypes.count)
+    }
+
+    private static var servedTypes: [MessageType] {
+        [.announce, .message, .fragment, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage]
+    }
+
+    private func makeOnePacketPerServedType(noiseKey: Data) throws -> [BitchatPacket] {
+        let sender = try #require(PeerID(publicKey: noiseKey).routingData)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        return try Self.servedTypes.map { type in
+            if type == .fragment {
+                return makeFragmentPacket(sender: sender, fragmentID: Data(noiseKey.prefix(8)), index: 0, timestamp: nowMs)
+            }
+            let bundle = PrekeyBundle(
+                noiseStaticPublicKey: noiseKey,
+                prekeys: [PrekeyBundle.Prekey(id: 0, publicKey: Data(repeating: 0x11, count: 32))],
+                generatedAt: nowMs,
+                signature: Data(count: PrekeyBundle.signatureLength)
+            )
+            return BitchatPacket(
+                type: type.rawValue,
+                senderID: sender,
+                recipientID: nil,
+                timestamp: nowMs,
+                payload: type == .prekeyBundle ? try #require(bundle.encode()) : Data([0x01]),
+                signature: nil,
+                ttl: 1
+            )
+        }
     }
 
 }

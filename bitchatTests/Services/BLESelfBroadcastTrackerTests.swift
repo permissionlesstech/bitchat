@@ -5,15 +5,15 @@ import Testing
 
 struct BLESelfBroadcastTrackerTests {
     @Test
-    func recordAndTakeMessageIDForMatchingPacket() {
+    func everyCopyOfThePacketResolvesTheMessageID() {
         let packet = makePacket(timestamp: 1234)
         var tracker = BLESelfBroadcastTracker()
 
         tracker.record(messageID: "local-message", packet: packet, sentAt: Date())
 
-        #expect(tracker.takeMessageID(for: packet) == "local-message")
-        #expect(tracker.takeMessageID(for: packet) == nil)
-        #expect(tracker.isEmpty)
+        #expect(tracker.messageID(for: packet) == "local-message")
+        #expect(tracker.messageID(for: packet) == "local-message")
+        #expect(tracker.count == 1)
     }
 
     @Test
@@ -24,7 +24,7 @@ struct BLESelfBroadcastTrackerTests {
 
         tracker.record(messageID: "local-message", packet: packet, sentAt: Date())
 
-        #expect(tracker.takeMessageID(for: otherPacket) == nil)
+        #expect(tracker.messageID(for: otherPacket) == nil)
         #expect(tracker.count == 1)
     }
 
@@ -40,8 +40,8 @@ struct BLESelfBroadcastTrackerTests {
 
         tracker.prune(before: now.addingTimeInterval(-5))
 
-        #expect(tracker.takeMessageID(for: oldPacket) == nil)
-        #expect(tracker.takeMessageID(for: freshPacket) == "fresh")
+        #expect(tracker.messageID(for: oldPacket) == nil)
+        #expect(tracker.messageID(for: freshPacket) == "fresh")
     }
 
     @Test
@@ -53,7 +53,7 @@ struct BLESelfBroadcastTrackerTests {
         tracker.removeAll()
 
         #expect(tracker.isEmpty)
-        #expect(tracker.takeMessageID(for: packet) == nil)
+        #expect(tracker.messageID(for: packet) == nil)
     }
 
     private func makePacket(timestamp: UInt64) -> BitchatPacket {

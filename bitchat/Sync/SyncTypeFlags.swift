@@ -118,6 +118,14 @@ struct SyncTypeFlags: OptionSet {
         }
     }
 
+    /// The only types that sync returns to their author. A linked device or a
+    /// restored identity can lack its own messages and board posts. The
+    /// author's receive path drops every other own type, so sending those
+    /// only costs airtime.
+    static func isReturnedToAuthor(_ rawType: UInt8) -> Bool {
+        rawType == MessageType.message.rawValue || rawType == MessageType.boardPost.rawValue
+    }
+
     init(messageTypes: [MessageType]) {
         var raw: UInt64 = 0
         for type in messageTypes {
