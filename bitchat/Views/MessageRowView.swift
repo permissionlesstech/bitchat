@@ -87,13 +87,6 @@ struct MessageRowView: View, Equatable {
         return candidate
     }
 
-    nonisolated static func allowsComposerActions(
-        privatePeer: PeerID?,
-        selectedPrivatePeerID: PeerID?
-    ) -> Bool {
-        privatePeer != nil || selectedPrivatePeerID == nil
-    }
-
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.message == rhs.message
             && lhs.privatePeer == rhs.privatePeer
@@ -214,7 +207,6 @@ struct MessageRowView: View, Equatable {
 
     @ViewBuilder
     private var rowContent: some View {
-        let reactionHandler: ((String) -> Void)? = actionsTargetThisList ? onReact : nil
         if message.sender == "system" {
             if theme.usesGlassChrome {
                 Text(verbatim: message.content)
@@ -241,7 +233,7 @@ struct MessageRowView: View, Equatable {
                     groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
-                    MessageReactionChipsView(reactions: reactions, onToggleReaction: reactionHandler)
+                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
                 }
             }
             .padding(.vertical, isHighlighted ? 4 : 0)
@@ -262,7 +254,7 @@ struct MessageRowView: View, Equatable {
                     groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
-                    MessageReactionChipsView(reactions: reactions, onToggleReaction: reactionHandler)
+                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
                 }
             }
             .padding(.vertical, isHighlighted ? 4 : 0)
@@ -280,7 +272,7 @@ struct MessageRowView: View, Equatable {
                 reactions: reactions,
                 isHighlighted: isHighlighted,
                 groupPosition: groupPosition,
-                onToggleReaction: reactionHandler,
+                onToggleReaction: onReact,
                 onTapQuote: onTapQuote
             )
             .equatable()

@@ -411,13 +411,11 @@ struct MessageListContentView: View {
 
     /// True when the active composer targets this list. In book split mode,
     /// when a DM is open beside `#mesh` (or a Place chat), the public list
-    /// suppresses `/clear`, reply, react, mention, hug, and slap so they
-    /// cannot fire into the DM.
+    /// suppresses `/clear`, mention, hug, and slap so they cannot fire into
+    /// the DM.
     var actionsTargetThisList: Bool {
-        MessageRowView.allowsComposerActions(
-            privatePeer: privatePeer,
-            selectedPrivatePeerID: appEnvironmentModels?.privateConversationModel.selectedPeerID
-        )
+        if privatePeer != nil { return true }
+        return appEnvironmentModels?.privateConversationModel.selectedPeerID == nil
     }
 
     var listConversationTarget: ConversationTarget {

@@ -99,38 +99,19 @@ struct TextMessageViewEqualityTests {
         #expect(before != after)
     }
 
+    /// The block action of a row uses its conversation target, so SwiftUI must
+    /// not keep a row that has an old target.
     @Test
-    func togglingReactionHandlerAvailabilityComparesDifferent() {
-        let message = makeMessage()
-        let reactions = [AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: false)]
-
-        let enabled = TextMessageView(message: message, reactions: reactions, onToggleReaction: { _ in })
-        let disabled = TextMessageView(message: message, reactions: reactions, onToggleReaction: nil)
-
-        #expect(enabled != disabled)
-    }
-
-    @Test
-    func splitModeSuppressesPublicComposerActionsWhileDMIsOpen() {
-        let dmPeer = PeerID(str: "0102030405060708")
-
-        #expect(MessageRowView.allowsComposerActions(privatePeer: nil, selectedPrivatePeerID: nil))
-        #expect(!MessageRowView.allowsComposerActions(privatePeer: nil, selectedPrivatePeerID: dmPeer))
-        #expect(MessageRowView.allowsComposerActions(privatePeer: dmPeer, selectedPrivatePeerID: dmPeer))
-    }
-
-    @Test
-    func messageRowEqualityReflectsSplitComposerTargetAndBlockTarget() {
+    func changedBlockTargetOfMessageRowComparesDifferent() {
         let message = makeMessage()
         let dmPeer = PeerID(str: "0102030405060708")
         let geo = GeohashChannel(level: .city, geohash: "u4pruy")
-        let makeRow = { (actionsTarget: Bool, blockTarget: ConversationTarget?) in
+        let makeRow = { (blockTarget: ConversationTarget?) in
             MessageRowView(
                 message: message,
                 privatePeer: nil,
                 reactions: [],
                 isHighlighted: false,
-                actionsTargetThisList: actionsTarget,
                 conversationTarget: blockTarget,
                 showSidebar: .constant(false),
                 onInsertMention: { _ in },
@@ -140,11 +121,11 @@ struct TextMessageViewEqualityTests {
             )
         }
 
-        let active = makeRow(true, .publicChannel(.mesh))
-        let suppressed = makeRow(false, .publicChannel(.mesh))
-        let differentBlockTarget = makeRow(true, .privateChat(peerID: dmPeer, channel: .location(geo)))
+        let before = makeRow(.publicChannel(.mesh))
+        let identical = makeRow(.publicChannel(.mesh))
+        let after = makeRow(.privateChat(peerID: dmPeer, channel: .location(geo)))
 
-        #expect(active != suppressed)
-        #expect(active != differentBlockTarget)
+        #expect(before == identical)
+        #expect(before != after)
     }
 }

@@ -894,7 +894,7 @@ struct ChatPublicConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func blockGeoDM_withoutKnownGeohash_queuesNoticeInsteadOfPostingToMesh() async {
+    func blockAndUnblockGeoDM_withoutKnownGeohash_showsNoNoticeInMesh() async {
         let context = MockChatPublicConversationContext()
         let coordinator = ChatPublicConversationCoordinator(context: context)
         let hex = String(repeating: "ab", count: 32)

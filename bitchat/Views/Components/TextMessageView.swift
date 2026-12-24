@@ -51,7 +51,6 @@ struct TextMessageView: View, Equatable {
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.groupPosition == rhs.groupPosition
-            && (lhs.onToggleReaction == nil) == (rhs.onToggleReaction == nil)
     }
 
     var body: some View {
