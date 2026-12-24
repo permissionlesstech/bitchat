@@ -11,6 +11,9 @@ import Security
 enum TorProxyDefaults {
     static let host: String = "127.0.0.1"
     static let port: Int = 39050
+    /// No process can listen on port 0, so a Tor session without a live Arti
+    /// endpoint fails at once and cannot reach another local listener.
+    static let unsetPort: UInt16 = 0
 }
 
 // FFI declarations for Arti (Rust)
@@ -509,6 +512,15 @@ public final class TorManager: ObservableObject {
         }
     }
 
+    /// Forgets the port and secret of the Arti run that is ending. Another
+    /// process can bind the freed port, so requests must fail until the next
+    /// run reports its own port.
+    private func dropSessionEndpoint() {
+        socksAuthSecret = nil
+        runtime.configureURLSession(TorProxyDefaults.unsetPort, nil)
+        runtime.rebuildURLSession()
+    }
+
     // MARK: - Filesystem
 
     nonisolated func dataDirectoryURL() -> URL? {
@@ -1003,7 +1015,6 @@ public final class TorManager: ObservableObject {
         // observe `networkPermitted == true` while Arti is tearing down.
         isReady = false
         socksReady = false
-        socksAuthSecret = nil
         bootstrapProgress = 0
         bootstrapSummary = ""
         bootstrapDidStall = false
@@ -1011,7 +1022,7 @@ public final class TorManager: ObservableObject {
         isStarting = false
         restarting = false
         drainReadyWaiters(returning: false)
-        runtime.rebuildURLSession()
+        dropSessionEndpoint()
         guard wasActive else {
             if let remediation = shutdownRemediation {
                 if remediation == .clearAll || runtime.isRunning() == 0 {
@@ -1112,7 +1123,6 @@ public final class TorManager: ObservableObject {
         isDormant = false
         isReady = false
         socksReady = false
-        socksAuthSecret = nil
         bootstrapProgress = 0
         bootstrapSummary = ""
         bootstrapDidStall = false
@@ -1123,7 +1133,7 @@ public final class TorManager: ObservableObject {
         didAttemptCorruptStateRecovery = false
         deferredRestartRemediation = nil
         drainReadyWaiters(returning: false)
-        runtime.rebuildURLSession()
+        dropSessionEndpoint()
 
         // Always invoke `runtime.stop()` before unlinking on-disk state so any
         // leftover per-run Tokio runtime from a prior early exit is also reaped
@@ -1258,13 +1268,12 @@ public final class TorManager: ObservableObject {
             self.awaitingFreshStartAfterStop = true
             self.isReady = false
             self.socksReady = false
-            self.socksAuthSecret = nil
             self.bootstrapProgress = 0
             self.bootstrapSummary = ""
             self.isStarting = true
             self.bootstrapDidStall = false
             self.lastRestartAt = Date()
-            self.runtime.rebuildURLSession()
+            self.dropSessionEndpoint()
             self.notificationCenter.post(name: .TorWillRestart, object: nil)
             let pendingRemediation = self.deferredRestartRemediation == .clearAll
                 ? StorageRemediation.clearAll
