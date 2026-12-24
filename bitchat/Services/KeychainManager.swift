@@ -9,8 +9,8 @@
 import BitLogger
 import BitFoundation
 import Foundation
-import os
 import Security
+import Synchronization
 
 enum KeychainInstallLifecycleAction: Equatable {
     case markerPresent
@@ -25,7 +25,7 @@ enum KeychainInstallLifecycleAction: Equatable {
 /// Concurrent callers fail closed instead of reading while that cleanup is
 /// in flight. Once reconciliation succeeds, access remains open.
 final class KeychainInstallAccessGate: Sendable {
-    private let lock = OSAllocatedUnfairLock(initialState: (blocked: false, reconciliationInProgress: false))
+    private let lock = Mutex((blocked: false, reconciliationInProgress: false))
 
     func block() {
         lock.withLock { state in
@@ -79,7 +79,7 @@ private enum KeychainAccessDecision {
     case reconcile
 }
 
-final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
+final class KeychainManager: KeychainManagerProtocol, Sendable {
     /// Default keychain for components that construct their own rather than
     /// having one injected. Under test this is an in-memory keychain: the
     /// xctest runner's code signature changes every build, so any read of a
@@ -114,19 +114,14 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
     /// Caches whether the app has a keychain-access-group entitlement matching
     /// `appGroup`. Once a SecItem call returns -34018 (errSecMissingEntitlement),
     /// subsequent reads/writes/deletes skip the doomed access-group XPC roundtrip.
-    private let accessGroupLock = NSLock()
-    private var accessGroupAvailable = true
+    private let accessGroupAvailable = Mutex(true)
 
     private func shouldUseAccessGroup() -> Bool {
-        accessGroupLock.lock()
-        defer { accessGroupLock.unlock() }
-        return accessGroupAvailable
+        accessGroupAvailable.withLock { $0 }
     }
 
     private func markAccessGroupUnavailable() {
-        accessGroupLock.lock()
-        accessGroupAvailable = false
-        accessGroupLock.unlock()
+        accessGroupAvailable.withLock { $0 = false }
     }
     #endif
 

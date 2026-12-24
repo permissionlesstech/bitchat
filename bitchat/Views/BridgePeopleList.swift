@@ -12,9 +12,11 @@ import SwiftUI
 /// same place, beyond radio range. Display-only in v1 — bridged identities
 /// are per-cell rendezvous keys with no DM route yet.
 struct BridgePeopleList: View {
-    @ObservedObject private var bridgeService = BridgeService.shared
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
     var searchQuery: String = ""
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
 
     private enum Strings {
         static let sectionTitle = String(localized: "bridge_people.section_title", defaultValue: "across the bridge", comment: "Section header in the people sheet for participants reachable via the mesh bridge")
