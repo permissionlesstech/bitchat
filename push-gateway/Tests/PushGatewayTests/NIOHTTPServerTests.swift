@@ -359,6 +359,49 @@ struct NIOHTTPServerTests {
         #expect(otherReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
     }
 
+    /// Returns `true` when the server closes the connection without sending an answer.
+    /// The receive timeout makes a socket that stays open a failure, not a hang.
+    private func serverClosesWithoutAnswer(_ fd: Int32) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { close(fd) }
+                var limit = timeval(tv_sec: 30, tv_usec: 0)
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+                var byte: UInt8 = 0
+                var received = recv(fd, &byte, 1, 0)
+                while received < 0, errno == EINTR {
+                    received = recv(fd, &byte, 1, 0)
+                }
+                continuation.resume(returning: received == 0 || (received < 0 && errno == ECONNRESET))
+            }
+        }
+    }
+
+    @Test("NIOHTTPServer closes a connection whose request body stalls")
+    func closesConnectionWhenRequestBodyStalls() async throws {
+        let router = PushGatewayRouter(
+            store: RegistrationStore(),
+            apns: try makeTestAPNS(),
+            trustFlyClientIP: false
+        )
+        let server = NIOHTTPServer(
+            port: 0,
+            router: router,
+            bindHost: "127.0.0.1",
+            // Out of reach, so only the idle timeout can close the connection.
+            readDeadlineSeconds: 3600,
+            idleReadTimeoutSeconds: 0.15,
+            numberOfThreads: 1
+        )
+        try server.startInBackground()
+        defer { server.stop() }
+
+        // Promise 100 body bytes, send 7, then stall with the socket open.
+        let fd = try connectLoopback(port: server.boundPort)
+        sendAll(fd, "POST /v1/register HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npartial")
+        #expect(await serverClosesWithoutAnswer(fd))
+    }
+
     @Test("NIOHTTPServer graceful shutdown drains in-flight requests and closes idle sockets promptly")
     func gracefulShutdownDrainsInFlightRequestAndClosesIdleSockets() async throws {
         let now = Date()
