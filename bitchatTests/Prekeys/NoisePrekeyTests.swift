@@ -263,6 +263,35 @@ struct LocalPrekeyStoreTests {
         #expect(store.privateKey(for: consumedID) == nil)
     }
 
+    /// A backup and a device link refuse a snapshot with too many records, so
+    /// the export must stay within the limit that the import checks.
+    @Test func exportStaysImportableAfterManyConsumedPrekeys() throws {
+        let limit = LocalPrekeyStore.Policy.maxSerializedRecords
+        let clock = Clock()
+        let store = makeStore(clock: clock)
+        var consumedIDs: [UInt32] = []
+        while consumedIDs.count <= limit {
+            for prekey in store.currentBundlePrekeys().prekeys {
+                clock.now = clock.now.addingTimeInterval(1)
+                #expect(store.markConsumed(prekey.id))
+                consumedIDs.append(prekey.id)
+            }
+        }
+        let published = store.currentBundlePrekeys().prekeys.map(\.id)
+
+        let snapshot = try #require(store.exportSerialized())
+        let linked = makeStore(clock: clock)
+        #expect(linked.importSerialized(snapshot))
+
+        // Every published prekey travels, and then the most recently consumed ones.
+        #expect(linked.currentBundlePrekeys().prekeys.map(\.id) == published)
+        let keptConsumed = limit - published.count
+        #expect(consumedIDs.suffix(keptConsumed).allSatisfy { linked.privateKey(for: $0) != nil })
+        #expect(consumedIDs.dropLast(keptConsumed).allSatisfy { linked.privateKey(for: $0) == nil })
+        // The source device still opens redeliveries to all of them.
+        #expect(consumedIDs.allSatisfy { store.privateKey(for: $0) != nil })
+    }
+
     @Test func consumedPrivateSurvivesGraceWindowThenDies() {
         let clock = Clock()
         let store = makeStore(clock: clock)
