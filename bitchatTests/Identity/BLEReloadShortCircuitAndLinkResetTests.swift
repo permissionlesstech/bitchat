@@ -10,6 +10,7 @@ import BitFoundation
 import CoreBluetooth
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -520,5 +521,128 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         #expect(alice._test_centralBinding(centralLinkFromBob) == nil)
         #expect(alice.bleQueue.sync { alice.linkLayer.characteristic === publishedCharacteristic })
         #expect(bob._test_knownPeerIDs().contains(newAlicePeerID))
+    }
+
+    // MARK: - Events that wait for the main actor during a reload
+
+    enum KeyChange: CaseIterable, Sendable {
+        case none
+        case staticKey
+        case signingKey
+    }
+
+    /// Records what reaches the app. The BLE engine sends each event through
+    /// a main-actor task, so an event waits there while a restore runs.
+    private final class EventRecorder: SynchronousMessageTransportEventDelegate {
+        private(set) var texts: [String] = []
+        private(set) var bluetoothStates: [CBManagerState] = []
+
+        func didReceiveTransportEvent(_ event: TransportEvent) {
+            switch event {
+            case .noisePayloadReceived(_, .privateMessage, let payload, _):
+                texts.append(PrivateMessagePacket.decode(from: payload)?.content ?? "undecodable")
+            case .bluetoothStateUpdated(let state):
+                bluetoothStates.append(state)
+            default:
+                break
+            }
+        }
+
+        func didReceiveTransportMessageSynchronously(_ message: BitchatMessage) -> Bool {
+            texts.append(message.content)
+            return true
+        }
+    }
+
+    private func message(_ content: String) -> BitchatMessage {
+        BitchatMessage(
+            sender: "Bob",
+            content: content,
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "1122334455667788")
+        )
+    }
+
+    @Test("Messages decrypted for the old identity never reach the app after a key change", arguments: KeyChange.allCases)
+    func reloadDropsWaitingMessagesOnlyWhenKeysChange(keyChange: KeyChange) async throws {
+        let mesh = SimulatedMesh()
+        let alice = mesh.addNode(nickname: "Alice").service
+        let bob = mesh.addNode(nickname: "Bob").service
+        mesh.connect(0, 1)
+        mesh.announceAll()
+        alice.triggerHandshake(with: bob.myPeerID)
+        mesh.settleUntil {
+            alice.canDeliverSecurely(to: bob.myPeerID)
+                && bob.canDeliverSecurely(to: alice.myPeerID)
+        }
+        let recorder = EventRecorder()
+        alice.eventDelegate = recorder
+
+        // Nothing below suspends until the reload is done. So Alice decrypts
+        // the message, but its delivery task still waits for the main actor.
+        bob.sendPrivateMessage("direct message", to: alice.myPeerID, recipientNickname: "Alice", messageID: "waiting-dm")
+        mesh.pump()
+        let acknowledged = LockedFlag()
+        alice._test_emitTransportEvent(
+            .messageReceived(message("file message")),
+            completion: { acknowledged.set() },
+            finalization: { _ in }
+        )
+        alice._test_emitTransportEvent(.bluetoothStateUpdated(.poweredOn))
+        #expect(recorder.texts.isEmpty)
+
+        switch keyChange {
+        case .none:
+            break
+        case .staticKey:
+            _ = alice.keychain.saveIdentityKey(Curve25519.KeyAgreement.PrivateKey().rawRepresentation, forKey: "noiseStaticKey")
+        case .signingKey:
+            _ = alice.keychain.saveIdentityKey(Curve25519.Signing.PrivateKey().rawRepresentation, forKey: "ed25519SigningKey")
+        }
+        alice.reloadIdentityFromKeychain()
+        alice._test_emitTransportEvent(.messageReceived(message("after reload")))
+
+        #expect(await TestHelpers.waitUntil({ recorder.texts.contains("after reload") }))
+        let waiting = keyChange == .none ? ["direct message", "file message"] : []
+        #expect(recorder.texts == waiting + ["after reload"])
+        #expect(acknowledged.isSet == (keyChange == .none))
+        // The radio state does not belong to an identity.
+        #expect(recorder.bluetoothStates == [.poweredOn])
+    }
+
+    @Test("Messages that wait while the locked-boot temporary keys give way to the saved keys still reach the app")
+    func reloadKeepsWaitingMessagesWhenTemporaryKeysAreReplaced() async {
+        let keychain = MockKeychain()
+        _ = keychain.saveIdentityKey(Curve25519.KeyAgreement.PrivateKey().rawRepresentation, forKey: "noiseStaticKey")
+        _ = keychain.saveIdentityKey(Curve25519.Signing.PrivateKey().rawRepresentation, forKey: "ed25519SigningKey")
+        keychain.simulatedReadError = .deviceLocked
+        let ble = BLEService(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            identityManager: MockIdentityManager(keychain),
+            initializeBluetoothManagers: false
+        )
+        let recorder = EventRecorder()
+        ble.eventDelegate = recorder
+        let temporaryKey = ble.noiseStaticPublicKeyData()
+
+        ble._test_emitTransportEvent(.messageReceived(message("during lock")))
+        keychain.simulatedReadError = nil
+        ble.reloadIdentityFromKeychain()
+        #expect(ble.noiseStaticPublicKeyData() != temporaryKey)
+
+        #expect(await TestHelpers.waitUntil({ !recorder.texts.isEmpty }))
+        #expect(recorder.texts == ["during lock"])
+    }
+}
+
+private final class LockedFlag: Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+
+    var isSet: Bool { state.withLock { $0 } }
+
+    func set() {
+        state.withLock { $0 = true }
     }
 }

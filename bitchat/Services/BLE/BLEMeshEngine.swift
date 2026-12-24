@@ -196,6 +196,8 @@ final class BLEMeshEngine: @unchecked Sendable {
     let panicLifecycleLock = NSLock()
     var _isPanicSuspended: Bool
     var panicLifecycleGeneration: UInt64 = 0
+    /// Advances when a reload replaces the saved identity keys.
+    private var identityGeneration: UInt64 = 0
 
     // MARK: - Identity & Crypto
 
@@ -412,6 +414,28 @@ final class BLEMeshEngine: @unchecked Sendable {
         return !_isPanicSuspended && panicLifecycleGeneration == generation
     }
 
+    /// The panic lifecycle and the identity that an app event belongs to.
+    struct DeliveryGeneration: Equatable {
+        let panic: UInt64
+        let identity: UInt64
+    }
+
+    func captureDeliveryGeneration() -> DeliveryGeneration? {
+        panicLifecycleLock.withLock {
+            _isPanicSuspended
+                ? nil
+                : DeliveryGeneration(panic: panicLifecycleGeneration, identity: identityGeneration)
+        }
+    }
+
+    func isCurrentDeliveryGeneration(_ generation: DeliveryGeneration) -> Bool {
+        captureDeliveryGeneration() == generation
+    }
+
+    private func advanceIdentityGeneration() {
+        panicLifecycleLock.withLock { identityGeneration &+= 1 }
+    }
+
     // MARK: - Gossip Sync Lifecycle
 
     func restartGossipManager() {
@@ -555,6 +579,11 @@ final class BLEMeshEngine: @unchecked Sendable {
                 ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
+            if Self.replacesSavedIdentity(old: noiseService, new: reloaded) {
+                // The app cleared its stores before this reload. Events that
+                // still wait for the main actor would fill them again.
+                advanceIdentityGeneration()
+            }
             noiseService = reloaded
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
@@ -612,6 +641,21 @@ final class BLEMeshEngine: @unchecked Sendable {
                 BridgeCourierService.shared.refresh()
             }
         }
+    }
+
+    /// A key held only in memory (locked Keychain at launch) gives way to the
+    /// saved key of the same person. That is not a new identity.
+    private static func replacesSavedIdentity(
+        old: NoiseEncryptionService,
+        new: NoiseEncryptionService
+    ) -> Bool {
+        let staticKeyReplaced = !old.usesEphemeralStaticIdentityKey
+            && !new.usesEphemeralStaticIdentityKey
+            && old.getStaticPublicKeyData() != new.getStaticPublicKeyData()
+        let signingKeyReplaced = !old.usesEphemeralSigningKey
+            && !new.usesEphemeralSigningKey
+            && old.getSigningPublicKeyData() != new.getSigningPublicKeyData()
+        return staticKeyReplaced || signingKeyReplaced
     }
 
     func retryPendingIdentityReloadIfNeeded() {
