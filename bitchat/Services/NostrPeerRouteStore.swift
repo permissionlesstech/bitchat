@@ -49,6 +49,8 @@ final class NostrPeerRouteStore {
     private var isInitialLoadPending = false
     @ObservationIgnored private var needsPersistAfterLoad = false
     @ObservationIgnored private var removedFingerprintsDuringLoad: Set<String> = []
+    /// New routes without Noise that were added before the stored routes were visible.
+    @ObservationIgnored private var unverifiedKeysDuringLoad: Set<Data> = []
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     typealias RouteReadCompletion = @Sendable (Result<Data?, Error>) -> Void
     @ObservationIgnored private let readRoutesAsync: (@escaping RouteReadCompletion) -> Void
@@ -214,10 +216,6 @@ final class NostrPeerRouteStore {
            existing.nostrPubkeyHex != hex {
             return false
         }
-        // Stored routes are not visible yet, so a route without Noise could later push one out.
-        if !authenticatedOverNoise && !hasCompleteRouteState {
-            return false
-        }
         // Without Noise, a new route does not push out an older one.
         if !authenticatedOverNoise,
            routes[noisePublicKey] == nil,
@@ -236,6 +234,11 @@ final class NostrPeerRouteStore {
            existing.nostrPubkeyHex == next.nostrPubkeyHex,
            existing.peerNickname == next.peerNickname {
             return false
+        }
+        if authenticatedOverNoise {
+            unverifiedKeysDuringLoad.remove(noisePublicKey)
+        } else if !hasCompleteRouteState && routes[noisePublicKey] == nil {
+            unverifiedKeysDuringLoad.insert(noisePublicKey)
         }
         routes[noisePublicKey] = next
         // Passing `routes` inout always writes it back and rebuilds the index.
@@ -265,6 +268,7 @@ final class NostrPeerRouteStore {
         isInitialLoadPending = false
         needsPersistAfterLoad = false
         removedFingerprintsDuringLoad.removeAll()
+        unverifiedKeysDuringLoad.removeAll()
         loadUnavailable = false
         cachedKey = nil
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
@@ -324,6 +328,11 @@ final class NostrPeerRouteStore {
                removedFingerprintsDuringLoad.contains(key.sha256Fingerprint()) { continue }
             loaded[key] = route
         }
+        // A route without Noise gives way before it pushes out a stored one.
+        for key in unverifiedKeysDuringLoad.prefix(max(0, loaded.count - Self.maxRoutes)) {
+            loaded.removeValue(forKey: key)
+        }
+        unverifiedKeysDuringLoad.removeAll()
         Self.dropOldestOverCap(&loaded)
         routes = loaded
     }

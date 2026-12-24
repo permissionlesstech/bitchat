@@ -570,10 +570,10 @@ struct StoredNostrBindingTests {
             persistenceEnabledProvider: { true }
         )
 
-        // Without Noise, nothing is added before the stored routes are visible.
+        // A route without Noise is kept only if there is room once the stored routes load.
         let newcomer = makeNoiseKey()
         let newcomerHex = String(repeating: "e", count: 64)
-        #expect(!store.upsert(noisePublicKey: newcomer, nostrPubkey: newcomerHex, nickname: "new"))
+        #expect(store.upsert(noisePublicKey: newcomer, nostrPubkey: newcomerHex, nickname: "new"))
         let fresh = makeNoiseKey()
         let freshHex = String(repeating: "f", count: 64)
         #expect(store.upsert(noisePublicKey: fresh, nostrPubkey: freshHex, nickname: "fresh", authenticatedOverNoise: true))
@@ -583,6 +583,8 @@ struct StoredNostrBindingTests {
 
         #expect(store.routes.count == 256)
         #expect(store.nostrPubkeyHex(forNoiseKey: fresh) == freshHex)
+        #expect(store.nostrPubkeyHex(forNoiseKey: newcomer) == nil)
         #expect(store.nostrPubkeyHex(forNoiseKey: stored[0].peerNoisePublicKey) == nil)
+        #expect(store.nostrPubkeyHex(forNoiseKey: stored[1].peerNoisePublicKey) != nil)
     }
 }
