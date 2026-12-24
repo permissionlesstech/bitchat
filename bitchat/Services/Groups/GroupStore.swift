@@ -288,9 +288,11 @@ final class GroupStore {
         if ready { onRemovedGroupsChanged?() }
     }
 
-    /// Groups this device left or was removed from. Nil until the roster loads.
-    var removedGroupIDs: Set<Data>? {
-        hasCompleteRosterState ? Set(removedMemberships.map(\.groupID)) : nil
+    /// Groups this device left or was removed from, with the epoch through
+    /// which `isRemoved` drops their messages. Nil until the roster loads.
+    var removedGroupEpochs: [Data: UInt32]? {
+        guard hasCompleteRosterState else { return nil }
+        return Dictionary(removedMemberships.map { ($0.groupID, $0.epoch) }, uniquingKeysWith: max)
     }
 
     func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {

@@ -158,8 +158,12 @@ extension NotificationServiceProcessor {
         }
 
         if rawContent.hasPrefix("bitchat1:") {
-            var groupMessageGroupID: String?
-            let classified = classifyEmbeddedBitChat(rawContent, groupMessageGroupID: &groupMessageGroupID)
+            var groupMessage: GroupMessageRef?
+            let classified = classifyEmbeddedBitChat(
+                rawContent,
+                recipientPrivateKey: recipientPrivateKey,
+                groupMessage: &groupMessage
+            )
             return DecryptedPushDM(
                 recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
@@ -172,7 +176,7 @@ extension NotificationServiceProcessor {
                 isBitChatEmbedded: true,
                 isLegacyV2: outerIsLegacy,
                 isGroupMessage: classified.isGroupMessage,
-                groupMessageGroupID: groupMessageGroupID
+                groupMessage: groupMessage
             )
         }
 
@@ -271,7 +275,7 @@ extension NotificationServiceProcessor {
             + metadata.peerNames.count * 84
             + metadata.peerIDs.count * 136
             + (metadata.blockedPubkeys.count + metadata.mutedPubkeys.count + metadata.ephemeralPubkeys.count) * 68
-            + metadata.silencedGroupIDs.count * 36
+            + (metadata.mutedGroupIDs.count + metadata.leftGroupEpochs.count) * 52
         out.reserveCapacity(estimated)
         out.append(contentsOf: binaryMetadataMagic)
 
@@ -303,7 +307,8 @@ extension NotificationServiceProcessor {
         appendList(metadata.blockedPubkeys)
         appendList(metadata.mutedPubkeys)
         appendList(metadata.ephemeralPubkeys)
-        appendList(metadata.silencedGroupIDs)
+        appendList(metadata.mutedGroupIDs)
+        appendMap(metadata.leftGroupEpochs.mapValues { String($0) })
         return out
     }
 
@@ -361,8 +366,9 @@ extension NotificationServiceProcessor {
                   let blockedPubkeys = readList(),
                   let mutedPubkeys = readList(),
                   let ephemeralPubkeys = readList(),
-                  // Absent in metadata sealed before this list existed.
-                  let silencedGroupIDs = offset == total ? [] : readList(),
+                  // Both are absent in metadata sealed before they existed.
+                  let mutedGroupIDs = offset == total ? [] : readList(),
+                  let leftGroupEpochs = offset == total ? [:] : readMap(),
                   offset == total else {
                 return nil
             }
@@ -372,7 +378,8 @@ extension NotificationServiceProcessor {
                 blockedPubkeys: blockedPubkeys,
                 mutedPubkeys: mutedPubkeys,
                 ephemeralPubkeys: ephemeralPubkeys,
-                silencedGroupIDs: silencedGroupIDs
+                mutedGroupIDs: mutedGroupIDs,
+                leftGroupEpochs: leftGroupEpochs.compactMapValues { UInt32($0) }
             )
         }
     }
@@ -475,24 +482,32 @@ extension NotificationServiceProcessor {
         return true
     }
 
-    /// Group messages have no readable message ID, and every resend gets a new
-    /// rumor ID. The sealed payload is resent unchanged, so its hash is stable.
-    private static func groupMessageDeliveryID(_ sealed: Data) -> String {
-        "group-" + lowercaseHex(CryptoKit.SHA256.hash(data: sealed))
+    /// A stable ID for the unsealed delivered list. It is keyed with this
+    /// device's Nostr key, so it differs on every member's device and cannot
+    /// be matched to a recorded packet, and it looks like any other event ID.
+    private static func groupDeliveryID(_ kind: String, _ stableBytes: Data, recipientPrivateKey: Data) -> String {
+        let key = HKDF<CryptoKit.SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: recipientPrivateKey),
+            salt: Data("bitchat-push-group-delivery-id-v1".utf8),
+            info: Data(kind.utf8),
+            outputByteCount: 32
+        )
+        return lowercaseHex(HMAC<CryptoKit.SHA256>.authenticationCode(for: stableBytes, using: key))
     }
 
     /// An invite is signed again for each resend, so only its group ID, epoch
     /// and key are stable.
-    private static func groupInviteDeliveryID(_ state: Data) -> String? {
-        guard let groupID = EmbeddedBitChatCodec.groupField(0x01, in: state),
-              let key = EmbeddedBitChatCodec.groupField(0x03, in: state),
-              let epoch = EmbeddedBitChatCodec.groupField(0x04, in: state) else { return nil }
-        return "group-invite-" + lowercaseHex(CryptoKit.SHA256.hash(data: groupID + epoch + key))
+    private static func groupInviteStableBytes(_ state: Data) -> Data? {
+        guard let groupID = EmbeddedBitChatCodec.groupField(0x01, length: 16, in: state),
+              let key = EmbeddedBitChatCodec.groupField(0x03, length: 32, in: state),
+              let epoch = EmbeddedBitChatCodec.groupField(0x04, length: 4, in: state) else { return nil }
+        return groupID + epoch + key
     }
 
     private static func classifyEmbeddedBitChat(
         _ raw: String,
-        groupMessageGroupID: inout String?
+        recipientPrivateKey: Data,
+        groupMessage: inout GroupMessageRef?
     ) -> (
         fullContent: String?,
         previewText: String?,
@@ -551,11 +566,17 @@ extension NotificationServiceProcessor {
             if EmbeddedBitChatCodec.isSilentGroupTelemetryEnvelope(envelope) {
                 return (nil, nil, nil, true, true)
             }
-            groupMessageGroupID = EmbeddedBitChatCodec.groupField(0x01, in: envelope).map { lowercaseHex($0) }
+            if let groupID = EmbeddedBitChatCodec.groupField(0x01, length: 16, in: envelope) {
+                let epoch = EmbeddedBitChatCodec.groupField(0x02, in: envelope)
+                    .flatMap { $0.count == 4 ? $0.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } : nil }
+                groupMessage = GroupMessageRef(groupID: lowercaseHex(groupID), epoch: epoch)
+            }
+            // Group messages have no readable message ID, and every resend
+            // gets a new rumor ID. The sealed payload is resent unchanged.
             return (
                 nil,
                 localized("push.preview.new_group_message", fallback: "New group message"),
-                groupMessageDeliveryID(payload),
+                groupDeliveryID("message", Data(payload), recipientPrivateKey: recipientPrivateKey),
                 true,
                 false
             )
@@ -593,7 +614,8 @@ extension NotificationServiceProcessor {
             return (
                 nil,
                 localized("push.preview.group_invitation", fallback: "Group invitation"),
-                groupInviteDeliveryID(Data(decodedPayload.dropFirst())),
+                groupInviteStableBytes(Data(decodedPayload.dropFirst()))
+                    .map { groupDeliveryID("invite", $0, recipientPrivateKey: recipientPrivateKey) },
                 true,
                 false
             )

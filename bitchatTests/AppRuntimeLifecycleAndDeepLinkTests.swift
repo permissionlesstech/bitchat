@@ -84,6 +84,22 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         return deps
     }
 
+    /// The only link between the group store and the notification extension.
+    /// Without it, left groups alert again on a locked phone.
+    @Test("the runtime hands its group store to the push service")
+    func runtimeHandsGroupStoreToPushService() {
+        let observed = Box<GroupStore?>(nil)
+        var deps = makeDeps(locationManager: makeLocationManager())
+        deps.observePushRemovedGroups = { store in observed.withLock { $0 = store } }
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        #expect(observed.withLock { $0 } === runtime.chatViewModel.groupStore)
+    }
+
     @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and holds signed crew invite links for Add")
     func handleOpenURLGeohashAndCrewInvite() async throws {
         let locationManager = makeLocationManager()

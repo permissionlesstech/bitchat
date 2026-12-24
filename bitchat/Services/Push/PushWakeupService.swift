@@ -55,8 +55,9 @@ final class PushWakeupService {
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
         let ephemeralPubkeys: [String]
+        let mutedGroupIDs: [String]
         /// Nil until the group roster has loaded, which keeps the synced list.
-        let silencedGroupIDs: [String]?
+        let leftGroupEpochs: [String: UInt32]?
 
         init(
             nostrPrivateKey: Data,
@@ -67,7 +68,8 @@ final class PushWakeupService {
             blockedPubkeys: [String],
             mutedPubkeys: [String],
             ephemeralPubkeys: [String] = [],
-            silencedGroupIDs: [String]? = nil
+            mutedGroupIDs: [String] = [],
+            leftGroupEpochs: [String: UInt32]? = nil
         ) {
             self.nostrPrivateKey = nostrPrivateKey
             self.hideMessagePreviews = hideMessagePreviews
@@ -77,7 +79,8 @@ final class PushWakeupService {
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
-            self.silencedGroupIDs = silencedGroupIDs
+            self.mutedGroupIDs = mutedGroupIDs
+            self.leftGroupEpochs = leftGroupEpochs
         }
     }
 
@@ -126,7 +129,8 @@ final class PushWakeupService {
                     blockedPubkeys: payload.blockedPubkeys,
                     mutedPubkeys: payload.mutedPubkeys,
                     ephemeralPubkeys: payload.ephemeralPubkeys,
-                    silencedGroupIDs: payload.silencedGroupIDs
+                    mutedGroupIDs: payload.mutedGroupIDs,
+                    leftGroupEpochs: payload.leftGroupEpochs
                 )
             },
             now: @escaping @Sendable () -> Date
@@ -807,9 +811,8 @@ final class PushWakeupService {
                 }
             }
         }
-        let silencedGroupIDs: [String]? = groupStore?.removedGroupIDs.map { removed in
-            let muted = mutedKeys.compactMap { PeerID(str: $0).groupIDData }
-            return removed.union(muted).map { $0.hexEncodedString() }
+        let leftGroupEpochs = groupStore?.removedGroupEpochs.map { removed in
+            Dictionary(uniqueKeysWithValues: removed.map { ($0.key.hexEncodedString(), $0.value) })
         }
         dependencies.syncExtensionBridge(
             ExtensionBridgeSyncPayload(
@@ -821,7 +824,8 @@ final class PushWakeupService {
                 blockedPubkeys: Array(blockedPubkeys),
                 mutedPubkeys: Array(mutedPubkeys),
                 ephemeralPubkeys: Array(ephemeralPubkeys),
-                silencedGroupIDs: silencedGroupIDs
+                mutedGroupIDs: mutedKeys.compactMap { PeerID(str: $0).groupIDData?.hexEncodedString() },
+                leftGroupEpochs: leftGroupEpochs
             )
         )
     }

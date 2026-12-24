@@ -116,19 +116,25 @@ public enum EmbeddedBitChatCodec {
         return (messageID, content)
     }
 
-    /// First value of `type` in a group envelope or group state payload
-    /// (`type: 1B || length: 2B || value`), or nil when absent or malformed.
-    public static func groupField(_ type: UInt8, in data: Data) -> Data? {
+    /// Last value of `type` in a group envelope or group state payload
+    /// (`type: 1B || length: 2B || value`), which is the one the app's group
+    /// message decoder keeps. With `length`, values of another size are
+    /// skipped. Nil when the field is absent or the framing is malformed.
+    public static func groupField(_ type: UInt8, length: Int? = nil, in data: Data) -> Data? {
+        var found: Data?
         var idx = data.startIndex
-        while data.distance(from: idx, to: data.endIndex) >= 3 {
+        while idx < data.endIndex {
+            guard data.distance(from: idx, to: data.endIndex) >= 3 else { return nil }
             let len = (Int(data[data.index(idx, offsetBy: 1)]) << 8) | Int(data[data.index(idx, offsetBy: 2)])
             let valStart = data.index(idx, offsetBy: 3)
             guard data.distance(from: valStart, to: data.endIndex) >= len else { return nil }
             let valEnd = data.index(valStart, offsetBy: len)
-            if data[idx] == type { return Data(data[valStart..<valEnd]) }
+            if data[idx] == type, length == nil || length == len {
+                found = Data(data[valStart..<valEnd])
+            }
             idx = valEnd
         }
-        return nil
+        return found
     }
 
     public static func isSilentGroupTelemetryEnvelope(_ data: Data) -> Bool {

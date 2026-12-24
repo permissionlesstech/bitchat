@@ -1521,12 +1521,11 @@ struct PushWakeupServiceTests {
                 now: { Date() }
             )
         )
-        func silenced() -> Set<String>? { synced.value.last?.silencedGroupIDs.map(Set.init) }
+        func last() throws -> PushWakeupService.ExtensionBridgeSyncPayload { try #require(synced.value.last) }
 
-        // Without a loaded roster the extension must keep its current list.
+        // Without a group store the extension must keep its list of left groups.
         service.syncExtensionBridgeIfAvailable()
-        #expect(synced.value.count > 0)
-        #expect(silenced() == nil)
+        #expect(try last().leftGroupEpochs == nil)
 
         let store = GroupStore(keychain: PreviewKeychainManager(), persistsToDisk: false, defaults: defaults)
         service.observeRemovedGroups(in: store)
@@ -1540,13 +1539,69 @@ struct PushWakeupServiceTests {
 
         _ = InboxMutedChats.toggle(muted.peerID.id, in: defaults)
         store.removeGroup(withID: left.groupID)
-        #expect(silenced() == [left.groupID.hexEncodedString(), muted.groupID.hexEncodedString()])
+        #expect(try last().leftGroupEpochs == [left.groupID.hexEncodedString(): left.epoch])
+        #expect(try last().mutedGroupIDs == [muted.groupID.hexEncodedString()])
 
         // Rejoining must sync at once, or messages of the live group stay silent.
         var rejoined = left
         rejoined.epoch += 1
         #expect(store.upsert(rejoined, key: Data(repeating: 0x42, count: 32)))
-        #expect(silenced() == [muted.groupID.hexEncodedString()])
+        #expect(try last().leftGroupEpochs == [:])
+        #expect(try last().mutedGroupIDs == [muted.groupID.hexEncodedString()])
+    }
+
+    /// On a cold launch the roster is read after the first sync. Until then the
+    /// app cannot tell which groups were left, so it must not clear the list.
+    @Test @MainActor func leftGroupsSyncOnceTheRosterHasLoaded() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-ext-roster-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-ext-roster-\(UUID().uuidString).json")
+
+        let synced = MutableBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                favorites: { [:] },
+                blockedNostrPubkeys: { [] },
+                syncExtensionBridge: { synced.value += [$0] },
+                now: { Date() }
+            )
+        )
+
+        var pendingRead: GroupStore.RosterReadCompletion?
+        let store = GroupStore(
+            keychain: PreviewKeychainManager(),
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: false,
+            readRosterAsync: { pendingRead = $0 }
+        )
+        service.observeRemovedGroups(in: store)
+        try #require(pendingRead != nil)
+
+        service.syncExtensionBridgeIfAvailable()
+        #expect(try #require(synced.value.last).leftGroupEpochs == nil)
+
+        let countBeforeLoad = synced.value.count
+        pendingRead?(.success(nil))
+        #expect(await store.waitForInboundState())
+        #expect(synced.value.count == countBeforeLoad + 1)
+        #expect(try #require(synced.value.last).leftGroupEpochs == [:])
     }
 
     @Test @MainActor func panicWipeWithoutLocationPermissionBootstrapsTorForUnregisterAndShutsDownAfter() async throws {
