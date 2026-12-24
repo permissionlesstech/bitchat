@@ -95,12 +95,71 @@ extension NostrRelayManager {
                     return
                 }
                 SecureLogger.debug("🧹 Closing quiet gift-wrap pool: \(poolKey.pipelineKey)", category: .nostr)
-                self.dropRelayPools([poolKey])
-                if !self.relayStates.contains(where: { $0.isolationContext == poolKey.context }) {
-                    self.dependencies.evictSessionForContext?(poolKey.context)
-                }
+                self.dropGiftWrapSendPools([poolKey])
             }
         }
+    }
+
+    /// Forgets wrap pools that have no connection and no wrap to send. A
+    /// reconnect of all pools would open them again together with the inbox:
+    /// the relay could link the two by time, for a pool that nobody needs.
+    func forgetUnusedGiftWrapSendPools(among candidates: Set<RelayPoolKey>? = nil) {
+        // An expired wrap still counts as waiting in `isRelayPoolIdle`.
+        removeExpiredPendingSends()
+        dropGiftWrapSendPools((candidates ?? Set(relayIndexByKey.keys)).filter {
+            $0.context.isGiftWrapSend && connections[$0] == nil && isRelayPoolIdle($0)
+        })
+    }
+
+    private func dropGiftWrapSendPools(_ poolKeys: Set<RelayPoolKey>) {
+        guard !poolKeys.isEmpty else { return }
+        dropRelayPools(poolKeys)
+        for context in Set(poolKeys.map(\.context))
+        where !relayStates.contains(where: { $0.isolationContext == context }) {
+            dependencies.evictSessionForContext?(context)
+        }
+    }
+
+    /// Sends the wraps that waited for this pool to open, one per
+    /// `nostrReadAckInterval`. Acks are spaced before they get here, but they
+    /// collect while the pool opens, and a relay can refuse a burst.
+    func sendWaitingGiftWraps(to poolKey: RelayPoolKey) {
+        guard let connection = connectedConnection(for: poolKey) else { return }
+        if flushConfirmedSendsAwaitingConnect(for: poolKey, limit: 1) == 0 {
+            guard hasPendingMessages(for: poolKey) else { return }
+            flushMessageQueue(for: poolKey, limit: 1)
+        }
+        dependencies.scheduleAfter(TransportConfig.nostrReadAckInterval) { [weak self, weak connection] in
+            Task { @MainActor [weak self, weak connection] in
+                guard let self, let connection, self.connections[poolKey] === connection else { return }
+                self.sendWaitingGiftWraps(to: poolKey)
+            }
+        }
+    }
+
+    /// Sends a wrap that one relay accepted to the relays that it did not
+    /// reach yet. Its sender is done with it, so nobody sends it again, and
+    /// its recipient may read only one of these relays.
+    ///
+    /// The send queue drops its oldest event when it is full. An accepted wrap
+    /// waits there only while half of the queue is free, so that it does not
+    /// push out an event that no relay has.
+    func sendAcceptedGiftWrap(_ wrap: NostrEvent, to poolKeys: Set<RelayPoolKey>) {
+        let reachable = poolKeys.filter { relayIndexByKey[$0] != nil && !isPermanentlyFailed($0) }
+        guard let context = reachable.first?.context else { return }
+        removeExpiredPendingSends()
+        sendEvent(
+            wrap,
+            to: reachable.map(\.url),
+            isolationContext: context,
+            queueIfDisconnected: messageQueue.count < TransportConfig.nostrPendingSendQueueCap / 2
+        )
+    }
+
+    /// Whether a wrap still waits for the first relay that accepts it. A
+    /// disconnect now would fail it.
+    var hasUnconfirmedGiftWraps: Bool {
+        confirmedSends.values.contains { $0.event.kind == NostrProtocol.EventKind.giftWrap.rawValue }
     }
 
     /// Wrap pools open on demand, so a send can find all of them backed off
@@ -118,11 +177,11 @@ extension NostrRelayManager {
             return
         }
         let now = dependencies.now()
-        if let last = lastSendTriggeredRecoveryAt,
+        if let last = lastSendTriggeredRecovery[context],
            now.timeIntervalSince(last) < Self.sendTriggeredRecoveryCooldownSeconds {
             return
         }
-        lastSendTriggeredRecoveryAt = now
+        lastSendTriggeredRecovery[context] = now
         recoverFailedRelays(in: context)
     }
 

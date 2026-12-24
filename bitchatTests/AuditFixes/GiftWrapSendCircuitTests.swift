@@ -51,7 +51,10 @@ struct GiftWrapSendCircuitTests {
         harness.manager.sendEvent(untagged)
 
         let published = await TestHelpers.waitUntil(
-            { [confirmed, queued, untagged].allSatisfy { harness.registry.isPublished($0.id) } },
+            {
+                harness.scheduler.runPending(delay: TransportConfig.nostrReadAckInterval)
+                return [confirmed, queued, untagged].allSatisfy { harness.registry.isPublished($0.id) }
+            },
             timeout: TestConstants.settleTimeout
         )
         try #require(published)
@@ -382,39 +385,18 @@ struct GiftWrapSendCircuitTests {
     @Test("A wrap sent while every gift-wrap pool waits out a reconnect backoff retries them at once")
     @MainActor
     func wrapRetriesBackedOffPoolsInsteadOfWaitingOutTheBackoff() async throws {
-        let harness = WrapRelayHarness()
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
         let account = try NostrIdentity.generate()
-        let peer = try NostrIdentity.generate()
         try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
 
-        let first = try NostrProtocol.createPrivateMessage(
-            content: "first", recipientPubkey: peer.publicKeyHex, senderIdentity: account
-        )
-        harness.manager.sendEvent(first, isolationContext: .nostrDM)
-        let relayCount = harness.manager.defaultRelays.count
-        let opened = await TestHelpers.waitUntil(
-            { harness.registry.connections(publishing: first.id).count == relayCount },
-            timeout: TestConstants.settleTimeout
-        )
-        try #require(opened)
+        // No pool opens. The reconnect timers are held back, as they would be
+        // for the length of the backoff.
+        harness.manager.sendEventImmediately(try harness.makeWrap(), isolationContext: .nostrDM) { _ in }
+        try await harness.failOpeningWrapPools(in: [.nostrDM.giftWrapSend])
 
-        // Every relay drops the pool. The reconnect timers are held back, as
-        // they would be for the length of the backoff.
-        let dropped = harness.registry.connections(publishing: first.id)
-        dropped.forEach { $0.failReceive(URLError(.networkConnectionLost)) }
-        let backedOff = await TestHelpers.waitUntil(
-            {
-                let pools = harness.manager.relays.filter { $0.isolationContext.isGiftWrapSend }
-                return pools.count == relayCount && pools.allSatisfy { $0.reconnectAttempts == 1 }
-            },
-            timeout: TestConstants.settleTimeout
-        )
-        try #require(backedOff)
-
-        let second = try NostrProtocol.createPrivateMessage(
-            content: "second", recipientPubkey: peer.publicKeyHex, senderIdentity: account
-        )
+        let second = try harness.makeWrap()
         harness.manager.sendEventImmediately(second, isolationContext: .nostrDM) { _ in }
+        harness.wrapConnections().forEach { $0.completeHandshake() }
         let published = await TestHelpers.waitUntil(
             { harness.registry.isPublished(second.id) },
             timeout: TestConstants.settleTimeout
@@ -423,10 +405,288 @@ struct GiftWrapSendCircuitTests {
         harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
     }
 
+    @Test("A copy to the own key retries its pools at once, also right after the message did")
+    @MainActor
+    func ownKeyCopyDoesNotWaitForTheCooldownOfTheMessage() async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let account = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let contexts: [TorURLSession.IsolationContext] = [.nostrDM.giftWrapSend, .nostrDM.ownKeyGiftWrapSend]
+        let relayCount = harness.manager.defaultRelays.count
+        for context in contexts {
+            harness.manager.sendEvent(try harness.makeWrap(), isolationContext: context)
+        }
+        try await harness.failOpeningWrapPools(in: contexts)
+
+        for context in contexts {
+            harness.manager.sendEvent(try harness.makeWrap(), isolationContext: context)
+        }
+
+        for context in contexts {
+            #expect(harness.wrapConnections().filter { $0.context == context }.count == 2 * relayCount)
+        }
+    }
+
+    @Test("A relay that is not connected when another one accepts a wrap gets it later", arguments: [false, true])
+    @MainActor
+    func slowRelayStillGetsAnAcceptedWrap(failsBeforeItConnects: Bool) async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let account = try NostrIdentity.generate()
+        let relayCount = harness.manager.defaultRelays.count
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let wrap = try harness.makeWrap()
+        var results: [Bool] = []
+        harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { results.append($0) }
+        let opening = harness.wrapConnections()
+        try #require(opening.count == relayCount)
+        if failsBeforeItConnects {
+            opening.dropFirst().forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+            let failed = await TestHelpers.waitUntil(
+                { harness.manager.relays.filter { $0.reconnectAttempts == 1 }.count == relayCount - 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(failed)
+        }
+
+        opening[0].completeHandshake()
+        let published = await TestHelpers.waitUntil(
+            { opening[0].sentEventIDs() == [wrap.id] },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+        try opening[0].emitOK(eventID: wrap.id, accepted: true)
+        let accepted = await TestHelpers.waitUntil({ results == [true] }, timeout: TestConstants.settleTimeout)
+        try #require(accepted)
+
+        // The deadline for an OK passes, and the failed relays reconnect.
+        harness.scheduler.runAllPending()
+        let reachedAll = await TestHelpers.waitUntil(
+            {
+                harness.wrapConnections().forEach { $0.completeHandshake() }
+                return harness.registry.connections(publishing: wrap.id).count == relayCount
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(reachedAll)
+        #expect(results == [true])
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+    }
+
+    @Test("A relay that drops while a wrap waits for its turn gets it after the reconnect")
+    @MainActor
+    func relayThatDropsBeforeTheTurnOfAWrapStillGetsIt() async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let account = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let first = try harness.makeWrap()
+        let second = try harness.makeWrap()
+        var results: [Bool] = []
+        for wrap in [first, second] {
+            harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { results.append($0) }
+        }
+        let opening = harness.wrapConnections()
+        let (steady, dropping) = (opening[0], opening[1])
+        [steady, dropping].forEach { $0.completeHandshake() }
+        let firstSent = await TestHelpers.waitUntil(
+            { [steady, dropping].allSatisfy { $0.sentEventIDs() == [first.id] } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstSent)
+
+        dropping.failReceive(URLError(.networkConnectionLost))
+        harness.scheduler.runPending(delay: TransportConfig.nostrReadAckInterval)
+        let secondSent = await TestHelpers.waitUntil(
+            { steady.sentEventIDs() == [first.id, second.id] },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(secondSent)
+        try steady.emitOK(eventID: second.id, accepted: true)
+        let accepted = await TestHelpers.waitUntil({ results == [true] }, timeout: TestConstants.settleTimeout)
+        try #require(accepted)
+
+        harness.scheduler.runAllPending()
+        let reachedDropped = await TestHelpers.waitUntil(
+            {
+                harness.wrapConnections().forEach { $0.completeHandshake() }
+                return harness.registry.connections(publishing: second.id).contains { $0.url == dropping.url }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(reachedDropped)
+    }
+
+    @Test("A wrap that a relay accepted waits for the others only while half of the send queue is free", arguments: [0, 1])
+    @MainActor
+    func acceptedWrapLeavesHalfOfTheQueueFree(freePlaces: Int) async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let account = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let waiting = TransportConfig.nostrPendingSendQueueCap / 2 - freePlaces
+        let unsent = try harness.makeWrap()
+        for _ in 0..<waiting {
+            harness.manager.enqueuePendingSend(
+                unsent,
+                pendingPools: [.init(url: "wss://down.example.com", context: .nostrGeo("u4pru"))],
+                requiresLocationAuthorization: false
+            )
+        }
+
+        let wrap = try harness.makeWrap()
+        var results: [Bool] = []
+        harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { results.append($0) }
+        let connection = try #require(harness.wrapConnections().first)
+        connection.completeHandshake()
+        let published = await TestHelpers.waitUntil(
+            { connection.sentEventIDs() == [wrap.id] },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+        try connection.emitOK(eventID: wrap.id, accepted: true)
+        let accepted = await TestHelpers.waitUntil({ results == [true] }, timeout: TestConstants.settleTimeout)
+        try #require(accepted)
+
+        #expect(harness.manager.messageQueue.filter { $0.event.id == wrap.id }.count == freePlaces)
+        #expect(harness.manager.messageQueue.count == waiting + freePlaces)
+    }
+
+    @Test("Wraps that waited for their pool go out one at a time, the oldest first")
+    @MainActor
+    func waitingWrapsGoOutOneAtATime() async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let account = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let confirmed = try (0..<4).map { _ in try harness.makeWrap() }
+        let queued = try (0..<2).map { _ in try harness.makeWrap() }
+        for wrap in confirmed {
+            harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { _ in }
+        }
+        for wrap in queued {
+            harness.manager.sendEvent(wrap, isolationContext: .nostrDM)
+        }
+        let connection = try #require(harness.wrapConnections().first)
+
+        connection.completeHandshake()
+
+        let expected = (confirmed + queued).map(\.id)
+        for count in 1...expected.count {
+            let sentNext = await TestHelpers.waitUntil(
+                { connection.sentEventIDs() == Array(expected.prefix(count)) },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(sentNext)
+            harness.scheduler.runPending(delay: TransportConfig.nostrReadAckInterval)
+        }
+    }
+
+    enum Reopening: CaseIterable {
+        case reconnect
+        case torRestart
+        case networkChange
+        case relayRecovery
+    }
+
+    @Test("A gift-wrap pool with nothing to send does not reopen together with the inbox", arguments: Reopening.allCases)
+    @MainActor
+    func unusedWrapPoolDoesNotReopenWithTheInbox(reopening: Reopening) async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let manager = harness.manager
+        let account = try NostrIdentity.generate()
+        let relayCount = manager.defaultRelays.count
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        var results: [Bool] = []
+        manager.sendEventImmediately(try harness.makeWrap(), isolationContext: .nostrDM) { results.append($0) }
+        try #require(harness.wrapConnections().count == relayCount)
+
+        switch reopening {
+        case .reconnect:
+            manager.disconnect()
+            manager.connect()
+        case .torRestart:
+            manager.handleTorWillRestart()
+            #expect(manager.pendingTorConnectionKeys.map(\.context).allSatisfy { $0 == .nostrDM })
+            #expect(manager.pendingTorConnectionKeys.count == relayCount)
+        case .networkChange:
+            try await harness.failOpeningWrapPools(in: [.nostrDM.giftWrapSend])
+            manager.resetForNetworkRecovery()
+        case .relayRecovery:
+            try await harness.failOpeningWrapPools(in: [.nostrDM.giftWrapSend])
+            manager.recoverFailedRelays()
+        }
+
+        #expect(results == [false])
+        #expect(harness.wrapConnections().count == relayCount)
+        #expect(manager.relays.allSatisfy { $0.isolationContext == .nostrDM })
+    }
+
+    @Test("A wrap that waits when the relays disconnect goes out after the reconnect")
+    @MainActor
+    func waitingWrapReopensItsPoolAfterAReconnect() async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let account = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let wrap = try harness.makeWrap()
+        harness.manager.sendEvent(wrap, isolationContext: .nostrDM)
+
+        harness.manager.disconnect()
+        harness.manager.connect()
+
+        let published = await TestHelpers.waitUntil(
+            {
+                harness.wrapConnections().forEach { $0.completeHandshake() }
+                return harness.registry.connections(publishing: wrap.id).count == harness.manager.defaultRelays.count
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(published)
+    }
+
+    @Test("A gift-wrap pool that a relay drops comes back only when a wrap waits for it", arguments: [false, true])
+    @MainActor
+    func droppedWrapPoolComesBackOnlyForAWaitingWrap(wrapWaits: Bool) async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
+        let manager = harness.manager
+        let account = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let wraps = try (0..<(wrapWaits ? 2 : 1)).map { _ in try harness.makeWrap() }
+        for wrap in wraps {
+            manager.sendEvent(wrap, isolationContext: .nostrDM)
+        }
+        let opening = harness.wrapConnections()
+        opening.forEach { $0.completeHandshake() }
+        let firstSent = await TestHelpers.waitUntil(
+            {
+                opening.allSatisfy { $0.sentEventIDs() == [wraps[0].id] }
+                    && manager.inFlightFireAndForgetWrites.isEmpty
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstSent)
+
+        opening.forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        let dropped = await TestHelpers.waitUntil(
+            { manager.relays.allSatisfy { !$0.isolationContext.isGiftWrapSend || !$0.isConnected } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(dropped)
+
+        let backedOff = manager.relays.filter { $0.isolationContext.isGiftWrapSend }
+        #expect(backedOff.map(\.reconnectAttempts) == (wrapWaits ? opening.map { _ in 1 } : []))
+        harness.scheduler.runAllPending()
+        let settled = await TestHelpers.waitUntil(
+            {
+                harness.wrapConnections().forEach { $0.completeHandshake() }
+                return harness.registry.connections(publishing: wraps[wraps.count - 1].id).count == opening.count
+                    && harness.wrapConnections().count == (wrapWaits ? 2 : 1) * opening.count
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(settled)
+    }
+
     @Test("A location DM wrap goes out while only that location's inbox is connected")
     @MainActor
     func geohashWrapNeedsOnlyItsOwnInbox() async throws {
-        let harness = WrapRelayHarness()
+        let harness = WrapRelayHarness(stallsHandshake: { $0.isGiftWrapSend })
         let account = try NostrIdentity.generate()
         let geoIdentity = try NostrIdentity.generate()
         let peer = try NostrIdentity.generate()
@@ -452,35 +712,28 @@ struct GiftWrapSendCircuitTests {
         harness.manager.sendEventImmediately(elsewhere, isolationContext: .nostrGeo("u4pru")) { acceptedElsewhere = $0 }
         #expect(acceptedElsewhere == false)
 
-        // The first wrap opens the pool. The second one finds it backed off.
-        for content in ["first", "second"] {
-            let wrap = try NostrProtocol.createPrivateMessage(
-                content: content, recipientPubkey: peer.publicKeyHex, senderIdentity: geoIdentity
-            )
-            var accepted: Bool?
-            harness.manager.lastSendTriggeredRecoveryAt = nil
-            harness.manager.sendEventImmediately(wrap, isolationContext: geoContext) { accepted = $0 }
-            let published = await TestHelpers.waitUntil(
-                { harness.registry.connections(publishing: wrap.id).count == relayCount },
-                timeout: TestConstants.settleTimeout
-            )
-            try #require(published)
-            let used = harness.registry.connections(publishing: wrap.id)
-            #expect(used.allSatisfy { $0.context == geoContext.giftWrapSend })
-            try #require(used.first).emitOK(eventID: wrap.id, accepted: true)
-            let confirmed = await TestHelpers.waitUntil({ accepted == true }, timeout: TestConstants.settleTimeout)
-            #expect(confirmed)
+        // The first wrap opens the pool, but no relay answers. The second one
+        // finds the pool backed off.
+        var results: [Bool] = []
+        harness.manager.sendEventImmediately(try harness.makeWrap(), isolationContext: geoContext) { results.append($0) }
+        try await harness.failOpeningWrapPools(in: [geoContext.giftWrapSend])
+        #expect(results == [false])
 
-            used.forEach { $0.failReceive(URLError(.networkConnectionLost)) }
-            let backedOff = await TestHelpers.waitUntil(
-                {
-                    let pools = harness.manager.relays.filter { $0.isolationContext == geoContext.giftWrapSend }
-                    return pools.count == relayCount && pools.allSatisfy { $0.reconnectAttempts > 0 && !$0.isConnected }
-                },
-                timeout: TestConstants.settleTimeout
-            )
-            try #require(backedOff)
-        }
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: "second", recipientPubkey: peer.publicKeyHex, senderIdentity: geoIdentity
+        )
+        harness.manager.sendEventImmediately(wrap, isolationContext: geoContext) { results.append($0) }
+        harness.wrapConnections().forEach { $0.completeHandshake() }
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.connections(publishing: wrap.id).count == relayCount },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+        let used = harness.registry.connections(publishing: wrap.id)
+        #expect(used.allSatisfy { $0.context == geoContext.giftWrapSend })
+        try #require(used.first).emitOK(eventID: wrap.id, accepted: true)
+        let confirmed = await TestHelpers.waitUntil({ results == [false, true] }, timeout: TestConstants.settleTimeout)
+        #expect(confirmed)
         #expect(!harness.manager.isDMRelayConnected)
         harness.expectNoWrapOnAConnectionThatAskedForWraps(to: geoIdentity)
     }
@@ -602,6 +855,36 @@ private final class WrapRelayHarness {
         manager.connectPingTimeoutSeconds = 0
     }
 
+    func makeWrap() throws -> NostrEvent {
+        try NostrProtocol.createPrivateMessage(
+            content: "hello",
+            recipientPubkey: try NostrIdentity.generate().publicKeyHex,
+            senderIdentity: try NostrIdentity.generate()
+        )
+    }
+
+    /// Every connection that was opened to publish wraps, in opening order
+    /// within a context.
+    func wrapConnections() -> [WrapMockConnection] {
+        registry.allConnections().filter { $0.context.isGiftWrapSend }
+    }
+
+    /// Fails the connections to every default relay in `contexts` before they
+    /// open, and waits until their pools are backed off.
+    func failOpeningWrapPools(in contexts: [TorURLSession.IsolationContext]) async throws {
+        wrapConnections()
+            .filter { contexts.contains($0.context) }
+            .forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        let poolCount = contexts.count * manager.defaultRelays.count
+        let backedOff = await TestHelpers.waitUntil(
+            { [manager] in
+                manager.relays.filter { contexts.contains($0.isolationContext) && $0.reconnectAttempts == 1 }.count == poolCount
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(backedOff)
+    }
+
     /// Subscribes for the wraps addressed to `identity`, as the account inbox
     /// and the location DM inbox do, and waits until every default relay got
     /// the request.
@@ -659,6 +942,14 @@ private final class ManualRelayScheduler: @unchecked Sendable {
 
     func pendingCount(delay: TimeInterval) -> Int {
         lock.withLock { pending.filter { $0.delay == delay }.count }
+    }
+
+    func runAllPending() {
+        let due = lock.withLock { () -> [@Sendable () -> Void] in
+            defer { pending.removeAll() }
+            return pending.map(\.action)
+        }
+        due.forEach { $0() }
     }
 
     func runPending(delay: TimeInterval) {

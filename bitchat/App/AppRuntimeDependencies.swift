@@ -54,6 +54,7 @@ struct AppRuntimeDependencies {
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
     var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
     var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
+    var hasUnconfirmedGiftWraps: () -> Bool = { NostrRelayManager.shared.hasUnconfirmedGiftWraps }
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
     var configurePushExtensionSyncProviders: (
@@ -112,6 +113,8 @@ struct AppRuntimeDependencies {
         PushWakeupSettings.isEnabled() && PrivacyModeSettings.mode != .stealth
     }
     var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
+    /// Limit of the whole wake. A wake that reaches it counts as failed.
+    var pushWakeupBudgetSeconds: TimeInterval = 18.0
     var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
     var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
         guard duration > 0 else { return }
@@ -199,6 +202,7 @@ struct AppRuntimeDependencies {
             connectNostrRelays: {},
             recoverFailedNostrRelays: {},
             isNostrDMRelayConnected: { false },
+            hasUnconfirmedGiftWraps: { false },
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
             configurePushExtensionSyncProviders: { _, _, _, _ in },
