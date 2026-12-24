@@ -197,9 +197,40 @@ extension ChatViewModel {
         setMeshPeerBlocked(peerID, blocked: false, displayName: displayName)
     }
 
+    /// The one mesh block and unblock path. `/block`, `/unblock` and the Block
+    /// button all call it; the block itself lives in
+    /// `UnifiedPeerService.setBlocked`, so a new side effect of blocking goes
+    /// there once instead of into each entry point.
+    /// - Returns: the blocked or unblocked fingerprint, or `nil` if the peer's
+    ///   identity is unknown.
+    @MainActor
+    @discardableResult
+    func applyMeshBlockState(
+        _ peerID: PeerID,
+        blocked: Bool,
+        fingerprint: String? = nil,
+        fallbackNickname: String? = nil
+    ) -> String? {
+        guard let resolvedFingerprint = unifiedPeerService.setBlocked(
+            peerID,
+            blocked: blocked,
+            fingerprint: fingerprint,
+            fallbackNickname: fallbackNickname
+        ) else {
+            return nil
+        }
+        if blocked {
+            nostrPeerRouteStore.removeRoute(forFingerprint: resolvedFingerprint)
+            handleTriBandPeerBlocked(peerID)
+        }
+        syncDirectNostrRoutes()
+        unifiedPeerService.refreshPeers()
+        return resolvedFingerprint
+    }
+
     @MainActor
     private func setMeshPeerBlocked(_ peerID: PeerID, blocked: Bool, displayName: String) {
-        guard let fingerprint = unifiedPeerService.setBlocked(peerID, blocked: blocked) else {
+        guard applyMeshBlockState(peerID, blocked: blocked) != nil else {
             addCommandOutput(
                 String(
                     format: String(
@@ -212,11 +243,6 @@ extension ChatViewModel {
             )
             return
         }
-        if blocked {
-            nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
-            handleTriBandPeerBlocked(peerID)
-        }
-        syncDirectNostrRoutes()
         addCommandOutput(
             String(
                 format: String(
