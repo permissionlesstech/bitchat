@@ -228,38 +228,38 @@ final class Conversation: Identifiable {
     fileprivate func insert(_ message: BitchatMessage) -> InsertResult {
         guard indexByMessageID[message.id] == nil else { return .duplicate }
 
-        // When at or over cap, stage the append/insert + trim in a local copy
-        // so steady-state inserts emit a single observation mutation instead of two.
+        // At or over the cap, insert and trim inside one observed mutation, so
+        // steady-state inserts still notify once. Working on the stored array
+        // instead of a copy avoids retaining and releasing every row for each
+        // message.
         if _messages.count >= cap {
-            var updated = _messages
-            let insertedIndex: Int?
-            if let last = updated.last, message.timestamp < last.timestamp {
-                let index = Self.insertionIndex(for: message.timestamp, in: updated)
-                updated.insert(message, at: index)
-                insertedIndex = index
-            } else {
-                updated.append(message)
-                indexByMessageID[message.id] = indexOffset + updated.count - 1
-                insertedIndex = nil
-            }
+            var trimmedIDs: [String] = []
+            _timelineRevision &+= 1
+            withMutation(keyPath: \.messages) {
+                let insertedIndex: Int?
+                if let last = _messages.last, message.timestamp < last.timestamp {
+                    let index = Self.insertionIndex(for: message.timestamp, in: _messages)
+                    _messages.insert(message, at: index)
+                    insertedIndex = index
+                } else {
+                    _messages.append(message)
+                    indexByMessageID[message.id] = indexOffset + _messages.count - 1
+                    insertedIndex = nil
+                }
 
-            let overflow = updated.count - cap
-            let trimmedIDs = updated.prefix(overflow).map(\.id)
-            for id in trimmedIDs {
-                indexByMessageID.removeValue(forKey: id)
-            }
-            updated.removeFirst(overflow)
-            indexOffset += overflow
-            if let insertedIndex {
-                let reindexStart = max(0, insertedIndex - overflow)
-                for index in reindexStart..<updated.count {
-                    indexByMessageID[updated[index].id] = indexOffset + index
+                let overflow = _messages.count - cap
+                trimmedIDs = _messages.prefix(overflow).map(\.id)
+                for id in trimmedIDs {
+                    indexByMessageID.removeValue(forKey: id)
+                }
+                _messages.removeFirst(overflow)
+                indexOffset += overflow
+                if let insertedIndex {
+                    reindex(from: max(0, insertedIndex - overflow))
                 }
             }
-            _timelineRevision &+= 1
-            messages = updated
             if let anchorID = _firstUnreadMessageID, !containsMessage(withID: anchorID) {
-                firstUnreadMessageID = _isUnread ? updated.first?.id : nil
+                firstUnreadMessageID = _isUnread ? _messages.first?.id : nil
             }
             return InsertResult(inserted: true, trimmedMessageIDs: trimmedIDs)
         }
@@ -760,8 +760,9 @@ final class ConversationStore {
         return applied
     }
 
-    /// Current delivery status of `messageID` in whichever conversation
-    /// holds it (mirrored copies share status — see `setDeliveryStatus`).
+    /// Current delivery status of `messageID` in one conversation that holds
+    /// it. Mirrored copies are separate values: an ID-only update reaches all of
+    /// them, a receipt scoped to peer aliases reaches only those threads.
     func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus? {
         guard let ids = conversationIDsByMessageID[messageID] else { return nil }
         for id in ids {

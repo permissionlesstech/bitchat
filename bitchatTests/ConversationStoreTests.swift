@@ -333,6 +333,42 @@ struct ConversationStoreTests {
         #expect(store.auditInvariants().isEmpty)
     }
 
+    @Test("an insert at the cap notifies observers once, at the tail or late")
+    @MainActor
+    func insertAtCapNotifiesObserversOnce() {
+        let store = ConversationStore()
+        let conversation = store.conversation(for: .mesh)
+        let cap = conversation.cap
+        for i in 0..<cap {
+            store.append(makeMessage(id: "m\(i)", timestamp: TimeInterval(i)), to: .mesh)
+        }
+
+        let notifications = ObservationCounter()
+        @MainActor func observe() {
+            withObservationTracking {
+                _ = conversation.messages
+            } onChange: {
+                MainActor.assumeIsolated {
+                    notifications.increment()
+                    observe()
+                }
+            }
+        }
+        observe()
+
+        #expect(store.append(makeMessage(id: "tail", timestamp: TimeInterval(cap)), to: .mesh))
+        #expect(notifications.value == 1)
+        #expect(conversation.messages.last?.id == "tail")
+
+        #expect(store.append(makeMessage(id: "late", timestamp: TimeInterval(cap / 2) + 0.5), to: .mesh))
+        #expect(notifications.value == 2)
+        #expect(conversation.message(withID: "late")?.id == "late")
+
+        #expect(conversation.messages.count == cap)
+        #expect(conversation.messages.first?.id == "m2")
+        #expect(store.auditInvariants().isEmpty)
+    }
+
     @Test("logical index offset matches a reference model under adversarial mutations")
     @MainActor
     func logicalIndexOffsetDifferentialStress() async {
