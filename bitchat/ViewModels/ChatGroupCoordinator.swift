@@ -696,6 +696,14 @@ private extension ChatGroupCoordinator {
             return
         }
 
+        // Leaving is local, so admins keep sending us each rotation. After any
+        // departure (epoch 0 matches them all), only an invite brings us back.
+        if existing == nil, !isInvite,
+           context.groupStore.isRemoved(groupID: state.groupID, throughEpoch: 0) {
+            SecureLogger.info("Dropping key update for a group we left or were removed from", category: .session)
+            return
+        }
+
         let isNewMembership = existing == nil
         let replacedConcurrentKey = existing?.epoch == state.epoch
             && context.groupStore.key(forGroupID: state.groupID).map { $0 != state.key } == true

@@ -440,6 +440,56 @@ struct ChatGroupCoordinatorContextTests {
         expectUnchanged(context, joined: joined)
     }
 
+    enum Departure: CaseIterable, Sendable {
+        case left, removedByCreator
+    }
+
+    /// Leaving tells nobody, so the creator still lists us and sends us each rotation.
+    @Test(arguments: Departure.allCases)
+    func onlyAnInviteBringsUsBackAfterADeparture(departure: Departure) throws {
+        let (context, coordinator, joined) = try makeJoinedGroup()
+        switch departure {
+        case .left:
+            _ = coordinator.leaveGroup(peerID: joined.peerID)
+        case .removedByCreator:
+            let removal = try creatorState(
+                epoch: joinedEpoch + 1,
+                members: [creator.member, member.member],
+                key: Data(count: BitchatGroup.keyLength)
+            )
+            coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+        }
+        #expect(context.groupStore.group(withID: groupID) == nil)
+        context.clearRecordedEffects()
+
+        let rotatedKey = Data(repeating: 0x5A, count: 32)
+        let state = try creatorState(epoch: joinedEpoch + 2, members: joined.members, key: rotatedKey)
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: state)
+        #expect(context.groupStore.group(withID: groupID) == nil)
+        #expect(context.groupStore.key(forGroupID: groupID) == nil)
+        #expect(context.systemMessages.isEmpty)
+        #expect(context.unreadMarkedPeers.isEmpty)
+
+        // The same bytes sent as an invite are a decision by the creator.
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: state)
+        #expect(context.groupStore.key(forGroupID: groupID) == rotatedKey)
+        #expect(context.systemMessages.count == 1) // the join notice
+    }
+
+    /// A key update still repairs a lost invite to a group we never left.
+    @Test
+    func keyUpdateJoinsAGroupWeNeverLeft() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        let rotation = try creatorState(epoch: joinedEpoch, members: [creator.member, me.member], key: groupKey)
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: rotation)
+
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+        #expect(context.systemMessages.count == 1) // the join notice
+    }
+
     @Test
     func blockedCreatorInviteIsDropped() throws {
         let context = MockChatGroupContext(identity: me)
