@@ -369,7 +369,7 @@ final class PrivateConversationModel {
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()
             conversations.clearAll()
-            MessageRenderCache.shared.resetForPanic()
+            MessageRenderCache.shared.reset()
             InboxPinnedChats.clear()
             InboxMutedChats.clear()
             BridgeCourierService.shared.wipe()
