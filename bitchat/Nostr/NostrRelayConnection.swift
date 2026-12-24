@@ -129,6 +129,9 @@ struct NostrRelayManagerDependencies {
     /// Relays added by hand, merged with the built-in set. Injectable so tests
     /// do not have to write to shared preferences.
     var customRelays: () -> [String] = { NostrRelaySettings.customRelays() }
+    /// Whether the public relay directory names a (normalized) relay URL.
+    /// Decides which contact-listed relays may be reached without Tor.
+    var isInRelayDirectory: (String) -> Bool = { _ in false }
     /// Whether a location channel is currently open. Mirrors the third arm of
     /// `NetworkActivationService`'s gate: teleporting into a geohash needs no
     /// location permission, and without this the relays would stay filtered out
@@ -194,6 +197,7 @@ extension NostrRelayManagerDependencies {
             },
             now: Date.init,
             jitterUnit: { Double.random(in: 0..<1) },
+            isInRelayDirectory: { GeoRelayDirectory.shared.contains(relayURL: $0) },
             isInLocationChannel: {
                 if case .location = LocationChannelManager.shared.selectedChannel { return true }
                 return false

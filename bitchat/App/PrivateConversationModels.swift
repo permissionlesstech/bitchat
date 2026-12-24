@@ -384,6 +384,7 @@ final class PrivateConversationModel {
             triBandRadioCoordinator.resetForIdentityChange()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
+            DMRelayListResolver.shared.resetForPanic()
             NostrPeerInteropStore.shared.resetForPanic()
             NostrTransport.sharedAckPacer.resetForPanic()
             chatViewModel.clearReadReceiptsForPanic()

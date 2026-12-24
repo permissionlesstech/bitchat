@@ -88,7 +88,7 @@ extension NostrRelayManager {
 
 
     func connectToRelayPool(_ poolKey: RelayPoolKey) {
-        guard dependencies.activationAllowed() else { return }
+        guard dependencies.activationAllowed(), mayConnect(to: poolKey) else { return }
         guard let url = URL(string: poolKey.url) else {
             SecureLogger.warning("Invalid relay URL: \(poolKey.url)", category: .nostr)
             return
@@ -128,6 +128,7 @@ extension NostrRelayManager {
         storeConnection(task, for: poolKey)
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
+        closeGiftWrapSendPoolWhenQuiet(poolKey, connection: task)
 
         let connectionID = ObjectIdentifier(task)
         inboundRouter.registerActiveConnection(connectionID, for: poolKey.pipelineKey)
@@ -466,8 +467,12 @@ extension NostrRelayManager {
                 lastStalledTorRestartAt = nil
                 consecutiveStalledTorRestarts = 0
             }
-            flushConfirmedSendsAwaitingConnect(for: poolKey)
-            flushMessageQueue(for: poolKey)
+            if poolKey.context.isGiftWrapSend {
+                sendWaitingGiftWraps(to: poolKey)
+            } else {
+                flushConfirmedSendsAwaitingConnect(for: poolKey)
+                flushMessageQueue(for: poolKey)
+            }
         }
     }
 
@@ -497,6 +502,7 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol? = nil
     ) {
         if let connection, connections[poolKey] !== connection { return }
+        let wasConnected = connectedConnection(for: poolKey) != nil
         let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
         if let removedConnection {
@@ -522,6 +528,14 @@ extension NostrRelayManager {
         settleEOSETrackers(droppingPoolKey: poolKey)
         if !dependencies.activationAllowed() {
             return
+        }
+        // A pool to a default relay that never opened keeps its backoff: the
+        // wrap that wanted it can be sent again. A pool that was open has
+        // nothing to come back for. Neither has a listed relay without a copy,
+        // or a lookup that ended.
+        if wasConnected || poolKey.context == .contactListedGiftWrapSend || poolKey.context == .dmRelayListLookup {
+            forgetUnusedOnDemandPools { $0 == poolKey }
+            guard relayIndexByKey[poolKey] != nil else { return }
         }
 
         if shouldUseTor && handleTorCircuitRotationAndStallRecovery(afterFailureOf: poolKey) {

@@ -37,6 +37,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// switching to Stealth Mode or disabling read receipts cancels pending
         /// READ disclosures already sitting in the pacer or in-flight wrap task.
         let readReceiptsAllowed: @MainActor () -> Bool
+        /// Sends a copy of an account DM to the relays that its recipient (hex
+        /// key) lists. Says nothing about delivery: only the sends above do.
+        let sendToListedRelays: @MainActor (NostrEvent, String) -> Void
 
         init(
             notificationCenter: NotificationCenter,
@@ -54,7 +57,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil,
-            readReceiptsAllowed: (@MainActor () -> Bool)? = nil
+            readReceiptsAllowed: (@MainActor () -> Bool)? = nil,
+            sendToListedRelays: (@MainActor (NostrEvent, String) -> Void)? = nil
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -77,6 +81,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.ackPacer = ackPacer ?? AckPacer(scheduleAfter: scheduleAfter)
             self.peerInteropStore = peerInteropStore
             self.readReceiptsAllowed = readReceiptsAllowed ?? { true }
+            self.sendToListedRelays = sendToListedRelays ?? { _, _ in }
         }
 
         @MainActor
@@ -147,7 +152,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
                     }
                     return nil
                 },
-                readReceiptsAllowed: { PrivacyModeSettings.sendReadReceipts }
+                readReceiptsAllowed: { PrivacyModeSettings.sendReadReceipts },
+                sendToListedRelays: { DMRelayListResolver.shared.deliver($0, toRelaysListedBy: $1) }
             )
         }
     }
@@ -1108,6 +1114,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 content: embedded,
                 recipientHex: normalized,
                 senderIdentity: senderIdentity,
+                isForGroup: true,
                 expectedGeneration: generation,
                 completion: completion
             )
@@ -1134,6 +1141,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             content: embedded,
             recipientHex: recipientHex,
             senderIdentity: senderIdentity,
+            isForGroup: true,
             expectedGeneration: generation
         )
     }
@@ -1188,6 +1196,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             content: embedded,
             recipientHex: recipientHex,
             senderIdentity: senderIdentity,
+            isForGroup: true,
             expectedGeneration: generation
         )
     }
@@ -1299,9 +1308,28 @@ extension NostrTransport {
         return nil
     }
 
+    /// The context a wrap from `senderIdentity` to `recipientHex` is sent in.
+    /// A wrap to the sender's own key (the copy for a linked device) leaves
+    /// the context of the wraps to other people: on one relay connection, a
+    /// wrap to the same key after each message would name the sender.
+    private static func wrapContext(
+        _ context: TorURLSession.IsolationContext,
+        recipientHex: String,
+        senderIdentity: NostrIdentity
+    ) -> TorURLSession.IsolationContext {
+        recipientHex.lowercased() == senderIdentity.publicKeyHex.lowercased()
+            ? context.ownKeyGiftWrapSend
+            : context
+    }
+
     /// Creates and sends a gift-wrapped private message event.
     /// The NIP-17 wrap (2× ECDH + ChaCha20 + 2× Schnorr) runs off the main actor
     /// while fencing delivery against panic-wipe generation bumps.
+    ///
+    /// An account DM also goes to the relays that its recipient lists. With a
+    /// `confirmedCompletion` it goes there only once a default relay has it.
+    /// `isForGroup` turns the copy off: a group would need a lookup for each
+    /// member.
     @MainActor
     private func sendWrappedMessage(
         content: String,
@@ -1310,6 +1338,7 @@ extension NostrTransport {
         rumorCreatedAt: Date = Date(),
         registerPending: Bool = false,
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
+        isForGroup: Bool = false,
         expectedGeneration: UInt64? = nil,
         expectedReadReceiptGeneration: UInt64? = nil,
         confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
@@ -1317,6 +1346,8 @@ extension NostrTransport {
         let generation = expectedGeneration ?? dependencies.ackPacer.fastGeneration()
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let dependencies = self.dependencies
+        let isolationContext = Self.wrapContext(isolationContext, recipientHex: recipientHex, senderIdentity: senderIdentity)
+        let usesListedRelays = !isForGroup && isolationContext == .nostrDM
         Task.detached(priority: .userInitiated) {
             guard let event = try? NostrProtocol.createPrivateMessage(
                 content: content,
@@ -1348,9 +1379,17 @@ extension NostrTransport {
                     dependencies.registerPendingGiftWrap(event.id)
                 }
                 if let confirmedCompletion {
-                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext, completion: confirmedCompletion)
+                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext) { accepted in
+                        confirmedCompletion(accepted)
+                        if accepted, usesListedRelays {
+                            dependencies.sendToListedRelays(event, recipientHex)
+                        }
+                    }
                 } else {
                     dependencies.dispatchEvent(event, isolationContext: isolationContext)
+                    if usesListedRelays {
+                        dependencies.sendToListedRelays(event, recipientHex)
+                    }
                 }
             }
         }
@@ -1393,12 +1432,16 @@ extension NostrTransport {
                     return
                 }
                 dependencies.registerPendingGiftWrap(event.id)
-                dependencies.dispatchEventImmediately(event, isolationContext: .nostrDM) { [weak self] accepted in
+                let context = Self.wrapContext(.nostrDM, recipientHex: recipientHex, senderIdentity: senderIdentity)
+                dependencies.dispatchEventImmediately(event, isolationContext: context) { [weak self] accepted in
                     if accepted {
                         self?.clearNIP17RumorCreatedAt(for: rumorKey)
                     }
                     completion(accepted)
                     if accepted {
+                        if context == .nostrDM {
+                            dependencies.sendToListedRelays(event, recipientHex)
+                        }
                         self?.sendMultiDeviceSelfCopyIfLinked(
                             content: content,
                             messageID: messageID,
@@ -1446,7 +1489,10 @@ extension NostrTransport {
                       dependencies.ackPacer.fastGeneration() == expectedGeneration,
                       self.shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
                 dependencies.registerPendingGiftWrap(selfCopy.id)
-                dependencies.dispatchEvent(selfCopy, isolationContext: .nostrDM)
+                dependencies.dispatchEvent(
+                    selfCopy,
+                    isolationContext: TorURLSession.IsolationContext.nostrDM.ownKeyGiftWrapSend
+                )
             }
         }
     }
@@ -1459,6 +1505,7 @@ extension NostrTransport {
         rumorCreatedAt: Date = Date(),
         registerPending: Bool = false,
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
+        isForGroup: Bool = false,
         expectedGeneration: UInt64,
         expectedReadReceiptGeneration: UInt64? = nil,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
@@ -1470,6 +1517,7 @@ extension NostrTransport {
             rumorCreatedAt: rumorCreatedAt,
             registerPending: registerPending,
             isolationContext: isolationContext,
+            isForGroup: isForGroup,
             expectedGeneration: expectedGeneration,
             expectedReadReceiptGeneration: expectedReadReceiptGeneration,
             confirmedCompletion: completion
