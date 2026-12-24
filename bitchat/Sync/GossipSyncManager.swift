@@ -586,7 +586,10 @@ final class GossipSyncManager: @unchecked Sendable {
             isPacketFresh(pkt, nowMs: nowMs)
         }
 
+        let requesterSenderID = Data(hexString: peerID.id)
+
         func sendIfMissing(_ packet: BitchatPacket, hash64: UInt64) {
+            if let requesterSenderID, packet.senderID == requesterSenderID { return }
             guard !mightContain(hash64: hash64) else { return }
             var toSend = packet
             toSend.ttl = 0
@@ -598,8 +601,8 @@ final class GossipSyncManager: @unchecked Sendable {
         // keys needed to verify everything else, and there is at most one per
         // peer, so the resend cost is negligible.
         if requestedTypes.contains(.announce) {
-            for (_, entry) in latestAnnouncementByPeer {
-                guard isFresh(entry.packet) else { continue }
+            for (sender, entry) in latestAnnouncementByPeer {
+                guard sender != peerID, isFresh(entry.packet) else { continue }
                 sendIfMissing(entry.packet, hash64: entry.hash64)
             }
         }

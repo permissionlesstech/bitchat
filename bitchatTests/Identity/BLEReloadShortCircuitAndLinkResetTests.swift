@@ -267,18 +267,18 @@ struct BLEReloadShortCircuitAndLinkResetTests {
 
         // Seed bleQueue outbound writes, pending notifications, and partial inbound write chunks.
         alice.bleQueue.sync {
-            _ = alice.pendingPeripheralWrites.enqueue(
+            _ = alice.linkLayer.pendingPeripheralWrites.enqueue(
                 data: Data([0xDE, 0xAD]),
                 for: "PERIPH-OLD-1",
                 priority: .high,
                 capBytes: 4096
             )
-            _ = alice.pendingNotifications.enqueue(
+            _ = alice.linkLayer.pendingNotifications.enqueue(
                 data: Data([0xBE, 0xEF]),
                 targets: nil,
                 capCount: 64
             )
-            _ = alice.pendingWriteBuffers.append(
+            _ = alice.linkLayer.pendingWriteBuffers.append(
                 chunks: [BLEInboundWriteChunk(offset: 0, data: Data([0x01]))],
                 for: linkUUID,
                 capBytes: 4096
@@ -303,15 +303,15 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         #expect(alice._test_knownPeerIDs().isEmpty)
 
         let buffersFlushed = alice.bleQueue.sync {
-            alice.pendingPeripheralWrites.isEmpty
-                && alice.pendingNotifications.isEmpty
-                && !alice.linkStateStore.hasActiveLinks
+            alice.linkLayer.pendingPeripheralWrites.isEmpty
+                && alice.linkLayer.pendingNotifications.isEmpty
+                && !alice.linkLayer.linkStateStore.hasActiveLinks
         }
         #expect(buffersFlushed)
 
         // Partial inbound chunk from `linkUUID` must also have been flushed (appending offset 1 without offset 0 won't inherit stale byte 0x01).
         let postFlushAccumulated = alice.bleQueue.sync { () -> Int in
-            let res = alice.pendingWriteBuffers.append(
+            let res = alice.linkLayer.pendingWriteBuffers.append(
                 chunks: [BLEInboundWriteChunk(offset: 0, data: Data([0x02]))],
                 for: linkUUID,
                 capBytes: 4096
@@ -320,8 +320,8 @@ struct BLEReloadShortCircuitAndLinkResetTests {
             return -1
         }
         #expect(postFlushAccumulated == 1)
-        #expect(alice.centralManager == nil)
-        #expect(alice.peripheralManager == nil)
+        #expect(alice.linkLayer.centralManager == nil)
+        #expect(alice.linkLayer.peripheralManager == nil)
     }
 
     @Test("PrivateConversationModel drives identity change detection and reload through Transport seam without BLEService downcast or CryptoKit import")
@@ -411,7 +411,7 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         let initialBundle = try #require(alice.onEngine { alice.noiseService.currentPrekeyBundle() })
         let initialPrekeyPubs = Set(initialBundle.prekeys.map(\.publicKey))
         alice.onEngine {
-            alice.lastPrekeyBundleSentAt = Date()
+            alice.engine.lastPrekeyBundleSentAt = Date()
         }
 
         // Simulate a same-identity backup restore or device link replacing `prekeysV1` in Keychain while static + signing keys stay unchanged.
@@ -467,19 +467,19 @@ struct BLEReloadShortCircuitAndLinkResetTests {
     @Test("Key rotation preserves active central subscriptions when peripheral characteristic is published while clearing old bindings and delivering the forced rotation announce")
     func keyRotationPreservesActiveCentralSubscriptionsAndDeliversForcedRotationAnnounce() throws {
         #expect(
-            BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+            BLELinkLayer.shouldPreserveSubscribedCentralsOnIdentityReload(
                 hasPublishedCharacteristic: true,
                 isPanicSuspended: false
             )
         )
         #expect(
-            !BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+            !BLELinkLayer.shouldPreserveSubscribedCentralsOnIdentityReload(
                 hasPublishedCharacteristic: false,
                 isPanicSuspended: false
             )
         )
         #expect(
-            !BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+            !BLELinkLayer.shouldPreserveSubscribedCentralsOnIdentityReload(
                 hasPublishedCharacteristic: true,
                 isPanicSuspended: true
             )
@@ -499,12 +499,12 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         // Publish Alice's peripheral characteristic on `bleQueue` before rotating keys.
         let publishedCharacteristic = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
         alice.bleQueue.sync {
-            alice.characteristic = publishedCharacteristic
+            alice.linkLayer.characteristic = publishedCharacteristic
         }
 
         let newStatic = Curve25519.KeyAgreement.PrivateKey()
@@ -518,7 +518,7 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         // and Bob immediately received Alice's forced rotation announce under her new PeerID without writing first.
         #expect(alice.myPeerID == newAlicePeerID)
         #expect(alice._test_centralBinding(centralLinkFromBob) == nil)
-        #expect(alice.bleQueue.sync { alice.characteristic === publishedCharacteristic })
+        #expect(alice.bleQueue.sync { alice.linkLayer.characteristic === publishedCharacteristic })
         #expect(bob._test_knownPeerIDs().contains(newAlicePeerID))
     }
 }

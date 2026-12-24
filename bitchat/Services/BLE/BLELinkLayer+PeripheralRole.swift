@@ -1,0 +1,499 @@
+//
+// BLELinkLayer+PeripheralRole.swift
+// bitchat
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import BitLogger
+import CoreBluetooth
+import Foundation
+
+// The bleQueue peripheral-role half of BLELinkLayer: CoreBluetooth delegate
+// callbacks do physical bookkeeping (link-state store, buffers, radio policy)
+// and report everything else to the engine through the link-event port
+// (BLELinkEvent / emitLinkEvent). See docs/BLE-ARCHITECTURE-V3.md.
+
+// MARK: - CBPeripheralManagerDelegate
+
+extension BLELinkLayer: CBPeripheralManagerDelegate {
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        SecureLogger.debug("📡 Peripheral manager state: \(peripheral.state.rawValue)", category: .ble)
+
+        switch peripheral.state {
+        case .poweredOn:
+            guard !isPanicSuspended else {
+                peripheral.stopAdvertising()
+                peripheral.removeAllServices()
+                characteristic = nil
+                return
+            }
+
+            switch Self.peripheralPoweredOnAction(
+                hasPublishedCharacteristic: characteristic != nil,
+                isAdvertising: peripheral.isAdvertising && !peripheralRestoredNeedsAdvertisingRestart,
+                subscribedCentralCount: linkStateStore.subscribedCentralCount
+            ) {
+            case let .reusePublishedService(shouldStartAdvertising, shouldAnnounceToSubscribedCentrals):
+                if shouldStartAdvertising {
+                    restartPeripheralAdvertising(on: peripheral)
+                }
+                SecureLogger.debug(
+                    "♻️ Reusing published BLE service (startedAdvertising=\(shouldStartAdvertising), subscribedCentrals=\(linkStateStore.subscribedCentralCount), ID: \(localPeerID.id.prefix(8))…)",
+                    category: .ble
+                )
+                if shouldAnnounceToSubscribedCentrals {
+                    wakeMaintenanceCadenceIfNeeded()
+                    delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+                        sendAnnounce: true,
+                        afterDelay: TransportConfig.blePostSubscribeAnnounceDelaySeconds
+                    )
+                }
+
+            case .rebuildAndAddService:
+                peripheralRestoredNeedsAdvertisingRestart = false
+                peripheral.removeAllServices()
+
+                let newCharacteristic = CBMutableCharacteristic(
+                    type: BLEService.characteristicUUID,
+                    properties: Self.peripheralCharacteristicProperties,
+                    value: nil,
+                    permissions: Self.peripheralCharacteristicPermissions
+                )
+                characteristic = newCharacteristic
+
+                let service = CBMutableService(type: BLEService.serviceUUID, primary: true)
+                service.characteristics = [newCharacteristic]
+
+                SecureLogger.debug("🔧 Adding BLE service...", category: .ble)
+                peripheral.add(service)
+            }
+
+        case .poweredOff:
+            SecureLogger.info("📴 Bluetooth powered off - cleaning up peripheral state", category: .ble)
+            let centralIDs = linkStateStore.subscribedCentrals.map { $0.identifier.uuidString }
+            pendingNotifications.removeAll()
+            pendingWriteBuffers.removeAll()
+            linkStateStore.clearCentrals()
+            subscriptionAnnounceLimiter.removeAll()
+            characteristic = nil
+            emitLinkEvent(.allCentralLinksEnded(centralUUIDs: centralIDs, retireProofsAndNotify: true))
+
+        case .unauthorized:
+            SecureLogger.warning("🚫 Bluetooth unauthorized for peripheral role", category: .ble)
+            linkStateStore.clearCentrals()
+            subscriptionAnnounceLimiter.removeAll()
+            characteristic = nil
+            emitLinkEvent(.allCentralLinksEnded(centralUUIDs: [], retireProofsAndNotify: false))
+
+        case .unsupported:
+            SecureLogger.error("❌ Bluetooth LE peripheral role not supported", category: .ble)
+
+        case .resetting:
+            SecureLogger.info("🔄 Bluetooth peripheral stack resetting...", category: .ble)
+            let centralIDs = linkStateStore.subscribedCentrals.map { $0.identifier.uuidString }
+            pendingNotifications.removeAll()
+            pendingWriteBuffers.removeAll()
+            linkStateStore.clearCentrals()
+            subscriptionAnnounceLimiter.removeAll()
+            characteristic = nil
+            emitLinkEvent(.allCentralLinksEnded(centralUUIDs: centralIDs, retireProofsAndNotify: true))
+
+        case .unknown:
+            SecureLogger.debug("❓ Peripheral Bluetooth state unknown (initializing)", category: .ble)
+
+        @unknown default:
+            SecureLogger.warning("⚠️ Unknown peripheral Bluetooth state: \(peripheral.state.rawValue)", category: .ble)
+        }
+    }
+
+    #if os(iOS)
+    func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {
+        guard !isPanicSuspended else {
+            if peripheral.state == .poweredOn {
+                if peripheral.isAdvertising {
+                    peripheral.stopAdvertising()
+                }
+                peripheral.removeAllServices()
+            }
+            characteristic = nil
+            return
+        }
+        let restoredServices = (dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService]) ?? []
+        let restoredAdvertisement = (dict[CBPeripheralManagerRestoredStateAdvertisementDataKey] as? [String: Any]) ?? [:]
+        extendBackgroundWakeIfNeeded(reason: "peripheral-restore")
+
+        peripheralRestoredNeedsAdvertisingRestart = !Self.restoredAdvertisementMatchesBitChat(restoredAdvertisement)
+
+        SecureLogger.info(
+            "♻️ Peripheral restore: services=\(restoredServices.count) advertisingDataKeys=\(Array(restoredAdvertisement.keys)) needsAdRestart=\(peripheralRestoredNeedsAdvertisingRestart)",
+            category: .ble
+        )
+
+        if let restoredCharacteristic = Self.restoredBitChatCharacteristic(from: restoredServices) {
+            characteristic = restoredCharacteristic
+            for central in restoredCharacteristic.subscribedCentrals ?? [] {
+                linkStateStore.addSubscribedCentral(central)
+            }
+        } else {
+            characteristic = nil
+        }
+
+        delegate?.linkLayerDidRequestBluetoothStatusLog(context: "peripheral-restore")
+
+        if characteristic != nil && peripheral.state == .poweredOn && (!peripheral.isAdvertising || peripheralRestoredNeedsAdvertisingRestart) {
+            restartPeripheralAdvertising(on: peripheral)
+        }
+    }
+    #endif
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        guard !isPanicSuspended else {
+            if peripheral.state == .poweredOn && peripheral.isAdvertising {
+                peripheral.stopAdvertising()
+            }
+            return
+        }
+        if let error = error {
+            characteristic = nil
+            SecureLogger.error("❌ Failed to add service: \(error.localizedDescription)", category: .ble)
+            return
+        }
+
+        SecureLogger.debug("✅ Service added successfully, starting advertising", category: .ble)
+
+        let adData = BLERadioController.advertisementData()
+        restartPeripheralAdvertising(on: peripheral)
+
+        SecureLogger.debug("📡 Started advertising (LocalName: \((adData[CBAdvertisementDataLocalNameKey] as? String) != nil ? "on" : "off"), ID: \(localPeerID.id.prefix(8))…)", category: .ble)
+    }
+
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        guard !isPanicSuspended else {
+            if peripheral.state == .poweredOn && peripheral.isAdvertising {
+                peripheral.stopAdvertising()
+            }
+            return
+        }
+        if let error {
+            peripheralAdvertisingRetryCount += 1
+            let attempt = peripheralAdvertisingRetryCount
+            SecureLogger.warning("⚠️ Failed to start advertising (attempt \(attempt)): \(error.localizedDescription)", category: .ble)
+            guard attempt <= Self.maxPeripheralAdvertisingRetries else {
+                return
+            }
+            let delay = 0.5 * pow(2.0, Double(attempt - 1))
+            bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self,
+                      !self.isPanicSuspended,
+                      let pm = self.peripheralManager,
+                      pm.state == .poweredOn,
+                      !pm.isAdvertising else { return }
+                pm.startAdvertising(BLERadioController.advertisementData())
+            }
+        } else {
+            peripheralAdvertisingRetryCount = 0
+            peripheralRestoredNeedsAdvertisingRestart = false
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        guard !isPanicSuspended else { return }
+        extendBackgroundWakeIfNeeded(reason: "central-subscribe")
+        let centralUUID = central.identifier.uuidString
+        SecureLogger.info("📥 Central subscribed link=c:\(centralUUID.prefix(8))…", category: .ble)
+        linkStateStore.addSubscribedCentral(central)
+        wakeMaintenanceCadenceIfNeeded()
+        drainPendingNotificationsIfPossible()
+
+        #if os(iOS)
+        let announceDelay = isAppActive
+            ? TransportConfig.blePostAnnounceDelaySeconds
+            : TransportConfig.bleBackgroundPostSubscribePeripheralAnnounceDelaySeconds
+        #else
+        let announceDelay = TransportConfig.blePostAnnounceDelaySeconds
+        #endif
+
+        let now = ContinuousClock.now
+        switch subscriptionAnnounceLimiter.decision(for: centralUUID, now: now) {
+        case .allowed:
+            break
+        case let .rateLimited(backoffSeconds, attemptCount, suppressAnnounce):
+            SecureLogger.warning("🛡️ BCH-01-004: Rate-limited announce for central \(centralUUID.prefix(8))... (backoff: \(Int(backoffSeconds))s, attempts: \(attemptCount))", category: .security)
+            if suppressAnnounce {
+                SecureLogger.warning("🚨 BCH-01-004: Possible enumeration attack from central \(centralUUID.prefix(8))... - suppressing announce", category: .security)
+                return
+            }
+
+            delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+                sendAnnounce: false,
+                afterDelay: announceDelay
+            )
+            return
+        }
+
+        delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+            sendAnnounce: true,
+            afterDelay: announceDelay
+        )
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        extendBackgroundWakeIfNeeded(reason: "central-unsubscribe")
+        let centralID = central.identifier.uuidString
+        SecureLogger.info("📤 Central unsubscribed link=c:\(centralID.prefix(8))…", category: .ble)
+        pendingNotifications.removeTarget { $0.identifier.uuidString == centralID }
+        pendingWriteBuffers.remove(for: centralID)
+        linkStateStore.removeSubscribedCentral(central)
+
+        ensurePeripheralAdvertisingIfPoweredOn()
+        emitLinkEvent(.centralLinkEnded(centralUUID: centralID))
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        guard !isPanicSuspended else { return }
+        drainPendingNotifications(logPrefix: "✅ Sent")
+    }
+
+    func logBackpressureSampled(_ message: @autoclosure () -> String) {
+        notificationBackpressureLogCount += 1
+        if notificationBackpressureLogCount == 1 ||
+            notificationBackpressureLogCount.isMultiple(of: TransportConfig.bleBackpressureLogInterval) {
+            SecureLogger.debug("\(message()) [backpressure event #\(notificationBackpressureLogCount)]", category: .ble)
+        }
+    }
+
+    func drainPendingNotifications(logPrefix: String) {
+        let work: @Sendable () -> Void = { [weak self] in
+            guard let self = self,
+                  let characteristic = self.characteristic,
+                  !self.pendingNotifications.isEmpty else { return }
+
+            var totalSent = 0
+            while true {
+                _ = self.pendingNotifications.promoteOverflow(
+                    capCount: TransportConfig.blePendingNotificationsCapCount
+                )
+                let sentCount = self.pendingNotifications.drain { notification in
+                    self.peripheralManager?.updateValue(
+                        notification.data,
+                        for: characteristic,
+                        onSubscribedCentrals: notification.targets
+                    ) ?? false
+                }
+                totalSent += sentCount
+                if sentCount == 0 || self.pendingNotifications.overflowCount == 0 {
+                    break
+                }
+            }
+            _ = self.pendingNotifications.promoteOverflow(
+                capCount: TransportConfig.blePendingNotificationsCapCount
+            )
+
+            if !self.pendingNotifications.isEmpty {
+                self.logBackpressureSampled("⚠️ Notification queue still full after \(totalSent) sent, \(self.pendingNotifications.count) pending, \(self.pendingNotifications.overflowCount) overflow")
+            } else if totalSent > 0 {
+                self.logBackpressureSampled("\(logPrefix) \(totalSent) pending notifications from retry queue (0 still pending)")
+            }
+        }
+        if isOnBLEQueue {
+            work()
+        } else {
+            bleQueue.async(execute: work)
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        if requests.count > 1 {
+            SecureLogger.debug("📥 Received \(requests.count) write requests from central", category: .ble)
+        }
+
+        for request in requests {
+            peripheral.respond(to: request, withResult: .success)
+        }
+        guard !isPanicSuspended, !requests.isEmpty else { return }
+        extendBackgroundWakeIfNeeded(reason: "rx-write")
+
+        if requests.count == 1 {
+            let request = requests[0]
+            let centralUUID = request.central.identifier.uuidString
+            let chunks: [BLEInboundWriteChunk] = if let data = request.value, !data.isEmpty {
+                [BLEInboundWriteChunk(offset: request.offset, data: data)]
+            } else {
+                []
+            }
+            let result = pendingWriteBuffers.append(
+                chunks: chunks,
+                for: centralUUID,
+                capBytes: TransportConfig.blePendingWriteBufferCapBytes
+            )
+            let hasMultiple = request.offset > 0
+            switch result {
+            case let .decoded(packet, metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                processDecodedCentralWrite(packet, centralUUID: centralUUID, central: request.central)
+            case let .waiting(metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                logFailedSingleWriteIfNeeded(hasMultiple: hasMultiple, sortedRequests: requests)
+            case let .oversized(metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                SecureLogger.warning("⚠️ Dropping oversized pending write buffer (\(metadata.accumulatedBytes) bytes) for central \(centralUUID.prefix(8))…", category: .session)
+                logFailedSingleWriteIfNeeded(hasMultiple: hasMultiple, sortedRequests: requests)
+            }
+            return
+        }
+
+        let grouped = Dictionary(grouping: requests, by: { $0.central.identifier.uuidString })
+        for (centralUUID, group) in grouped {
+            let sorted = group.sorted { $0.offset < $1.offset }
+            let hasMultiple = sorted.count > 1 || (sorted.first?.offset ?? 0) > 0
+            let chunks = sorted.compactMap { request -> BLEInboundWriteChunk? in
+                guard let data = request.value, !data.isEmpty else { return nil }
+                return BLEInboundWriteChunk(offset: request.offset, data: data)
+            }
+
+            let result = pendingWriteBuffers.append(
+                chunks: chunks,
+                for: centralUUID,
+                capBytes: TransportConfig.blePendingWriteBufferCapBytes
+            )
+
+            switch result {
+            case let .decoded(packet, metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                processDecodedCentralWrite(packet, centralUUID: centralUUID, central: sorted[0].central)
+
+            case let .waiting(metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                logFailedSingleWriteIfNeeded(hasMultiple: hasMultiple, sortedRequests: sorted)
+
+            case let .oversized(metadata):
+                logAccumulatedCentralWrite(metadata, centralUUID: centralUUID)
+                SecureLogger.warning("⚠️ Dropping oversized pending write buffer (\(metadata.accumulatedBytes) bytes) for central \(centralUUID.prefix(8))…", category: .ble)
+                logFailedSingleWriteIfNeeded(hasMultiple: hasMultiple, sortedRequests: sorted)
+            }
+        }
+    }
+
+    private func logAccumulatedCentralWrite(_ metadata: BLEInboundWriteAppendMetadata, centralUUID: String) {
+        guard let packetType = metadata.packetType,
+              packetType != MessageType.announce.rawValue else { return }
+
+        SecureLogger.debug(
+            "📥 Accumulated write from central \(centralUUID.prefix(8))…: size=\(metadata.accumulatedBytes) (+\(metadata.appendedBytes)) bytes (type=\(packetType)), offsets=\(metadata.offsets)",
+            category: .ble
+        )
+    }
+
+    private func logFailedSingleWriteIfNeeded(hasMultiple: Bool, sortedRequests: [CBATTRequest]) {
+        guard !hasMultiple, let raw = sortedRequests.first?.value else { return }
+
+        let prefix = raw.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+        SecureLogger.error("❌ Failed to decode packet from central (len=\(raw.count), prefix=\(prefix))", category: .ble)
+    }
+
+    private func processDecodedCentralWrite(_ packet: BitchatPacket, centralUUID: String, central: CBCentral) {
+        linkStateStore.addSubscribedCentral(central)
+        wakeMaintenanceCadenceIfNeeded()
+        emitLinkEvent(.frameDecoded(
+            packet,
+            link: .central(centralUUID),
+            linkDescription: "Central \(centralUUID.prefix(8))…"
+        ))
+    }
+}
+
+enum BLEPeripheralPoweredOnAction: Equatable {
+    case reusePublishedService(
+        shouldStartAdvertising: Bool,
+        shouldAnnounceToSubscribedCentrals: Bool
+    )
+    case rebuildAndAddService
+}
+
+extension BLELinkLayer {
+    static let peripheralCharacteristicProperties: CBCharacteristicProperties = [
+        .notify, .write, .writeWithoutResponse, .read
+    ]
+    static let peripheralCharacteristicPermissions: CBAttributePermissions = [
+        .readable, .writeable
+    ]
+
+    static func restoredBitChatCharacteristic(
+        from restoredServices: [CBMutableService]
+    ) -> CBMutableCharacteristic? {
+        guard restoredServices.count == 1,
+              let service = restoredServices.first,
+              service.uuid == BLEService.serviceUUID,
+              service.isPrimary,
+              let characteristics = service.characteristics,
+              characteristics.count == 1,
+              let restored = characteristics.first as? CBMutableCharacteristic,
+              restored.uuid == BLEService.characteristicUUID,
+              restored.properties.contains(peripheralCharacteristicProperties),
+              restored.permissions.contains(peripheralCharacteristicPermissions) else {
+            return nil
+        }
+        return restored
+    }
+
+    static func restoredAdvertisementMatchesBitChat(
+        _ restoredAdvertisement: [String: Any]
+    ) -> Bool {
+        guard restoredAdvertisement[CBAdvertisementDataLocalNameKey] == nil,
+              let rawUUIDs = restoredAdvertisement[CBAdvertisementDataServiceUUIDsKey] as? [Any],
+              !rawUUIDs.isEmpty else {
+            return false
+        }
+        let parsed: [CBUUID] = rawUUIDs.compactMap { element in
+            if let uuid = element as? CBUUID {
+                return uuid
+            }
+            if let uuid = element as? UUID {
+                return CBUUID(nsuuid: uuid)
+            }
+            if let str = element as? String {
+                if let uuid = UUID(uuidString: str) {
+                    return CBUUID(nsuuid: uuid)
+                }
+                let cleaned = str.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if cleaned == BLEService.serviceUUID.uuidString.uppercased() {
+                    return BLEService.serviceUUID
+                }
+                return nil
+            }
+            if let data = element as? Data,
+               data.count == 2 || data.count == 4 || data.count == 16 {
+                return CBUUID(data: data)
+            }
+            return nil
+        }
+        guard parsed.count == rawUUIDs.count else {
+            return false
+        }
+        return parsed.count == 1 && parsed[0] == BLEService.serviceUUID
+    }
+
+    static func peripheralPoweredOnAction(
+        hasPublishedCharacteristic: Bool,
+        isAdvertising: Bool,
+        subscribedCentralCount: Int
+    ) -> BLEPeripheralPoweredOnAction {
+        guard hasPublishedCharacteristic else {
+            return .rebuildAndAddService
+        }
+        return .reusePublishedService(
+            shouldStartAdvertising: !isAdvertising,
+            shouldAnnounceToSubscribedCentrals: subscribedCentralCount > 0
+        )
+    }
+
+    static func shouldPreserveSubscribedCentralsOnIdentityReload(
+        hasPublishedCharacteristic: Bool,
+        isPanicSuspended: Bool
+    ) -> Bool {
+        hasPublishedCharacteristic && !isPanicSuspended
+    }
+}
