@@ -102,7 +102,6 @@ internal struct SQLiteLoadedState: Sendable {
     let verifiedTombstones: Set<String>
     let seenEvents: [String: SQLitePendingMutations.SeenEventRow]
     let hmacKeyData: Data
-    let migratedLegacyV1: Bool
 }
 
 internal struct SQLiteFullSnapshot: Sendable {
@@ -156,6 +155,7 @@ internal enum SQLiteBackingError: Error, CustomStringConvertible {
 internal final class SQLiteRegistrationBacking: @unchecked Sendable {
     internal static let schemaVersion: Int32 = 1
     internal static let metaSeenEventHMACKey = "seen_event_hmac_key"
+    /// Written after an import, for builds that import only once. This build does not read it at load.
     internal static let metaMigratedLegacyV1 = "migrated_legacy_v1"
 
     private static let sqliteTransient = unsafeBitCast(Int(-1), to: sqlite3_destructor_type.self)
@@ -360,13 +360,8 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         var tombstones: [String: Date] = [:]
         var verifiedTombstones: Set<String> = []
         var seenEvents: [String: SQLitePendingMutations.SeenEventRow] = [:]
-        var migratedLegacyV1 = false
 
         try withDeferredReadTransaction {
-            if let marker = try readMetaBlob(key: Self.metaMigratedLegacyV1), !marker.isEmpty {
-                migratedLegacyV1 = marker[0] != 0
-            }
-
             // Load devices sorted by updated_at ascending so per-pubkey lists match RegistrationStore ordering.
             do {
                 let sql = """
@@ -459,8 +454,7 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
             tombstones: tombstones,
             verifiedTombstones: verifiedTombstones,
             seenEvents: seenEvents,
-            hmacKeyData: hmacKeyData,
-            migratedLegacyV1: migratedLegacyV1
+            hmacKeyData: hmacKeyData
         )
     }
 

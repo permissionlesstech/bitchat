@@ -44,7 +44,8 @@ extension RegistrationStore {
         }
     }
 
-    internal func replayLegacyWALLocked(from walURL: URL, at current: Date) -> Int {
+    /// Returns the number of replayed records, or `nil` when the file could not be read.
+    internal func replayLegacyWALLocked(from walURL: URL, at current: Date) -> Int? {
         guard FileManager.default.fileExists(atPath: walURL.path) else {
             return 0
         }
@@ -54,7 +55,7 @@ extension RegistrationStore {
         } catch {
             let nsErr = error as NSError
             Self.logError("failed reading legacy WAL file (domain=\(nsErr.domain), code=\(nsErr.code))")
-            return 0
+            return nil
         }
         guard !data.isEmpty else {
             return 0
@@ -132,15 +133,11 @@ extension RegistrationStore {
             return
         }
 
-        var loadedFromSQLite = false
-        var migratedLegacyV1 = false
         if dbExists {
             do {
                 let backing = try SQLiteRegistrationBacking(databaseURL: dbURL)
                 let loaded = try backing.loadAllState()
                 self.sqliteBacking = backing
-                loadedFromSQLite = true
-                migratedLegacyV1 = loaded.migratedLegacyV1
                 lock.withLock {
                     isLoading = true
                     defer { isLoading = false }
@@ -182,12 +179,11 @@ extension RegistrationStore {
             }
         }
 
-        if !migratedLegacyV1 && (legacyJSONExists || legacyWALExists) {
+        if legacyJSONExists || legacyWALExists {
             migrateLegacyFiles(
                 legacyJSONURL: legacyJSONURL,
                 legacyWALURL: legacyWALURL,
                 dbURL: dbURL,
-                hadExistingSQLite: loadedFromSQLite,
                 at: current
             )
         }
@@ -202,110 +198,63 @@ extension RegistrationStore {
         }
     }
 
+    /// Merges `registrations.json` and its `.wal` into the store (last write wins), commits
+    /// the result to SQLite, and only then deletes the files. This runs whenever the files
+    /// exist, not only once: a rollback to a JSON build writes new files, and a crash between
+    /// the commit and the delete leaves the old ones. Files that cannot be read stay on disk
+    /// for the next start.
     internal func migrateLegacyFiles(
         legacyJSONURL: URL,
         legacyWALURL: URL,
         dbURL: URL,
-        hadExistingSQLite: Bool,
         at current: Date
     ) {
         let fm = FileManager.default
         let baseExists = fm.fileExists(atPath: legacyJSONURL.path)
         let walExists = fm.fileExists(atPath: legacyWALURL.path)
-        var decodedAnyLegacy = false
+        var importedAny = false
+        var readEverything = true
 
         if baseExists {
-            let data: Data
             do {
-                data = try Data(contentsOf: legacyJSONURL)
+                let data = try Data(contentsOf: legacyJSONURL)
+                if let snapshot = Self.decodeLegacySnapshot(data) {
+                    let unmatched = try? JSONDecoder().decode(DurableUnmatchedTombstones.self, from: data)
+                    lock.withLock {
+                        isLoading = true
+                        defer { isLoading = false }
+                        mergeLegacySnapshotLocked(
+                            snapshot,
+                            unmatchedTombstones: unmatched?.unmatchedTombstones ?? [:],
+                            at: current
+                        )
+                    }
+                    importedAny = true
+                } else {
+                    Self.logError("failed decoding legacy snapshot JSON (bytes=\(data.count)); keeping the file")
+                    readEverything = false
+                }
             } catch {
                 let nsErr = error as NSError
-                Self.logError("failed reading legacy snapshot (domain=\(nsErr.domain), code=\(nsErr.code))")
-                return
-            }
-            if let decodedSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) {
-                decodedAnyLegacy = true
-                lock.withLock {
-                    isLoading = true
-                    defer { isLoading = false }
-                    for (rawPubkey, devices) in decodedSnapshot.devicesByPubkey {
-                        let pubkey = rawPubkey.lowercased()
-                        guard Self.isHexPubkey(pubkey) else { continue }
-                        if hadExistingSQLite {
-                            for device in devices {
-                                _ = mergeDeviceLocked(pubkeyHex: pubkey, device: device, at: current)
-                            }
-                        } else {
-                            devicesByPubkey[pubkey] = devices
-                        }
-                    }
-                    for (storedKey, deletedAt) in decodedSnapshot.tombstones {
-                        guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
-                        tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
-                        verifiedTombstones.insert(pairKey)
-                    }
-                    let unmatched = try? JSONDecoder().decode(DurableUnmatchedTombstones.self, from: data)
-                    for (storedKey, deletedAt) in unmatched?.unmatchedTombstones ?? [:] {
-                        guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey),
-                              !verifiedTombstones.contains(pairKey) else { continue }
-                        tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
-                    }
-                    for (storedKey, seenAt) in decodedSnapshot.seenEventIDs {
-                        let seenKey = Self.hashedSeenKey(storedKey)
-                        if let hashes = seenEventHashesLocked(for: seenKey) {
-                            insertPersistedSeenHashLocked(
-                                eventHash: hashes.eventHash,
-                                baseEventHash: hashes.baseEventHash,
-                                seenAt: seenAt
-                            )
-                        }
-                    }
-                    rebuildDeviceIndexesLocked()
-                    rebuildTombstoneHeapsLocked()
-                    rebuildSeenIndexLocked()
-                    rebuildDigestAccumulatorsLocked()
-                }
-            } else if let legacy = try? JSONDecoder().decode([String: [DeviceRegistration]].self, from: data) {
-                decodedAnyLegacy = true
-                lock.withLock {
-                    isLoading = true
-                    defer { isLoading = false }
-                    for (rawPubkey, devices) in legacy {
-                        let pubkey = rawPubkey.lowercased()
-                        guard Self.isHexPubkey(pubkey) else { continue }
-                        if hadExistingSQLite {
-                            for device in devices {
-                                _ = mergeDeviceLocked(pubkeyHex: pubkey, device: device, at: current)
-                            }
-                        } else {
-                            devicesByPubkey[pubkey] = devices
-                        }
-                    }
-                    rebuildDeviceIndexesLocked()
-                    rebuildTombstoneHeapsLocked()
-                    rebuildSeenIndexLocked()
-                    rebuildDigestAccumulatorsLocked()
-                }
-            } else {
-                Self.logError("failed decoding legacy snapshot JSON (bytes=\(data.count)); starting with empty store")
-                if !walExists {
-                    return
-                }
+                Self.logError("failed reading legacy snapshot (domain=\(nsErr.domain), code=\(nsErr.code)); keeping the file")
+                readEverything = false
             }
         }
 
         if walExists {
-            let replayed: Int = lock.withLock {
+            let replayed: Int? = lock.withLock {
                 isLoading = true
                 defer { isLoading = false }
                 return replayLegacyWALLocked(from: legacyWALURL, at: current)
             }
-            if replayed > 0 || decodedAnyLegacy {
-                decodedAnyLegacy = true
+            if replayed == nil {
+                readEverything = false
+            } else {
+                importedAny = true
             }
         }
 
-        guard decodedAnyLegacy || walExists else { return }
+        guard importedAny else { return }
 
         let (initialKeyData, fullSnapshot): (Data?, SQLiteFullSnapshot) = lock.withLock {
             isLoading = true
@@ -322,7 +271,7 @@ extension RegistrationStore {
             tombstonesStateGeneration &+= 1
             seenEventsStateGeneration &+= 1
             pendingMutations.removeAll(keepingCapacity: true)
-            return (seenEventHMACKeyData, captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: true))
+            return (seenEventHMACKeyData, captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: readEverything))
         }
 
         do {
@@ -338,7 +287,9 @@ extension RegistrationStore {
                 backing = opened
             }
             try backing.replaceAllState(fullSnapshot, checkpointTruncate: true)
-            Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
+            if readEverything {
+                Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
+            }
             lock.withLock {
                 isDirty = false
                 needsFullSync = false
@@ -352,19 +303,70 @@ extension RegistrationStore {
             lock.withLock {
                 isDirty = true
                 needsFullSync = true
-                pendingLegacyCleanup = true
+                pendingLegacyCleanup = readEverything
                 pendingMutations.removeAll(keepingCapacity: true)
             }
         }
     }
 
+    /// Decodes the current snapshot format or the pre-cluster `pubkey -> devices` dictionary.
+    private static func decodeLegacySnapshot(_ data: Data) -> RegistrationSnapshot? {
+        let decoder = JSONDecoder()
+        if let snapshot = try? decoder.decode(RegistrationSnapshot.self, from: data) {
+            return snapshot
+        }
+        return (try? decoder.decode([String: [DeviceRegistration]].self, from: data))
+            .map { RegistrationSnapshot(devicesByPubkey: $0) }
+    }
+
+    /// Tombstones go first, so an unregister in the files also removes an older device that
+    /// SQLite still holds, and a tombstone in SQLite still beats an older device in the files.
+    private func mergeLegacySnapshotLocked(
+        _ snapshot: RegistrationSnapshot,
+        unmatchedTombstones: [String: Date],
+        at current: Date
+    ) {
+        for (tombstonesInFile, verified) in [(snapshot.tombstones, true), (unmatchedTombstones, false)] {
+            for (storedKey, deletedAt) in tombstonesInFile {
+                guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
+                _ = mergeTombstoneLocked(
+                    key: pairKey,
+                    owner: deviceOwnerByTombstoneKey[pairKey],
+                    deletedAt: deletedAt,
+                    verified: verified,
+                    at: current
+                )
+                if verified, let stored = tombstones[pairKey] {
+                    setTombstoneLocked(key: pairKey, deletedAt: stored, verified: true)
+                }
+            }
+        }
+        for (rawPubkey, devices) in snapshot.devicesByPubkey {
+            let pubkey = rawPubkey.lowercased()
+            guard Self.isHexPubkey(pubkey) else { continue }
+            for device in devices {
+                _ = mergeDeviceLocked(pubkeyHex: pubkey, device: device, at: current)
+            }
+        }
+        for (storedKey, seenAt) in snapshot.seenEventIDs {
+            guard let hashes = seenEventHashesLocked(for: Self.hashedSeenKey(storedKey)) else { continue }
+            insertPersistedSeenHashLocked(
+                eventHash: hashes.eventHash,
+                baseEventHash: hashes.baseEventHash,
+                seenAt: seenAt
+            )
+        }
+    }
+
     internal static func removeLegacyFiles(legacyJSONURL: URL, legacyWALURL: URL) {
         let fm = FileManager.default
-        if fm.fileExists(atPath: legacyJSONURL.path) {
-            try? fm.removeItem(at: legacyJSONURL)
-        }
-        if fm.fileExists(atPath: legacyWALURL.path) {
-            try? fm.removeItem(at: legacyWALURL)
+        for url in [legacyJSONURL, legacyWALURL] where fm.fileExists(atPath: url.path) {
+            do {
+                try fm.removeItem(at: url)
+            } catch {
+                let nsErr = error as NSError
+                logError("failed deleting legacy file; the next start retries (domain=\(nsErr.domain), code=\(nsErr.code))")
+            }
         }
     }
 
