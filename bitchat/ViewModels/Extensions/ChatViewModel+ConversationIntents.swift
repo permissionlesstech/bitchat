@@ -260,6 +260,20 @@ extension ChatViewModel {
         }
 
         @MainActor
+        func markSurvivingCancelledSendsFailed() {
+            guard !request.cancelledSendFailureReasons.isEmpty else { return }
+            for message in outgoingMedia {
+                guard let reason = request.cancelledSendFailureReasons[message.id] else {
+                    continue
+                }
+                _ = deliveryCoordinator.updateMessageDeliveryStatus(
+                    message.id,
+                    status: .failed(reason: reason)
+                )
+            }
+        }
+
+        @MainActor
         func continueClear(
             persisted: Bool,
             durableStableIDs: Set<String>
@@ -273,14 +287,7 @@ extension ChatViewModel {
                     "Refusing to clear private chat without durable media tombstones peer=\(peerID.id.prefix(8))…",
                     category: .session
                 )
-                for message in outgoingMedia {
-                    if let reason = request.cancelledSendFailureReasons[message.id] {
-                        _ = deliveryCoordinator.updateMessageDeliveryStatus(
-                            message.id,
-                            status: .failed(reason: reason)
-                        )
-                    }
-                }
+                markSurvivingCancelledSendsFailed()
                 notifyPrivateMediaDeletionRefused(peerID: peerID)
                 completion()
                 return
@@ -350,15 +357,6 @@ extension ChatViewModel {
                     }
                 }
             }
-            for message in outgoingMedia where !removableOutgoingIDs.contains(message.id) {
-                if let reason = request.cancelledSendFailureReasons[message.id] {
-                    _ = deliveryCoordinator.updateMessageDeliveryStatus(
-                        message.id,
-                        status: .failed(reason: reason)
-                    )
-                }
-            }
-
             // Stable payload cleanup belongs entirely to the durable receiver
             // journal. Legacy/raw incoming payloads have no durable identity,
             // so once their bubbles are gone the transport's gated cleanup
@@ -371,6 +369,7 @@ extension ChatViewModel {
                     messageIDs.contains($0.id)
                 }
             }
+            markSurvivingCancelledSendsFailed()
             cleanupLegacyIncomingMediaPayloads(for: capturedIncomingMedia)
             cleanupRemoteEncryptedMediaPayloads(for: messagesToClear)
             completion()
