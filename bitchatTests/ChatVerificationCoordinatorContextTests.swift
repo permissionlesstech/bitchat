@@ -8,7 +8,8 @@
 // `ChatPrivateConversationCoordinatorContextTests` exemplars.
 //
 // Scope note: `handleVerifyResponsePayload` requires a real Ed25519
-// signature; it remains covered by the full view-model/integration tests.
+// signature; here it is covered for contacts without a mesh row, and
+// otherwise by the full view-model/integration tests.
 // Challenge handling, QR kickoff, fingerprint verification, verified-set
 // loading, and the mutual-verification notification (posted through the
 // injected context) are covered here (`VerificationService.shared` is only
@@ -157,17 +158,81 @@ private func makeVerifyChallengeTLV(noiseKeyHex: String, nonceA: Data) -> Data {
     return tlv
 }
 
-private func makeVerificationQR(noiseKeyHex: String) -> VerificationService.VerificationQR {
+private func makeVerificationQR(
+    noiseKeyHex: String,
+    signKeyHex: String = "00" + String(repeating: "ab", count: 31)
+) -> VerificationService.VerificationQR {
     VerificationService.VerificationQR(
         v: 1,
         noiseKeyHex: noiseKeyHex,
-        signKeyHex: "00" + String(repeating: "ab", count: 31),
+        signKeyHex: signKeyHex,
         npub: nil,
         nickname: "alice",
         ts: 0,
         nonceB64: "",
         sigHex: ""
     )
+}
+
+/// A contact with no live mesh row, as `UnifiedPeerService` lists one: the row
+/// and its fingerprint exist only under the full Noise-key ID, while the Noise
+/// session and its payloads use the short ID.
+@MainActor
+private struct ContactWithoutMeshRow {
+    let transport = MockTransport()
+    let context = MockChatVerificationContext()
+    let noiseKey: Data
+    let rowID: PeerID
+    let shortID: PeerID
+    let qr: VerificationService.VerificationQR
+
+    var fingerprint: String { noiseKey.sha256Fingerprint() }
+
+    init() {
+        noiseKey = transport.noiseStaticPublicKeyData()
+        rowID = PeerID(hexData: noiseKey)
+        shortID = rowID.toShort()
+        qr = makeVerificationQR(
+            noiseKeyHex: noiseKey.hexEncodedString(),
+            signKeyHex: transport.noiseSigningPublicKeyData().hexEncodedString()
+        )
+        context.unifiedPeers = [BitchatPeer(peerID: rowID, noisePublicKey: noiseKey, nickname: "alice")]
+        context.fingerprintsByPeerID[rowID] = fingerprint
+    }
+
+    /// A fixed clock and a long timeout keep the scan pending however long a
+    /// busy test run holds up the main actor between steps.
+    func makeCoordinator() -> ChatVerificationCoordinator {
+        let scanTime = Date()
+        let coordinator = ChatVerificationCoordinator(
+            context: context,
+            now: { scanTime },
+            pendingVerificationTimeout: 3_600
+        )
+        coordinator.setupNoiseCallbacks()
+        return coordinator
+    }
+
+    /// Establishes the session and reports it the way the Noise service does.
+    func authenticate(sessionKey: Data? = nil) async throws {
+        let callbacks = try #require(context.installedCallbacks)
+        let sessionKey = sessionKey ?? noiseKey
+        context.establishedNoiseSessions.insert(shortID)
+        context.noiseSessionKeysByPeerID[shortID] = sessionKey
+        callbacks.onPeerAuthenticated(shortID, sessionKey.sha256Fingerprint())
+        await waitForMainQueue()
+    }
+
+    /// The contact's signed answer to a challenge, without the type byte.
+    func signedResponse(to nonceA: Data) throws -> Data {
+        // A separate instance signs, so a parallel test that reconfigures
+        // `VerificationService.shared` cannot swap the signing key.
+        let signer = VerificationService()
+        signer.configure(with: transport)
+        VerificationService.shared.configure(with: transport)
+        let encoded = try #require(signer.buildVerifyResponse(noiseKeyHex: qr.noiseKeyHex, nonceA: nonceA))
+        return try #require(NoisePayload.decode(encoded)).data
+    }
 }
 
 // MARK: - Coordinator Tests Against Mock Context
@@ -227,6 +292,79 @@ struct ChatVerificationCoordinatorContextTests {
         #expect(context2.sentChallenges.count == 1)
         #expect(context2.sentChallenges.first?.noiseKeyHex == qr.noiseKeyHex)
         #expect(context2.triggeredHandshakes.isEmpty)
+    }
+
+    @Test @MainActor
+    func beginQRVerification_contactWithoutMeshRowIsVerifiedOnFirstScan() async throws {
+        let contact = ContactWithoutMeshRow()
+        let context = contact.context
+        let coordinator = contact.makeCoordinator()
+        #expect(contact.rowID != contact.shortID)
+
+        #expect(coordinator.beginQRVerification(with: contact.qr))
+        #expect(context.triggeredHandshakes.count == 1)
+        #expect(context.sentChallenges.isEmpty)
+
+        // The handshake completes under the short ID: the deferred challenge goes out.
+        try await contact.authenticate()
+        #expect(context.sentChallenges.count == 1)
+        let challenge = try #require(context.sentChallenges.first)
+        #expect(challenge.peerID.toShort() == contact.shortID)
+
+        coordinator.handleVerifyResponsePayload(
+            from: contact.shortID,
+            payload: try contact.signedResponse(to: challenge.nonceA)
+        )
+        #expect(context.identityVerifiedCalls.map(\.fingerprint) == [contact.fingerprint])
+        #expect(context.identityVerifiedCalls.map(\.verified) == [true])
+        #expect(context.storedVerifiedCalls.map(\.fingerprint) == [contact.fingerprint])
+        #expect(context.postedLocalNotifications.map(\.body) == ["You verified alice"])
+    }
+
+    @Test @MainActor
+    func handleVerifyResponsePayload_contactWithoutMeshRowRejectsOtherSessionKey() async throws {
+        let contact = ContactWithoutMeshRow()
+        let context = contact.context
+        let coordinator = contact.makeCoordinator()
+
+        #expect(coordinator.beginQRVerification(with: contact.qr))
+        try await contact.authenticate(sessionKey: Data(repeating: 0xEE, count: 32))
+        let challenge = try #require(context.sentChallenges.first)
+
+        // Correctly signed, but carried by a session with a different Noise key.
+        coordinator.handleVerifyResponsePayload(
+            from: contact.shortID,
+            payload: try contact.signedResponse(to: challenge.nonceA)
+        )
+        #expect(context.identityVerifiedCalls.isEmpty)
+        #expect(context.storedVerifiedCalls.isEmpty)
+    }
+
+    @Test @MainActor
+    func pendingQRVerification_contactWithoutMeshRowFollowsShortIDEvents() async throws {
+        let contact = ContactWithoutMeshRow()
+        let context = contact.context
+        let coordinator = contact.makeCoordinator()
+        let callbacks = try #require(context.installedCallbacks)
+
+        // A replaced session makes the sent challenge due again.
+        #expect(coordinator.beginQRVerification(with: contact.qr))
+        try await contact.authenticate()
+        #expect(context.sentChallenges.count == 1)
+        callbacks.onHandshakeRequired(contact.shortID)
+        await waitForMainQueue()
+        try await contact.authenticate()
+        #expect(context.sentChallenges.count == 2)
+        #expect(Set(context.sentChallenges.map(\.nonceA)).count == 1)
+
+        // A disconnect drops the pending scan, so its late answer is ignored.
+        let nonce = try #require(context.sentChallenges.last?.nonceA)
+        coordinator.handlePeerDisconnected(contact.shortID)
+        coordinator.handleVerifyResponsePayload(
+            from: contact.shortID,
+            payload: try contact.signedResponse(to: nonce)
+        )
+        #expect(context.identityVerifiedCalls.isEmpty)
     }
 
     @Test @MainActor
