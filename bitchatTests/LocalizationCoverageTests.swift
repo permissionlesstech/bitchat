@@ -230,6 +230,32 @@ struct LocalizationCoverageTests {
         }
     }
 
+    /// The reverse of the test above: a key that no code names still costs a
+    /// translation in every locale. A key counts as named when it stands
+    /// between two quotes in a Swift file. Splitting at the quotes also finds
+    /// a key inside a string interpolation.
+    @Test func everyCatalogKeyIsNamedInCode() throws {
+        var quoted: Set<String> = []
+        for sourceRoot in ["bitchat", "bitchatShareExtension", "bitchatNotificationServiceExtension"] {
+            let files = try #require(FileManager.default.enumerator(
+                at: Self.repoRoot.appendingPathComponent(sourceRoot),
+                includingPropertiesForKeys: nil
+            ))
+            for case let fileURL as URL in files where fileURL.pathExtension == "swift" {
+                quoted.formUnion(try String(contentsOf: fileURL, encoding: .utf8).components(separatedBy: "\""))
+            }
+        }
+
+        for path in [
+            Self.mainCatalogPath,
+            Self.shareExtensionCatalogPath,
+            "bitchatNotificationServiceExtension/Localization/Localizable.xcstrings"
+        ] {
+            let unused = Set(try Self.loadStrings(path).keys).subtracting(quoted).sorted()
+            #expect(unused.isEmpty, "keys in \(path) that no code names: \(unused.joined(separator: ", "))")
+        }
+    }
+
     /// Since #1928 the app targets no longer compile `Localizable.xcstrings`
     /// into `.lproj` tables: plain strings ship only inside the compressed
     /// `Localizations.zlib`, and only this module's `String(localized:)`
