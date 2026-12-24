@@ -202,22 +202,60 @@ enum MessageInteractionCodec {
         return nil
     }
 
-    /// Matches a quoted reply snippet against a candidate message's content.
-    /// Checks the formatted preview first (so localized media labels like
-    /// `"Voice message"`, `"Photo"`, and `"File"` match their source media
-    /// messages) and falls back to the raw unwrapped body for compatibility
-    /// with older quotes captured before media previews were formatted.
-    static func matchesQuotedSnippet(_ snippet: String, in content: String) -> Bool {
-        let needle = snippet.hasSuffix("…") ? String(snippet.dropLast()) : snippet
-        guard !needle.isEmpty else { return false }
-        if formattedPreview(for: content).localizedCaseInsensitiveContains(needle) {
-            return true
-        }
-        let rawBody = parseReply(from: content)?.body ?? content
-        return rawBody.localizedCaseInsensitiveContains(needle)
+    // MARK: - Quoted Replies
+
+    /// Whether a quote of `sender` saying `snippet` was made from `message`.
+    ///
+    /// A quoted reply is plain text that its sender writes, so the quote alone
+    /// proves nothing. Name and snippet must be exactly what a reply to `message`
+    /// contains: a part of the text does not count, as "agree" is also part of
+    /// "I don't agree". Media labels are localized, so a media quote from someone
+    /// who uses the app in another language does not match.
+    static func isQuoteSource(_ message: BitchatMessage, sender: String, snippet: String) -> Bool {
+        message.sender != "system"
+            && isUnchangedInQuote(message.sender)
+            && isSameName(message.sender, sender)
+            && parseReaction(from: message.content) == nil
+            && quotedSnippet(for: message.content) == snippet
     }
 
-    // MARK: - Quoted Replies
+    /// A phone adds a `#abcd` suffix to a name only while it sees two people with
+    /// that name, so the suffix may be missing on one side. Two suffixes must match.
+    private static func isSameName(_ lhs: String, _ rhs: String) -> Bool {
+        let (lhsName, lhsSuffix) = splitQuotedName(lhs)
+        let (rhsName, rhsSuffix) = splitQuotedName(rhs)
+        return lhsName == rhsName && (lhsSuffix.isEmpty || rhsSuffix.isEmpty || lhsSuffix == rhsSuffix)
+    }
+
+    /// Like `splitSuffix()`, but keeps an `@` in the name: `al@ice` is not `alice`.
+    static func splitQuotedName(_ name: String) -> (name: String, suffix: String) {
+        let suffix = name.splitSuffix().1
+        guard !suffix.isEmpty, name.hasSuffix(suffix) else { return (name, "") }
+        return (String(name.dropLast(suffix.count)), suffix.lowercased())
+    }
+
+    /// Whether a quote shows `sender` as it is. `> alice` is shown as `alice`, so a
+    /// quote of that person cannot be told from a quote of the real alice.
+    static func isUnchangedInQuote(_ sender: String) -> Bool {
+        quotedName(for: sender) == sender
+    }
+
+    /// `sender` as a quoted reply header shows it: on one line, without the
+    /// separators that `parseReply` splits on.
+    static func quotedName(for sender: String) -> String {
+        var name = sender
+            .replacingOccurrences(of: "\r\n", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while name.contains(": ") {
+            name = name.replacingOccurrences(of: ": ", with: " ")
+        }
+        while name.hasPrefix("> ") {
+            name = String(name.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     /// Condenses a message into a single-line bounded preview suitable for reply quotes.
     static func makeSnippet(from content: String) -> String {
@@ -228,21 +266,17 @@ enum MessageInteractionCodec {
         return String(collapsed.prefix(maxSnippetLength - 1)) + "…"
     }
 
+    /// The snippet in a quote of a message that says `content`. `MessageReplyTarget`
+    /// shortens the text and `encodeReply` does so again, which can change it once
+    /// more, as in a reply that says `[react:…]`. Phones in use send it this way.
+    static func quotedSnippet(for content: String) -> String {
+        makeSnippet(from: makeSnippet(from: content))
+    }
+
     /// Encodes a quoted reply in a human-readable format that degrades gracefully
     /// on older iOS/Android clients (`> @sender: snippet\nbody`).
     static func encodeReply(to target: MessageReplyTarget, body: String) -> String {
-        var cleanSender = target.sender
-            .replacingOccurrences(of: "\r\n", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanSender.contains(": ") {
-            cleanSender = cleanSender.replacingOccurrences(of: ": ", with: " ")
-        }
-        while cleanSender.hasPrefix("> ") {
-            cleanSender = String(cleanSender.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-        }
-        cleanSender = cleanSender.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSender = quotedName(for: target.sender)
         let cleanSnippet = makeSnippet(from: target.snippet)
         let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanSender.isEmpty, !cleanSnippet.isEmpty else {
@@ -253,6 +287,14 @@ enum MessageInteractionCodec {
 
     /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
     static func parseReply(from content: String) -> ParsedReplyContent? {
+        guard let header = parseReplyHeader(from: content) else { return nil }
+        let body = String(content[header.end...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return nil }
+        return ParsedReplyContent(quotedSender: header.sender, quotedSnippet: header.snippet, body: body)
+    }
+
+    /// The first line of a quoted reply, without copying the body, which can be long.
+    static func parseReplyHeader(from content: String) -> (sender: String, snippet: String, end: String.Index)? {
         guard content.hasPrefix("> @"),
               let newlineIndex = content.firstIndex(of: "\n") else {
             return nil
@@ -263,15 +305,8 @@ enum MessageInteractionCodec {
         }
         let sender = String(header[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         let snippet = String(header[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-        let body = String(content[content.index(after: newlineIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sender.isEmpty, !snippet.isEmpty, !body.isEmpty else {
-            return nil
-        }
-        return ParsedReplyContent(
-            quotedSender: sender,
-            quotedSnippet: snippet,
-            body: body
-        )
+        guard !sender.isEmpty, !snippet.isEmpty else { return nil }
+        return (sender, snippet, content.index(after: newlineIndex))
     }
 
     // MARK: - Emoji Reactions
