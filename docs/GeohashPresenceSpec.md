@@ -66,14 +66,10 @@ The "online participants" count shown in the UI aggregates unique public keys fr
 
 ### 4. UI Presentation
 
-The presentation of the participant count depends on the geohash precision level and data availability.
+One rule covers every channel in the channel list, at every geohash precision level.
 
-*   **Standard Display:** For channels where presence is broadcast (Region, Province, City) OR any channel where at least one participant has been detected, show the exact count: `[N people]`.
-*   **High-Precision Uncertainty:** For high-precision channels (Neighborhood, Block, Building) where:
-    *   Presence broadcasting is disabled (privacy restriction).
-    *   **AND** the detected participant count is `0`.
-    *   **Display:** `[? people]`
-    *   **Reasoning:** Since clients don't announce themselves in these channels, a count of "0" is misleading (people could be lurking).
+*   **Rule:** Show the participant count only when it is above `0`. Do not show `0` or a placeholder such as `?`.
+*   **Reasoning:** No count means that nobody was heard in the last 5 minutes, not that nobody is there. This matters most in high-precision channels (Neighborhood, Block, Building), because clients do not announce themselves there.
 
 ### 5. Implementation Details (Android Reference)
 
@@ -86,11 +82,11 @@ The presentation of the participant count depends on the geohash precision level
 *   **`GeohashMessageHandler`**:
     *   Refactored `onEvent` to update participant counts for both Kind 20000 and 20001.
 *   **`LocationChannelsSheet`**:
-    *   Implements the `[? people]` display logic for high-precision, zero-count channels.
+    *   Shows the participant count only when it is above `0`.
 
 ## Benefits
 
 *   **Accuracy:** Counts reflect both active listeners (via heartbeats) and active speakers (via messages).
 *   **Privacy:** High-precision location presence is NOT broadcast. Temporal correlation between different levels is obfuscated via random delays.
 *   **Consistency:** "Online" status is maintained globally while the app is open.
-*   **Transparency:** The UI correctly reflects uncertainty (`?`) when privacy rules prevent accurate passive counting.
+*   **Transparency:** The channel list never shows `0`, because a client cannot know that a channel is empty.
