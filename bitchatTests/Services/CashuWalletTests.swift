@@ -14,7 +14,7 @@ import Testing
 
 /// Deterministic in-memory Cashu mint for unit-testing full BDHKE / NUT-03 / NUT-07 flows without network.
 private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable {
-    let keysetID = "00ad268c4d1f5826"
+    private(set) var keysetID = "00ad268c4d1f5826"
     let unit = "sat"
     var isOffline = false
     var inputFeePPK = 0
@@ -29,9 +29,14 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var checkStatesOverrideError: CashuMintError?
     var forceCheckStatesUnspent = false
     var omittedFetchKeyAmounts: Set<Int> = []
+    var keyLabelsShifted = false
     var onFetchKeysets: (@Sendable () async -> Void)?
     var onSwapAfterSigning: (@Sendable () async throws -> Void)?
     var onCheckStates: (@Sendable () async -> Void)?
+    private var _fetchKeysetsCallCount = 0
+    private var _swapCallCount = 0
+    var fetchKeysetsCallCount: Int { lock.withLock { _fetchKeysetsCallCount } }
+    var swapCallCount: Int { lock.withLock { _swapCallCount } }
     private var _fetchKeysCallCount = 0
     private var _checkStatesCallCount = 0
     var fetchKeysCallCount: Int { lock.withLock { _fetchKeysCallCount } }
@@ -53,6 +58,22 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
             privKeysByAmount[amount] = key.dataRepresentation
             pubKeysByAmount[amount] = pub.hexEncodedString()
+        }
+    }
+
+    func useV2Keys(fee: Int) throws {
+        inputFeePPK = fee
+        keysetID = try #require(CashuMintClient.deriveNUT02V2KeysetID(
+            from: pubKeysByAmount, unit: unit, inputFeePPK: fee, finalExpiry: nil
+        ))
+    }
+
+    func acceptsWithoutSpending(_ proof: CashuProof) throws -> Bool {
+        try lock.withLock {
+            guard !spentSecrets.contains(proof.secret) else { return false }
+            let priv = try #require(privKeysByAmount[proof.amount])
+            let point = try #require(Data(hexString: proof.C))
+            return try CashuProtocol.verifyProofWithMintKey(secret: proof.secret, C: point, mintPrivateKey: priv)
         }
     }
 
@@ -102,7 +123,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     }
 
     func fetchKeysets(mintURL _: String) async throws -> [CashuKeysetInfo] {
-        let hook = lock.withLock { onFetchKeysets }
+        let hook = lock.withLock {
+            _fetchKeysetsCallCount += 1
+            return onFetchKeysets
+        }
         if let hook {
             await hook()
         }
@@ -110,17 +134,23 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: inputFeePPK)]
     }
 
-    func fetchKeys(mintURL _: String, keysetID _: String) async throws -> [Int: String] {
+    func fetchKeys(mintURL _: String, keysetID _: String) async throws -> CashuMintKeys {
         let (overrideError, omitted) = lock.withLock { () -> (CashuMintError?, Set<Int>) in
             _fetchKeysCallCount += 1
             return (fetchKeysOverrideError, omittedFetchKeyAmounts)
         }
         if isOffline { throw CashuMintError.torUnavailable }
         if let overrideError { throw overrideError }
-        return pubKeysByAmount.filter { !omitted.contains($0.key) }
+        if keyLabelsShifted {
+            let shifted = Dictionary(uniqueKeysWithValues: pubKeysByAmount.map { ($0 < 8 ? $0 : $0 * 2, $1) })
+            return CashuMintKeys(keys: shifted, verifiedV2: nil)
+        }
+        let keys = pubKeysByAmount.filter { !omitted.contains($0.key) }
+        return CashuMintKeys(keys: keys, verifiedV2: keysetID.hasPrefix("01") ? (keysetID, unit, inputFeePPK) : nil)
     }
 
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
+        lock.withLock { _swapCallCount += 1 }
         try Task.checkCancellation()
         if isOffline { throw CashuMintError.torUnavailable }
         if let override = lock.withLock({ swapOverrideError }) {
@@ -493,6 +523,37 @@ struct CashuWalletTests {
         await restartedStore.syncPendingWithMints()
         #expect(restartedStore.pendingSwaps.isEmpty)
         #expect(restartedStore.spendableBalance(unit: "sat") == 96)
+    }
+
+    @Test @MainActor func pendingClaimRetryRestoresOnlyTheCoveredBatchAfterRestart() async throws {
+        let mint = try MockCashuMint()
+        try mint.useV2Keys(fee: 100)
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        let good = try [16, 8, 1].map { try mint.mintProof(amount: $0) }
+        let unsupported = CashuProof(id: mint.keysetID, amount: 1 << 32, secret: "unsupported", C: good[0].C)
+        try await Self.queueClaims([unsupported], in: store, memo: "unsupported")
+        try await Self.queueClaims(good, in: store, memo: "good")
+
+        mint.dropNextSwapResponse = true
+        await store.syncPendingWithMints()
+        let restarted = CashuWalletStore(keychain: store.keychain, fileStore: store.fileStore, mintClient: mint)
+        let intent = try #require(restarted.pendingSwaps.first)
+        let cached = restarted.cachedKeysets[intent.mintURL]?[mint.keysetID]
+        #expect(cached?[16] != nil && cached?[8] != nil)
+        #expect(intent.inputProofs.map(\.secret) == good.map(\.secret))
+        #expect(intent.claimTransactionID == restarted.transactions.first { $0.memo == "good" }?.id)
+        #expect(restarted.spendableBalance(unit: "sat") == 0)
+
+        // Restore still serves the signatures, but the old keyset is no longer downloadable.
+        mint.fetchKeysOverrideError = .httpError(404)
+        await restarted.syncPendingWithMints()
+        #expect(mint.restoreCallCount == 1)
+        #expect(mint.swapCallCount == 1)
+        #expect(restarted.pendingSwaps.isEmpty)
+        #expect(restarted.spendableBalance(unit: "sat") == 24)
+        #expect(restarted.transactions.first { $0.memo == "good" }?.state == .confirmed)
+        #expect(restarted.proofs.filter { $0.status == .pendingClaim }.map(\.proof.secret) == [unsupported.secret])
     }
 
     @Test @MainActor func automaticSyncBacksOffFromAFailingMintButManualSyncRetries() async throws {
@@ -1194,6 +1255,216 @@ struct CashuWalletTests {
         #expect(store.proofs.contains { $0.proof.secret == spentProof.secret && $0.status == .spent })
     }
 
+    @MainActor private static func queueClaims(_ proofs: [CashuProof], in store: CashuWalletStore, memo: String? = nil) async throws {
+        let token = CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: memo, proofs: proofs)
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(token), attemptOnlineSwap: false, allowUntrustedMint: true)
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func pendingClaimsRecoverAll25SatsAfterCorrectedV1Labels(withDLEQ: Bool) async throws {
+        let mint = try MockCashuMint()
+        mint.omitSignatureDLEQ = !withDLEQ
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        let inputs = try [16, 8, 1].map { try mint.mintProof(amount: $0, withDLEQ: withDLEQ) }
+        try await Self.queueClaims(inputs, in: store)
+
+        for pass in 1...4 {
+            mint.keyLabelsShifted = pass == 1
+            await store.syncPendingWithMints()
+            let available = store.proofs.filter { $0.status == .unspent }.map(\.proof)
+            let accepted = try available.filter { try mint.acceptsWithoutSpending($0) }
+            let expected = pass == 1 ? 0 : 25
+            #expect(store.spendableBalance(unit: "sat") == expected)
+            #expect(accepted.map(\.amount).reduce(0, +) == expected)
+            #expect(available.allSatisfy { ($0.dleq != nil) == withDLEQ })
+            #expect(mint.swapCallCount == (pass == 1 ? 0 : 1))
+            #expect(store.pendingSwaps.isEmpty)
+            #expect(store.proofs.filter { $0.status == .pendingClaim }.count == (pass == 1 ? 3 : 0))
+            if pass == 1 { #expect(store.cachedKeysets.isEmpty) }
+        }
+        #expect(mint.checkStatesCallCount == 2)
+        #expect(mint.fetchKeysetsCallCount == 2)
+        #expect(mint.fetchKeysCallCount == 2)
+    }
+
+    @Test @MainActor func pendingClaimsReuseMintKeysAndPayOneRoundedFee() async throws {
+        let mint = try WireCheckStateStubMint(v2Fee: 100)
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint.client)
+        defer { cleanup() }
+        let good = try await mint.proofs([16, 8, 1])
+        let unsupported = (0..<256).map {
+            CashuProof(id: good[0].id, amount: 1 << 32, secret: "unsupported-\($0)", C: good[0].C)
+        }
+        try await Self.queueClaims(unsupported, in: store)
+        try await Self.queueClaims(good, in: store)
+
+        await store.syncPendingWithMints()
+
+        #expect(await mint.requests == ["/v1/checkstate", "/v1/keysets", "/v1/keys/\(good[0].id)", "/v1/swap"])
+        #expect(await mint.spentSecrets == Set(good.map(\.secret)))
+        #expect(store.spendableBalance(unit: "sat") == 24)
+        let pending = store.proofs.filter { $0.status == .pendingClaim }
+        #expect(pending.map(\.proof.secret) == unsupported.map(\.secret))
+        #expect(store.pendingSwaps.isEmpty)
+    }
+
+    @Test @MainActor func pendingClaimsCheckCombinedOutputsBeforeIndividualAmounts() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        try await Self.queueClaims([mint.mintProof(amount: 8), mint.mintProof(amount: 8)], in: store)
+
+        // Only the combined output needs a key.
+        mint.omittedFetchKeyAmounts = [8]
+        await store.syncPendingWithMints()
+        #expect(mint.swapCallCount == 1)
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.proofs.map(\.proof.amount) == [16])
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor func pendingClaimsDeferRepeatedOutputs(withUnsupported: Bool) async throws {
+        let mint = try WireCheckStateStubMint(v2Fee: 100)
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint.client)
+        defer { cleanup() }
+        let good = try await mint.proofs([16, 16, 1])
+        let bad = CashuProof(id: good[0].id, amount: 64, secret: "unsupported", C: good[0].C)
+        let inputs = withUnsupported ? [bad] + good : good
+        try await Self.queueClaims(inputs, in: store)
+        await store.syncPendingWithMints()
+        #expect(await mint.requests.count == 3)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.count == inputs.count)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.cachedKeysets.isEmpty)
+    }
+
+    @Test @MainActor func pendingClaimsDeferMixedKeysetsWhenCoverageIsMissing() async throws {
+        let old = try WireCheckStateStubMint(amounts: [1, 2, 4, 8, 16, 32])
+        let input = try await old.mintProof(amount: 32, secret: "old")
+        let mint = try WireCheckStateStubMint(v2Fee: 0)
+        await mint.listInactiveKeyset(input.id, fee: 100)
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint.client)
+        defer { cleanup() }
+        let current = try await mint.mintProof(amount: 16, secret: "current")
+        let bad = CashuProof(id: current.id, amount: 64, secret: "unsupported", C: current.C)
+        try await Self.queueClaims([bad, current], in: store)
+        try await Self.queueClaims([input], in: store)
+        await store.syncPendingWithMints()
+        #expect(await mint.requests.count == 3)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.count == 3)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.pendingSwaps.isEmpty)
+    }
+
+    @Test(arguments: ["unit", "fee", "gap", "shifted", "cached", "conflictFirst", "conflictLast"])
+    @MainActor func pendingClaimsRequireMatchingDownloadedV2Keys(problem: String) async throws {
+        let mint = try WireCheckStateStubMint(
+            v2Fee: problem == "fee" ? 100 : 0,
+            unit: problem == "unit" ? "usd" : "sat",
+            amounts: problem == "gap" ? [1, 4, 8, 16] : [1, 2, 4, 8, 16]
+        )
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint.client)
+        defer { cleanup() }
+        let good = try await mint.proofs([16, 8])
+        let bad = CashuProof(id: good[0].id, amount: 64, secret: "unsupported", C: good[0].C)
+        try await Self.queueClaims([bad] + good, in: store)
+        if problem == "fee" { await mint.setListedFee(0) }
+        if problem.hasPrefix("conflict") {
+            await mint.listInactiveKeyset(bad.id, fee: 1000, first: problem == "conflictFirst")
+        }
+        if problem == "shifted" { await mint.setMislabelledKeys(true) }
+        if problem == "cached" {
+            store.cacheKeyset(mintURL: "https://mint.example.com", keysetID: bad.id, keys: [64: good[0].C])
+        }
+        await store.syncPendingWithMints()
+        #expect(await mint.requests.count == 3)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.count == 3)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        if problem != "cached" { #expect(store.cachedKeysets.isEmpty) }
+    }
+
+    @Test @MainActor func rejectedPartialClaimDoesNotRetryIndividualInputs() async throws {
+        let mint = try WireCheckStateStubMint(v2Fee: 100)
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint.client)
+        defer { cleanup() }
+        let good = try await mint.proofs([16, 8, 1])
+        let bad = CashuProof(id: good[0].id, amount: 64, secret: "unsupported", C: good[0].C)
+        try await Self.queueClaims([bad] + good, in: store)
+        await mint.rejectNextSwap()
+        await store.syncPendingWithMints()
+        #expect(await mint.requests == ["/v1/checkstate", "/v1/keysets", "/v1/keys/\(bad.id)", "/v1/swap"])
+        #expect(await mint.spentSecrets.isEmpty)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.count == 4)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+
+        await store.syncPendingWithMints()
+        #expect(await mint.spentSecrets == Set(good.map(\.secret)))
+        #expect(store.spendableBalance(unit: "sat") == 24)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.map(\.proof.secret) == [bad.secret])
+    }
+
+    @Test @MainActor func pendingClaimsRetryCorrectedV1AmountLabelsAfterRestart() async throws {
+        let mint = try WireCheckStateStubMint()
+        let client = mint.client
+        let (store, cleanup) = Self.makeSheetTestStore(mint: client)
+        defer { cleanup() }
+        let mintURL = "https://mint.example.com"
+        let eight = try await mint.mintProof(amount: 8, secret: "eight")
+        let four = try await mint.mintProof(amount: 4, secret: "four")
+        try await Self.queueClaims([eight, four], in: store)
+
+        await mint.setMislabelledKeys(true)
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.count == 2)
+        #expect(await mint.requests.count == 3)
+
+        let restarted = CashuWalletStore(keychain: store.keychain, fileStore: store.fileStore, mintClient: client)
+        #expect(restarted.cachedKeysets[mintURL]?[eight.id] == nil)
+        await mint.setMislabelledKeys(false)
+        await restarted.syncPendingWithMints()
+        #expect(restarted.spendableBalance(unit: "sat") == 12)
+        #expect(restarted.transactions.first?.state == .confirmed)
+    }
+
+    @Test @MainActor func pendingClaimWithAmountTheMintCannotSignDoesNotBlockOtherClaims() async throws {
+        let mint = try MockCashuMint(amounts: [1, 2, 4, 8, 16])
+        try mint.useV2Keys(fee: 100)
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        let healthyProof = try mint.mintProof(amount: 16)
+        let forgedProof = CashuProof(id: mint.keysetID, amount: 1 << 32, secret: "forged-amount", C: healthyProof.C)
+
+        try await Self.queueClaims([forgedProof], in: store, memo: "forged")
+        try await Self.queueClaims([healthyProof], in: store, memo: "healthy")
+
+        // An unreadable answer can clear up, so the batch stays whole and is tried once.
+        mint.fetchKeysOverrideError = .invalidResponse
+        await store.syncPendingWithMints()
+        #expect(mint.fetchKeysCallCount == 1)
+        #expect(mint.swapCallCount == 0)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.count == 2)
+        mint.fetchKeysOverrideError = nil
+
+        // The 16-sat input can still produce 15 sats after the fee.
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 15)
+        #expect(store.transactions.first { $0.memo == "healthy" }?.state == .confirmed)
+        #expect(store.transactions.first { $0.memo == "forged" }?.state == .pendingOffline)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.map(\.proof.secret) == ["forged-amount"])
+        #expect(store.pendingSwaps.isEmpty)
+
+        // Sync checks the lone proof once, fetches the keyset list and keys, and skips the swap.
+        await store.syncPendingWithMints()
+        #expect(mint.swapCallCount == 1)
+        #expect(mint.checkStatesCallCount == 3)
+        #expect(mint.fetchKeysCallCount == 3)
+    }
+
     @Test @MainActor func partiallyRedeemedTransferRemainsReclaimableForUnspentRemainder() async throws {
         let mint = try MockCashuMint()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-partial-redeem-\(UUID().uuidString)")
@@ -1697,16 +1968,8 @@ struct CashuWalletTests {
 
     @Test @MainActor func wireLayerDuplicateCheckStateRowsKeepRecoveryClaimAndSendLocked() async throws {
         let mintURL = "https://mint.example.com"
-        let keysetID = "00ad268c4d1f5826"
-        let wireMint = try WireCheckStateStubMint(keysetID: keysetID)
-        let realClient = CashuMintClient(dependencies: CashuMintClient.Dependencies(
-            isNetworkActivationAllowed: { true },
-            isTorEnabled: { false },
-            awaitTorReady: { true },
-            performRequest: { request in
-                try await wireMint.handle(request)
-            }
-        ))
+        let wireMint = try WireCheckStateStubMint()
+        let realClient = wireMint.client
 
         let keychain = PreviewKeychainManager()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-wire-dup-\(UUID().uuidString)")
@@ -1935,6 +2198,7 @@ struct CashuWalletTests {
         await store.syncPendingWithMints()
         #expect(store.pendingSwaps.count == 1)
         #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.cachedKeysets[mintURL]?[mint.keysetID] == [16: pub16])
 
         // Now return complete keys (omitting 16 from fetchKeys to prove merge preserves cached 16).
         mint.omittedFetchKeyAmounts = [16]
@@ -2988,7 +3252,7 @@ struct CashuWalletTests {
     }
 
     @MainActor
-    private static func makeSheetTestStore(mint: MockCashuMint) -> (CashuWalletStore, () -> Void) {
+    private static func makeSheetTestStore(mint: CashuMintClientProtocol) -> (CashuWalletStore, () -> Void) {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-sheet-tests-\(UUID().uuidString)")
         let fileStore = AppSupportFileStore(
             fileURL: tempDir.appendingPathComponent("wallet.sealed"),
@@ -3067,16 +3331,26 @@ struct CashuWalletTests {
 
 private actor WireCheckStateStubMint {
     private let keysetID: String
+    private let unit: String
+    private let fee: Int
+    private var listedFee: Int
+    private var rejectBatch = false
+    private(set) var requests: [String] = []
+    private var mislabelledKeys = false
     private var failNextSwap502 = false
     private var privKeys: [Int: Data] = [:]
     private var pubKeys: [Int: String] = [:]
-    private var spentSecrets: Set<String> = []
+    private(set) var spentSecrets: Set<String> = []
+    private var inactiveKeyset: (id: String, fee: Int, first: Bool)?
     private var overrideCheckStateRowsByY: [String: [(y: String, state: String)]] = [:]
 
-    init(keysetID: String) throws {
+    init(v2Fee: Int? = nil, unit: String = "sat", amounts: [Int] = [1, 2, 4, 8, 16]) throws {
+        self.unit = unit
+        self.fee = v2Fee ?? 0
+        self.listedFee = v2Fee ?? 0
         var generatedPriv: [Int: Data] = [:]
         var generatedPub: [Int: String] = [:]
-        for amt in [1, 2, 4, 8, 16] {
+        for amt in amounts {
             let key = try BitSecp256k1.SchnorrPrivateKey()
             let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
             generatedPriv[amt] = key.dataRepresentation
@@ -3084,7 +3358,34 @@ private actor WireCheckStateStubMint {
         }
         self.privKeys = generatedPriv
         self.pubKeys = generatedPub
-        self.keysetID = CashuMintClient.deriveNUT02V1KeysetID(from: generatedPub) ?? keysetID
+        if let v2Fee {
+            keysetID = try #require(CashuMintClient.deriveNUT02V2KeysetID(
+                from: generatedPub, unit: unit, inputFeePPK: v2Fee, finalExpiry: nil
+            ))
+        } else {
+            keysetID = try #require(CashuMintClient.deriveNUT02V1KeysetID(from: generatedPub))
+        }
+    }
+
+    nonisolated var client: CashuMintClient {
+        CashuMintClient(dependencies: .init(
+            isNetworkActivationAllowed: { true },
+            isTorEnabled: { false },
+            awaitTorReady: { true },
+            performRequest: { try await self.handle($0) }
+        ))
+    }
+
+    func proofs(_ amounts: [Int]) throws -> [CashuProof] {
+        try amounts.map { try mintProof(amount: $0, secret: UUID().uuidString) }
+    }
+
+    func listInactiveKeyset(_ id: String, fee: Int, first: Bool = false) { inactiveKeyset = (id, fee, first) }
+    func setListedFee(_ value: Int) { listedFee = value }
+    func rejectNextSwap() { rejectBatch = true }
+
+    func setMislabelledKeys(_ value: Bool) {
+        mislabelledKeys = value
     }
 
     func setFailNextSwap502(_ value: Bool) {
@@ -3113,19 +3414,24 @@ private actor WireCheckStateStubMint {
 
     func handle(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
         let url = try #require(request.url)
+        requests.append(url.path)
         switch url.path {
         case "/v1/keysets":
-            return try jsonResponse(
-                url: url,
-                status: 200,
-                object: ["keysets": [["id": keysetID, "unit": "sat", "active": true, "input_fee_ppk": 0]]]
-            )
+            var entries: [[String: Any]] = [["id": keysetID, "unit": "sat", "active": true, "input_fee_ppk": listedFee]]
+            if let old = inactiveKeyset {
+                let row: [String: Any] = ["id": old.id, "unit": "sat", "active": false, "input_fee_ppk": old.fee]
+                entries.insert(row, at: old.first ? 0 : 1)
+            }
+            return try jsonResponse(url: url, status: 200, object: ["keysets": entries])
         case "/v1/keys/\(keysetID)":
-            let stringKeys = Dictionary(uniqueKeysWithValues: pubKeys.map { (String($0.key), $0.value) })
+            // Preserve v1 key order while assigning the 8 and 16 keys to 16 and 32.
+            let stringKeys = Dictionary(uniqueKeysWithValues: pubKeys.map { amount, key in
+                (String(mislabelledKeys && amount >= 8 ? amount * 2 : amount), key)
+            })
             return try jsonResponse(
                 url: url,
                 status: 200,
-                object: ["keysets": [["id": keysetID, "unit": "sat", "keys": stringKeys]]]
+                object: ["keysets": [["id": keysetID, "unit": unit, "input_fee_ppk": fee, "keys": stringKeys]]]
             )
         case "/v1/swap":
             return try handleSwap(url: url, body: try #require(request.httpBody))
@@ -3139,6 +3445,10 @@ private actor WireCheckStateStubMint {
     }
 
     private func handleSwap(url: URL, body: Data) throws -> (Data, HTTPURLResponse) {
+        if rejectBatch {
+            rejectBatch = false
+            return try jsonResponse(url: url, status: 400, object: ["detail": "Batch rejected"])
+        }
         if failNextSwap502 {
             return try jsonResponse(url: url, status: 502, object: ["detail": "upstream timeout"])
         }
