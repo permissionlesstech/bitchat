@@ -885,7 +885,9 @@ extension NostrProtocol {
         let lower = trimmed.lowercased()
         if lower.hasPrefix("npub1") {
             // BIP-173 forbids mixed case, so check before lowercasing hides it.
-            guard trimmed == lower || trimmed == trimmed.uppercased(),
+            // ASCII first: lowercasing folds characters such as U+212A into "k".
+            guard trimmed.utf8.allSatisfy({ $0 < 128 }),
+                  trimmed == lower || trimmed == trimmed.uppercased(),
                   let (hrp, data) = try? Bech32.decode(lower),
                   hrp == "npub",
                   data.count == 32 else {
