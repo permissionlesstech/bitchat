@@ -424,6 +424,7 @@ jobs:
             for suite in \
               AppArchitectureTests \
               AppRuntimeLifecycleAndDeepLinkTests \
+              ColdLaunchUpgradeSafetyTests \
               ComposerActionFrameTests \
               ContentSplitLayoutTests \
               ViewSmokeTests \

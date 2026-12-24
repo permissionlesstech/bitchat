@@ -41,24 +41,15 @@ testDependencies += [
 var packageTargets: [Target] = [
     .target(
         name: "PushGatewayCore",
-        dependencies: coreDependencies,
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: coreDependencies
     ),
     .executableTarget(
         name: "bitchat-push-gateway",
-        dependencies: ["PushGatewayCore"],
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: ["PushGatewayCore"]
     ),
     .testTarget(
         name: "PushGatewayTests",
-        dependencies: testDependencies,
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: testDependencies
     )
 ]
 
@@ -83,5 +74,5 @@ let package = Package(
     ],
     dependencies: packageDependencies,
     targets: packageTargets,
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )
