@@ -37,7 +37,8 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     func myNoiseFingerprint() -> String { identity.fingerprint }
     func mySigningPublicKey() -> Data { identity.member.signingKey }
-    func signWithNoiseKey(_ data: Data) -> Data? { identity.sign(data) }
+    var signingFails = false
+    func signWithNoiseKey(_ data: Data) -> Data? { signingFails ? nil : identity.sign(data) }
 
     // Peers: the fingerprint each Noise session authenticated.
     var fingerprintsByPeerID: [PeerID: String] = [:]
@@ -999,6 +1000,114 @@ struct ChatGroupCoordinatorContextTests {
         let created = try #require(context.groupStore.groups.first)
         #expect(created.members.contains { $0.fingerprint == member.fingerprint && $0.nostrPubkeyHex == contactNostrHex })
         #expect(context.sentNostrInvitesByPubkey.map(\.pubkeyHex) == [contactNostrHex])
+    }
+
+    /// Makes `person` a contact that can be invited over Nostr.
+    private func addContact(_ person: TestIdentity, to context: MockChatGroupContext) {
+        context.cryptoIdentitiesByPeerID[person.peerID] = (person.fingerprint, person.member.signingKey)
+        context.peerNicknamesByPeerID[person.peerID] = person.nickname
+        context.nostrPubkeyHexByFingerprint[person.fingerprint] = person.fingerprint
+    }
+
+    @Test
+    func createGroupInvitesAllFirstMembersWithOneKeyChange() throws {
+        let context = MockChatGroupContext(identity: creator)
+        let coordinator = ChatGroupCoordinator(context: context)
+        let nearby = member
+        let remote = [me, TestIdentity(seed: 0xB5, nickname: "third")]
+        let people = [nearby] + remote
+        people.forEach { addContact($0, to: context) }
+        context.connectedFingerprints = [nearby.fingerprint]
+        // No relay can answer while the group is being created.
+        var relayStates: [(payload: Data, kind: GroupStore.PendingKeyDelivery.Kind, fingerprint: String)] = []
+        context.confirmedStateHandler = { payload, kind, target, _ in
+            relayStates.append((payload, kind, target.fingerprint))
+        }
+
+        _ = coordinator.createGroup(named: "crew", initialMemberPeerIDs: people.map(\.peerID))
+
+        let group = try #require(context.groupStore.groups.first)
+        let key = try #require(context.groupStore.key(forGroupID: group.groupID))
+        #expect(group.epoch == 2)
+        #expect(group.members.map(\.fingerprint) == [creator.fingerprint] + people.map(\.fingerprint))
+        #expect(relayStates.map(\.fingerprint) == people.map(\.fingerprint))
+        #expect(relayStates.allSatisfy { $0.kind == .invite })
+        #expect(context.meshInvites.map(\.1) == [nearby.peerID])
+        #expect(context.meshKeyUpdates.isEmpty)
+        let pending = context.groupStore.pendingKeyDeliveries(forGroupID: group.groupID)
+        #expect(Set(pending.keys) == Set(remote.map(\.fingerprint)))
+        #expect(pending.values.allSatisfy { $0 == .init(kind: .invite, epoch: 2) })
+
+        // One invite is enough to hold the same group as the creator.
+        for (person, state) in zip(people, relayStates) {
+            let receiver = MockChatGroupContext(identity: person)
+            receiver.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+            ChatGroupCoordinator(context: receiver).handleGroupInvitePayload(from: creator.peerID, payload: state.payload)
+            #expect(receiver.groupStore.group(withID: group.groupID) == group)
+            #expect(receiver.groupStore.key(forGroupID: group.groupID) == key)
+        }
+    }
+
+    @Test
+    func laterInviteSendsTheEarlierMembersAKeyUpdate() throws {
+        let context = MockChatGroupContext(identity: creator)
+        let coordinator = ChatGroupCoordinator(context: context)
+        let late = TestIdentity(seed: 0xB5, nickname: "late")
+        [member, me, late].forEach { addContact($0, to: context) }
+        context.connectedFingerprints = [member.fingerprint, me.fingerprint, late.fingerprint]
+        _ = coordinator.createGroup(named: "crew", initialMemberPeerIDs: [member.peerID, me.peerID])
+        let group = try #require(context.groupStore.groups.first)
+
+        guard case .success = coordinator.inviteMember(peerID: late.peerID, into: group.peerID) else {
+            Issue.record("Expected the later invite to succeed")
+            return
+        }
+
+        #expect(context.groupStore.group(withID: group.groupID)?.epoch == 3)
+        #expect(context.meshInvites.map(\.1) == [member.peerID, me.peerID, late.peerID])
+        #expect(context.meshKeyUpdates.map(\.1) == [member.peerID, me.peerID])
+    }
+
+    @Test
+    func createGroupReportsADuplicateAndAPersonOverTheLimit() throws {
+        let context = MockChatGroupContext(identity: creator)
+        let coordinator = ChatGroupCoordinator(context: context)
+        let people = (1...BitchatGroup.maxMembers).map { TestIdentity(seed: UInt8($0), nickname: "person\($0)") }
+        people.forEach { addContact($0, to: context) }
+
+        _ = coordinator.createGroup(named: "crowd", initialMemberPeerIDs: [people[0].peerID] + people.map(\.peerID))
+
+        let group = try #require(context.groupStore.groups.first)
+        #expect(group.epoch == 2)
+        #expect(group.members.map(\.fingerprint) == [creator.fingerprint] + people.dropLast().map(\.fingerprint))
+        #expect(context.localPrivateSystemMessages.map(\.content) == [
+            String(format: String(localized: "system.group.already_member"), locale: .current, people[0].nickname),
+            String(format: String(localized: "system.group.full"), locale: .current, "\(BitchatGroup.maxMembers)")
+        ])
+    }
+
+    @Test
+    func createGroupWithNobodyToInviteKeepsTheFirstKey() {
+        let context = MockChatGroupContext(identity: creator)
+        let coordinator = ChatGroupCoordinator(context: context)
+
+        // The app has no verified identity for this person.
+        _ = coordinator.createGroup(named: "solo", initialMemberPeerIDs: [member.peerID])
+
+        #expect(context.groupStore.groups.map(\.epoch) == [1])
+    }
+
+    @Test
+    func createGroupShowsOneErrorWhenTheInvitesCannotBeSigned() {
+        let context = MockChatGroupContext(identity: creator)
+        context.signingFails = true
+        let coordinator = ChatGroupCoordinator(context: context)
+        [member, me].forEach { addContact($0, to: context) }
+
+        _ = coordinator.createGroup(named: "crew", initialMemberPeerIDs: [member.peerID, me.peerID])
+
+        #expect(context.localPrivateSystemMessages.map(\.content) == [String(localized: "system.group.invite_failed")])
+        #expect(context.sentNostrInvitesByPubkey.isEmpty)
     }
 
     @Test

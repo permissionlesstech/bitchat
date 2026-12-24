@@ -245,10 +245,32 @@ final class ChatGroupCoordinator {
         guard case .success = createResult, let context, let group = selectedGroup() else {
             return createResult
         }
+        // One key change for all of them. A key change per person would send a
+        // new invite to everyone before them whose invite is not confirmed yet.
+        var planned = group
+        var invitees: [GroupKeyDelivery.Invitee] = []
         for peerID in initialMemberPeerIDs {
-            if case .error(let message) = inviteMember(peerID: peerID, into: group.peerID) {
+            let displayName = context.peerNickname(for: peerID) ?? peerID.id
+            let check = checkInvitee(
+                peerID,
+                for: planned,
+                displayName: displayName,
+                memberNickname: displayName,
+                meshPeerResolver: { fingerprint in context.connectedPeerID(forFingerprint: fingerprint) }
+            )
+            switch check {
+            case .accepted(let invitee):
+                planned.members.append(invitee.member)
+                invitees.append(invitee)
+            case .error(let message):
                 context.addLocalPrivateSystemMessage(message, to: group.peerID)
             }
+        }
+        if !invitees.isEmpty, !addMembers(invitees, to: group) {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"),
+                to: group.peerID
+            )
         }
         return createResult
     }
@@ -336,6 +358,42 @@ final class ChatGroupCoordinator {
         memberNickname: String,
         meshPeerResolver: (String) -> PeerID?
     ) -> CommandResult {
+        let check = checkInvitee(
+            peerID,
+            for: group,
+            displayName: displayName,
+            memberNickname: memberNickname,
+            meshPeerResolver: meshPeerResolver
+        )
+        switch check {
+        case .error(let message):
+            return .error(message: message)
+        case .accepted(let invitee):
+            guard addMembers([invitee], to: group) else {
+                return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
+            }
+            return .success(message: String(
+                format: String(localized: "system.group.invited", comment: "System message after inviting someone; placeholders are the nickname and the group name"),
+                locale: .current,
+                displayName,
+                group.name
+            ))
+        }
+    }
+
+    private enum InviteeCheck {
+        case accepted(GroupKeyDelivery.Invitee)
+        case error(message: String)
+    }
+
+    /// Checks if a person can join `group`. Changes nothing.
+    private func checkInvitee(
+        _ peerID: PeerID,
+        for group: BitchatGroup,
+        displayName: String,
+        memberNickname: String,
+        meshPeerResolver: (String) -> PeerID?
+    ) -> InviteeCheck {
         guard let context, let identity = context.cryptoIdentity(for: peerID) else {
             return .error(message: String(
                 format: String(localized: "system.group.peer_identity_unknown", comment: "Error when the invitee's verified identity is unavailable; placeholder is the nickname"),
@@ -374,27 +432,24 @@ final class ChatGroupCoordinator {
             nickname: memberNickname,
             nostrPubkeyHex: nostrPubkeyHex
         )
+        return .accepted((newMember, meshPeerID))
+    }
+
+    /// Adds all invitees with one key change.
+    private func addMembers(_ invitees: [GroupKeyDelivery.Invitee], to group: BitchatGroup) -> Bool {
+        guard let context else { return false }
         // Rotate the key (epoch + 1) on every roster change, not just removals.
         // A monotonically increasing epoch per roster gives the receiver a
         // strict ordering: two out-of-order invite states can no longer share
         // an epoch and last-writer-wins a just-added member back out.
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
         let members = enrichedRoutingMembers(
-            group.members + [newMember],
+            group.members + invitees.map(\.member),
             preserving: group.members,
             forGroupID: group.groupID
         )
-        guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
-              keyDelivery.distributeRotation(for: updated, key: key, change: .invite(newMember, meshPeerID: meshPeerID)) else {
-            return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
-        }
-
-        return .success(message: String(
-            format: String(localized: "system.group.invited", comment: "System message after inviting someone; placeholders are the nickname and the group name"),
-            locale: .current,
-            displayName,
-            updated.name
-        ))
+        guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members) else { return false }
+        return keyDelivery.distributeRotation(for: updated, key: key, change: .invite(invitees))
     }
 
     private func removeResolvedMember(_ member: GroupMember, from group: BitchatGroup) -> CommandResult {
