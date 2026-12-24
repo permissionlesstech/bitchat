@@ -45,6 +45,8 @@ final class NostrPeerRouteStore {
     @ObservationIgnored private var retryAfterLoad = false
     @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
     @ObservationIgnored private var cachedKey: SymmetricKey?
+    /// True while a key that should be gone is still in the Keychain.
+    @ObservationIgnored private var keyDeletionPending = false
     private var loadUnavailable = false
     private var isInitialLoadPending = false
     @ObservationIgnored private var needsPersistAfterLoad = false
@@ -284,7 +286,7 @@ final class NostrPeerRouteStore {
         removedFingerprintsDuringLoad.removeAll()
         loadUnavailable = false
         cachedKey = nil
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        keyDeletionPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         fileStore.removeIgnoringErrors()
         // Work that waited for the old routes must not run against a wiped store.
         finishRouteWaiters(ready: false)
@@ -434,6 +436,11 @@ final class NostrPeerRouteStore {
         if isInitialLoadPending || loadUnavailable {
             needsPersistAfterLoad = true
             return
+        }
+        if keyDeletionPending {
+            keyDeletionPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+            // The old key must not seal new routes. The next save tries again.
+            guard !keyDeletionPending else { return }
         }
         if routes.isEmpty {
             fileStore.removeOffMain()
