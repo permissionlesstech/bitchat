@@ -190,13 +190,13 @@ final class BridgeCourierService {
     private nonisolated let notificationCenter: NotificationCenter
     private let dedupStore: BridgeDropDedupStore
 
-    private var lastPersistenceEnabled: Bool
+    private var lastDedupPolicy: BridgeDropDedupStore.Policy
     private var dedupPersistScheduled = false
     private var dedupPersistTask: Task<Void, Never>?
     private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
 
-    private var canPersistDedupToDisk: Bool {
-        PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    private var dedupPolicy: BridgeDropDedupStore.Policy {
+        BridgeDropDedupStore.Policy.current(in: defaults)
     }
 
     init(
@@ -214,15 +214,8 @@ final class BridgeCourierService {
             notificationCenter: notificationCenter
         )
         self.dedupStore = resolvedStore
-        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-        self.lastPersistenceEnabled = persistenceEnabled
-        let snapshot: BridgeDropDedupStore.Snapshot
-        if persistenceEnabled {
-            snapshot = resolvedStore.load()
-        } else {
-            resolvedStore.scrub()
-            snapshot = BridgeDropDedupStore.Snapshot(publishedDropKeys: [:], seenDropEventIDs: [:])
-        }
+        self.lastDedupPolicy = BridgeDropDedupStore.Policy.current(in: defaults)
+        let snapshot = resolvedStore.load()
         let date = now()
         self.publishedDropKeys = ExpiringIDSet(
             capacity: Limits.maxTrackedIDs,
@@ -281,17 +274,17 @@ final class BridgeCourierService {
     }
 
     private func handlePrivacyModeChanged() {
-        let persistenceEnabled = canPersistDedupToDisk
-        if !persistenceEnabled {
-            cancelPendingDedupPersist()
-            lastPersistenceEnabled = false
-            dedupStore.scrub()
-            return
-        }
-        guard persistenceEnabled != lastPersistenceEnabled else { return }
-        lastPersistenceEnabled = true
-        if !publishedDropKeys.entries.isEmpty || !seenDropEventIDs.entries.isEmpty {
-            persistDedup()
+        let policy = dedupPolicy
+        guard policy != lastDedupPolicy else { return }
+        lastDedupPolicy = policy
+        switch policy {
+        case .nothing, .handledDropsOnly:
+            // Remove what may no longer stay on disk before this returns.
+            flushDedupSnapshot(synchronous: true)
+        case .everything:
+            if !publishedDropKeys.entries.isEmpty || !seenDropEventIDs.entries.isEmpty {
+                persistDedup()
+            }
         }
     }
 
@@ -299,7 +292,7 @@ final class BridgeCourierService {
     /// `Limits.dedupPersistCoalesceSeconds`); lifecycle notifications flush
     /// any scheduled write before a background kill could drop it.
     private func persistDedup() {
-        guard canPersistDedupToDisk else {
+        guard dedupPolicy != .nothing else {
             cancelPendingDedupPersist()
             return
         }
@@ -314,15 +307,12 @@ final class BridgeCourierService {
         }
     }
 
-    /// Writes the dedup record now. `publishedDropKeys` contains only drops
+    /// Writes the dedup record now; the store keeps only what the privacy
+    /// settings allow on disk. `publishedDropKeys` contains only drops
     /// a relay explicitly accepted; queued and in-flight keys
     /// live in `activeDropOperations` and are intentionally process-local.
     func flushDedupSnapshot(synchronous: Bool = true) {
         cancelPendingDedupPersist()
-        guard canPersistDedupToDisk else {
-            dedupStore.scrub()
-            return
-        }
         dedupStore.save(
             BridgeDropDedupStore.Snapshot(
                 publishedDropKeys: publishedDropKeys.entries,
