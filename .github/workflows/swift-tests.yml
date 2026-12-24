@@ -94,12 +94,13 @@ jobs:
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-${{ hashFiles('Package.swift', 'localPackages/*/Package.swift') }}-
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-
 
-      - name: Run local package tests (BitLogger, BitFoundation, BitSecp256k1 & Arti)
+      - name: Run local package tests (BitLogger, BitFoundation, BitSecp256k1, BitNostrCore & Arti)
         run: |
           set -euo pipefail
           swift test --parallel --quiet --package-path localPackages/BitLogger
           swift test --parallel --quiet --package-path localPackages/BitFoundation
           swift test --parallel --quiet --package-path localPackages/BitSecp256k1
+          swift test --parallel --quiet --package-path localPackages/BitNostrCore
           swift test --parallel --quiet --package-path localPackages/Arti
 
       - name: Check three-phone worksheet validation with synthetic data
@@ -423,6 +424,7 @@ jobs:
             for suite in \
               AppArchitectureTests \
               AppRuntimeLifecycleAndDeepLinkTests \
+              ColdLaunchUpgradeSafetyTests \
               ComposerActionFrameTests \
               ContentSplitLayoutTests \
               ViewSmokeTests \

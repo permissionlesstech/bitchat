@@ -29,11 +29,12 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
 import Network
+import Observation
 import Security
+import Synchronization
 
 // MARK: - Telemetry & Errors
 
@@ -95,11 +96,14 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
 final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
     static let bonjourServiceType = "_bitchat-bulk._tcp"
 
+    private struct ConnectionState: @unchecked Sendable {
+        var activeListeners: [String: NWListener] = [:]
+        var activeConnections: [String: NWConnection] = [:]
+        var pendingAuthProbes: [String: [NWConnection]] = [:]
+    }
+
     private let queue = DispatchQueue(label: "chat.bitchat.wifibulk", qos: .userInitiated)
-    private let lock = NSLock()
-    private var activeListeners: [String: NWListener] = [:]
-    private var activeConnections: [String: NWConnection] = [:]
-    private var pendingAuthProbes: [String: [NWConnection]] = [:]
+    private let state = Mutex(ConnectionState())
     private static let maxPendingProbesPerTransfer = 4
     private static let receiverAuthTimeoutSeconds: TimeInterval = 3.0
 
@@ -133,20 +137,17 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         let listener = try NWListener(using: params)
         listener.service = NWListener.Service(name: serviceToken, type: Self.bonjourServiceType)
 
-        final class OnceFlag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var fired = false
+        final class OnceFlag: Sendable {
+            private let fired = Mutex(false)
             var isFired: Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return fired
+                fired.withLock { $0 }
             }
             func tryFire() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if fired { return false }
-                fired = true
-                return true
+                fired.withLock { alreadyFired in
+                    if alreadyFired { return false }
+                    alreadyFired = true
+                    return true
+                }
             }
         }
         let completionGate = OnceFlag()
@@ -315,16 +316,42 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-            final class ReceiveBox: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-                var buffer = Data()
+            final class ReceiveBox: Sendable {
+                private struct State: Sendable {
+                    var resumed = false
+                    var buffer = Data()
+                }
+
+                private let state = Mutex(State())
+
+                func append(_ data: Data, maxBytes: Int) -> Int? {
+                    state.withLock { state in
+                        guard state.buffer.count + data.count <= maxBytes else {
+                            return nil
+                        }
+                        state.buffer.append(data)
+                        return state.buffer.count
+                    }
+                }
+
+                func finishWithBuffer(continuation: CheckedContinuation<Data, Error>) {
+                    let result: Data? = state.withLock { state in
+                        guard !state.resumed else { return nil }
+                        state.resumed = true
+                        return state.buffer
+                    }
+                    if let result {
+                        continuation.resume(returning: result)
+                    }
+                }
 
                 func finish(_ result: Result<Data, Error>, continuation: CheckedContinuation<Data, Error>) {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !resumed else { return }
-                    resumed = true
+                    let shouldResume = state.withLock { state -> Bool in
+                        guard !state.resumed else { return false }
+                        state.resumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
                     switch result {
                     case .success(let data): continuation.resume(returning: data)
                     case .failure(let error): continuation.resume(throwing: error)
@@ -341,19 +368,18 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                         return
                     }
                     if let data, !data.isEmpty {
-                        if box.buffer.count + data.count > maxEncryptedBytes {
+                        guard let totalCount = box.append(data, maxBytes: maxEncryptedBytes) else {
                             self?.cancel(transferID: transferID)
                             box.finish(.failure(WiFiBulkLinkError.payloadTooLarge), continuation: continuation)
                             return
                         }
-                        box.buffer.append(data)
-                        let fraction = min(0.99, Double(box.buffer.count) / Double(max(1, maxEncryptedBytes)))
+                        let fraction = min(0.99, Double(totalCount) / Double(max(1, maxEncryptedBytes)))
                         onProgress(fraction)
                     }
                     if isComplete {
                         self?.cancel(transferID: transferID)
                         onProgress(1.0)
-                        box.finish(.success(box.buffer), continuation: continuation)
+                        box.finishWithBuffer(continuation: continuation)
                         return
                     }
                     receiveNext()
@@ -396,62 +422,64 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     }
 
     func cancel(transferID: String) {
-        lock.lock()
-        let listener = activeListeners.removeValue(forKey: transferID)
-        let conn = activeConnections.removeValue(forKey: transferID)
-        let probes = pendingAuthProbes.removeValue(forKey: transferID) ?? []
-        lock.unlock()
+        let (listener, conn, probes) = state.withLock { state -> (NWListener?, NWConnection?, [NWConnection]) in
+            let listener = state.activeListeners.removeValue(forKey: transferID)
+            let conn = state.activeConnections.removeValue(forKey: transferID)
+            let probes = state.pendingAuthProbes.removeValue(forKey: transferID) ?? []
+            return (listener, conn, probes)
+        }
         listener?.cancel()
         conn?.cancel()
         probes.forEach { $0.cancel() }
     }
 
     func cancelAll() {
-        lock.lock()
-        let listeners = Array(activeListeners.values)
-        let conns = Array(activeConnections.values)
-        let probes = pendingAuthProbes.values.flatMap { $0 }
-        activeListeners.removeAll()
-        activeConnections.removeAll()
-        pendingAuthProbes.removeAll()
-        lock.unlock()
+        let (listeners, conns, probes) = state.withLock { state -> ([NWListener], [NWConnection], [NWConnection]) in
+            let listeners = Array(state.activeListeners.values)
+            let conns = Array(state.activeConnections.values)
+            let probes = state.pendingAuthProbes.values.flatMap { $0 }
+            state.activeListeners.removeAll()
+            state.activeConnections.removeAll()
+            state.pendingAuthProbes.removeAll()
+            return (listeners, conns, probes)
+        }
         listeners.forEach { $0.cancel() }
         conns.forEach { $0.cancel() }
         probes.forEach { $0.cancel() }
     }
 
     private func registerAuthProbe(_ connection: NWConnection, for transferID: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard activeListeners[transferID] != nil else { return false }
-        var probes = pendingAuthProbes[transferID] ?? []
-        guard probes.count < Self.maxPendingProbesPerTransfer else { return false }
-        probes.append(connection)
-        pendingAuthProbes[transferID] = probes
-        return true
+        state.withLock { state in
+            guard state.activeListeners[transferID] != nil else { return false }
+            var probes = state.pendingAuthProbes[transferID] ?? []
+            guard probes.count < Self.maxPendingProbesPerTransfer else { return false }
+            probes.append(connection)
+            state.pendingAuthProbes[transferID] = probes
+            return true
+        }
     }
 
     private func removeAuthProbe(_ connection: NWConnection, for transferID: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var probes = pendingAuthProbes[transferID] else { return }
-        probes.removeAll { $0 === connection }
-        if probes.isEmpty {
-            pendingAuthProbes.removeValue(forKey: transferID)
-        } else {
-            pendingAuthProbes[transferID] = probes
+        state.withLock { state in
+            guard var probes = state.pendingAuthProbes[transferID] else { return }
+            probes.removeAll { $0 === connection }
+            if probes.isEmpty {
+                state.pendingAuthProbes.removeValue(forKey: transferID)
+            } else {
+                state.pendingAuthProbes[transferID] = probes
+            }
         }
     }
 
     /// Atomically promotes an authenticated connection iff the listener is still
     /// active, returning any remaining unauthenticated probes to cancel.
     private func promoteAuthenticatedConnection(_ connection: NWConnection, for transferID: String) -> [NWConnection]? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard activeListeners[transferID] != nil else { return nil }
-        let probes = pendingAuthProbes.removeValue(forKey: transferID) ?? []
-        activeConnections[transferID] = connection
-        return probes.filter { $0 !== connection }
+        state.withLock { state in
+            guard state.activeListeners[transferID] != nil else { return nil }
+            let probes = state.pendingAuthProbes.removeValue(forKey: transferID) ?? []
+            state.activeConnections[transferID] = connection
+            return probes.filter { $0 !== connection }
+        }
     }
 
     private func streamBytes(
@@ -500,30 +528,33 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     }
 
     private func storeListener(_ listener: NWListener, for id: String) {
-        lock.lock()
-        activeListeners[id]?.cancel()
-        activeListeners[id] = listener
-        lock.unlock()
+        let previous = state.withLock { state -> NWListener? in
+            let existing = state.activeListeners[id]
+            state.activeListeners[id] = listener
+            return existing
+        }
+        previous?.cancel()
     }
 
     private func removeListener(for id: String) {
-        lock.lock()
-        activeListeners.removeValue(forKey: id)
-        lock.unlock()
+        state.withLock { _ = $0.activeListeners.removeValue(forKey: id) }
     }
 
     private func storeConnection(_ connection: NWConnection, for id: String) {
-        lock.lock()
-        activeConnections[id]?.cancel()
-        activeConnections[id] = connection
-        lock.unlock()
+        let previous = state.withLock { state -> NWConnection? in
+            let existing = state.activeConnections[id]
+            state.activeConnections[id] = connection
+            return existing
+        }
+        previous?.cancel()
     }
 }
 
 // MARK: - WiFiBulkTransferService
 
+@Observable
 @MainActor
-final class WiFiBulkTransferService: ObservableObject {
+final class WiFiBulkTransferService {
     static let shared = WiFiBulkTransferService()
 
     enum Limits {
@@ -563,34 +594,34 @@ final class WiFiBulkTransferService: ObservableObject {
         var didSendAccept: Bool
     }
 
-    @Published private(set) var isEnabled: Bool
-    @Published private(set) var activeTransferCount: Int = 0
-    @Published private(set) var lastTransferStats: WiFiBulkTransferStats?
-    @Published private(set) var completedBurstCount: Int = 0
+    private(set) var isEnabled: Bool
+    private(set) var activeTransferCount: Int = 0
+    private(set) var lastTransferStats: WiFiBulkTransferStats?
+    private(set) var completedBurstCount: Int = 0
 
-    private let backend: any WiFiBulkLinkBackend
-    private let now: () -> Date
-    private let userDefaults: UserDefaults
-    private let offerTimeoutSeconds: TimeInterval
-    private let transferTimeoutSeconds: TimeInterval
-    private let transferProgressManager: TransferProgressManager
+    @ObservationIgnored private let backend: any WiFiBulkLinkBackend
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let offerTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let transferTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let transferProgressManager: TransferProgressManager
 
-    private var outboundTransfers: [String: OutboundPendingTransfer] = [:]
-    private var inboundTransfers: [String: InboundPendingTransfer] = [:]
+    @ObservationIgnored private var outboundTransfers: [String: OutboundPendingTransfer] = [:]
+    @ObservationIgnored private var inboundTransfers: [String: InboundPendingTransfer] = [:]
 
     // MARK: - Wiring (closure-injected)
 
-    var sendOfferPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
-    var sendAcceptPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
-    var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var sendOfferPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    @ObservationIgnored var sendAcceptPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    @ObservationIgnored var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fail-closed authorization gate: only verified or mutual-favorite peers may
     /// auto-trigger outbound P2P Wi-Fi/mDNS connections on an inbound offer.
-    var isPeerAuthorizedForAutoAccept: (@MainActor (_ peerID: PeerID) -> Bool)?
-    var peerSupportsWiFiBulk: (@MainActor (_ peerID: PeerID) -> Bool)?
-    var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
-    var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
-    var onReceivedPrivateFile: (@MainActor (_ packet: BitchatFilePacket, _ from: PeerID, _ transferID: String) -> Void)?
-    var onBlockedOutboundTransferCancelled: (@MainActor (_ transferID: String) -> Void)?
+    @ObservationIgnored var isPeerAuthorizedForAutoAccept: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var peerSupportsWiFiBulk: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    @ObservationIgnored var onReceivedPrivateFile: (@MainActor (_ packet: BitchatFilePacket, _ from: PeerID, _ transferID: String) -> Void)?
+    @ObservationIgnored var onBlockedOutboundTransferCancelled: (@MainActor (_ transferID: String) -> Void)?
 
     var isWiFiAwareSupported: Bool { backend.isWiFiAwareSupported }
 
