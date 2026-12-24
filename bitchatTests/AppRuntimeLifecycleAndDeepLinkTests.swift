@@ -171,10 +171,16 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].2 == "Alice")
     }
 
-    private func crewLinkURL(noiseKey: Data, nickname: String, nostr: NostrIdentity) throws -> URL {
+    private func crewLinkURL(
+        noiseKey: Data,
+        nickname: String,
+        nostr: NostrIdentity,
+        signingKey: Curve25519.Signing.PrivateKey? = nil
+    ) throws -> URL {
+        let resolvedSigningKey = signingKey ?? Curve25519.Signing.PrivateKey()
         let member = GroupMember(
             fingerprint: noiseKey.sha256Fingerprint(),
-            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            signingKey: resolvedSigningKey.publicKey.rawRepresentation,
             nickname: nickname
         )
         let group = BitchatGroup(
@@ -190,7 +196,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             inviterNickname: nickname,
             inviterNoisePublicKey: noiseKey,
             inviterSigningPublicKey: member.signingKey,
-            inviterNostrIdentity: nostr
+            inviterNostrIdentity: nostr,
+            signWithEd25519: signingKey.map { key in { try? key.signature(for: $0) } }
         ))
         return try #require(invite.universalURL)
     }
@@ -229,6 +236,57 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             let recorded = crewInvites.withLock { $0 }
             #expect(recorded.count == 1)
             #expect(recorded.first?.1 == bob.npub)
+        }
+    }
+
+    @Test("A crew link from a blocked person adds nothing until the user unblocks them")
+    func crewLinkFromBlockedPersonIsRejected() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites),
+                transport: MockTransport()
+            )
+            let identityManager = runtime.chatViewModel.identityManager
+            let bob = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey()
+            let bobPeerID = PeerID(hexData: bobNoise)
+            let link = try crewLinkURL(
+                noiseKey: bobNoise,
+                nickname: "Bob",
+                nostr: bob,
+                signingKey: bobSigning
+            ).absoluteString
+
+            // Blocked over mesh before this device knew Bob's npub.
+            let bobFingerprint = bobNoise.sha256Fingerprint()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: bobFingerprint,
+                noisePublicKey: bobNoise,
+                signingPublicKey: bobSigning.publicKey.rawRepresentation,
+                claimedNickname: "Bob"
+            )
+            identityManager.bindAuthenticatedSigningPublicKey(
+                bobSigning.publicKey.rawRepresentation,
+                fingerprint: bobFingerprint
+            )
+            runtime.chatViewModel.blockMeshPeer(peerID: bobPeerID, displayName: "Bob")
+            #expect(identityManager.isBlocked(fingerprint: bobNoise.sha256Fingerprint()))
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .failure(.personBlocked))
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            runtime.chatViewModel.unblockMeshPeer(peerID: bobPeerID, displayName: "Bob")
+
+            // Blocked by npub only, as from a feed.
+            identityManager.setNostrBlocked(bob.publicKeyHex, isBlocked: true)
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .failure(.personBlocked))
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            identityManager.setNostrBlocked(bob.publicKeyHex, isBlocked: false)
+
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .success(bobPeerID))
+            #expect(crewInvites.withLock { $0 }.count == 1)
         }
     }
 

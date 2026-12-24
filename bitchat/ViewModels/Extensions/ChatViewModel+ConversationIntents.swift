@@ -771,6 +771,15 @@ extension ChatViewModel {
         }
     }
 
+    /// True when the user blocked the sender of a friend or crew invite, by
+    /// Noise key or by npub. Adding them must not undo or bypass the block.
+    @MainActor
+    func isInviteSenderBlocked(noiseKey: Data, nostrNpub: String) -> Bool {
+        if identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()) { return true }
+        guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub) else { return false }
+        return identityManager.isNostrBlocked(pubkeyHexLowercased: hex)
+    }
+
     @MainActor
     func acceptFriendInvite(_ invite: FriendInvite) -> Result<PeerID, FriendInviteError> {
         let myNoiseKey = meshService.noiseStaticPublicKeyData()
@@ -779,6 +788,9 @@ extension ChatViewModel {
         }
         if myNoiseKey == invite.noisePublicKey {
             return .failure(.cannotInviteSelf)
+        }
+        if isInviteSenderBlocked(noiseKey: invite.noisePublicKey, nostrNpub: invite.nostrNpub) {
+            return .failure(.personBlocked)
         }
         if !canBindNostrIdentityFromUnauthenticatedChannel(
             noiseKey: invite.noisePublicKey,

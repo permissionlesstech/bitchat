@@ -241,6 +241,12 @@ final class AppChromeModel {
             return chatViewModel.acceptFriendInvite(invite)
         }
         if let crewInvite = CrewInvite.parse(from: rawText), let acceptCrewInvite {
+            guard !chatViewModel.isInviteSenderBlocked(
+                noiseKey: crewInvite.inviterNoisePublicKey,
+                nostrNpub: crewInvite.inviterNostrNpub
+            ) else {
+                return .failure(.personBlocked)
+            }
             acceptCrewInvite(crewInvite)
             return .success(PeerID(hexData: crewInvite.inviterNoisePublicKey))
         }
