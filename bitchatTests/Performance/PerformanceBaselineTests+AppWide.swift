@@ -19,7 +19,6 @@
 import BitNostrCore
 import XCTest
 import BitFoundation
-import BitNostrCore
 import CryptoKit
 @testable import bitchat
 
