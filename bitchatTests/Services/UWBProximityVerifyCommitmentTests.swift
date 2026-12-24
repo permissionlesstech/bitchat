@@ -61,7 +61,6 @@ private final class RangingBackendStub: UWBSessionBackend {
 /// in `sent`, so a test decides what the other side answers and when.
 @MainActor
 private final class Phone {
-    let fingerprint: String
     let backend: RangingBackendStub
     let service: UWBRangingService
     private(set) var sent: [Data] = []
@@ -76,7 +75,6 @@ private final class Phone {
 
         let backend = RangingBackendStub(token: token)
         let fixedNow = Date(timeIntervalSince1970: 1_765_000_000)
-        self.fingerprint = fingerprint
         self.backend = backend
         service = UWBRangingService(
             backend: backend,
@@ -228,8 +226,9 @@ struct UWBProximityVerifyCommitmentTests {
         return (bob, bobNonce)
     }
 
-    private struct UnexpectedMessage: Error {
+    private struct UnexpectedMessage: Error, CustomStringConvertible {
         let step: UWBProximityVerifyStep?
+        var description: String { "Unexpected message: \(String(describing: step))" }
         init(_ step: UWBProximityVerifyStep?) { self.step = step }
     }
 
