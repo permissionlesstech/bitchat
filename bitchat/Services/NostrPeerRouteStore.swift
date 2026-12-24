@@ -214,6 +214,10 @@ final class NostrPeerRouteStore {
            existing.nostrPubkeyHex != hex {
             return false
         }
+        // Stored routes are not visible yet, so a route without Noise could later push one out.
+        if !authenticatedOverNoise && !hasCompleteRouteState {
+            return false
+        }
         // Without Noise, a new route does not push out an older one.
         if !authenticatedOverNoise,
            routes[noisePublicKey] == nil,
@@ -234,7 +238,10 @@ final class NostrPeerRouteStore {
             return false
         }
         routes[noisePublicKey] = next
-        Self.dropOldestOverCap(&routes)
+        // Passing `routes` inout always writes it back and rebuilds the index.
+        if routes.count > Self.maxRoutes {
+            Self.dropOldestOverCap(&routes)
+        }
         persist()
         return true
     }

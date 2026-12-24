@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import BitNostrCore
 import CryptoKit
 import Foundation
 import Testing
@@ -78,31 +79,6 @@ struct StoredNostrBindingTests {
             finishLoad: { pendingRead?(.success(sealed)) },
             directory: directory
         )
-    }
-
-    @Test func storedRoutesMergedAfterAnUpsertStayWithinTheCap() async throws {
-        let freshPubkey = String(repeating: "f", count: 64)
-        let seeds = (0..<256).map { index in
-            let noiseKey = Data(repeating: 0, count: 31) + [UInt8(index)]
-            return (noiseKey: noiseKey, nostrPubkey: noiseKey.hexEncodedString())
-        }
-        let loading = try makeLoadingRouteStore(seeds: seeds)
-        defer { try? FileManager.default.removeItem(at: loading.directory) }
-
-        // A route learned over Noise before the disk load ends.
-        let fresh = makeNoiseKey()
-        #expect(loading.store.upsert(
-            noisePublicKey: fresh, nostrPubkey: freshPubkey, nickname: "fresh", authenticatedOverNoise: true
-        ))
-        loading.finishLoad()
-        let merged = await TestHelpers.waitUntil(
-            { loading.store.routes.count > 1 },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(merged)
-
-        #expect(loading.store.routes.count == 256)
-        #expect(loading.store.nostrPubkeyHex(forNoiseKey: fresh) == freshPubkey)
     }
 
     private func makeNoiseKey() -> Data {
@@ -563,5 +539,50 @@ struct StoredNostrBindingTests {
         ))
         #expect(store.routes.count == 256)
         #expect(store.nostrPubkeyHex(forNoiseKey: oldestNoise) == nil)
+    }
+
+    @Test("Stored routes that load late stay within the cap")
+    func storedRoutesMergedAfterAnUpsertStayWithinTheCap() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("route-cap-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            AppSupportFileStore.drainPendingWrites()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let key = SymmetricKey(size: .bits256)
+        let keychain = MockKeychain()
+        _ = keychain.saveIdentityKey(key.withUnsafeBytes { Data($0) }, forKey: "nostrPeerRoutesEncryptionKey")
+        let stored = (0..<256).map { index in
+            NostrPeerRouteStore.Route(
+                peerNoisePublicKey: Data(repeating: 0, count: 31) + [UInt8(index)],
+                nostrPubkeyHex: String(format: "%064lx", index),
+                peerNickname: "stored",
+                updatedAt: Date(timeIntervalSince1970: TimeInterval(index))
+            )
+        }
+        let sealed = try SealedEnvelopeCodec.sealJSON(stored, using: key, magic: nil, aad: nil)
+        var pendingRead: NostrPeerRouteStore.RouteReadCompletion?
+        let store = NostrPeerRouteStore(
+            keychain: keychain,
+            fileURL: directory.appendingPathComponent("peer_routes.sealed"),
+            loadSynchronously: false,
+            readRoutesAsync: { pendingRead = $0 },
+            persistenceEnabledProvider: { true }
+        )
+
+        // Without Noise, nothing is added before the stored routes are visible.
+        let newcomer = makeNoiseKey()
+        let newcomerHex = String(repeating: "e", count: 64)
+        #expect(!store.upsert(noisePublicKey: newcomer, nostrPubkey: newcomerHex, nickname: "new"))
+        let fresh = makeNoiseKey()
+        let freshHex = String(repeating: "f", count: 64)
+        #expect(store.upsert(noisePublicKey: fresh, nostrPubkey: freshHex, nickname: "fresh", authenticatedOverNoise: true))
+
+        pendingRead?(.success(sealed))
+        #expect(await store.waitForCompleteRouteState())
+
+        #expect(store.routes.count == 256)
+        #expect(store.nostrPubkeyHex(forNoiseKey: fresh) == freshHex)
+        #expect(store.nostrPubkeyHex(forNoiseKey: stored[0].peerNoisePublicKey) == nil)
     }
 }
