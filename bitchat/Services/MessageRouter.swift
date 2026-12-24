@@ -53,6 +53,10 @@ final class MessageRouter {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void)?
 
+    /// Cancels a bridge deposit that no relay has received yet. Returns `false`
+    /// when it is too late for that; the deposit's completion then follows.
+    var cancelQueuedBridgeDeposit: ((_ messageID: String, _ recipientNoiseKey: Data) -> Bool)?
+
     /// Re-attempts courier deposits (both internet bridge drops and already-connected
     /// physical BLE couriers) for retained messages whose recipient no transport can
     /// promptly reach anymore. Covers sends that raced the BLE reachability
@@ -116,6 +120,9 @@ final class MessageRouter {
         get { favorites.isRecipientBlocked }
         set { favorites.isRecipientBlocked = newValue }
     }
+    /// Returns `true` when the user blocked this peer. A queued DM must then
+    /// not be sent, just as the composer refuses a new one.
+    var isRecipientBlocked: (@MainActor (PeerID) -> Bool)?
     /// Returns `true` when Nostr DM delivery and retries are currently allowed
     /// by app/privacy activation and panic-recovery state.
     var isNostrDeliveryAllowed: (@MainActor () -> Bool)? {
@@ -424,9 +431,11 @@ final class MessageRouter {
         guard !routes.hasAllowedNostrRoute(for: peerID, content: message.content) else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
-              let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }
+              let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit(to: recipientKey) else { return }
         bridgeCourierDeposit(message.content, message.messageID, recipientKey) { [weak self] succeeded in
             guard let self, self.attempts[inFlightKey]?.finishBridgeDeposit(token) == true else { return }
+            // The user may have blocked the peer while the relay answer was open.
+            defer { self.dropMessagesToBlockedPeers() }
             // A direct delivery may have cleared the outbox while the relay
             // confirmation was in flight; do not regress its UI state.
             // A relay-accepted drop traveled over the internet, not with a
@@ -511,12 +520,23 @@ final class MessageRouter {
         }
     }
 
-    /// Retire the timers and callbacks for exactly one peer's message.
+    /// Retire the timers, callbacks and queued bridge copy for exactly one
+    /// peer's message.
     private func retireAttempts(_ messageID: String, for peerID: PeerID) {
         let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        _ = cancelQueuedBridgeCopy(key)
         if var attempt = attempts.removeValue(forKey: key) {
             attempt.cancelTimers()
         }
+    }
+
+    /// Returns `false` when a relay already has the bridge copy and its answer
+    /// is still open.
+    private func cancelQueuedBridgeCopy(_ key: PeerMessageKey) -> Bool {
+        guard let recipientKey = attempts[key]?.bridgeRecipientKey else { return true }
+        guard cancelQueuedBridgeDeposit?(key.messageID, recipientKey) == true else { return false }
+        attempts[key]?.cancelBridgeDeposit()
+        return true
     }
 
     private func clearRetainedMessage(_ messageID: String, for peerIDs: Set<PeerID>?) -> Bool {
@@ -574,6 +594,21 @@ final class MessageRouter {
             guard !message.bridgeAccepted, message.acceptedNostrRecipientNpub == nil,
                   outbox.message(message.messageID, for: peerID) == nil else { continue }
             onMessageDropped?(message.messageID, peerID)
+        }
+    }
+
+    /// Removes every queued DM to a blocked peer, so a later unblock does not
+    /// send it. A DM that waits for a relay `OK` stays until the answer,
+    /// because only the answer tells if the relay published it.
+    func dropMessagesToBlockedPeers() {
+        guard let isRecipientBlocked else { return }
+        for (peerID, queue) in outbox.snapshot where isRecipientBlocked(peerID) {
+            let dropped = queue.filter { message in
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                return cancelQueuedBridgeCopy(key) && attempts[key]?.isPublishing != true
+            }
+            markDelivered(dropped.map(\.messageID), for: [peerID])
+            finishDrops(dropped.map { (peerID, $0) })
         }
     }
 
@@ -730,6 +765,8 @@ final class MessageRouter {
         guard let token = attempts[key, default: .init()].beginRelayPublish() else { return }
         nostr.sendPrivateMessageConfirmed(message.content, to: sendPeerID, messageID: message.messageID, timestamp: retained.timestamp) { [weak self] accepted, receiptNpub in
             guard let self, self.attempts[key]?.finishRelayPublish(token, accepted: accepted) == true else { return }
+            // The user may have blocked the peer while the relay answer was open.
+            defer { self.dropMessagesToBlockedPeers() }
             guard accepted else {
                 if nostr.hasConnectedDMRelay {
                     self.scheduleNostrRetryIfNeeded()
@@ -946,6 +983,9 @@ final class MessageRouter {
         // iteration order; never use it to recreate removed messages.
         guard outbox.message(message.messageID, for: peerID) != nil else { return false }
 
+        // Only a DM with an open relay answer can still be here after a block.
+        guard isRecipientBlocked?(peerID) != true else { return false }
+
         // Skip expired messages (TTL exceeded)
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: false) {
             return true
@@ -1148,6 +1188,8 @@ final class MessageRouter {
     }
 
     func flushAllOutbox() {
+        // DMs loaded from disk can be older than the block.
+        dropMessagesToBlockedPeers()
         favorites.flush()
         var anyChanged = false
         var visited = Set<PeerID>()

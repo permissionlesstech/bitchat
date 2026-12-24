@@ -249,6 +249,9 @@ extension ChatViewModelBootstrapper {
                 completion: completion
             )
         }
+        viewModel.messageRouter.cancelQueuedBridgeDeposit = { messageID, recipientKey in
+            BridgeCourierService.shared.cancelQueuedDrop(messageID: messageID, recipientNoiseKey: recipientKey)
+        }
         // The completion flows back only after a default relay accepts the
         // event, so a rejected or unacknowledged write never becomes sent.
         viewModel.messageRouter.startBridgeDepositSweep()

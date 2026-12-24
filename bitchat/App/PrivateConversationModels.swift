@@ -713,6 +713,7 @@ final class PrivateConversationModel {
     }
 
     func clearHistory(for peerID: PeerID) {
+        chatViewModel.discardQueuedDMs(chatViewModel.privateMessages(for: peerID), to: peerID)
         conversations.clear(.directPeer(peerID))
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         settingsRevision &+= 1

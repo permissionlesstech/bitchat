@@ -122,6 +122,8 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     }
 
     // Peers & sessions
+    var blockedDMRecipients: Set<PeerID> = []
+    func isDMRecipientBlocked(_ peerID: PeerID) -> Bool { blockedDMRecipients.contains(peerID) }
     var nicknamesByPeerID: [PeerID: String] = [:]
     var peersByID: [PeerID: BitchatPeer] = [:]
     var noiseSessionStates: [PeerID: LazyHandshakeState] = [:]
@@ -672,6 +674,46 @@ struct ChatLifecycleCoordinatorContextTests {
         coordinator.markPrivateMessagesAsRead(from: convKey)
         #expect(context.geoReadReceipts.map(\.messageID) == ["geo-2"])
         #expect(context.routedReadReceipts.isEmpty)
+    }
+
+    enum DirectThread: CaseIterable {
+        case location, bluetooth, nostrAccount
+    }
+
+    @Test("Opening a blocked person's chat sends no READ, and an unblock does not send it later", arguments: DirectThread.allCases)
+    @MainActor
+    func markPrivateMessagesAsRead_blockedPeerGetsNoReadReceipt(_ thread: DirectThread) throws {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let pubkey = try NostrIdentity.generate().publicKeyHex
+        let peerID: PeerID
+        switch thread {
+        case .location:
+            peerID = PeerID(nostr_: pubkey)
+            context.nostrKeyMapping[peerID] = pubkey
+            context.geoDMGeohashByPeerID[peerID] = "u4pruy"
+        case .bluetooth:
+            peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        case .nostrAccount:
+            peerID = PeerID(nostr_: pubkey)
+            context.nostrKeyMapping[peerID] = pubkey
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: pubkey)
+        }
+        func sentReads() -> [String] {
+            context.geoReadReceipts.map(\.messageID) + context.routedReadReceipts.map(\.messageID)
+        }
+        context.privateChats[peerID] = [makePrivateMessage(id: "before-block", senderPeerID: peerID)]
+
+        context.blockedDMRecipients = [peerID]
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(sentReads().isEmpty)
+        // The local unread state is still cleared.
+        #expect(context.managerReadMarks == [peerID])
+
+        context.blockedDMRecipients = []
+        context.privateChats[peerID]?.append(makePrivateMessage(id: "after-unblock", senderPeerID: peerID))
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(sentReads() == ["after-unblock"])
     }
 
     @Test @MainActor

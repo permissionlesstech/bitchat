@@ -216,6 +216,87 @@ struct PrivateConversationModelTests {
         }
     }
 
+    enum OutboxWithdrawal: CaseIterable {
+        case blockContact, clearChat, clearCommand
+    }
+
+    @Test("A DM queued for an offline mesh peer is not sent after a block or a clear", arguments: OutboxWithdrawal.allCases)
+    func withdrawnQueuedDMIsNotSentOnReconnect(_ withdrawal: OutboxWithdrawal) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, vm, _, _, transport) = makeModel()
+            let peer = PeerID(hexData: Data(repeating: 0xC7, count: 32))
+            let otherPeer = PeerID(hexData: Data(repeating: 0xC8, count: 32))
+            vm.sendPrivateMessage("withdrawn", to: peer)
+            vm.sendPrivateMessage("kept", to: otherPeer)
+            let messageID = try #require(vm.privateMessages(for: peer).first?.id)
+            #expect(vm.privateMessages(for: peer).first?.deliveryStatus == .sending)
+
+            switch withdrawal {
+            case .blockContact:
+                model.toggleBlock(for: peer, displayName: "Mallory")
+                #expect(vm.isPeerBlocked(peer))
+                let status = vm.conversations.deliveryStatus(forMessageID: messageID)
+                #expect(status == .failed(reason: String(localized: "content.delivery.reason.blocked")))
+                // The message stays withdrawn when the user unblocks the peer.
+                model.toggleBlock(for: peer, displayName: "Mallory")
+                #expect(!vm.isPeerBlocked(peer))
+            case .clearChat:
+                model.clearHistory(for: peer)
+            case .clearCommand:
+                vm.clearPrivateChat(peer)
+                #expect(await TestHelpers.waitUntil(
+                    { vm.privateMessages(for: peer).isEmpty },
+                    timeout: TestConstants.longTimeout
+                ))
+            }
+
+            transport.simulateConnect(peer.toShort(), nickname: "Mallory")
+            transport.simulateConnect(otherPeer.toShort(), nickname: "Bob")
+            #expect(await TestHelpers.waitUntil(
+                { transport.sentPrivateMessages.contains { $0.content == "kept" } },
+                timeout: TestConstants.longTimeout
+            ))
+            #expect(!transport.sentPrivateMessages.contains { $0.content == "withdrawn" })
+        }
+    }
+
+    @Test("Opening the chat of a person who is on the block list withholds the READ")
+    func blockedPersonGetsNoReadReceipt() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (_, vm, conversations, _, transport) = makeModel()
+            @MainActor func receive(_ messageID: String, from peer: PeerID) {
+                _ = conversations.append(
+                    BitchatMessage(id: messageID, sender: "Mallory", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
+                    to: .directPeer(peer)
+                )
+            }
+
+            let blockedPeer = PeerID(hexData: Data(repeating: 0xC9, count: 32))
+            let otherPeer = PeerID(hexData: Data(repeating: 0xCA, count: 32))
+            for peer in [blockedPeer, otherPeer] {
+                transport.reachablePeers.formUnion([peer, peer.toShort()])
+            }
+            receive("mesh-blocked", from: blockedPeer)
+            receive("mesh-other", from: otherPeer)
+            vm.unifiedPeerService.setBlocked(blockedPeer, blocked: true)
+            vm.markPrivateMessagesAsRead(from: blockedPeer)
+            vm.markPrivateMessagesAsRead(from: otherPeer)
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["mesh-other"])
+            #expect(vm.hasWithheldReadReceipt("mesh-blocked"))
+
+            // `/block` keeps the key mapping of a location thread, so the
+            // thread can still sign and send a READ.
+            let pubkey = try NostrIdentity.generate().publicKeyHex
+            let locationThread = PeerID(nostr_: pubkey)
+            vm.registerNostrKeyMapping(pubkey, for: locationThread)
+            vm.registerGeoDMGeohash("u4pruy", for: locationThread)
+            receive("geo-blocked", from: locationThread)
+            vm.setNostrBlocked(pubkey, isBlocked: true)
+            vm.markPrivateMessagesAsRead(from: locationThread)
+            #expect(vm.hasHandledRead("geo-blocked", in: locationThread))
+        }
+    }
+
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

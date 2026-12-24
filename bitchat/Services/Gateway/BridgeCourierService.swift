@@ -437,6 +437,17 @@ final class BridgeCourierService {
         publishDrop(envelope, dedupKey: dedupKey, operationID: operationID)
     }
 
+    /// Cancels a drop that still waits for a relay connection, without calling
+    /// its completion. Returns `false` when no such drop waits here, for example
+    /// because it was already handed to a relay.
+    func cancelQueuedDrop(messageID: String, recipientNoiseKey: Data) -> Bool {
+        let dedupKey = Self.senderDropKey(messageID: messageID, recipientNoiseKey: recipientNoiseKey)
+        guard let index = pendingDrops.firstIndex(where: { $0.dedupKey == dedupKey }) else { return false }
+        pendingDrops.remove(at: index)
+        activeDropOperations.removeValue(forKey: dedupKey)
+        return true
+    }
+
     /// Publishes held envelopes (mail we carry for others) as drops,
     /// honoring the per-envelope cooldown.
     func publishHeldEnvelopes() {
