@@ -1312,6 +1312,56 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func panicReset_clearsRequestSyncMediaAdmissionsLogLimiterAndDiscoveryRetries() {
+        let ble = makeService()
+        let prePanicPeer = PeerID(str: "1122334455667788")
+        let now = Date()
+
+        ble.requestSyncManager.registerRequest(to: prePanicPeer)
+        ble.requestSyncManager.registerBroadcastRequest()
+        #expect(ble.requestSyncManager.debugPendingRequestCount == 1)
+        #expect(ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
+
+        #expect(ble._test_beginPrivateMediaAdmission("active-pre-panic", now: now))
+        ble.engine.privateMediaTransferAdmissions.cancel("cancelled-pre-panic", now: now)
+        #expect(ble._test_privateMediaAdmissionEntryCount() == 2)
+
+        #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+        #expect(!ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+
+        let firstDelay = ble.bleQueue.sync {
+            ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+        }
+        #expect(firstDelay == 0.5)
+
+        ble.resetIdentityForPanic(currentNickname: "anon", restartServices: false)
+
+        #expect(ble.requestSyncManager.debugPendingRequestCount == 0)
+        #expect(!ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
+        #expect(ble._test_privateMediaAdmissionEntryCount() == 0)
+        #expect(ble._test_beginPrivateMediaAdmission("cancelled-pre-panic", now: now))
+        #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+        let postResetDelay = ble.bleQueue.sync {
+            ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+        }
+        #expect(postResetDelay == 0.5)
+
+        // Emergency suspension before a full panic reset clears the same state immediately.
+        ble.requestSyncManager.registerRequest(to: prePanicPeer)
+        #expect(!ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+        ble.suspendForPanicReset()
+        #expect(ble.requestSyncManager.debugPendingRequestCount == 0)
+        #expect(!ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
+        #expect(ble._test_privateMediaAdmissionEntryCount() == 0)
+        #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+        let postSuspendDelay = ble.bleQueue.sync {
+            ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+        }
+        #expect(postSuspendDelay == 0.5)
+        ble.completePanicReset(restartServices: false)
+    }
+
+    @Test
     func panicSuspension_dropsLateOutboundWorkUntilCommit() async {
         let ble = makeService()
         let outbound = OutboundPacketTap()

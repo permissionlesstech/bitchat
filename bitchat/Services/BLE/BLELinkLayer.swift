@@ -719,6 +719,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             pendingPeripheralWrites.removeAll()
             pendingNotifications.removeAll()
             pendingWriteBuffers.removeAll()
+            serviceDiscoveryRetryCounts.removeAll()
             radio.reset()
         }
     }
@@ -726,6 +727,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     func clearEmergencyPhysicalState() {
         bleQueue.sync {
             linkStateStore.clearAll()
+            serviceDiscoveryRetryCounts.removeAll()
             radio.reset()
             subscriptionAnnounceLimiter.removeAll()
         }
