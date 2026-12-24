@@ -465,53 +465,66 @@ struct HistoryUnreadAndCommandFixTests {
 
     @Test("An expired message drops its file when a kept message shares the media key under another extension")
     func expiredMediaFileIsRemovedPerExtension() throws {
-        let now = Date()
-        let peer = PeerID(str: "1122334455667788")
-        let (kept, keptDescriptor, keptURL) = try makeEncryptedMediaMessage(
-            id: "media-kept",
-            senderPeerID: peer,
-            timestamp: now.addingTimeInterval(-600),
-            seed: "per-extension"
-        )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: keptDescriptor) }
-        let expiredDescriptor = EncryptedRemoteMediaDescriptor(
-            v: keptDescriptor.v,
-            u: keptDescriptor.u,
-            k: keptDescriptor.k,
-            h: keptDescriptor.h,
-            p: keptDescriptor.p,
-            m: "image/png",
-            n: "photo.png",
-            s: keptDescriptor.s
-        )
-        let expiredName = try #require(BlossomMediaService.decryptedCacheFileName(for: expiredDescriptor))
-        let expiredURL = keptURL.deletingLastPathComponent().appendingPathComponent(expiredName)
-        #expect(expiredURL != keptURL)
-        try Data("same media, other extension".utf8).write(to: expiredURL)
-        defer { try? FileManager.default.removeItem(at: expiredURL) }
-        let expired = BitchatMessage(
-            id: "media-expired",
-            sender: "alice",
-            content: try EncryptedRemoteMedia.encodeMarker(expiredDescriptor),
-            timestamp: now.addingTimeInterval(-(26 * 3_600)),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: "me",
-            senderPeerID: peer
-        )
+        let cache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("per-extension-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        try BlossomMediaCacheTestScope.$directoryOverride.withValue(cache) {
+            let now = Date()
+            let peer = PeerID(str: "1122334455667788")
+            let (kept, keptDescriptor, keptURL) = try makeEncryptedMediaMessage(
+                id: "media-kept",
+                senderPeerID: peer,
+                timestamp: now.addingTimeInterval(-600),
+                seed: "per-extension"
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: keptDescriptor) }
+            let expiredDescriptor = EncryptedRemoteMediaDescriptor(
+                v: keptDescriptor.v,
+                u: keptDescriptor.u,
+                k: keptDescriptor.k,
+                h: keptDescriptor.h,
+                p: keptDescriptor.p,
+                m: "image/png",
+                n: "photo.png",
+                s: keptDescriptor.s
+            )
+            let expiredName = try #require(BlossomMediaService.decryptedCacheFileName(for: expiredDescriptor))
+            let expiredURL = keptURL.deletingLastPathComponent().appendingPathComponent(expiredName)
+            #expect(expiredURL != keptURL)
+            #expect(BlossomMediaService.precacheDecryptedFile(
+                plaintext: Data("same media, other extension".utf8),
+                descriptor: expiredDescriptor
+            )?.lastPathComponent == expiredName)
+            _ = BlossomMediaService.precacheDecryptedFile(
+                plaintext: Data("shared key".utf8),
+                descriptor: keptDescriptor,
+                allowDiskCache: false
+            )
+            let expired = BitchatMessage(
+                id: "media-expired",
+                sender: "alice",
+                content: try EncryptedRemoteMedia.encodeMarker(expiredDescriptor),
+                timestamp: now.addingTimeInterval(-(26 * 3_600)),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peer
+            )
 
-        let pruned = EncryptedHistoryStore.prunedSnapshot(
-            EncryptedHistoryStore.Snapshot(
-                messagesByPeerID: [peer.id: [expired, kept]],
-                timersByPeerID: [peer.id: .hours24],
-                unreadPeerIDs: []
-            ),
-            now: now
-        )
+            let pruned = EncryptedHistoryStore.prunedSnapshot(
+                EncryptedHistoryStore.Snapshot(
+                    messagesByPeerID: [peer.id: [expired, kept]],
+                    timersByPeerID: [peer.id: .hours24],
+                    unreadPeerIDs: []
+                ),
+                now: now
+            )
 
-        #expect(pruned.messagesByPeerID[peer.id]?.map(\.id) == ["media-kept"])
-        #expect(!FileManager.default.fileExists(atPath: expiredURL.path))
-        #expect(FileManager.default.fileExists(atPath: keptURL.path))
+            #expect(pruned.messagesByPeerID[peer.id]?.map(\.id) == ["media-kept"])
+            #expect(!FileManager.default.fileExists(atPath: expiredURL.path))
+            #expect(FileManager.default.fileExists(atPath: keptURL.path))
+            #expect(BlossomMediaService.cachedEphemeralPlaintext(for: keptDescriptor) != nil)
+        }
     }
 
     @Test("H3 / #27-C-M1: EncryptedHistoryStore.prunedSnapshot and pruneExpiredIfIncomingDirectChange remove expired Blossom decrypted cache files")
