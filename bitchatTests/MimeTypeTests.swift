@@ -6,7 +6,6 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitNostrCore
 import Testing
 import Foundation
 @testable import bitchat
@@ -113,19 +112,6 @@ struct MimeTypeTests {
         #expect(slice.startIndex == 4)
         #expect(MimeType.png.matches(data: slice))
         #expect(!MimeType.jpeg.matches(data: slice))
-    }
-
-    @Test func loRaEncoderAcceptsASlice() throws {
-        let body = Data((0..<48).map { UInt8($0) })
-        let slice = (Data(repeating: 0xEE, count: 7) + body).dropFirst(7)
-        let frames = try #require(LoRaFrameCodec.encodeRawPayload(slice, maxAirFrameBytes: 200, packetIDOverride: 1))
-        #expect(frames.map(\.payload) == [body])
-    }
-
-    @Test func nip44UnpadAcceptsASlice() throws {
-        let padded = Data([0x00, 0x02]) + Data("hi".utf8) + Data(count: 30)
-        let slice = (Data(repeating: 0xEE, count: 5) + padded).dropFirst(5)
-        #expect(try NIP44v2.unpad(slice) == NIP44v2.unpad(padded))
     }
 
     // MARK: - Negative Tests

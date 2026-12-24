@@ -450,6 +450,13 @@ private func makeIsolatedDefaults() -> UserDefaults {
 
 @Suite("TriBandRadioPayloads & LoRaFrameCodec")
 struct TriBandWireProtocolTests {
+    @Test func loRaEncoderAcceptsASlice() throws {
+        let body = Data((0..<48).map { UInt8($0) })
+        let slice = (Data(repeating: 0xEE, count: 7) + body).dropFirst(7)
+        let frames = try #require(LoRaFrameCodec.encodeRawPayload(slice, maxAirFrameBytes: 200, packetIDOverride: 1))
+        #expect(frames.map(\.payload) == [body])
+    }
+
     @Test func uwbHandshakeRoundTripsAndRejectsInvalidTokens() throws {
         let nonce = Data(repeating: 0xAB, count: 16)
         let groupID = Data(repeating: 0xCD, count: 16)
