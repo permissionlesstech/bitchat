@@ -161,6 +161,7 @@ public final class RegistrationStore: @unchecked Sendable {
     internal let legacyJSONURL: URL?
     internal let legacyWALURL: URL?
     internal var sqliteBacking: SQLiteRegistrationBacking?
+    internal let externalSeenEventKey: Data?
     internal var seenEventHMACKeyData: Data?
     internal var seenEventHMACKey: SymmetricKey?
     internal let persistDebounceInterval: TimeInterval
@@ -233,8 +234,17 @@ public final class RegistrationStore: @unchecked Sendable {
         SQLiteRegistrationBacking.databaseURL(for: persistenceURL)
     }
 
+    /// Key for the stored seen-event hashes, derived from the APNs signing key. That key is a
+    /// deployment secret, so a copy of the data volume alone cannot match hashes to event IDs,
+    /// which are public on relays.
+    public static func seenEventKey(fromPrivateKeyPEM pem: String) -> Data {
+        Data(SHA256.hash(data: Data("bitchat-push-seen-events-v1:\(pem)".utf8)))
+    }
+
+    /// Without `seenEventKey`, the database stores a random key next to the hashes.
     public init(
         persistenceURL: URL? = nil,
+        seenEventKey: Data? = nil,
         registrationTTL: TimeInterval = defaultRegistrationTTL,
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
         maxPubkeys: Int = defaultMaxPubkeys,
@@ -245,6 +255,7 @@ public final class RegistrationStore: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.persistenceURL = persistenceURL
+        self.externalSeenEventKey = seenEventKey
         self.databaseURL = persistenceURL.map { SQLiteRegistrationBacking.databaseURL(for: $0) }
         let legacyJSON = persistenceURL.map { SQLiteRegistrationBacking.legacyJSONURL(for: $0) }
         self.legacyJSONURL = legacyJSON

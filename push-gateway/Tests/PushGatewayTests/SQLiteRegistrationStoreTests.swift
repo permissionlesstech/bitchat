@@ -426,6 +426,80 @@ struct SQLiteRegistrationStoreTests {
         #expect(restarted.hasSeenEvent(walEventID, now: baseDate.addingTimeInterval(25)))
     }
 
+    @Test("With a deployment key, the database holds no key and seen events survive a restart")
+    func deploymentKeyIsNotStoredInTheDatabase() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-external-key-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        let key = RegistrationStore.seenEventKey(fromPrivateKeyPEM: "test-pem")
+        #expect(key.count == 32)
+        #expect(key != RegistrationStore.seenEventKey(fromPrivateKeyPEM: "other-pem"))
+        let pubkey = String(repeating: "a1", count: 32)
+        let token = String(repeating: "11", count: 32)
+        let oldEvent = String(repeating: "0e", count: 32)
+        let newEvent = String(repeating: "1f", count: 32)
+
+        // A database from a build that stored its key next to the hashes.
+        let storedKey: Data
+        do {
+            let old = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+            #expect(old.register(pubkeyHex: pubkey, device: Self.makeDevice(token: token, updatedAt: baseDate), now: baseDate))
+            old.markDelivered(eventID: oldEvent, deviceToken: token, now: baseDate)
+            old.flush()
+            storedKey = try SQLiteRegistrationBacking(databaseURL: dbURL).hmacKeyData
+        }
+        #expect(try Self.combinedDiskBytes(for: dbURL).range(of: storedKey) != nil)
+
+        // The upgrade removes that key and the hashes made with it, and keeps the devices.
+        let upgraded = RegistrationStore(persistenceURL: persistURL, seenEventKey: key, now: { baseDate })
+        #expect(upgraded.devices(forPubkeyHex: pubkey, now: baseDate).count == 1)
+        #expect(!upgraded.hasDelivered(eventID: oldEvent, deviceToken: token, now: baseDate))
+        #expect(try #require(upgraded.sqliteDiagnosticsForTesting()).seenEventRowCount == 0)
+        upgraded.markDelivered(eventID: newEvent, deviceToken: token, now: baseDate)
+        upgraded.flush()
+
+        let bytes = try Self.combinedDiskBytes(for: dbURL)
+        #expect(bytes.range(of: storedKey) == nil)
+        #expect(bytes.range(of: key) == nil)
+        let restarted = RegistrationStore(persistenceURL: persistURL, seenEventKey: key, now: { baseDate })
+        #expect(restarted.hasDelivered(eventID: newEvent, deviceToken: token, now: baseDate))
+        #expect(try #require(restarted.sqliteDiagnosticsForTesting()).seenEventRowCount == 1)
+    }
+
+    @Test("With a deployment key, opening a database after a crash empties the WAL")
+    func deploymentKeyOpenCheckpointsAfterCrash() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-key-crash-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let key = RegistrationStore.seenEventKey(fromPrivateKeyPEM: "test-pem")
+        let liveURL = tempDir.appendingPathComponent("live.sqlite")
+        let crashedURL = tempDir.appendingPathComponent("crashed.sqlite")
+        let pubkey = String(repeating: "a1", count: 32)
+        let walSize = { (url: URL) throws -> Int in
+            try Data(contentsOf: URL(fileURLWithPath: url.path + "-wal")).count
+        }
+
+        // Copying the files of an open database gives the state that a crash leaves behind.
+        let live = try SQLiteRegistrationBacking(databaseURL: liveURL, externalHMACKeyData: key)
+        var batch = SQLitePendingMutations()
+        batch.upsertDevice(pubkey: pubkey, device: Self.makeDevice(token: String(repeating: "11", count: 32), updatedAt: baseDate))
+        try live.applyMutations(batch, checkpointTruncate: false)
+        #expect(try walSize(liveURL) > 0)
+        for suffix in ["", "-wal"] {
+            try FileManager.default.copyItem(atPath: liveURL.path + suffix, toPath: crashedURL.path + suffix)
+        }
+
+        let reopened = try SQLiteRegistrationBacking(databaseURL: crashedURL, externalHMACKeyData: key)
+        #expect(try walSize(crashedURL) == 0)
+        #expect(try reopened.loadAllState().devicesByPubkey[pubkey]?.count == 1)
+    }
+
     @Test("Failed SQLite write keeps all dirty devices, tombstones, and seen events pending for retry")
     func failedSQLiteWriteKeepsDirtyStatePendingForRetry() throws {
         let baseDate = Date(timeIntervalSince1970: 1_760_000_000)

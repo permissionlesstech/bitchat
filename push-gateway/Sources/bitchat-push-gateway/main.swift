@@ -113,6 +113,7 @@ do {
 
 let store = RegistrationStore(
     persistenceURL: URL(fileURLWithPath: dataPath),
+    seenEventKey: RegistrationStore.seenEventKey(fromPrivateKeyPEM: pem),
     registrationTTL: registrationTTL
 )
 

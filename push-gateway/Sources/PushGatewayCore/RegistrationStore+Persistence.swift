@@ -124,7 +124,7 @@ extension RegistrationStore {
         let legacyWALExists = fm.fileExists(atPath: legacyWALURL.path)
 
         guard dbExists || legacyJSONExists || legacyWALExists else {
-            let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+            let keyData = externalSeenEventKey ?? SQLiteRegistrationBacking.generateRandomHMACKeyData()
             lock.withLock {
                 seenEventHMACKeyData = keyData
                 seenEventHMACKey = SymmetricKey(data: keyData)
@@ -136,7 +136,10 @@ extension RegistrationStore {
         var migratedLegacyV1 = false
         if dbExists {
             do {
-                let backing = try SQLiteRegistrationBacking(databaseURL: dbURL)
+                let backing = try SQLiteRegistrationBacking(
+                    databaseURL: dbURL,
+                    externalHMACKeyData: externalSeenEventKey
+                )
                 let loaded = try backing.loadAllState()
                 self.sqliteBacking = backing
                 loadedFromSQLite = true
@@ -167,7 +170,7 @@ extension RegistrationStore {
                 }
             } catch {
                 Self.logError("failed opening/loading SQLite store: \(error)")
-                let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+                let keyData = externalSeenEventKey ?? SQLiteRegistrationBacking.generateRandomHMACKeyData()
                 lock.withLock {
                     seenEventHMACKeyData = keyData
                     seenEventHMACKey = SymmetricKey(data: keyData)
@@ -175,7 +178,7 @@ extension RegistrationStore {
                 return
             }
         } else {
-            let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+            let keyData = externalSeenEventKey ?? SQLiteRegistrationBacking.generateRandomHMACKeyData()
             lock.withLock {
                 seenEventHMACKeyData = keyData
                 seenEventHMACKey = SymmetricKey(data: keyData)
@@ -332,7 +335,8 @@ extension RegistrationStore {
             } else {
                 let opened = try SQLiteRegistrationBacking(
                     databaseURL: dbURL,
-                    initialHMACKeyData: initialKeyData
+                    initialHMACKeyData: initialKeyData,
+                    externalHMACKeyData: externalSeenEventKey
                 )
                 self.sqliteBacking = opened
                 backing = opened
@@ -571,7 +575,8 @@ extension RegistrationStore {
         do {
             let opened = try SQLiteRegistrationBacking(
                 databaseURL: dbURL,
-                initialHMACKeyData: initialKeyData
+                initialHMACKeyData: initialKeyData,
+                externalHMACKeyData: externalSeenEventKey
             )
             self.sqliteBacking = opened
             var adoptedDifferent = false
