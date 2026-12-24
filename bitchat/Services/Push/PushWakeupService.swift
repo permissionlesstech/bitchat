@@ -278,7 +278,7 @@ final class PushWakeupService {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored private var wipeGeneration: UInt64 = 0
-    @ObservationIgnored private var gatewaySwitchesInFlight = 0
+    @ObservationIgnored private var switchingGatewayGeneration: UInt64?
     @ObservationIgnored private var inFlightRegistrationGeneration: UInt64?
     @ObservationIgnored nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
@@ -390,7 +390,7 @@ final class PushWakeupService {
         let previousHex = loadStoredDeviceTokenHex()
         if keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) {
             hasDeviceToken = true
-            if PushWakeupSettings.isEnabled(in: defaults), gatewaySwitchesInFlight == 0 {
+            if PushWakeupSettings.isEnabled(in: defaults), switchingGatewayGeneration != wipeGeneration {
                 Task {
                     if let previousHex, previousHex.caseInsensitiveCompare(hex) != .orderedSame {
                         await unregisterFromGateway(tokenHexOverride: previousHex)
@@ -445,9 +445,20 @@ final class PushWakeupService {
             // No other registration may start while this waits. It would go to
             // the old gateway, or to one that a Stealth switch does not know to
             // revoke. This call registers the stored token itself afterwards.
-            gatewaySwitchesInFlight += 1
+            let gen = wipeGeneration
+            switchingGatewayGeneration = gen
+            inFlightRegistrationGeneration = gen
+            defer {
+                if switchingGatewayGeneration == gen {
+                    switchingGatewayGeneration = nil
+                }
+                if inFlightRegistrationGeneration == gen {
+                    inFlightRegistrationGeneration = nil
+                }
+            }
             await unregisterFromGateway(gatewayURL: previousRegistered)
-            gatewaySwitchesInFlight -= 1
+            // Stealth Mode, a wipe or a later toggle may have run meanwhile.
+            guard wipeGeneration == gen, !dependencies.isStealthMode() else { return }
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         }
@@ -838,7 +849,7 @@ final class PushWakeupService {
             return
         }
         let gen = wipeGeneration
-        if state == .registering || inFlightRegistrationGeneration == gen || gatewaySwitchesInFlight > 0 {
+        if state == .registering || inFlightRegistrationGeneration == gen {
             return
         }
         let now = dependencies.now()

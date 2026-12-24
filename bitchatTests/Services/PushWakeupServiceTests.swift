@@ -460,7 +460,7 @@ struct PushWakeupServiceTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let requestBox = RequestRecorder()
         let newToken = Data([0xCA, 0xFE, 0xBA, 0xBE])
-        let box = ServiceBox()
+        let unregisterGate = AsyncGate()
 
         let service = PushWakeupService(
             keychain: PreviewKeychainManager(),
@@ -472,14 +472,8 @@ struct PushWakeupServiceTests {
                 isStealthMode: { false },
                 performRequest: { req in
                     requestBox.record(req)
-                    // iOS delivers a new token while the old gateway is slow to answer.
-                    if req.url?.path == "/v1/unregister", box.takeFirstUnregister() {
-                        await MainActor.run { box.service?.updateDeviceToken(newToken) }
-                        _ = await TestHelpers.waitUntil(
-                            { requestBox.all.contains { $0.url?.path == "/v1/register" && Self.token(in: $0) == newToken.hexEncodedString() } },
-                            timeout: TestConstants.negativeWaitWindow
-                        )
-                        box.registeredDuringSwitch = requestBox.all.contains { Self.token(in: $0) == newToken.hexEncodedString() && $0.url?.path == "/v1/register" }
+                    if req.url?.path == "/v1/unregister" {
+                        await unregisterGate.wait()
                     }
                     let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                     return (Data(), resp)
@@ -489,16 +483,24 @@ struct PushWakeupServiceTests {
                 now: { Date(timeIntervalSince1970: 1_700_000_000) }
             )
         )
-        box.service = service
 
         service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
         await service.configure(enabled: true, gatewayURL: "https://old-gw.example.com")
-        await service.configure(enabled: true, gatewayURL: "https://new-gw.example.com")
+        let switchTask = Task { @MainActor in
+            await service.configure(enabled: true, gatewayURL: "https://new-gw.example.com")
+        }
+        await unregisterGate.waitUntilWaiting()
+
+        // iOS delivers a new token while the old gateway is slow to answer.
+        service.updateDeviceToken(newToken)
+        await TestHelpers.waitForMainQueueTurn()
+        #expect(requestBox.all.count == 2)
+        await unregisterGate.open()
+        await switchTask.value
 
         let hosts = requestBox.all
             .filter { $0.url?.path == "/v1/register" && Self.token(in: $0) == newToken.hexEncodedString() }
             .compactMap { $0.url?.host }
-        #expect(!box.registeredDuringSwitch)
         #expect(hosts == ["new-gw.example.com"])
     }
 
@@ -2668,23 +2670,6 @@ private actor AsyncGate {
         let observers = observerContinuations
         observerContinuations.removeAll()
         for obs in observers { obs.resume() }
-    }
-}
-
-private final class ServiceBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sawUnregister = false
-    private var registered = false
-    var registeredDuringSwitch: Bool {
-        get { lock.withLock { registered } }
-        set { lock.withLock { registered = newValue } }
-    }
-    @MainActor weak var service: PushWakeupService?
-    func takeFirstUnregister() -> Bool {
-        lock.withLock {
-            defer { sawUnregister = true }
-            return !sawUnregister
-        }
     }
 }
 
