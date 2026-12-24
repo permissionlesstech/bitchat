@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Thread-safe announce admission state.
 ///
@@ -6,9 +7,8 @@ import Foundation
 /// concurrent message queue, and the maintenance timer. Keeping the timestamp
 /// behind a lock makes admission and maintenance snapshots atomic when those
 /// request sources race.
-final class BLEAnnounceThrottle: @unchecked Sendable {
-    private let lock = NSLock()
-    private var lastSent: Date
+final class BLEAnnounceThrottle: Sendable {
+    private let lastSent: Mutex<Date>
     private let normalMinimumInterval: TimeInterval
     private let forcedMinimumInterval: TimeInterval
 
@@ -17,18 +17,18 @@ final class BLEAnnounceThrottle: @unchecked Sendable {
         normalMinimumInterval: TimeInterval = TransportConfig.bleAnnounceMinInterval,
         forcedMinimumInterval: TimeInterval = TransportConfig.bleForceAnnounceMinIntervalSeconds
     ) {
-        self.lastSent = lastSent
+        self.lastSent = Mutex(lastSent)
         self.normalMinimumInterval = normalMinimumInterval
         self.forcedMinimumInterval = forcedMinimumInterval
     }
 
     func elapsed(since now: Date) -> TimeInterval {
-        lock.withLock { now.timeIntervalSince(lastSent) }
+        lastSent.withLock { now.timeIntervalSince($0) }
     }
 
     func shouldSend(force: Bool, now: Date) -> Bool {
-        lock.withLock {
-            let minimumInterval = force ? forcedMinimumInterval : normalMinimumInterval
+        let minimumInterval = force ? forcedMinimumInterval : normalMinimumInterval
+        return lastSent.withLock { lastSent in
             guard now.timeIntervalSince(lastSent) >= minimumInterval else {
                 return false
             }
@@ -44,6 +44,6 @@ final class BLEAnnounceThrottle: @unchecked Sendable {
     /// minimum interval of the last announce leaves the rotated identity
     /// invisible until the next maintenance cycle.
     func reset() {
-        lock.withLock { lastSent = .distantPast }
+        lastSent.withLock { $0 = .distantPast }
     }
 }
