@@ -407,8 +407,8 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
         }
 
         // Retry one FromRadio read shortly after the write in case the initial
-        // read raced ahead of firmware processing, and fail closed if the radio
-        // never finishes config sync.
+        // read raced ahead of firmware processing. `LoRaBridgeService` ends the
+        // attempt if the radio never finishes config sync.
         meshtasticHandshakeTask?.cancel()
         meshtasticHandshakeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -419,11 +419,6 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
                     currentPeripheral.readValue(for: currentFromRadio)
                 }
             }
-
-            try? await Task.sleep(nanoseconds: 14_500_000_000)
-            guard !Task.isCancelled, self.meshtasticHandshake.isAwaitingConfig else { return }
-            SecureLogger.warning("LoRa: Meshtastic config handshake timed out for \(device.name)", category: .ble)
-            self.disconnect()
         }
     }
 
@@ -629,6 +624,11 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
                     break
                 }
             }
+            if self.writeCharacteristic == nil
+                || (proto == .meshtastic && self.meshtasticFromRadioCharacteristic == nil) {
+                let found = characteristics.map(\.uuid.uuidString).joined(separator: ", ")
+                SecureLogger.warning("LoRa: radio lacks a required GATT characteristic, found: [\(found)]", category: .ble)
+            }
             if let writeChar = self.writeCharacteristic {
                 let device = LoRaHardwareDevice(
                     id: id,
@@ -703,6 +703,9 @@ final class LoRaBridgeService {
         static let maxTrackedPacketIDs = 512
         static let maxDiscoveredDevices = 16
         static let airtimeWindowSeconds: TimeInterval = 60.0
+        /// Time from `.connecting` to `.connected`: BLE connect, GATT discovery,
+        /// PIN pairing and the Meshtastic config handshake.
+        static let connectTimeoutSeconds: TimeInterval = 30.0
     }
 
     private struct OutboundQueueEntry {
@@ -729,6 +732,7 @@ final class LoRaBridgeService {
     @ObservationIgnored private var outboundQueue: [OutboundQueueEntry] = []
     @ObservationIgnored private var sentFrameTimestamps: [Date] = []
     @ObservationIgnored private var drainTask: Task<Void, Never>?
+    @ObservationIgnored private var connectAttempt = 0
     @ObservationIgnored private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
 
     // MARK: - Wiring (closure-injected)
@@ -738,6 +742,13 @@ final class LoRaBridgeService {
     @ObservationIgnored var onInboundMeshPacket: (@MainActor (_ packet: BitchatPacket) -> Void)?
     /// Fired when the `.loraBridge` capability bit should be advertised/withdrawn.
     @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    /// Schedules the connect deadline. Tests replace it to fire the deadline by hand.
+    @ObservationIgnored var scheduleConnectTimeout: @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void = { delay, action in
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            action()
+        }
+    }
     /// Injectable drain scheduler for deterministic tests.
     @ObservationIgnored var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
@@ -1056,11 +1067,27 @@ final class LoRaBridgeService {
         if connectionState != newState {
             connectionState = newState
         }
+        if case .connecting = newState {
+            startConnectDeadline()
+        }
         if newState.isConnected {
             drainOutboundQueue()
         }
         if wasAdvertised != shouldAdvertiseCapability {
             onAvailabilityChanged?(shouldAdvertiseCapability)
+        }
+    }
+
+    /// CoreBluetooth never times out a connect request, and a radio without the
+    /// expected GATT characteristics reports no error. One deadline covers both.
+    private func startConnectDeadline() {
+        connectAttempt &+= 1
+        let attempt = connectAttempt
+        scheduleConnectTimeout(Limits.connectTimeoutSeconds) { [weak self] in
+            guard let self, self.connectAttempt == attempt,
+                  case .connecting = self.connectionState else { return }
+            SecureLogger.warning("LoRa: radio connection timed out", category: .ble)
+            self.backend.disconnect()
         }
     }
 

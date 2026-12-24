@@ -2592,6 +2592,46 @@ struct LoRaBridgeServiceTests {
         #expect(backend.didDisconnect)
     }
 
+    @Test func connectionThatNeverCompletesDisconnectsAtTheDeadline() throws {
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, userDefaults: makeIsolatedDefaults())
+        var deadlines: [(delay: TimeInterval, fire: @MainActor @Sendable () -> Void)] = []
+        bridge.scheduleConnectTimeout = { deadlines.append((delay: $0, fire: $1)) }
+        bridge.setEnabled(true)
+
+        // The radio never reports `.connected`, for example because a GATT
+        // characteristic is missing.
+        backend.onConnectionStateChanged?(.connecting(deviceName: "Heltec-V3"))
+        let deadline = try #require(deadlines.first)
+        #expect(deadline.delay == LoRaBridgeService.Limits.connectTimeoutSeconds)
+        #expect(!backend.didDisconnect)
+
+        deadline.fire()
+        #expect(backend.didDisconnect)
+        #expect(bridge.connectionState == .disconnected)
+    }
+
+    @Test func connectDeadlineIgnoresLaterAttemptsAndConnectedRadios() throws {
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, userDefaults: makeIsolatedDefaults())
+        var deadlines: [@MainActor @Sendable () -> Void] = []
+        bridge.scheduleConnectTimeout = { deadlines.append($1) }
+        bridge.setEnabled(true)
+
+        // The deadline of the first attempt must not end the second attempt.
+        backend.onConnectionStateChanged?(.connecting(deviceName: "Heltec-V3"))
+        backend.onConnectionStateChanged?(.connecting(deviceName: "Heltec-V3"))
+        try #require(deadlines.count == 2)
+        deadlines[0]()
+        #expect(bridge.connectionState == .connecting(deviceName: "Heltec-V3"))
+
+        // A radio that connected in time stays connected.
+        bridge.connectToRadio(deviceID: "radio-1")
+        deadlines[1]()
+        #expect(bridge.connectionState.isConnected)
+        #expect(!backend.didDisconnect)
+    }
+
     @Test func readingAirtimeUtilizationNeverPublishesObjectWillChange() {
         let defaults = makeIsolatedDefaults()
         var currentNow = Date(timeIntervalSince1970: 1_800_700_000)
