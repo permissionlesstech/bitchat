@@ -621,7 +621,17 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     // their initial Nostr `DELIVERED` ACK once live relay replay arrives.
     // Persisted in `EncryptedHistoryStore` so an app restart before relay
     // replay still sends the ACK without re-acking older restored history.
+    // After a restart it also holds the restored `unconfirmedDeliveryAcks`.
     @ObservationIgnored var pendingPushHandoffAckIDs: Set<String> = []
+
+    // Account DMs whose `DELIVERED` no relay has accepted yet, per receiving
+    // identity. In memory the ACK queue owns the retries; this set only makes
+    // the next launch send an ACK that the app was ended before confirming.
+    @ObservationIgnored var unconfirmedDeliveryAcks: Set<NostrInboundDMKey> = []
+
+    var persistedPendingDeliveryAckIDs: Set<String> {
+        pendingPushHandoffAckIDs.union(unconfirmedDeliveryAcks.map(\.messageID))
+    }
 
     // Track app startup phase to prevent marking old messages as unread
     @ObservationIgnored var isStartupPhase = true

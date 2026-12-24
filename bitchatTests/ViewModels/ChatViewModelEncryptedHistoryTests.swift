@@ -1893,6 +1893,10 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm2.conversations.conversationsByID[.directPeer(peerID)]?.messages.map(\.id) == ["push-restart-1"])
         #expect(vm2.hasSentGeoDeliveryAck("push-restart-1", fromIdentity: recipientIdentity.publicKeyHex))
         #expect(vm2.pendingPushHandoffAckIDs.isEmpty)
+        // The mark stays on disk until the relay accepts the ACK.
+        #expect(await TestHelpers.waitUntil(
+            { vm2.persistedPendingDeliveryAckIDs.isEmpty }, timeout: TestConstants.settleTimeout
+        ))
 
         // Flush after replay and restart again: vm3 must NOT re-emit a redundant DELIVERED ACK.
         vm2.flushPersistedPrivateHistorySynchronously()
@@ -1929,6 +1933,254 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm3.pendingPushHandoffAckIDs == ["push-panic-1"])
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
+    }
+
+    @Test(
+        "A DELIVERED that no relay accepted goes out once after a restart",
+        arguments: [AckRelay.Answer.offline, .refuse, .silent], [false, true]
+    )
+    func unconfirmedDeliveryAckGoesOutOnceAfterRestart(firstAnswer: AckRelay.Answer, isContactChat: Bool) async throws {
+        let keychain = MockKeychain()
+        let sender = try NostrIdentity.generate()
+        let peerID = isContactChat
+            ? PeerID(hexData: Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
+            : PeerID(nostr_: sender.publicKeyHex)
+        let messageID = "owed-ack-1"
+
+        let (vm1, _, url, d1, s1) = makeViewModel(keychain: keychain)
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            d1.removePersistentDomain(forName: s1)
+        }
+        try #require(await TestHelpers.waitUntil(
+            { !vm1.encryptedHistoryStore.isLoadInFlight }, timeout: TestConstants.settleTimeout
+        ))
+        let account = try #require(vm1.currentNostrIdentity())
+        let relay1 = AckRelay(answer: firstAnswer)
+        try await relay1.attach(to: vm1, keychain: keychain)
+
+        let packet = PrivateMessagePacket(messageID: messageID, content: "hello")
+        vm1.registerNostrKeyMapping(sender.publicKeyHex, for: peerID)
+        vm1.privateConversationCoordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: try #require(packet.encode())),
+            senderPubkey: sender.publicKeyHex,
+            convKey: peerID,
+            id: account,
+            messageTimestamp: Date()
+        )
+        if firstAnswer != .offline {
+            try #require(await TestHelpers.waitUntil(
+                { relay1.events.count == 1 }, timeout: TestConstants.settleTimeout
+            ))
+        }
+
+        // iOS ends the app before a relay accepts the receipt.
+        vm1.flushPersistedPrivateHistorySynchronously()
+
+        let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d2.removePersistentDomain(forName: s2) }
+        try #require(await TestHelpers.waitUntil(
+            { vm2.conversations.directPeerID(forMessageID: messageID) == peerID },
+            timeout: TestConstants.settleTimeout
+        ))
+        let relay2 = AckRelay(answer: .accept)
+        try await relay2.attach(to: vm2, keychain: keychain)
+
+        // `AppRuntime` and the bootstrapper call this when a relay connects.
+        vm2.privateConversationCoordinator.flushPendingGeohashDMs()
+        #expect(await TestHelpers.waitUntil(
+            { relay2.events.count == 1 }, timeout: TestConstants.settleTimeout
+        ))
+        #expect(try relay2.deliveredMessageIDs(to: sender) == [messageID])
+
+        // Once a relay accepted it, neither a reconnect nor a restart sends it again.
+        #expect(await TestHelpers.waitUntil(
+            { vm2.persistedPendingDeliveryAckIDs.isEmpty }, timeout: TestConstants.settleTimeout
+        ))
+        vm2.privateConversationCoordinator.flushPendingGeohashDMs()
+        try await expectOnlyControlAck(on: vm2, relay: relay2, after: 1)
+        vm2.flushPersistedPrivateHistorySynchronously()
+        let saved = try #require(vm2.encryptedHistoryStore.load())
+        #expect(!saved.pendingPushHandoffAckIDs.contains(messageID))
+    }
+
+    enum SkippedOwedAck: CaseIterable, Sendable {
+        case acceptedBeforeRestart, locationChat, olderThanOneDay, senderBlocked, senderUsesOtherClient
+    }
+
+    @Test("A restart sends no DELIVERED that is not owed", arguments: SkippedOwedAck.allCases)
+    func restartSkipsDeliveryAckThatIsNotOwed(reason: SkippedOwedAck) async throws {
+        let keychain = MockKeychain()
+        let sender = try NostrIdentity.generate()
+        let geohash = "u4pru"
+        let peerID = reason == .locationChat
+            ? PeerID(nostr_: sender.publicKeyHex, geohash: geohash)
+            : PeerID(nostr_: sender.publicKeyHex)
+        let messageID = "not-owed-1"
+
+        let (vm1, _, url, d1, s1) = makeViewModel(keychain: keychain)
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            d1.removePersistentDomain(forName: s1)
+        }
+        try #require(await TestHelpers.waitUntil(
+            { !vm1.encryptedHistoryStore.isLoadInFlight }, timeout: TestConstants.settleTimeout
+        ))
+        let relay1 = AckRelay(answer: reason == .acceptedBeforeRestart ? .accept : .offline)
+        try await relay1.attach(to: vm1, keychain: keychain)
+
+        if reason == .locationChat {
+            vm1.registerGeoDMGeohash(geohash, for: peerID)
+        }
+        let packet = PrivateMessagePacket(messageID: messageID, content: "hello")
+        vm1.registerNostrKeyMapping(sender.publicKeyHex, for: peerID)
+        vm1.privateConversationCoordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: try #require(packet.encode())),
+            senderPubkey: sender.publicKeyHex,
+            convKey: peerID,
+            id: reason == .locationChat ? try NostrIdentity.generate() : try #require(vm1.currentNostrIdentity()),
+            messageTimestamp: Date().addingTimeInterval(reason == .olderThanOneDay ? -25 * 60 * 60 : 0),
+            isGeohashDM: reason == .locationChat
+        )
+        if reason == .acceptedBeforeRestart {
+            try #require(await TestHelpers.waitUntil(
+                { relay1.events.count == 1 && vm1.persistedPendingDeliveryAckIDs.isEmpty },
+                timeout: TestConstants.settleTimeout
+            ))
+        }
+        vm1.flushPersistedPrivateHistorySynchronously()
+        let saved = try #require(vm1.encryptedHistoryStore.load())
+        let isMarked = reason != .acceptedBeforeRestart && reason != .locationChat
+        #expect(saved.pendingPushHandoffAckIDs == (isMarked ? [messageID] : []))
+
+        if reason == .senderUsesOtherClient {
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: sender.publicKeyHex)
+        }
+        let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d2.removePersistentDomain(forName: s2) }
+        try #require(await TestHelpers.waitUntil(
+            { vm2.conversations.directPeerID(forMessageID: messageID) == peerID },
+            timeout: TestConstants.settleTimeout
+        ))
+        if reason == .senderBlocked {
+            vm2.identityManager.setNostrBlocked(sender.publicKeyHex, isBlocked: true)
+        }
+        let relay2 = AckRelay(answer: .accept)
+        try await relay2.attach(to: vm2, keychain: keychain)
+        vm2.privateConversationCoordinator.flushPendingGeohashDMs()
+
+        try await expectOnlyControlAck(on: vm2, relay: relay2, after: 0)
+        if reason == .olderThanOneDay {
+            #expect(vm2.persistedPendingDeliveryAckIDs.isEmpty)
+        }
+    }
+
+    @Test("A restore that ends after the relay connects sends the owed DELIVERED at once")
+    func restoreAfterRelayConnectSendsOwedDeliveryAck() async throws {
+        let sender = try NostrIdentity.generate()
+        let noiseKey = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        let peerID = PeerID(hexData: noiseKey)
+        // A message from the mesh has no saved Nostr key; the favorite has it.
+        let favorite = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: sender.npub,
+            peerNickname: "alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let routing = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: favorite] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? favorite : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(true) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        let (vm, _, url, defaults, suite) = makeViewModel(keychain: keychain, nostrTransport: routing)
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suite)
+        }
+        try #require(await TestHelpers.waitUntil(
+            { !vm.encryptedHistoryStore.isLoadInFlight }, timeout: TestConstants.settleTimeout
+        ))
+        let relay = AckRelay(answer: .accept)
+        try await relay.attach(to: vm, keychain: keychain)
+        #expect(vm.conversations.append(
+            BitchatMessage(
+                id: "mesh-owed-1",
+                sender: "alice",
+                content: "by courier",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            ),
+            to: .directPeer(peerID)
+        ))
+
+        vm.restorePendingPushHandoffAcks(["mesh-owed-1"]) { _ in true }
+        vm.requeueRestoredDeliveryAcks(now: Date())
+
+        #expect(await TestHelpers.waitUntil(
+            { relay.events.count == 1 }, timeout: TestConstants.settleTimeout
+        ))
+        #expect(try relay.deliveredMessageIDs(to: sender) == ["mesh-owed-1"])
+    }
+
+    @Test("Only the identity that owes a DELIVERED can clear its mark")
+    func acceptedDeliveryAckClearsOnlyItsOwnMark() async throws {
+        let (vm, keychain, url, defaults, suite) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let transport = try await AckRelay(answer: .accept).attach(to: vm, keychain: keychain)
+        let account = try NostrIdentity.generate()
+        let location = try NostrIdentity.generate()
+
+        vm.recordUnconfirmedDeliveryAck("same-id", fromIdentity: account.publicKeyHex)
+        transport.onDeliveryAckAccepted?("same-id", location)
+        #expect(vm.persistedPendingDeliveryAckIDs == ["same-id"])
+        transport.onDeliveryAckAccepted?("same-id", account)
+        #expect(vm.persistedPendingDeliveryAckIDs.isEmpty)
+
+        vm.recordUnconfirmedDeliveryAck("same-id", fromIdentity: account.publicKeyHex)
+        vm.clearGeoDeliveryAcksForPanic()
+        #expect(vm.persistedPendingDeliveryAckIDs.isEmpty)
+    }
+
+    /// Lets a new DM get its DELIVERED, so that every earlier receipt had its
+    /// turn, and checks that the relay got nothing else after `count` events.
+    private func expectOnlyControlAck(on viewModel: ChatViewModel, relay: AckRelay, after count: Int) async throws {
+        let sender = try NostrIdentity.generate()
+        let peerID = PeerID(nostr_: sender.publicKeyHex)
+        let packet = PrivateMessagePacket(messageID: "control-1", content: "hello")
+        viewModel.registerNostrKeyMapping(sender.publicKeyHex, for: peerID)
+        viewModel.privateConversationCoordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: try #require(packet.encode())),
+            senderPubkey: sender.publicKeyHex,
+            convKey: peerID,
+            id: try #require(viewModel.currentNostrIdentity()),
+            messageTimestamp: Date()
+        )
+        try #require(await TestHelpers.waitUntil(
+            { relay.events.count > count }, timeout: TestConstants.settleTimeout
+        ))
+        #expect(try AckRelay.deliveredMessageIDs(in: Array(relay.events.dropFirst(count)), to: sender) == ["control-1"])
     }
 
     private func makeGeoDMTestViewModel(
@@ -2623,6 +2875,74 @@ struct ChatViewModelEncryptedHistoryTests {
 
         asyncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
         #expect(try Data(contentsOf: fileURL) == corruptJSONSealed)
+    }
+}
+
+/// Stands in for the DM relays: keeps each receipt and answers it as told.
+@MainActor
+final class AckRelay {
+    enum Answer: Sendable {
+        case accept, refuse
+        /// Connected, but no `OK` arrives.
+        case silent
+        case offline
+    }
+
+    var answer: Answer
+    private(set) var events: [NostrEvent] = []
+
+    init(answer: Answer) {
+        self.answer = answer
+    }
+
+    @discardableResult
+    func attach(to viewModel: ChatViewModel, keychain: MockKeychain) async throws -> NostrTransport {
+        let isConnected = answer != .offline
+        let idBridge = viewModel.idBridge
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { [self] event, completion in
+                    events.append(event)
+                    switch answer {
+                    case .accept: completion(true)
+                    case .refuse, .offline: completion(false)
+                    case .silent: break
+                    }
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(isConnected).eraseToAnyPublisher() }
+            )
+        )
+        viewModel.configureNostrAckCallbacks(on: transport)
+        viewModel.geohashNostrTransportStorage = transport
+        try #require(await TestHelpers.waitUntil(
+            { transport.hasConnectedDMRelay == isConnected }, timeout: TestConstants.settleTimeout
+        ))
+        return transport
+    }
+
+    func deliveredMessageIDs(to sender: NostrIdentity) throws -> [String] {
+        try Self.deliveredMessageIDs(in: events, to: sender)
+    }
+
+    static func deliveredMessageIDs(in events: [NostrEvent], to sender: NostrIdentity) throws -> [String] {
+        try events.map { event in
+            let (content, _, _) = try NostrProtocol.decryptPrivateMessage(giftWrap: event, recipientIdentity: sender)
+            let data = try #require(Base64URLCoding.decode(String(content.dropFirst("bitchat1:".count))))
+            let packet = try #require(BitchatPacket.from(data))
+            let payload = try #require(NoisePayload.decode(packet.payload))
+            try #require(payload.type == .delivered)
+            return try #require(String(data: payload.data, encoding: .utf8))
+        }
     }
 }
 

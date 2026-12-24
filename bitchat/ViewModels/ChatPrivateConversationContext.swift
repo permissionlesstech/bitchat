@@ -86,6 +86,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// Removes a previously recorded DELIVERED ACK marker when NIP-01 `OK`
     /// fails so the ACK can be retried cleanly on reconnect/backoff.
     func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String)
+    /// Records that an account DM owes a DELIVERED ack until a relay accepts
+    /// it, so the next launch sends the ack if the app ends first.
+    func recordUnconfirmedDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String)
     /// True while persisted private history has not finished restoring yet
     /// (cold launch or locked-screen wake), so authenticated receipts for
     /// unknown message IDs are buffered and replayed once history loads.
@@ -236,6 +239,7 @@ extension ChatPrivateConversationContext {
     }
     func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool { false }
     func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {}
+    func recordUnconfirmedDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) {}
     var shouldBufferUnmatchedDeliveryReceipt: Bool { false }
     func bufferPendingDeliveryReceipt(
         messageID: String,

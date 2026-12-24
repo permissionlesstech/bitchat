@@ -21,8 +21,9 @@ extension ChatViewModel {
     func clearGeoDeliveryAcksForPanic() {
         sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
         pendingDeliveryReceipts.removeAll(keepingCapacity: false)
-        let hadPending = !pendingPushHandoffAckIDs.isEmpty
+        let hadPending = !persistedPendingDeliveryAckIDs.isEmpty
         pendingPushHandoffAckIDs.removeAll(keepingCapacity: false)
+        unconfirmedDeliveryAcks.removeAll(keepingCapacity: false)
         if hadPending {
             notifyReadStateMutated()
         }
@@ -300,6 +301,15 @@ extension ChatViewModel {
         )
     }
 
+    /// Records that an account DM owes a DELIVERED ack until a relay accepts it.
+    @MainActor
+    func recordUnconfirmedDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) {
+        let key = NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        if unconfirmedDeliveryAcks.insert(key).inserted {
+            notifyReadStateMutated()
+        }
+    }
+
     /// Buffers an authenticated DELIVERED/READ receipt that arrived before
     /// initial encrypted history restore completed. Upgrades `.delivered` to
     /// `.read` if both arrive while restore is pending.
@@ -498,6 +508,42 @@ extension ChatViewModel {
         }
     }
 
+    /// Puts the restored DELIVERED acks back into the send queue. A relay
+    /// replay cannot do this: the gift wrap of a handled message is already
+    /// recorded as processed, and the sender does not wrap it again.
+    @MainActor
+    func requeueRestoredDeliveryAcks(now: Date) {
+        guard !pendingPushHandoffAckIDs.isEmpty, let identity = currentNostrIdentity() else { return }
+        for messageID in pendingPushHandoffAckIDs {
+            guard let peerID = conversations.directPeerID(forMessageID: messageID),
+                  geoDMGeohashByPeerID[peerID] == nil,
+                  let message = conversations.conversation(for: .directPeer(peerID)).message(withID: messageID) else {
+                continue
+            }
+            // `flushPendingDeliveryAcks` also gives an ack up after 24 hours.
+            guard now.timeIntervalSince(message.timestamp) <= 24 * 60 * 60 else {
+                consumePendingPushHandoffAck(messageID)
+                continue
+            }
+            guard let senderPubkey = nostrKeyMapping[peerID]
+                    ?? messageRouter.nostrTransport?.resolveRecipientNpub(for: peerID)
+                    .flatMap(FavoritesPersistenceService.nostrPubkeyHex(from:)),
+                  NostrPeerInteropStore.shared.mode(forPubkeyHex: senderPubkey)?.expectsPlaintextRumor != true else {
+                continue
+            }
+            privateConversationCoordinator.queueDeferredDeliveryAck(
+                messageID: messageID,
+                senderPubKey: senderPubkey,
+                from: identity,
+                in: peerID,
+                messageTimestamp: message.timestamp,
+                isGeohashDM: false,
+                consumesPushHandoffAck: true
+            )
+        }
+        privateConversationCoordinator.flushPendingDeliveryAcks(now: now)
+    }
+
     /// Forgets that read receipts were sent for `ids` so READ acks can be
     /// re-sent after the peer reconnects. Withheld IDs stay recorded: no
     /// READ was sent for them, so there is nothing to re-send. Both callers
@@ -632,6 +678,11 @@ extension ChatViewModel {
                     self.unmarkReadReceiptSent(messageID, in: migratedDestination)
                 }
             }
+        }
+        transport.onDeliveryAckAccepted = { [weak self] messageID, identity in
+            let key = NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identity.publicKeyHex)
+            guard let self, self.unconfirmedDeliveryAcks.remove(key) != nil else { return }
+            self.notifyReadStateMutated()
         }
         transport.onDeliveryAckSendFailed = { [weak self] failure in
             guard let self else { return }
