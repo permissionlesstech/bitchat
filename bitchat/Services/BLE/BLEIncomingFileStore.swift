@@ -888,16 +888,16 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     guard fileManager.fileExists(atPath: dir.path),
                           let contents = try? fileManager.contentsOfDirectory(
                               at: dir,
-                              includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                              includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
                               options: [.skipsHiddenFiles]
                           ) else { continue }
 
                     for fileURL in contents {
                         // `removeItem` deletes a directory with all its contents.
                         guard let values = try? fileURL.resourceValues(
-                                  forKeys: [.isRegularFileKey, .contentModificationDateKey]
+                                  forKeys: [.isDirectoryKey, .contentModificationDateKey]
                               ),
-                              values.isRegularFile == true,
+                              values.isDirectory != true,
                               let modified = values.contentModificationDate,
                               modified < cutoff,
                               !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
