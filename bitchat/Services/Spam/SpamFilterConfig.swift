@@ -49,6 +49,9 @@ struct RepetitionConfig: Equatable {
     /// within `historyWindow` before it is hidden. Catches spam spread over many
     /// identities.
     var crossUserAllowedRepeats = 2
+    /// The same limit for a short reply, counting copies of any kind, when the
+    /// extra ones quote its line. A crowd answering one message looks like this.
+    var crossUserAllowedQuoteRepeats = 5
     /// Messages shorter than this are never compared across senders; short replies coincide.
     var crossUserMinLength = 16
     /// Recent messages from all senders kept for the cross-user comparison.
