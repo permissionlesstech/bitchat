@@ -6,18 +6,23 @@
 // For more information, see <https://unlicense.org>
 //
 
+#if DEBUG
 import BitFoundation
 import Foundation
+import Synchronization
 
-final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable {
+final class PreviewKeychainManager: KeychainManagerProtocol, Sendable {
+    private struct State {
+        var storage: [String: Data] = [:]
+        var serviceStorage: [String: [String: Data]] = [:]
+    }
+
     // Locked: KeychainManager.makeDefault() hands one shared instance to
     // every default-constructed component under test, which access it from
     // arbitrary threads.
-    private let lock = NSLock()
+    private let state = Mutex(State())
     private let installAccessGate: KeychainInstallAccessGate
     private let reconcileInstallAccess: @Sendable () -> Bool
-    private var storage: [String: Data] = [:]
-    private var serviceStorage: [String: [String: Data]] = [:]
 
     init(
         installAccessGate: KeychainInstallAccessGate = KeychainInstallAccessGate(),
@@ -33,78 +38,74 @@ final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable
 
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
         guard installAccessAllowed() else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        storage[key] = keyData
-        return true
+        return state.withLock { state in
+            state.storage[key] = keyData
+            return true
+        }
     }
 
     func getIdentityKey(forKey key: String) -> Data? {
         guard installAccessAllowed() else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        return storage[key]
+        return state.withLock { $0.storage[key] }
     }
 
     func deleteIdentityKey(forKey key: String) -> Bool {
         guard installAccessAllowed() else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        storage.removeValue(forKey: key)
-        return true
+        return state.withLock { state in
+            state.storage.removeValue(forKey: key)
+            return true
+        }
     }
 
     func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
         guard installAccessAllowed() else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        storage = storage.filter { !$0.key.hasPrefix(prefix) }
-        return true
+        return state.withLock { state in
+            state.storage = state.storage.filter { !$0.key.hasPrefix(prefix) }
+            return true
+        }
     }
 
     func deleteAllKeychainData() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        storage.removeAll()
-        serviceStorage.removeAll()
-        return true
+        state.withLock { state in
+            state.storage.removeAll()
+            state.serviceStorage.removeAll()
+            return true
+        }
     }
 
     func secureClear(_ data: inout Data) {}
 
     func verifyIdentityKeyExists() -> Bool {
         guard installAccessAllowed() else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        return storage["identity_noiseStaticKey"] != nil
+        return state.withLock { $0.storage["identity_noiseStaticKey"] != nil }
     }
 
     // BCH-01-009: New methods with proper error classification
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
         guard installAccessAllowed() else { return .accessDenied }
-        lock.lock()
-        defer { lock.unlock() }
-        if let data = storage[key] {
-            return .success(data)
+        return state.withLock { state in
+            if let data = state.storage[key] {
+                return .success(data)
+            }
+            return .itemNotFound
         }
-        return .itemNotFound
     }
 
     func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
         guard installAccessAllowed() else { return .accessDenied }
-        lock.lock()
-        defer { lock.unlock() }
-        storage[key] = keyData
-        return .success
+        return state.withLock { state in
+            state.storage[key] = keyData
+            return .success
+        }
     }
 
     // MARK: - Generic Data Storage (consolidated from KeychainHelper)
 
     func save(key: String, data: Data, service: String, accessible: CFString?) {
         guard installAccessAllowed() else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        serviceStorage[service, default: [:]][key] = data
+        state.withLock { state in
+            state.serviceStorage[service, default: [:]][key] = data
+        }
     }
 
     func load(key: String, service: String) -> Data? {
@@ -116,25 +117,26 @@ final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable
 
     func loadWithResult(key: String, service: String) -> KeychainReadResult {
         guard installAccessAllowed() else { return .accessDenied }
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = serviceStorage[service]?[key] else {
-            return .itemNotFound
+        return state.withLock { state in
+            guard let data = state.serviceStorage[service]?[key] else {
+                return .itemNotFound
+            }
+            return .success(data)
         }
-        return .success(data)
     }
 
     func delete(key: String, service: String) {
         guard installAccessAllowed() else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        serviceStorage[service]?.removeValue(forKey: key)
+        state.withLock { state in
+            _ = state.serviceStorage[service]?.removeValue(forKey: key)
+        }
     }
 
     func deleteAll(service: String) {
         guard installAccessAllowed() else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        serviceStorage.removeValue(forKey: service)
+        state.withLock { state in
+            _ = state.serviceStorage.removeValue(forKey: service)
+        }
     }
 }
+#endif

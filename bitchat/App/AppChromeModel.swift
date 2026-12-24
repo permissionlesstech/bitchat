@@ -1,5 +1,4 @@
 import BitFoundation
-import Combine
 import CoreBluetooth
 import Foundation
 import Observation
@@ -90,7 +89,7 @@ final class AppChromeModel {
     @ObservationIgnored private let onPanicWipe: () -> Void
     /// Adds a crew link's inviter as a favorite. Set by `AppRuntime`.
     @ObservationIgnored var acceptCrewInvite: (@MainActor (CrewInvite) -> Void)?
-    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
     /// Per-window panic preparation hooks (voice capture + per-window composer
     /// draft). Keyed by window ID so closing one macOS window does not clear
     /// another window's hook.
@@ -288,45 +287,52 @@ final class AppChromeModel {
     }
 
     private func bind() {
-        chatViewModel.nicknamePublisher
-            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] canonical in
-                guard let self, !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
-                self.nickname = canonical
-            }
-            .store(in: &cancellables)
-        // Omit upstream `.removeDuplicates()` because alert dismissal clears
-        // `showBluetoothAlert` locally; consecutive alertable radio states
-        // (e.g. `.poweredOff` -> `.unauthorized`) must still re-present.
-        chatViewModel.$showBluetoothAlert
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] showAlert in
-                guard let self, self.showBluetoothAlert != showAlert else { return }
-                self.showBluetoothAlert = showAlert
-            }
-            .store(in: &cancellables)
-        mirror(chatViewModel.$bluetoothAlertMessage, to: \.bluetoothAlertMessage)
-        mirror(chatViewModel.$bluetoothState, to: \.bluetoothState)
-        mirror(chatViewModel.$torBlocked, to: \.torBlocked)
-        mirror(chatViewModel.$torTransientStatus, to: \.torTransientStatus)
-        mirror(chatViewModel.$panicRecoveryBlocked, to: \.panicWipeBlocked)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.nickname
+            _ = self.chatViewModel.nicknameRevision
+        } onChange: { [weak self] in
+            guard let self else { return }
+            let canonical = self.chatViewModel.nickname
+            guard !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
+            self.nickname = canonical
+        }
+        .store(in: &observations)
+
+        // Track `bluetoothAlertRevision` alongside `showBluetoothAlert` because
+        // alert dismissal clears `showBluetoothAlert` locally; consecutive
+        // alertable radio states (e.g. `.poweredOff` -> `.unauthorized`) must
+        // still re-present even when `chatViewModel.showBluetoothAlert` stays `true`.
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.showBluetoothAlert
+            _ = self.chatViewModel.bluetoothAlertRevision
+        } onChange: { [weak self] in
+            guard let self else { return }
+            let showAlert = self.chatViewModel.showBluetoothAlert
+            guard self.showBluetoothAlert != showAlert else { return }
+            self.showBluetoothAlert = showAlert
+        }
+        .store(in: &observations)
+
+        mirror({ $0.bluetoothAlertMessage }, to: \.bluetoothAlertMessage)
+        mirror({ $0.bluetoothState }, to: \.bluetoothState)
+        mirror({ $0.torBlocked }, to: \.torBlocked)
+        mirror({ $0.torTransientStatus }, to: \.torTransientStatus)
+        mirror({ $0.panicRecoveryBlocked }, to: \.panicWipeBlocked)
     }
 
     private func mirror<Value: Equatable>(
-        _ publisher: Published<Value>.Publisher,
+        _ read: @escaping @MainActor (ChatViewModel) -> Value,
         to keyPath: ReferenceWritableKeyPath<AppChromeModel, Value>
     ) {
-        publisher
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self[keyPath: keyPath] != value else { return }
-                self[keyPath: keyPath] = value
-            }
-            .store(in: &cancellables)
+        let source = chatViewModel
+        ObservationToken.observe({ [weak source] in
+            source.map(read)
+        }) { [weak self] wrapped in
+            guard let self, let value = wrapped, self[keyPath: keyPath] != value else { return }
+            self[keyPath: keyPath] = value
+        }
+        .store(in: &observations)
     }
 }
