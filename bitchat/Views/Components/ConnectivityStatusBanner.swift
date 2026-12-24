@@ -91,10 +91,13 @@ enum ConnectivityBannerAction: Equatable {
     }
 }
 
-/// One-line banner under the header for degraded connectivity, incomplete
-/// panic wipes, or transient Tor reconnect progress.
+/// Compact banner or floating status pill for degraded connectivity, incomplete
+/// panic wipes, or transient Tor startup/reconnect progress.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
+    /// Set `true` when the parent container already applies card-aligned
+    /// horizontal padding (for example inside `PlacesTabView`'s padded scroll stack).
+    var isInset: Bool = false
     var onRetryTor: (() -> Void)? = nil
     @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
     @Environment(\.appTheme) private var theme
@@ -148,12 +151,14 @@ struct ConnectivityStatusBanner: View {
         case .torStarting:
             return String(
                 localized: "system.tor.starting",
-                comment: "Transient banner while Tor is starting"
+                defaultValue: "Starting Tor…",
+                comment: "Transient pill while Tor is starting"
             )
         case .torRestarting:
             return String(
                 localized: "system.tor.restarting",
-                comment: "Transient banner while Tor is restarting"
+                defaultValue: "Restarting Tor…",
+                comment: "Transient pill while Tor is restarting"
             )
         }
     }
@@ -164,39 +169,76 @@ struct ConnectivityStatusBanner: View {
             switch action {
             case .openSettings(let destination):
                 Button(action: { destination.open() }) {
-                    label(isInteractive: true, showsRetry: false)
+                    tappableLabel(showsRetry: false)
                 }
                 .buttonStyle(.plain)
             case .retryTor:
                 Button(action: { (onRetryTor ?? { appChromeModel?.retryTor() })() }) {
-                    label(isInteractive: true, showsRetry: true)
+                    tappableLabel(showsRetry: true)
                 }
                 .buttonStyle(.plain)
             case .none:
-                label(isInteractive: false, showsRetry: false)
+                label(showsRetry: false)
             }
         }
     }
 
-    private func label(isInteractive: Bool, showsRetry: Bool) -> some View {
-        HStack(alignment: issue.isTransient ? .center : .firstTextBaseline, spacing: 6) {
+    /// Label of a tappable banner. The whole row takes the tap, margins
+    /// included, and it is at least 44 pt high on iOS.
+    private func tappableLabel(showsRetry: Bool) -> some View {
+        label(showsRetry: showsRetry)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .contentShape(Rectangle())
+    }
+
+    private func label(showsRetry: Bool) -> some View {
+        Group {
+            if issue.isTransient {
+                transientPill
+            } else {
+                alertBanner(showsRetry: showsRetry)
+            }
+        }
+        .padding(.horizontal, isInset ? 0 : 14)
+        .padding(.vertical, isInset ? 0 : 6)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var transientPill: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+                #if os(iOS)
+                .tint(palette.secondary)
+                #endif
+            Text(message)
+                .bitchatFont(size: 12, weight: .medium)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundColor(palette.primary.opacity(0.85))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .themedStatusPill()
+        .frame(maxWidth: .infinity)
+    }
+
+    private func alertBanner(showsRetry: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+        return HStack(alignment: .center, spacing: 8) {
             if let iconName {
                 Image(systemName: iconName)
-                    .bitchatFont(size: 11, weight: .semibold)
+                    .bitchatFont(size: 13, weight: .semibold)
                     .accessibilityHidden(true)
-            } else {
-                ProgressView()
-                    .controlSize(.mini)
-                    #if os(iOS)
-                    .tint(palette.secondary)
-                    #endif
             }
             Text(message)
-                .bitchatFont(size: 11)
+                .bitchatFont(size: 12, weight: .medium)
                 .fixedSize(horizontal: false, vertical: true)
             if showsRetry {
                 Spacer(minLength: 6)
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
                         .bitchatFont(size: 10, weight: .semibold)
                         .accessibilityHidden(true)
@@ -207,44 +249,31 @@ struct ConnectivityStatusBanner: View {
                             comment: "Button label to retry connecting"
                         )
                     )
-                    .bitchatFont(size: 11, weight: .semibold)
+                    .bitchatFont(size: 12, weight: .semibold)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(palette.alertRed.opacity(0.16))
+                .clipShape(Capsule())
                 .fixedSize()
             }
         }
-        .foregroundColor(issue.isTransient ? palette.secondary : palette.alertRed)
+        .foregroundColor(palette.alertRed)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        #if os(iOS)
-        .frame(minHeight: isInteractive ? 44 : nil)
-        #endif
-        .contentShape(Rectangle())
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background {
-            if issue.isTransient {
-                if theme.usesGlassChrome {
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(palette.divider)
-                                .frame(height: 0.5)
-                        }
-                } else {
-                    Rectangle()
-                        .fill(palette.cardBackground)
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(palette.divider)
-                                .frame(height: 0.5)
-                        }
-                }
+            if theme.usesGlassChrome {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(shape.fill(palette.alertRed.opacity(0.12)))
             } else {
-                Rectangle()
-                    .fill(Color.red.opacity(0.12))
+                shape.fill(palette.alertRed.opacity(0.12))
             }
         }
-        .clipped()
-        .accessibilityElement(children: .combine)
+        .overlay(
+            shape.stroke(palette.alertRed.opacity(0.28), lineWidth: 1)
+        )
+        .clipShape(shape)
     }
 }

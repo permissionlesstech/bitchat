@@ -245,10 +245,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     )
                     VStack(alignment: .leading, spacing: 20) {
                         if appChromeModel.panicWipeBlocked {
-                            ConnectivityStatusBanner(issue: .panicWipeBlocked)
+                            ConnectivityStatusBanner(issue: .panicWipeBlocked, isInset: true)
                         }
                         if let torIssue {
-                            ConnectivityStatusBanner(issue: torIssue, onRetryTor: appChromeModel.retryTor)
+                            ConnectivityStatusBanner(issue: torIssue, isInset: true, onRetryTor: appChromeModel.retryTor)
                                 .transition(.opacity)
                         }
 
@@ -398,7 +398,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                             title: primaryTitle,
                             subtitle: "\(channel.level.displayName) · \(coverage) · #\(channel.geohash)",
                             count: count,
-                            isHighPrecision: channel.level == .neighborhood || channel.level == .block || channel.level == .building,
                             geohash: channel.geohash
                         ) {
                             locationChannelsModel.markTeleported(for: channel.geohash, false)
@@ -417,11 +416,30 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             }
         } else if locationChannelsModel.permissionState == .authorized {
             ThemedCard {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(String(localized: "location_channels.loading_nearby"))
-                        .bitchatFont(size: 13)
-                        .foregroundColor(palette.secondary)
+                if locationChannelsModel.locationLookupFailed {
+                    HStack(spacing: 10) {
+                        Image(systemName: "location.slash")
+                            .foregroundColor(palette.secondary)
+                            .accessibilityHidden(true)
+                        Text(String(localized: "location_channels.location_unavailable", defaultValue: "Unable to find your location right now.", comment: "Shown in Places tab when CoreLocation fails to produce a fix"))
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(String(localized: "location_notes.action.retry")) {
+                            locationChannelsModel.refreshChannels()
+                        }
+                        .bitchatFont(size: 13, weight: .semibold)
+                        .foregroundColor(palette.accent)
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(String(localized: "location_channels.loading_nearby"))
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                    }
                 }
             }
         }
@@ -509,7 +527,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         title: title,
                         subtitle: "\(level.displayName) · \(coverage) · #\(gh)",
                         count: count,
-                        isHighPrecision: gh.count >= 6,
                         geohash: gh
                     ) {
                         activeLocationTitle = resolvedName
@@ -637,7 +654,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         title: String,
         subtitle: String,
         count: Int,
-        isHighPrecision: Bool,
         geohash: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -660,11 +676,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                                     .padding(.vertical, 2)
                                     .background(palette.locationAccent.opacity(0.14))
                                     .clipShape(Capsule())
-                            } else if isHighPrecision {
-                                Text(verbatim: "?")
-                                    .bitchatFont(size: 11)
-                                    .foregroundColor(palette.secondary)
-                                    .accessibilityHidden(true)
                             }
                         }
                         Text(subtitle)
