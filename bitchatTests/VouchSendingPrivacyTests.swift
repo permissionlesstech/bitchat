@@ -6,7 +6,8 @@
 // verified. These tests drive a real `ChatViewModel` over a mock transport
 // and assert what reaches the wire: nothing in Stealth Mode, nothing while
 // the user has vouching turned off, nothing to or about a blocked contact,
-// and nothing to or about a contact whose verification was removed. The
+// and nothing to or about a contact whose verification was removed. One test
+// uses real mesh services, where a vouch can wait for a handshake. The
 // exchange policy itself is covered against a mock context in
 // `ChatVouchCoordinatorContextTests`.
 //
@@ -295,6 +296,99 @@ struct VouchSendingPrivacyTests {
             device.meet(alice)
 
             #expect(device.fingerprintsVouched(to: alice) == [carol.fingerprint])
+        }
+    }
+
+    // MARK: - Waiting for a handshake
+
+    enum ChangeWhileWaiting: CaseIterable {
+        case nothing
+        case vouchingTurnedOff
+        case recipientBlocked
+        case recipientUnverified
+        case listedContactBlocked
+        case listedContactUnverified
+    }
+
+    private final class OutboundPackets: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [BitchatPacket] = []
+
+        func append(_ packet: BitchatPacket) {
+            lock.withLock { storage.append(packet) }
+        }
+
+        var encrypted: [BitchatPacket] {
+            lock.withLock { storage.filter { $0.type == MessageType.noiseEncrypted.rawValue } }
+        }
+    }
+
+    private func makeMeshService(identityManager: SecureIdentityStateManager) -> BLEService {
+        BLEService(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+    }
+
+    /// The coordinator checks a vouch before it gives it to the mesh service.
+    /// Without a Noise session the vouch then waits there. This test makes a
+    /// change in that time and reads what the recipient can decrypt.
+    @Test("A vouch that waits for a handshake is checked again before it leaves", arguments: ChangeWhileWaiting.allCases)
+    func waitingVouchFollowsALaterChange(_ change: ChangeWhileWaiting) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let storedChoice = VouchSettings.storedEnabled()
+            defer { VouchSettings.setEnabled(storedChoice) }
+            VouchSettings.setEnabled(true)
+
+            let identityManager = SecureIdentityStateManager(MockKeychain())
+            let sender = makeMeshService(identityManager: identityManager)
+            let recipient = makeMeshService(identityManager: SecureIdentityStateManager(MockKeychain()))
+            let recipientFingerprint = recipient.noiseStaticPublicKeyData().sha256Fingerprint()
+            identityManager.setVerified(fingerprint: recipientFingerprint, verified: true)
+            identityManager.setVerified(fingerprint: carol.fingerprint, verified: true)
+            let carolFingerprint = try #require(Data(hexString: carol.fingerprint))
+            let vouch = try #require(VouchAttestation.build(
+                voucheeFingerprint: carolFingerprint,
+                voucheeSigningKey: carol.signingKey,
+                sign: sender.noiseSignData
+            ))
+            let list = try #require(VouchAttestation.encodeList([vouch]))
+            let packets = OutboundPackets()
+            sender._test_onOutboundPacket = { packets.append($0) }
+
+            sender.sendVouchAttestations(list, to: recipient.myPeerID)
+            await sender._test_drainAllPipelines()
+
+            switch change {
+            case .nothing:
+                break
+            case .vouchingTurnedOff:
+                VouchSettings.setEnabled(false)
+            case .recipientBlocked:
+                identityManager.setBlocked(recipientFingerprint, isBlocked: true)
+            case .recipientUnverified:
+                identityManager.setVerified(fingerprint: recipientFingerprint, verified: false)
+            case .listedContactBlocked:
+                identityManager.setBlocked(carol.fingerprint, isBlocked: true)
+            case .listedContactUnverified:
+                identityManager.setVerified(fingerprint: carol.fingerprint, verified: false)
+            }
+
+            let first = try sender._test_noiseInitiateHandshake(with: recipient.myPeerID)
+            let second = try #require(try recipient._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: first))
+            let third = try #require(try sender._test_noiseProcessHandshakeMessage(from: recipient.myPeerID, message: second))
+            _ = try recipient._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: third)
+            sender._test_sendPendingNoisePayloadsAfterHandshake(for: recipient.myPeerID)
+            // The same check applies when the session is already up.
+            sender.sendVouchAttestations(list, to: recipient.myPeerID)
+            await sender._test_drainAllPipelines()
+
+            let received = try packets.encrypted
+                .map { try recipient.engine.noiseService.decrypt($0.payload, from: sender.myPeerID) }
+                .filter { $0.first == NoisePayloadType.vouch.rawValue }
+            #expect(received.count == (change == .nothing ? 2 : 0))
         }
     }
 
