@@ -2113,9 +2113,11 @@ struct NostrTransportTests {
                 torIsForeground: { true },
                 awaitTorReady: { $0(true) },
                 makeSession: { registry.session(for: .nostrDM) },
-                // No relay timer fires by itself: a waiting ACK waits until
-                // the test opens its pool or disconnects the relays.
-                scheduleAfter: { _, _ in },
+                // Only the timer between two waiting ACKs fires: an ACK waits
+                // until the test opens its pool or disconnects the relays.
+                scheduleAfter: { delay, action in
+                    if delay == TransportConfig.nostrReadAckInterval { action() }
+                },
                 now: { Date() },
                 jitterUnit: { 0.5 },
                 notificationCenter: NotificationCenter(),

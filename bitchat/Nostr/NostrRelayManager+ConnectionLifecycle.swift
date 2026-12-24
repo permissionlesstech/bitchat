@@ -467,8 +467,12 @@ extension NostrRelayManager {
                 lastStalledTorRestartAt = nil
                 consecutiveStalledTorRestarts = 0
             }
-            flushConfirmedSendsAwaitingConnect(for: poolKey)
-            flushMessageQueue(for: poolKey)
+            if poolKey.context.isGiftWrapSend {
+                sendWaitingGiftWraps(to: poolKey)
+            } else {
+                flushConfirmedSendsAwaitingConnect(for: poolKey)
+                flushMessageQueue(for: poolKey)
+            }
         }
     }
 
@@ -498,6 +502,7 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol? = nil
     ) {
         if let connection, connections[poolKey] !== connection { return }
+        let wasConnected = connectedConnection(for: poolKey) != nil
         let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
         if let removedConnection {
@@ -524,7 +529,14 @@ extension NostrRelayManager {
         if !dependencies.activationAllowed() {
             return
         }
-        forgetUnusedContactListedRelays()
+        // A pool to a default relay that never opened keeps its backoff: the
+        // wrap that wanted it can be sent again. A pool that was open has
+        // nothing to come back for, and neither has a listed relay without a
+        // copy.
+        if wasConnected || poolKey.context == .contactListedGiftWrapSend {
+            forgetUnusedGiftWrapSendPools(among: [poolKey])
+            guard relayIndexByKey[poolKey] != nil else { return }
+        }
 
         if shouldUseTor && handleTorCircuitRotationAndStallRecovery(afterFailureOf: poolKey) {
             return

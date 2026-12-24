@@ -255,8 +255,11 @@ final class NostrRelayManager {
     struct ConfirmedSendState {
         let token: UUID
         let event: NostrEvent
+        let startedAt: Date
         var awaitingPools: Set<RelayPoolKey>
         var awaitingConnectPools: Set<RelayPoolKey>
+        /// Pools whose connection failed before the event was written to them.
+        var failedConnectPools: Set<RelayPoolKey> = []
         var pendingOKCountByPool: [RelayPoolKey: Int]
         // A replaced attempt's unfinished writes can still fail locally. Track
         // their callbacks separately from relay OKs, which only carry an event ID.
@@ -316,8 +319,9 @@ final class NostrRelayManager {
     /// fixed restart loop.
     @ObservationIgnored var consecutiveStalledTorRestarts: Int = 0
     /// Rate-limits immediate reconnect kicks triggered by outbound DM sends
-    /// while no DM relay is connected or connecting.
-    @ObservationIgnored var lastSendTriggeredRecoveryAt: Date? = nil
+    /// while no relay is connected or connecting in a context. Kept per
+    /// context: a message and its copy to the own key use different ones.
+    @ObservationIgnored var lastSendTriggeredRecovery: [TorURLSession.IsolationContext: Date] = [:]
 
     enum RelaySecurityError: LocalizedError {
         case forgedSignatureFlood
@@ -625,7 +629,7 @@ final class NostrRelayManager {
     /// Connect to all configured relays
     func connect() {
         guard dependencies.activationAllowed() else { return }
-        forgetUnusedContactListedRelays()
+        forgetUnusedGiftWrapSendPools()
         let keys = relayStates.map { RelayPoolKey(url: $0.url, context: $0.isolationContext) }
         connectToRelayPools(keys, shouldLog: true)
     }
@@ -652,13 +656,13 @@ final class NostrRelayManager {
 
     /// Retries only disconnected relay pools that accumulated backoff or DNS failures.
     func recoverFailedRelays() {
+        forgetUnusedGiftWrapSendPools()
         recoverFailedRelays(in: nil)
     }
 
     /// Retries failed pools in `context` only, or in every context when nil.
     func recoverFailedRelays(in context: TorURLSession.IsolationContext?) {
         guard dependencies.activationAllowed() else { return }
-        forgetUnusedContactListedRelays()
         var recoveredKeys: [RelayPoolKey] = []
         for index in relayStates.indices {
             let key = RelayPoolKey(url: relayStates[index].url, context: relayStates[index].isolationContext)
@@ -703,7 +707,7 @@ final class NostrRelayManager {
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
         disconnect(preservingPendingEOSE: true)
-        forgetUnusedContactListedRelays()
+        forgetUnusedGiftWrapSendPools()
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
@@ -806,6 +810,7 @@ final class NostrRelayManager {
         if !matchingKeys.isEmpty {
             dropRelayPools(matchingKeys, pruneSubscriptionIntent: pruneSubscriptionIntent)
         }
+        lastSendTriggeredRecovery.removeValue(forKey: context)
         dependencies.evictSessionForContext?(context)
         for callback in unblockedCallbacks {
             callback()
@@ -867,7 +872,7 @@ final class NostrRelayManager {
         dmTorFailedWaveCount = 0
         lastStalledTorRestartAt = nil
         consecutiveStalledTorRestarts = 0
-        lastSendTriggeredRecoveryAt = nil
+        lastSendTriggeredRecovery.removeAll()
         inboundRouter.resetInboundTracking(clearReceivedCounts: true)
         inboundEventLogCount = 0
         geohashByDerivedPubkeyHex.removeAll()
