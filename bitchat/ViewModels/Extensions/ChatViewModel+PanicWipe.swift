@@ -16,6 +16,60 @@ import Foundation
 import SwiftUI
 import Tor
 
+struct PanicNetworkLifecycle: Sendable {
+    let stop: @MainActor @Sendable () -> Void
+    let restart: @MainActor @Sendable () -> Void
+
+    static let noop = PanicNetworkLifecycle(stop: {}, restart: {})
+
+    static var live: PanicNetworkLifecycle {
+        PanicNetworkLifecycle(
+            stop: {
+                GeohashPresenceService.shared.stopForPanic()
+                NetworkActivationService.shared.stopForPanic()
+            },
+            restart: {
+                NetworkActivationService.shared.start()
+                GeohashPresenceService.shared.start()
+            }
+        )
+    }
+}
+
+/// Panic-wipe steps that keep pre-wipe alerts off the Lock Screen.
+///
+/// `fenceExtension` must run before `clear`. The Notification Service
+/// Extension is a separate process: until its shared key is gone and its
+/// generation has advanced, it can still post a decrypted banner after
+/// Notification Center was emptied.
+struct PanicNotificationOperations: Sendable {
+    let fenceExtension: @MainActor @Sendable () -> Void
+    let clear: @MainActor @Sendable () -> Void
+    let syncPersistPrivateHistory: @MainActor @Sendable (Bool) -> Void
+
+    init(
+        fenceExtension: @escaping @MainActor @Sendable () -> Void,
+        clear: @escaping @MainActor @Sendable () -> Void,
+        syncPersistPrivateHistory: @escaping @MainActor @Sendable (Bool) -> Void = { persist in
+            PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+        }
+    ) {
+        self.fenceExtension = fenceExtension
+        self.clear = clear
+        self.syncPersistPrivateHistory = syncPersistPrivateHistory
+    }
+
+    static var live: PanicNotificationOperations {
+        PanicNotificationOperations(
+            fenceExtension: { PushNotificationExtensionBridge.clearAll() },
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() },
+            syncPersistPrivateHistory: { persist in
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+            }
+        )
+    }
+}
+
 extension ChatViewModel {
 
     // MARK: - Emergency Functions
