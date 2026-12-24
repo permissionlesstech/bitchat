@@ -22,6 +22,10 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     // MARK: Channel state
     var currentGeohash: String? { get }
 
+    // MARK: Settings
+    /// The store that the next launch reads the `#mesh` clear date from.
+    var userDefaults: UserDefaults { get }
+
     // MARK: Public conversation store (single-writer intents)
     /// Appends a public message in timestamp order. Returns `false` when a
     /// message with the same ID is already in that conversation.
@@ -335,7 +339,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         // local mesh media cache. Clearing a geohash timeline must never wipe
         // mesh/DM outgoing photos or voice notes.
         guard case .mesh = context.activeChannel else { return }
-        MeshEchoSettings.clearedThrough = Date()
+        MeshEchoSettings.setClearedThrough(Date(), in: context.userDefaults)
         archivedEchoKeys.removeAll()
         context.purgeArchivedPublicMessages()
 
@@ -346,12 +350,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
 
         Task.detached(priority: .utility) {
             do {
-                let base = try FileManager.default.url(
-                    for: .applicationSupportDirectory,
-                    in: .userDomainMask,
-                    appropriateFor: nil,
-                    create: true
-                )
+                let base = try TestEnvironment.appDirectory(.applicationSupportDirectory, create: true)
                 let filesDir = base.appendingPathComponent("files", isDirectory: true)
                 let outgoingDirs = [
                     filesDir.appendingPathComponent("voicenotes/outgoing", isDirectory: true),

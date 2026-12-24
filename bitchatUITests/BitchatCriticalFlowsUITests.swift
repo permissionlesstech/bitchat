@@ -26,6 +26,7 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
         static let navSettings = "bitchat.nav.tab.settings"
         static let settingsPrivacyMode = "bitchat.settings.privacy_mode"
         static let settingsPanicWipe = "bitchat.settings.panic_wipe"
+        static let settingsLiveVoice = "bitchat.settings.voice.live"
     }
 
     override func setUpWithError() throws {
@@ -237,7 +238,50 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
         )
     }
 
+    /// Each launch must start clean, so a UI test cannot change the settings of
+    /// the app installed on the same simulator.
+    @MainActor
+    func testSettingsDoNotCarryOverToTheNextLaunch() {
+        let arguments = ["--ui-testing", "--ui-testing-skip-onboarding"]
+        let app = launchApp(arguments: arguments)
+
+        let liveVoice = revealLiveVoiceSwitch(in: app)
+        XCTAssertEqual(liveVoice.value as? String, "0", "Live Voice should be off on a clean launch")
+        liveVoice.tap()
+        XCTAssertTrue(
+            waitForValue("1", of: liveVoice, timeout: 5),
+            "Live Voice should turn on after tapping its switch"
+        )
+
+        app.terminate()
+        let relaunchedApp = launchApp(arguments: arguments)
+
+        XCTAssertEqual(
+            revealLiveVoiceSwitch(in: relaunchedApp).value as? String,
+            "0",
+            "A new --ui-testing launch must not see settings saved by the previous one"
+        )
+    }
+
     // MARK: - Helpers
+
+    @MainActor
+    private func revealLiveVoiceSwitch(in app: XCUIApplication) -> XCUIElement {
+        selectRootTab(identifier: AccessibilityID.navSettings, title: "Settings", in: app)
+        let liveVoice = app.switches[AccessibilityID.settingsLiveVoice]
+        XCTAssertTrue(
+            scrollUntilHittable(liveVoice, in: app.scrollViews.firstMatch, app: app),
+            "Live Voice switch should be reachable by scrolling Settings"
+        )
+        return liveVoice
+    }
+
+    @MainActor
+    private func waitForValue(_ value: String, of element: XCUIElement, timeout: TimeInterval) -> Bool {
+        let predicate = NSPredicate(format: "value == %@", value)
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
+    }
 
     @MainActor
     private func launchApp(arguments: [String]) -> XCUIApplication {

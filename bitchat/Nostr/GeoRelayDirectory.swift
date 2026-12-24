@@ -170,12 +170,7 @@ final class GeoRelayDirectory {
     /// every time `cacheURL()` is invoked.
     nonisolated fileprivate static let resolvedLiveCacheURL: URL? = {
         do {
-            let base = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
+            let base = try TestEnvironment.appDirectory(.applicationSupportDirectory, create: true)
             let dir = base.appendingPathComponent("bitchat", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             AppSupportFileStore.excludeFromBackup(dir)

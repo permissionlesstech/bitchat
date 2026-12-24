@@ -280,17 +280,7 @@ final class AppRuntime {
             initializeBluetoothManagers: false
         )
         let defaults = TestEnvironment.appUserDefaults
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bitchat-ui-tests-\(UUID().uuidString)")
-        let wallet = CashuWalletStore(
-            keychain: keychain,
-            fileStore: AppSupportFileStore(
-                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
-                subdirectory: "cashu",
-                fileName: "wallet.sealed",
-                protection: .untilFirstUserAuthentication
-            )
-        )
+        let wallet = CashuWalletStore(keychain: keychain)
         let radarStore = CrewRadarStore()
         let triBand = TriBandRadioCoordinator(
             uwbService: UWBRangingService(userDefaults: defaults),
@@ -305,9 +295,11 @@ final class AppRuntime {
             defaults: defaults,
             dependencies: .uiTesting
         )
+        // `bridgeService` and `pttPreferences` stay on `.shared`: code outside
+        // the views still uses those instances directly, and both already save
+        // to `TestEnvironment.appUserDefaults`.
         #if os(iOS)
         let isolatedServices = AppViewServices(
-            bridgeService: BridgeService(defaults: defaults),
             cashuWalletStore: wallet,
             triBandRadioCoordinator: triBand,
             crewRadarStore: radarStore,
@@ -318,7 +310,6 @@ final class AppRuntime {
         )
         #else
         let isolatedServices = AppViewServices(
-            bridgeService: BridgeService(defaults: defaults),
             cashuWalletStore: wallet,
             triBandRadioCoordinator: triBand,
             crewRadarStore: radarStore,

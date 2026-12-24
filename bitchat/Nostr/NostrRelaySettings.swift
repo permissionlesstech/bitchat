@@ -34,13 +34,13 @@ enum NostrRelaySettings {
     /// because custom relays are sensitive routing metadata (personal relays,
     /// private communities, censorship-bypass endpoints) that should not be
     /// published under the user's Nostr identity without explicit opt-in.
-    static func shouldPublishCustomRelaysInDMList(in defaults: UserDefaults = .standard) -> Bool {
+    static func shouldPublishCustomRelaysInDMList(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         defaults.bool(forKey: publishCustomRelaysInDMListKey)
     }
 
     static func setPublishCustomRelaysInDMList(
         _ enabled: Bool,
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: publishCustomRelaysInDMListKey)
@@ -54,7 +54,7 @@ enum NostrRelaySettings {
     }
 
     /// Normalized relay URLs, in the order they were added.
-    static func customRelays(in defaults: UserDefaults = .standard) -> [String] {
+    static func customRelays(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> [String] {
         let stored = defaults.stringArray(forKey: storageKey) ?? []
         // Re-normalize on read: a value written by an older build, or edited
         // outside the app, must not reach the connection layer unchecked.
@@ -68,7 +68,7 @@ enum NostrRelaySettings {
     static func add(
         _ rawValue: String,
         builtIn: Set<String>,
-        in defaults: UserDefaults = .standard
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) -> Result<String, AddFailure> {
         // Bare hostnames are the common way people quote a relay: default to
         // `ws` for Tor `.onion` hidden services (end-to-end encrypted by v3
@@ -90,7 +90,7 @@ enum NostrRelaySettings {
         return .success(normalized)
     }
 
-    static func remove(_ url: String, in defaults: UserDefaults = .standard) {
+    static func remove(_ url: String, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         // Same default scheme as `add`, so a relay entered as a bare hostname
         // can be removed the way it was typed.
         guard let normalized = NostrRelayURL.normalized(url, defaultScheme: defaultScheme(for: url)) else { return }
@@ -111,7 +111,7 @@ enum NostrRelaySettings {
 
     /// Panic-wipe hook: an added relay names somewhere someone chose to route
     /// through, which is exactly the kind of trace a wipe should not leave.
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.removeObject(forKey: storageKey)
         defaults.removeObject(forKey: publishCustomRelaysInDMListKey)
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
