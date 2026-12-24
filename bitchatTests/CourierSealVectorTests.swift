@@ -34,6 +34,7 @@ struct CourierSealVectorTests {
         struct Variant: Decodable {
             let prologueUTF8: String?
             let prekeyID: UInt32?
+            let recipientStaticPublic: String?
             let prologue: String
             let recipientPrivate: String
             let recipientPublic: String
@@ -71,6 +72,11 @@ struct CourierSealVectorTests {
         try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes(hex))
     }
 
+    /// The prekey prologue as the published file describes it.
+    private static func prekeyPrologue(id: UInt32, recipientStaticKey: Data) -> Data {
+        Data("bitchat-prekey-v2".utf8) + withUnsafeBytes(of: id.bigEndian) { Data($0) } + recipientStaticKey
+    }
+
     /// A responder built only from what the published file says: the
     /// recipient's private key and the prologue.
     private static func openAsPublished(_ sealed: Data, _ variant: Seal.Variant) throws -> (payload: Data, sender: Data?) {
@@ -93,10 +99,13 @@ struct CourierSealVectorTests {
             == Self.bytes(seal.senderStaticPublic))
         #expect(try Self.bytes(seal.payload) == Data(seal.payloadUTF8.utf8))
 
-        var prekeyPrologue = Data("bitchat-prekey-v1".utf8)
-        let prekeyID = try #require(seal.prekey.prekeyID)
-        prekeyPrologue.append(contentsOf: withUnsafeBytes(of: prekeyID.bigEndian) { Array($0) })
-        #expect(try Self.bytes(seal.prekey.prologue) == prekeyPrologue)
+        let recipientStaticPublic = try #require(seal.prekey.recipientStaticPublic)
+        #expect(recipientStaticPublic == seal.staticKey.recipientPublic)
+        #expect(recipientStaticPublic != seal.prekey.recipientPublic, "a prologue ending in the prekey must not match")
+        #expect(try Self.bytes(seal.prekey.prologue) == Self.prekeyPrologue(
+            id: try #require(seal.prekey.prekeyID),
+            recipientStaticKey: Self.bytes(recipientStaticPublic)
+        ))
         #expect(try Self.bytes(seal.staticKey.prologue) == Data(try #require(seal.staticKey.prologueUTF8).utf8))
 
         for variant in [seal.staticKey, seal.prekey] {
@@ -158,6 +167,28 @@ struct CourierSealVectorTests {
         #expect(opened.senderStaticKey == (try Self.bytes(seal.senderStaticPublic)))
     }
 
+    /// `openPrekeyPayload` needs a prekey from the app's own store, so this
+    /// seals to one of those, with the prologue the published file describes.
+    @Test func appOpensAPrekeySealMadeWithThePublishedPrologue() throws {
+        let seal = try Self.loadSeal()
+        let payload = try Self.bytes(seal.payload)
+        let recipient = NoiseEncryptionService(keychain: MockKeychain())
+        // Not ID 0, which reads the same in either byte order.
+        let prekey = try #require(recipient.currentPrekeyBundle()?.prekeys.first { $0.id != 0 })
+        let initiator = NoiseHandshakeState(
+            role: .initiator,
+            pattern: .X,
+            keychain: MockKeychain(),
+            localStaticKey: try Self.privateKey(seal.senderStaticPrivate),
+            remoteStaticKey: try Curve25519.KeyAgreement.PublicKey(rawRepresentation: prekey.publicKey),
+            prologue: Self.prekeyPrologue(id: prekey.id, recipientStaticKey: recipient.getStaticPublicKeyData())
+        )
+
+        let opened = try recipient.openPrekeyPayload(initiator.writeMessage(payload: payload), prekeyID: prekey.id)
+        #expect(opened.payload == payload)
+        #expect(opened.senderStaticKey == (try Self.bytes(seal.senderStaticPublic)))
+    }
+
     /// The app's seal uses a fresh ephemeral key, so its bytes differ from the
     /// file's. A responder that knows only the published prologue and key must
     /// still open it, which pins the prologues the app really uses.
@@ -173,7 +204,11 @@ struct CourierSealVectorTests {
 
         let sealed: Data
         if let prekeyID = variant.prekeyID {
-            sealed = try sender.sealPrekeyPayload(payload, recipientPrekey: PrekeyBundle.Prekey(id: prekeyID, publicKey: recipientPublic))
+            sealed = try sender.sealPrekeyPayload(
+                payload,
+                recipientPrekey: PrekeyBundle.Prekey(id: prekeyID, publicKey: recipientPublic),
+                recipientStaticKey: Self.bytes(try #require(variant.recipientStaticPublic))
+            )
         } else {
             sealed = try sender.sealCourierPayload(payload, recipientStaticKey: recipientPublic)
         }

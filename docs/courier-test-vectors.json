@@ -149,9 +149,14 @@
       "  staticKey: the recipient's Noise static key,",
       "             prologue = ASCII \"bitchat-courier-v1\"",
       "  prekey:    one of the recipient's one-time prekeys,",
-      "             prologue = ASCII \"bitchat-prekey-v1\" || BE32(prekeyID)",
+      "             prologue = ASCII \"bitchat-prekey-v2\" || BE32(prekeyID)",
+      "                        || recipientStaticPublic (17 + 4 + 32 = 53 bytes)",
       "prekeyID is the envelope's 0x05 value (the same 287454020 as envelopeTLV",
       "above), so a ciphertext cannot be opened against a different prekey.",
+      "recipientStaticPublic is the recipient's Noise static key, NOT the prekey",
+      "that recipientPublic holds. Here it is staticKey.recipientPublic, so that",
+      "appending the prekey by mistake fails this vector. The app has no",
+      "fallback to the older \"bitchat-prekey-v1\" prologue, which left it out.",
       "",
       "Pre-message: the recipient's key. Message tokens: e, es, s, ss.",
       "sealed = e.public (32) || sender static, encrypted (32 + 16)",
@@ -190,13 +195,14 @@
     },
     "prekey": {
       "prekeyID": 287454020,
-      "prologue": "626974636861742d7072656b65792d763111223344",
+      "recipientStaticPublic": "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
+      "prologue": "626974636861742d7072656b65792d763211223344675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
       "recipientPrivate": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
       "recipientPublic": "dc2cca31e8e43bbd91dff7e475cca3347eb478107d5bd765aba4ae4a30c35d44",
       "ephemeralPrivate": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
       "ephemeralPublic": "736845d54e87de09d6bb114aa7042c50a4a015bd9901d1a0026f5956533a1519",
       "sealedLength": 128,
-      "sealed": "736845d54e87de09d6bb114aa7042c50a4a015bd9901d1a0026f5956533a1519c8070629ca5c9e5313c676c1c9ca3438f5403de2e72ab6bd07544251188a7706e4602b77c4ef3cfc7fa31fff1fa5d17da40f980572b660eefb112bf3f2fa64e24fad8d600401d379df42e867c0e884afd7d62d54d105ccd3a90e1bdc5b5c4dae"
+      "sealed": "736845d54e87de09d6bb114aa7042c50a4a015bd9901d1a0026f5956533a1519c8070629ca5c9e5313c676c1c9ca3438f5403de2e72ab6bd07544251188a7706dfccdca9d9657c4a589bed72915d252ba40f980572b660eefb112bf3f2fa64e24fad8d600401d379df42e867c0e884af57c2692172b382636abdb81b1908bfaf"
     }
   }
 }
