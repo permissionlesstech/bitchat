@@ -510,36 +510,40 @@ extension ChatViewModel {
 
     /// Puts the restored DELIVERED acks back into the send queue. A relay
     /// replay cannot do this: the gift wrap of a handled message is already
-    /// recorded as processed, and the sender does not wrap it again.
+    /// recorded as processed, and the sender does not wrap it again. An ack
+    /// without a known sender address waits for the next new Nostr route.
     @MainActor
     func requeueRestoredDeliveryAcks(now: Date) {
         guard !pendingPushHandoffAckIDs.isEmpty, let identity = currentNostrIdentity() else { return }
         for messageID in pendingPushHandoffAckIDs {
-            guard let peerID = conversations.directPeerID(forMessageID: messageID),
-                  geoDMGeohashByPeerID[peerID] == nil,
-                  let message = conversations.conversation(for: .directPeer(peerID)).message(withID: messageID) else {
-                continue
+            // A location chat can hold the same message ID as the account chat.
+            for case .direct(let handle) in conversations.conversationIDs(forMessageID: messageID) {
+                let peerID = handle.routingPeerID
+                guard geoDMGeohashByPeerID[peerID] == nil,
+                      let message = conversations.conversation(for: .directPeer(peerID)).message(withID: messageID) else {
+                    continue
+                }
+                // `flushPendingDeliveryAcks` also gives an ack up after 24 hours.
+                guard now.timeIntervalSince(message.timestamp) <= 24 * 60 * 60 else {
+                    consumePendingPushHandoffAck(messageID)
+                    continue
+                }
+                guard let senderPubkey = nostrKeyMapping[peerID]
+                        ?? messageRouter.nostrTransport?.resolveRecipientNpub(for: peerID)
+                        .flatMap(FavoritesPersistenceService.nostrPubkeyHex(from:)),
+                      NostrPeerInteropStore.shared.mode(forPubkeyHex: senderPubkey)?.expectsPlaintextRumor != true else {
+                    continue
+                }
+                privateConversationCoordinator.queueDeferredDeliveryAck(
+                    messageID: messageID,
+                    senderPubKey: senderPubkey,
+                    from: identity,
+                    in: peerID,
+                    messageTimestamp: message.timestamp,
+                    isGeohashDM: false,
+                    consumesPushHandoffAck: true
+                )
             }
-            // `flushPendingDeliveryAcks` also gives an ack up after 24 hours.
-            guard now.timeIntervalSince(message.timestamp) <= 24 * 60 * 60 else {
-                consumePendingPushHandoffAck(messageID)
-                continue
-            }
-            guard let senderPubkey = nostrKeyMapping[peerID]
-                    ?? messageRouter.nostrTransport?.resolveRecipientNpub(for: peerID)
-                    .flatMap(FavoritesPersistenceService.nostrPubkeyHex(from:)),
-                  NostrPeerInteropStore.shared.mode(forPubkeyHex: senderPubkey)?.expectsPlaintextRumor != true else {
-                continue
-            }
-            privateConversationCoordinator.queueDeferredDeliveryAck(
-                messageID: messageID,
-                senderPubKey: senderPubkey,
-                from: identity,
-                in: peerID,
-                messageTimestamp: message.timestamp,
-                isGeohashDM: false,
-                consumesPushHandoffAck: true
-            )
         }
         privateConversationCoordinator.flushPendingDeliveryAcks(now: now)
     }

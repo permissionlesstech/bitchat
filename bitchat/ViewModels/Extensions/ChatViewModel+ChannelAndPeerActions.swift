@@ -448,6 +448,10 @@ extension ChatViewModel {
             for peerID in addedRoutes {
                 messageRouter.flushOutbox(for: peerID)
             }
+            // The saved routes can finish loading after the private history.
+            if !addedRoutes.isEmpty {
+                requeueRestoredDeliveryAcks(now: Date())
+            }
         }
         let hasHybridNostr = shouldActivateHybridNostr(forRoutes: routes)
         if networkActivationAllowed && !TestEnvironment.isRunningTests {
