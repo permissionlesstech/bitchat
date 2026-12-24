@@ -516,8 +516,8 @@ struct BLEServiceCoreTests {
 
         // The authenticated link goes away. The refusal used no rebind
         // allowance, so the sibling may rotate at once.
-        ble.messageQueue.sync {
-            ble.handleLinkEvent(.centralLinkEnded(centralUUID: "central-authenticated"))
+        ble.onEngine {
+            _ = ble.handleLinkEvent(.centralLinkEnded(centralUUID: "central-authenticated"))
         }
         let rotated = try signedAnnounce(by: makeNoiseService())
         ble._test_ingestFrame(rotated.packet, link: siblingLink)
