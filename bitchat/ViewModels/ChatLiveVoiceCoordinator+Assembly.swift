@@ -177,14 +177,10 @@ extension ChatLiveVoiceCoordinator {
                 subject.send(())
             }
         }
-        return subject
-            .handleEvents(receiveCancel: {
-                Task { @MainActor in
-                    activeChannelToken.cancel()
-                    statusToken.cancel()
-                }
-            })
-            .eraseToAnyPublisher()
+        return ObservationToken.cancelTokensOnDispose(
+            [activeChannelToken, statusToken],
+            for: subject
+        )
     }
     #endif
 
