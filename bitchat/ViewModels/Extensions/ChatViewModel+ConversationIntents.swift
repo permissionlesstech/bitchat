@@ -22,6 +22,7 @@ struct PendingPrivateChatClear {
     let localPeerID: PeerID
     let nickname: String
     let outgoingMedia: [BitchatMessage]
+    let cancelledSendFailureReasons: [String: String]
 }
 
 extension ChatViewModel {
@@ -124,11 +125,14 @@ extension ChatViewModel {
         // Send ownership is canceled at command time even when another clear
         // transaction is ahead in the queue. UI and files remain untouched
         // until this request's receiver journal commit succeeds.
+        var cancelledSendFailureReasons: [String: String] = [:]
         for message in outgoingMedia {
-            mediaTransferCoordinator
+            if let reason = mediaTransferCoordinator
                 .cancelMediaTransferForConversationClear(
                     messageID: message.id
-                )
+                ) {
+                cancelledSendFailureReasons[message.id] = reason
+            }
         }
 
         queuedPrivateChatClears.append(PendingPrivateChatClear(
@@ -142,7 +146,8 @@ extension ChatViewModel {
             ),
             localPeerID: localPeerID,
             nickname: currentNickname,
-            outgoingMedia: outgoingMedia
+            outgoingMedia: outgoingMedia,
+            cancelledSendFailureReasons: cancelledSendFailureReasons
         ))
         startNextPrivateChatClearIfNeeded()
     }
@@ -268,6 +273,14 @@ extension ChatViewModel {
                     "Refusing to clear private chat without durable media tombstones peer=\(peerID.id.prefix(8))…",
                     category: .session
                 )
+                for message in outgoingMedia {
+                    if let reason = request.cancelledSendFailureReasons[message.id] {
+                        _ = deliveryCoordinator.updateMessageDeliveryStatus(
+                            message.id,
+                            status: .failed(reason: reason)
+                        )
+                    }
+                }
                 notifyPrivateMediaDeletionRefused(peerID: peerID)
                 completion()
                 return
@@ -335,6 +348,14 @@ extension ChatViewModel {
                     conversations.removeMessages(from: conversationID) {
                         removableOutgoingIDs.contains($0.id)
                     }
+                }
+            }
+            for message in outgoingMedia where !removableOutgoingIDs.contains(message.id) {
+                if let reason = request.cancelledSendFailureReasons[message.id] {
+                    _ = deliveryCoordinator.updateMessageDeliveryStatus(
+                        message.id,
+                        status: .failed(reason: reason)
+                    )
                 }
             }
 

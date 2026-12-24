@@ -281,9 +281,27 @@ extension ChatMediaTransferCoordinator {
     }
 
     /// Lets `/clear` cancel send ownership without implicitly deciding which
-    /// bubbles/files its deletion transaction may remove.
-    func cancelMediaTransferForConversationClear(messageID: String) {
+    /// bubbles/files its deletion transaction may remove. Returns the terminal
+    /// failure reason when an in-flight or unconfirmed retained send was
+    /// stopped, so any kept bubble does not remain stuck in `.sending`.
+    @discardableResult
+    func cancelMediaTransferForConversationClear(messageID: String) -> String? {
+        let cancelledFailureReason: String?
+        if let record = reconnectRetryRecords[messageID] {
+            if case .locallyCompleted = record.idleOutcome,
+               record.activeTransferID == nil {
+                cancelledFailureReason = nil
+            } else {
+                cancelledFailureReason = expiryFailureReason(for: record)
+            }
+        } else if messageIDToTransferId[messageID] != nil
+                    || pendingInitialCapabilityReprobes[messageID] != nil {
+            cancelledFailureReason = privateMediaNotDeliveredReason
+        } else {
+            cancelledFailureReason = nil
+        }
         cancelAllMediaSendOwners(messageID: messageID)
+        return cancelledFailureReason
     }
 
     func deleteMediaMessage(messageID: String) {
