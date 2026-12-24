@@ -444,7 +444,8 @@ final class CommandProcessor {
             // List blocked users (mesh/Noise contacts) and geohash (Nostr) blocks
             let meshBlocked = contextProvider?.blockedUsers ?? []
             var blockedNicknames = Set<String>(contextProvider?.blockedPeerNicknames() ?? [])
-            if let peers = meshService?.getPeerNicknames() {
+            if contextProvider?.usesUnifiedBlockTargetResolution != true,
+               let peers = meshService?.getPeerNicknames() {
                 for (peerID, nickname) in peers {
                     if let fingerprint = meshService?.getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint(),
                        meshBlocked.contains(fingerprint) || identityManager.isBlocked(fingerprint: fingerprint) {
@@ -1151,9 +1152,12 @@ extension ChatViewModel {
 
     var usesUnifiedBlockTargetResolution: Bool { true }
 
-    func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)? {
-        // Include live peers, offline favorites, Nostr route contacts, Noise-keyed
-        // direct conversations, and persisted blocked social identities.
+    /// Everyone `/block` and `/unblock` can name, by fingerprint: live peers,
+    /// offline favorites, Nostr route contacts, Noise-keyed direct
+    /// conversations, and persisted blocked social identities.
+    private func blockCommandCandidates(
+        includeBlocked: Bool
+    ) -> [String: (peerID: PeerID, nickname: String, displayName: String)] {
         var candidatesByFingerprint: [String: (peerID: PeerID, nickname: String, displayName: String)] = [:]
 
         func recordCandidate(peerID: PeerID, fingerprint: String, rawNickname: String) {
@@ -1225,9 +1229,18 @@ extension ChatViewModel {
                     $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? PeerID(hexData: $0) : nil
                 } ?? shortPeerID
                 recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: "")
+                if candidatesByFingerprint[fp] == nil {
+                    // No name is known. The people list shows the same digits.
+                    let idPrefix = String(shortPeerID.id.prefix(8))
+                    candidatesByFingerprint[fp] = (peerID, idPrefix, idPrefix)
+                }
             }
         }
+        return candidatesByFingerprint
+    }
 
+    func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)? {
+        let candidatesByFingerprint = blockCommandCandidates(includeBlocked: includeBlocked)
         let lookupRows: [(id: String, nickname: String, displayName: String)] = candidatesByFingerprint.map { _, entry in
             (id: entry.peerID.id, nickname: entry.nickname, displayName: entry.displayName)
         }
@@ -1238,35 +1251,17 @@ extension ChatViewModel {
         return (match.value.peerID, match.key)
     }
 
+    /// One name per blocked person, in the form that `/unblock` accepts. Uses
+    /// the same candidates as the lookup, so the two cannot disagree.
     func blockedPeerNicknames() -> [String] {
-        var names = Set<String>()
-        for peer in unifiedPeerService.peers {
-            if let fp = resolvePeerFingerprint(for: peer.peerID), identityManager.isBlocked(fingerprint: fp) {
-                names.insert(peer.displayName)
-            }
+        let candidatesByFingerprint = blockCommandCandidates(includeBlocked: true)
+        let rowsByFingerprint = candidatesByFingerprint.mapValues { entry in
+            (id: entry.peerID.id, nickname: entry.nickname, displayName: entry.displayName)
         }
-        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
-        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            let fp = noiseKey.sha256Fingerprint()
-            if identityManager.isBlocked(fingerprint: fp), !rel.peerNickname.isEmpty {
-                names.insert(rel.peerNickname)
-            }
-        }
-        for (noiseKey, route) in nostrPeerRouteStore.routes
-        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            let fp = noiseKey.sha256Fingerprint()
-            if identityManager.isBlocked(fingerprint: fp), !route.peerNickname.isEmpty {
-                names.insert(route.peerNickname)
-            }
-        }
-        for social in identityManager.getBlockedSocialIdentities() where social.isBlocked {
-            let petname = social.localPetname?.trimmedOrNilIfEmpty
-            let claimed = social.claimedNickname.trimmedOrNilIfEmpty
-            if let display = petname ?? (claimed != "Unknown" ? claimed : nil) {
-                names.insert(display)
-            }
-        }
-        return Array(names)
+        let rows = Array(rowsByFingerprint.values)
+        return rowsByFingerprint
+            .filter { identityManager.isBlocked(fingerprint: $0.key) }
+            .map { NicknameLookup.listedName(for: $0.value, among: rows) }
     }
 
     @discardableResult
