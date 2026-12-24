@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import Observation
 import SwiftUI
+import Synchronization
 
 
 struct MeshPeerRow: Identifiable, Equatable {
@@ -66,10 +67,9 @@ struct RecentChatRow: Identifiable, Equatable {
 /// Thread-safe in-memory cache for a `UserDefaults.standard` string-set key so
 /// hot inbox rebuilds avoid repeated defaults decoding. Custom `UserDefaults`
 /// instances (used by isolated tests) bypass the cache.
-private final class LockedDefaultsKeySetCache: @unchecked Sendable {
+private final class LockedDefaultsKeySetCache: Sendable {
     private let storageKey: String
-    private let lock = NSLock()
-    private var standardCache: Set<String>?
+    private let standardCache = Mutex<Set<String>?>(nil)
 
     init(storageKey: String) {
         self.storageKey = storageKey
@@ -79,30 +79,27 @@ private final class LockedDefaultsKeySetCache: @unchecked Sendable {
         guard defaults === UserDefaults.standard else {
             return Set(defaults.stringArray(forKey: storageKey) ?? [])
         }
-        lock.lock()
-        defer { lock.unlock() }
-        if let cached = standardCache {
-            return cached
+        let storageKey = self.storageKey
+        return standardCache.withLock { cached in
+            if let cached {
+                return cached
+            }
+            let loaded = Set(defaults.stringArray(forKey: storageKey) ?? [])
+            cached = loaded
+            return loaded
         }
-        let loaded = Set(defaults.stringArray(forKey: storageKey) ?? [])
-        standardCache = loaded
-        return loaded
     }
 
     func persist(_ keys: Set<String>, in defaults: UserDefaults) {
         if defaults === UserDefaults.standard {
-            lock.lock()
-            standardCache = keys
-            lock.unlock()
+            standardCache.withLock { $0 = keys }
         }
         defaults.set(Array(keys).sorted(), forKey: storageKey)
     }
 
     func clear(in defaults: UserDefaults) {
         if defaults === UserDefaults.standard {
-            lock.lock()
-            standardCache = []
-            lock.unlock()
+            standardCache.withLock { $0 = [] }
         }
         defaults.removeObject(forKey: storageKey)
     }
