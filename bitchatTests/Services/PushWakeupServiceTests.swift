@@ -786,7 +786,8 @@ struct PushWakeupServiceTests {
             "https://new.example/v1/register"
         ])
         let registration = try #require(requests.last?.httpBody)
-        #expect(String(decoding: registration, as: UTF8.self).contains(latestToken.hexEncodedString()))
+        let body = try #require(String(bytes: registration, encoding: .utf8))
+        #expect(body.contains(latestToken.hexEncodedString()))
         // A panic wipe must reach the gateway that has the latest token.
         #expect(service.preparePanicRevocation()?.request.url?.host == "new.example")
     }
