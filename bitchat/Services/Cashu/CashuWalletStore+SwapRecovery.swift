@@ -55,7 +55,7 @@ extension CashuWalletStore {
             guard wipeGeneration == gen else { return true }
             let consumedIDs = Set(entries.map(\.id))
             proofs.removeAll { consumedIDs.contains($0.id) }
-            recordClaimedInputProofs(inputProofs, mintURL: mintURL)
+            recordClaimedInputProofs(inputProofs, mintURL: mintURL, unit: unit)
             proofs.append(contentsOf: swapped.map {
                 StoredCashuProof(
                     mintURL: mintURL,
@@ -505,7 +505,7 @@ extension CashuWalletStore {
                         if intent.origin == nil && isClaim && settledClaimTxIDs.isEmpty {
                             hasLegacyClaimInput = true
                         }
-                        recordClaimedInputProofs(intent.inputProofs, mintURL: canonicalMint)
+                        recordClaimedInputProofs(intent.inputProofs, mintURL: canonicalMint, unit: intent.unit)
                         var existingIDs = Set(proofs.map(\.id))
                         for p in recovered {
                             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)

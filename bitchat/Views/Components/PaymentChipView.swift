@@ -154,6 +154,35 @@ struct PaymentChipView: View {
         return parts.joined(separator: ", ")
     }
 
+    /// Where the amount on a Cashu chip comes from.
+    enum CashuAmountSource: Equatable {
+        /// The token's own total. Only while the chip says nothing about the wallet.
+        case declaredByToken
+        /// The wallet's figure for what it took, or `nil` when it has none. A chip that
+        /// reports a claim never shows the amount the token declares.
+        case creditedByWallet(amount: Int?, unit: String)
+    }
+
+    /// "500 sat · mint.example.com", degrading to `fallback` when the token did not decode
+    /// (V4 payloads we can't walk, malformed input…) or there is nothing to show.
+    static func cashuPrimaryLabel(
+        info: CashuTokenDecoder.TokenInfo?,
+        amount source: CashuAmountSource,
+        fallback: String
+    ) -> String {
+        guard let info else { return fallback }
+        var parts: [String] = []
+        switch source {
+        case .declaredByToken:
+            if let amount = info.displayAmount { parts.append(amount) }
+        case .creditedByWallet(let amount, let unit):
+            // Shown only with the unit the token summary already cleared for display.
+            if let amount, unit == info.unit ?? "sat" { parts.append("\(amount) \(unit)") }
+        }
+        if let host = info.mintHost { parts.append(host) }
+        return parts.isEmpty ? fallback : parts.joined(separator: " · ")
+    }
+
     /// Whether a tap claims the token into the built-in wallet. Never on the
     /// sender's own chip, where a claim would silently cancel the payment.
     static func offersClaim(hasCashuToken: Bool, isOwnMessage: Bool, isAlreadyClaimed: Bool) -> Bool {
@@ -239,6 +268,8 @@ private struct CashuPaymentChipBody: View {
     @State private var isClaiming = false
     @State private var claimStatusText: String?
     @State private var claimErrorText: String?
+    /// What the claim made from this chip credited. Used until the wallet's records answer.
+    @State private var claimOutcomeAmount: PaymentChipView.CashuAmountSource?
 
     private var activeAlertTitle: String {
         switch activeAlert {
@@ -249,9 +280,9 @@ private struct CashuPaymentChipBody: View {
         }
     }
 
-    private var isAlreadyInWallet: Bool {
-        guard let token = bareCashuToken else { return false }
-        return wallet.isTokenClaimed(token)
+    private var walletClaimState: CashuTokenClaimState {
+        guard let token = bareCashuToken else { return .unclaimed }
+        return wallet.tokenClaimState(token)
     }
 
     private var isPendingOfflineInWallet: Bool {
@@ -265,22 +296,23 @@ private struct CashuPaymentChipBody: View {
     }
     private var border: Color { fgColor.opacity(0.25) }
 
-    /// "500 sat · mint.example.com", degrading to the generic label when the
-    /// token didn't decode (V4 payloads we can't walk, malformed input…).
-    private var primaryLabel: String {
-        guard let info = cashuInfo else { return paymentType.label }
-        var parts: [String] = []
-        if let amount = info.displayAmount { parts.append(amount) }
-        if let host = info.mintHost { parts.append(host) }
-        return parts.isEmpty ? paymentType.label : parts.joined(separator: " · ")
+    private func primaryLabel(for claimState: CashuTokenClaimState) -> String {
+        let source: PaymentChipView.CashuAmountSource
+        if case .claimed(let amount, let unit) = claimState {
+            source = .creditedByWallet(amount: amount, unit: unit)
+        } else {
+            source = claimOutcomeAmount ?? .declaredByToken
+        }
+        return PaymentChipView.cashuPrimaryLabel(info: cashuInfo, amount: source, fallback: paymentType.label)
     }
 
     private var memoLabel: String? { cashuInfo?.memo }
 
     var body: some View {
-        let alreadyClaimed = isAlreadyInWallet
+        let claimState = walletClaimState
+        let alreadyClaimed = claimState != .unclaimed
         let pendingOffline = isPendingOfflineInWallet
-        let label = primaryLabel
+        let label = primaryLabel(for: claimState)
         Button {
             claimIntoNativeWallet(alreadyClaimed: alreadyClaimed)
         } label: {
@@ -373,7 +405,7 @@ private struct CashuPaymentChipBody: View {
             case .untrustedMint:
                 Button(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet")) {
                     activeAlert = nil
-                    claimIntoNativeWallet(alreadyClaimed: isAlreadyInWallet, allowUntrustedMint: true)
+                    claimIntoNativeWallet(alreadyClaimed: walletClaimState != .unclaimed, allowUntrustedMint: true)
                 }
                 Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {
                     activeAlert = nil
@@ -425,6 +457,7 @@ private struct CashuPaymentChipBody: View {
                 )
                 switch outcome {
                 case .claimedOnline(let amount, let unit, _):
+                    claimOutcomeAmount = .creditedByWallet(amount: amount, unit: unit)
                     claimStatusText = String(
                         format: String(localized: "cashu.chip.claimed_amount", defaultValue: "Claimed %lld %@", comment: "Confirmation after claiming Cashu ecash online"),
                         locale: .current,
@@ -432,6 +465,7 @@ private struct CashuPaymentChipBody: View {
                         unit
                     )
                 case .savedOfflinePendingSwap(let amount, let unit, _, let verified):
+                    claimOutcomeAmount = .creditedByWallet(amount: amount, unit: unit)
                     claimStatusText = verified
                         ? String(
                             format: String(localized: "cashu.chip.saved_offline_verified", defaultValue: "Saved %lld %@ offline (DLEQ ✓)", comment: "Confirmation when Cashu ecash is saved offline with DLEQ verification"),
@@ -446,6 +480,7 @@ private struct CashuPaymentChipBody: View {
                             unit
                         )
                 case .alreadyClaimed:
+                    claimOutcomeAmount = .creditedByWallet(amount: nil, unit: cashuInfo?.unit ?? "sat")
                     claimStatusText = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
                 }
             } catch CashuWalletError.untrustedMint(let mintURL) {

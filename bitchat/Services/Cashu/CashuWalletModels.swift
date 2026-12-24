@@ -1,3 +1,5 @@
+import BitFoundation
+import CryptoKit
 import Foundation
 
 enum StoredProofStatus: String, Codable, Equatable, Sendable {
@@ -20,9 +22,26 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
         "\(canonicalMintURL)|\(keysetID)|\(secret)"
     }
 
+    /// Digest of everything that makes a proof worth what it says: mint, unit, keyset,
+    /// secret, amount and the mint's signature point. The proof ID has no amount and no
+    /// signature, so anyone who knows a secret can write a token with the same ID and
+    /// another amount. Only this digest says that a proof in a token is one the wallet took.
+    static func makeClaimFingerprint(canonicalMintURL: String, unit: String, proof: CashuProof) -> String {
+        var hasher = SHA256()
+        for field in [canonicalMintURL, unit, proof.id, proof.secret, String(proof.amount), proof.C.lowercased()] {
+            // Length-prefixed, so no secret or unit can shift one field into the next.
+            let bytes = Data(field.utf8)
+            withUnsafeBytes(of: UInt64(bytes.count).bigEndian) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: bytes)
+        }
+        return Data(hasher.finalize()).hexEncodedString()
+    }
+
     /// Cached in-memory canonical proof ID (omitted from `CodingKeys` so JSON
     /// persistence stays secret-minimal and backwards-compatible).
     let id: String
+    /// Cached in memory like `id`, and not persisted.
+    let claimFingerprint: String
     let mintURL: String
     let unit: String
     let proof: CashuProof
@@ -45,6 +64,7 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
         let canonical = CashuProtocol.canonicalMintURL(mintURL)
         self.mintURL = canonical
         self.id = Self.makeID(canonicalMintURL: canonical, keysetID: proof.id, secret: proof.secret)
+        self.claimFingerprint = Self.makeClaimFingerprint(canonicalMintURL: canonical, unit: unit, proof: proof)
         self.unit = unit
         self.proof = proof
         self.status = status
@@ -66,6 +86,7 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
         unit = try c.decode(String.self, forKey: .unit)
         proof = try c.decode(CashuProof.self, forKey: .proof)
         id = Self.makeID(canonicalMintURL: canonical, keysetID: proof.id, secret: proof.secret)
+        claimFingerprint = Self.makeClaimFingerprint(canonicalMintURL: canonical, unit: unit, proof: proof)
         status = try c.decode(StoredProofStatus.self, forKey: .status)
         dleqVerifiedOffline = try c.decode(Bool.self, forKey: .dleqVerifiedOffline)
         addedAt = try c.decode(Date.self, forKey: .addedAt)
@@ -102,6 +123,10 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
 
     /// A send the recipient has not claimed yet, so its proofs can still be reclaimed.
     var isReclaimablePendingSend: Bool { direction == .sent && state == .pendingRecipient }
+
+    /// The amount to show. A claim saved offline keeps the token's own total in `amount`.
+    /// Once it is confirmed, the wallet shows what settled, after the mint's fee.
+    var displayAmount: Int { state == .confirmed ? settledClaimAmount ?? amount : amount }
 
     init(
         id: String,
@@ -159,6 +184,14 @@ enum CashuClaimOutcome: Equatable, Sendable {
     case claimedOnline(amount: Int, unit: String, mintHost: String)
     case savedOfflinePendingSwap(amount: Int, unit: String, mintHost: String, dleqVerified: Bool)
     case alreadyClaimed
+}
+
+/// What the wallet's own records say about a token shown in chat.
+enum CashuTokenClaimState: Equatable, Sendable {
+    case unclaimed
+    /// The wallet took this token. `amount` is the wallet's own figure, never the one the
+    /// token declares, and `nil` when the wallet has no figure for the whole token.
+    case claimed(amount: Int?, unit: String)
 }
 
 enum CashuWalletError: Error, Equatable, LocalizedError {

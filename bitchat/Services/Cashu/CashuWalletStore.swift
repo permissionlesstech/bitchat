@@ -139,6 +139,11 @@ final class CashuWalletStore {
         /// Original input proof IDs (`mintURL|keysetID|secret`) already swapped online
         /// so retrying a partially failed multi-mint V3 token skips completed entries.
         var claimedInputProofIDs: [String]
+        /// Claim fingerprints (`StoredCashuProof.makeClaimFingerprint`) of the same swapped
+        /// inputs. An ID alone does not say which amount or signature the wallet took, so
+        /// only an entry here lets a token read as claimed. IDs written before this list
+        /// existed have no entry.
+        var claimedInputFingerprints: [String]
         /// Canonical mint URLs explicitly approved by the user for mint contact.
         var trustedMintURLs: [String]
 
@@ -150,6 +155,7 @@ final class CashuWalletStore {
             transactions: [CashuWalletTransaction] = [],
             pendingSwaps: [PendingSwapIntent] = [],
             claimedInputProofIDs: [String] = [],
+            claimedInputFingerprints: [String] = [],
             trustedMintURLs: [String] = []
         ) {
             self.version = version
@@ -159,12 +165,13 @@ final class CashuWalletStore {
             self.transactions = transactions
             self.pendingSwaps = pendingSwaps
             self.claimedInputProofIDs = claimedInputProofIDs
+            self.claimedInputFingerprints = claimedInputFingerprints
             self.trustedMintURLs = trustedMintURLs
         }
 
         private enum CodingKeys: String, CodingKey {
             case version, proofs, cachedKeysets, cachedKeysetFees, transactions, pendingSwaps, claimedInputProofIDs
-            case trustedMintURLs
+            case claimedInputFingerprints, trustedMintURLs
         }
 
         init(from decoder: Decoder) throws {
@@ -176,6 +183,7 @@ final class CashuWalletStore {
             transactions = try c.decode([CashuWalletTransaction].self, forKey: .transactions)
             pendingSwaps = try c.decodeIfPresent([PendingSwapIntent].self, forKey: .pendingSwaps) ?? []
             claimedInputProofIDs = try c.decodeIfPresent([String].self, forKey: .claimedInputProofIDs) ?? []
+            claimedInputFingerprints = try c.decodeIfPresent([String].self, forKey: .claimedInputFingerprints) ?? []
             trustedMintURLs = try c.decodeIfPresent([String].self, forKey: .trustedMintURLs) ?? []
         }
     }
@@ -192,20 +200,24 @@ final class CashuWalletStore {
     @ObservationIgnored var claimedInputProofIDs: [String] = [] {
         didSet { invalidateClaimLookupCache() }
     }
-    /// Lazily rebuilt O(1) lookup indexes backing `isTokenClaimed(_:)` so
+    @ObservationIgnored var claimedInputFingerprints: [String] = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
+    /// Lazily rebuilt O(1) lookup indexes backing `tokenClaimState(_:)` so
     /// SwiftUI `PaymentChipView` renders never re-decode CBOR/JSON on scroll.
     var claimLookupVersion: UInt64 = 0
     @ObservationIgnored var claimIndexBuiltVersion: UInt64 = UInt64.max
-    @ObservationIgnored var cachedKnownProofIDs: Set<String> = []
-    @ObservationIgnored var cachedReceivedTokenStrings: Set<String> = []
+    @ObservationIgnored var cachedKnownProofFingerprints: Set<String> = []
+    /// What the wallet credited for each token string it recorded on a received entry.
+    @ObservationIgnored var cachedReceivedTokenCredits: [String: (amount: Int, unit: String)] = [:]
     @ObservationIgnored var cachedPendingOfflineTokenStrings: Set<String> = []
-    @ObservationIgnored var tokenClaimedCache: [String: (version: UInt64, claimed: Bool)] = [:]
+    @ObservationIgnored var tokenClaimStateCache: [String: (version: UInt64, state: CashuTokenClaimState)] = [:]
     static let maxTokenClaimedCacheEntries = 512
 
     func invalidateClaimLookupCache() {
         claimLookupVersion &+= 1
-        if tokenClaimedCache.count > Self.maxTokenClaimedCacheEntries {
-            tokenClaimedCache.removeAll(keepingCapacity: true)
+        if tokenClaimStateCache.count > Self.maxTokenClaimedCacheEntries {
+            tokenClaimStateCache.removeAll(keepingCapacity: true)
         }
     }
     /// In-flight swap input proof IDs reserved synchronously BEFORE any network
@@ -217,6 +229,10 @@ final class CashuWalletStore {
     /// `claimToken` call before any network `await` so concurrent multi-mint claims
     /// cannot race on later entries while earlier mints are mid-swap.
     @ObservationIgnored var inFlightClaimProofIDs: Set<String> = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
+    /// Claim fingerprints of the same in-flight proofs.
+    @ObservationIgnored var inFlightClaimFingerprints: Set<String> = [] {
         didSet { invalidateClaimLookupCache() }
     }
     /// IDs of `PendingSwapIntent` entries currently owned by a live `swapProofsWithMint`
@@ -474,68 +490,116 @@ final class CashuWalletStore {
         guard claimIndexBuiltVersion != claimLookupVersion else { return }
         let claimedInputSet = Set(claimedInputProofIDs)
         var outboundOrUnclaimedIDs = Set<String>()
-        var known = Set<String>()
-        let pendingIDs = pendingSwapInputIDs
-        known.reserveCapacity(proofs.count + claimedInputSet.count + pendingIDs.count + inFlightClaimProofIDs.count)
+        var known = Set(claimedInputFingerprints)
+        known.reserveCapacity(proofs.count + claimedInputFingerprints.count + inFlightClaimFingerprints.count)
         for stored in proofs {
             switch stored.status {
             case .unspent, .pendingClaim:
-                known.insert(stored.id)
+                known.insert(stored.claimFingerprint)
             case .pendingSend, .spent:
                 // Outbound `.pendingSend` and `.spent` proofs (unless actually claimed inbound
                 // and recorded in `claimedInputProofIDs`) must not mark sender bubbles as claimed.
-                if !claimedInputSet.contains(stored.id) {
+                if claimedInputSet.contains(stored.id) {
+                    known.insert(stored.claimFingerprint)
+                } else {
                     outboundOrUnclaimedIDs.insert(stored.id)
                 }
             }
         }
-        known.formUnion(claimedInputSet)
-        known.formUnion(pendingIDs.subtracting(outboundOrUnclaimedIDs))
-        known.formUnion(inFlightClaimProofIDs)
-        var received = Set<String>()
+        for intent in pendingSwaps {
+            for input in intent.inputProofs {
+                let inputID = StoredCashuProof.makeID(canonicalMintURL: intent.mintURL, keysetID: input.id, secret: input.secret)
+                guard !outboundOrUnclaimedIDs.contains(inputID) else { continue }
+                known.insert(StoredCashuProof.makeClaimFingerprint(
+                    canonicalMintURL: intent.mintURL,
+                    unit: intent.unit,
+                    proof: input
+                ))
+            }
+        }
+        known.formUnion(inFlightClaimFingerprints)
+        var received: [String: (amount: Int, unit: String)] = [:]
         var pendingOffline = Set<String>()
         for tx in transactions {
             guard let tokenString = tx.tokenString else { continue }
-            if (tx.direction == .received || tx.direction == .reclaimed) && tx.state != .failed {
-                received.insert(tokenString)
+            if (tx.direction == .received || tx.direction == .reclaimed) && tx.state != .failed,
+               received[tokenString] == nil {
+                // Newest entry first, so a string claimed again later keeps its latest figure.
+                received[tokenString] = (tx.displayAmount, tx.unit)
             }
             if tx.direction == .received && tx.state == .pendingOffline {
                 pendingOffline.insert(tokenString)
             }
         }
-        cachedKnownProofIDs = known
-        cachedReceivedTokenStrings = received
+        cachedKnownProofFingerprints = known
+        cachedReceivedTokenCredits = received
         cachedPendingOfflineTokenStrings = pendingOffline
         claimIndexBuiltVersion = claimLookupVersion
     }
 
     /// Checks whether every proof in a given bearer token string has already been claimed into this wallet.
-    /// Uses O(1) version-indexed memoization so repeated SwiftUI `body` evaluations never re-decode CBOR/JSON.
     func isTokenClaimed(_ rawToken: String) -> Bool {
-        if let cached = tokenClaimedCache[rawToken], cached.version == claimLookupVersion {
-            return cached.claimed
+        tokenClaimState(rawToken) != .unclaimed
+    }
+
+    /// Says whether this wallet took a token, and how much it took.
+    /// Uses O(1) version-indexed memoization so repeated SwiftUI `body` evaluations never re-decode CBOR/JSON.
+    func tokenClaimState(_ rawToken: String) -> CashuTokenClaimState {
+        if let cached = tokenClaimStateCache[rawToken], cached.version == claimLookupVersion {
+            return cached.state
         }
         ensureClaimLookupIndexCurrent()
-        if tokenClaimedCache.count >= Self.maxTokenClaimedCacheEntries {
-            tokenClaimedCache.removeAll(keepingCapacity: true)
+        if tokenClaimStateCache.count >= Self.maxTokenClaimedCacheEntries {
+            tokenClaimStateCache.removeAll(keepingCapacity: true)
         }
-        // Fast O(1) check before touching CBOR/JSON decoding.
-        if cachedReceivedTokenStrings.contains(rawToken) {
-            tokenClaimedCache[rawToken] = (claimLookupVersion, true)
-            return true
-        }
-        guard let decoded = try? CashuProtocol.decodeTokens(from: rawToken), !decoded.isEmpty else {
-            tokenClaimedCache[rawToken] = (claimLookupVersion, false)
-            return false
-        }
-        let knownIDs = cachedKnownProofIDs
-        let allProofsStored = decoded.allSatisfy { token in
-            !token.proofs.isEmpty && token.proofs.allSatisfy { proof in
-                knownIDs.contains(StoredCashuProof.makeID(mintURL: token.mintURL, keysetID: proof.id, secret: proof.secret))
+        let state = resolveTokenClaimState(rawToken)
+        tokenClaimStateCache[rawToken] = (claimLookupVersion, state)
+        return state
+    }
+
+    private func resolveTokenClaimState(_ rawToken: String) -> CashuTokenClaimState {
+        let decoded = (try? CashuProtocol.decodeTokens(from: rawToken)) ?? []
+        // What the history holds for this exact string, when it speaks for the whole token.
+        // An entry carries the string of a token with several mint entries only on the last one.
+        let credited = decoded.count == 1 ? cachedReceivedTokenCredits[rawToken] : nil
+        // 1. Every proof is one the wallet holds or swapped: same mint, unit, keyset, secret,
+        //    amount and signature point. The amount is the one in the history (net of the
+        //    mint's fee), or else the sum of those proofs, where a repeated proof counts once.
+        if let first = decoded.first, decoded.allSatisfy({ !$0.proofs.isEmpty && $0.unit == first.unit }) {
+            let knownFingerprints = cachedKnownProofFingerprints
+            var counted = Set<String>()
+            var amount = 0
+            var everyProofMatches = true
+            for token in decoded where everyProofMatches {
+                let canonicalMint = CashuProtocol.canonicalMintURL(token.mintURL)
+                for proof in token.proofs {
+                    let fingerprint = StoredCashuProof.makeClaimFingerprint(
+                        canonicalMintURL: canonicalMint,
+                        unit: token.unit,
+                        proof: proof
+                    )
+                    guard knownFingerprints.contains(fingerprint) else {
+                        everyProofMatches = false
+                        break
+                    }
+                    if counted.insert(fingerprint).inserted {
+                        amount = Self.saturatingAdd(amount, proof.amount)
+                    }
+                }
+            }
+            if everyProofMatches {
+                if let credited, credited.unit == first.unit {
+                    return .claimed(amount: credited.amount, unit: first.unit)
+                }
+                return .claimed(amount: amount, unit: first.unit)
             }
         }
-        tokenClaimedCache[rawToken] = (claimLookupVersion, allProofsStored)
-        return allProofsStored
+        // 2. The wallet recorded this exact string when it claimed the token. This covers
+        //    claims made before fingerprints were kept. Only the history's figure is given.
+        if let recorded = cachedReceivedTokenCredits[rawToken] {
+            return .claimed(amount: credited?.amount, unit: recorded.unit)
+        }
+        return .unclaimed
     }
 
     /// Pre-caches a mint's keyset public keys for offline NUT-12 DLEQ verification and NUT-03 swaps.
@@ -556,17 +620,19 @@ final class CashuWalletStore {
         transactions.removeAll(keepingCapacity: false)
         pendingSwaps.removeAll(keepingCapacity: false)
         claimedInputProofIDs.removeAll(keepingCapacity: false)
+        claimedInputFingerprints.removeAll(keepingCapacity: false)
         reservedProofIDs.removeAll(keepingCapacity: false)
         inFlightClaimProofIDs.removeAll(keepingCapacity: false)
+        inFlightClaimFingerprints.removeAll(keepingCapacity: false)
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
         swapRecoveryBackoff.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         cachedKeysetFees.removeAll(keepingCapacity: false)
         trustedMintURLs.removeAll(keepingCapacity: false)
-        cachedKnownProofIDs.removeAll(keepingCapacity: false)
-        cachedReceivedTokenStrings.removeAll(keepingCapacity: false)
+        cachedKnownProofFingerprints.removeAll(keepingCapacity: false)
+        cachedReceivedTokenCredits.removeAll(keepingCapacity: false)
         cachedPendingOfflineTokenStrings.removeAll(keepingCapacity: false)
-        tokenClaimedCache.removeAll(keepingCapacity: false)
+        tokenClaimStateCache.removeAll(keepingCapacity: false)
         claimIndexBuiltVersion = UInt64.max
         encryptionKey = nil
         loadUnavailable = false
