@@ -228,15 +228,22 @@ enum PrivacyModeSettings {
         currentMode(in: defaults) == .stealth
     }
 
+    /// Switches the mode. Leaving Stealth Mode turns encrypted local history on.
+    /// Choosing Everyday Mode while it is already active keeps the current
+    /// history setting: "Get Started" in onboarding does exactly that, and a 1.x
+    /// upgrade that starts in Everyday Mode must stay RAM-only.
     static func setMode(
         _ newMode: PrivacyMode,
         in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
+        let previousMode = currentMode(in: defaults)
         defaults.set(newMode.rawValue, forKey: modeKey)
         switch newMode {
         case .everyday:
-            defaults.set(true, forKey: persistHistoryKey)
+            if previousMode != .everyday {
+                defaults.set(true, forKey: persistHistoryKey)
+            }
         case .stealth:
             defaults.set(false, forKey: persistHistoryKey)
             NostrTransport.sharedAckPacer.purgeReadReceipts()

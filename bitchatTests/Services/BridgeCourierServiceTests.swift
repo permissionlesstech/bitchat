@@ -1032,7 +1032,7 @@ struct BridgeCourierServiceTests {
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
         // Re-seed and verify Stealth cold launch also scrubs stale disk and refuses background/terminate writes.
-        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: NotificationCenter())
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: NotificationCenter())
         let reseeded = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
         reseeded.sealResult = makeEnvelope(recipientKey: recipientKey)
         reseeded.service.depositDrop(content: "reseeded", messageID: staleMessageID, recipientNoiseKey: recipientKey)
