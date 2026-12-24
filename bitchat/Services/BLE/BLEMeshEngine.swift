@@ -270,7 +270,6 @@ final class BLEMeshEngine: @unchecked Sendable {
     var scheduledRelays = BLEScheduledRelayStore()
     let recentTrafficTracker: BLERecentTrafficMonitor
     var ingressLinks = BLEIngressLinkRegistry()
-    var openedCourierMessageIDs = BoundedIDSet(capacity: TransportConfig.courierOpenedMessageIDCap)
     let logRateLimiter: BLELogRateLimiter
     var disconnectNotifyDebouncer = BLEPeerEventDebouncer()
     var verifiedDirectAnnounceOwners = BoundedCache<String, PeerID>(capacity: 256, ttl: 60)

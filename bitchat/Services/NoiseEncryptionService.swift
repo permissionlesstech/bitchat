@@ -120,6 +120,9 @@ final class NoiseEncryptionService: @unchecked Sendable {
     // One-time prekeys for forward-secret courier sealing (lazy generation
     // inside the store; the batch is minted on first bundle build).
     private let localPrekeys: LocalPrekeyStore
+    // Which couriered messages this identity already opened, so a copy that
+    // comes back after a relaunch is not delivered again.
+    private let openedCourierMail: OpenedCourierMailStore
     
     // Session maintenance (DispatchSourceTimer works regardless of constructing thread)
     private var rekeyTimer: DispatchSourceTimer?
@@ -242,6 +245,17 @@ final class NoiseEncryptionService: @unchecked Sendable {
         self.staticIdentityKey = loadedStatic.key
         self.staticIdentityPublicKey = staticIdentityKey.publicKey
         self.usesEphemeralStaticIdentityKey = loadedStatic.isEphemeral
+        // Keyed from the identity key: the record is of no use without that
+        // key and stops matching when the identity is replaced.
+        self.openedCourierMail = OpenedCourierMailStore(
+            keychain: keychain,
+            digestKey: HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: loadedStatic.key.rawRepresentation),
+                salt: Data("bitchat-courier-opened-v1".utf8),
+                info: Data("message-digest".utf8),
+                outputByteCount: 32
+            )
+        )
 
         let loadedSigning = Self.loadOrCreateIdentityKey(
             keychain: keychain,
@@ -552,6 +566,15 @@ final class NoiseEncryptionService: @unchecked Sendable {
         localPrekeys.replenishIfNeeded()
     }
 
+    // MARK: - Opened Courier Mail
+
+    /// Records that a couriered message from `senderStaticKey` was opened.
+    /// Returns false when it was opened before, also in an earlier launch:
+    /// the caller holds another copy and must not deliver it.
+    func recordOpenedCourierMessage(_ messageID: String, from senderStaticKey: Data) -> Bool {
+        openedCourierMail.recordFirstOpen(senderStaticKey: senderStaticKey, messageID: messageID)
+    }
+
     /// Clear persistent identity (for panic mode)
     func clearPersistentIdentity() {
         // Clear from keychain
@@ -560,6 +583,8 @@ final class NoiseEncryptionService: @unchecked Sendable {
         SecureLogger.logKeyOperation(.delete, keyType: "identity keys", success: deletedStatic && deletedSigning)
         // One-time prekey privates go with the identity they were bound to.
         localPrekeys.wipe()
+        // So does the record of the courier mail that identity opened.
+        openedCourierMail.wipe()
         SecureLogger.warning("Panic mode activated - identity cleared", category: .security)
         // Stop rekey timer
         stopRekeyTimer()

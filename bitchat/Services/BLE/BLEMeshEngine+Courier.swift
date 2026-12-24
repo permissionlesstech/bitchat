@@ -248,12 +248,13 @@ extension BLEMeshEngine {
             }
             // Redundant copies of one message arrive as distinct envelopes
             // (fresh seal each: mesh couriers, bridge drops across relays),
-            // so dedup here on the inner message ID — before delivery, ack,
-            // and handshake work. A duplicate costs only the decrypt above
-            // and at most one ack ever goes out per message ID.
-            let firstOpen = onEngine {
-                openedCourierMessageIDs.insert(innerMessageID)
-            }
+            // so dedup here on the sealed sender and inner message ID — before
+            // delivery, ack, and handshake work. A duplicate costs only the
+            // decrypt above and at most one ack ever goes out per message ID.
+            // The record outlives a relaunch: nothing in the seal says when
+            // it was made, and the envelope's tag and expiry sit outside it,
+            // so an old copy can come back under a new header at any time.
+            let firstOpen = noiseService.recordOpenedCourierMessage(innerMessageID, from: senderStaticKey)
             guard firstOpen else {
                 SecureLogger.debug("📦 Dropping duplicate courier envelope for message \(innerMessageID.prefix(8))…", category: .courier)
                 return true
