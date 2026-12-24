@@ -440,6 +440,35 @@ struct CrewModeTests {
         }
     }
 
+    @Test @MainActor func crewRadarBannerConfirmsOnlyWhatWasSent() {
+        let pinSent = CrewRadarSheetView.pinBanner(for: .sent)
+        let sos = "🆘 Need Help / SOS"
+        #expect(CrewRadarSheetView.checkInBanner(sos, for: .sent) == sos)
+
+        for status: DeliveryStatus in [.sending, .failed(reason: "not delivered")] {
+            let pin = CrewRadarSheetView.pinBanner(for: status)
+            #expect(pin != pinSent)
+            #expect(pin == status.bitchatDescription)
+            #expect(CrewRadarSheetView.checkInBanner(sos, for: status) == "\(sos) · \(status.bitchatDescription)")
+        }
+    }
+
+    @Test @MainActor func crewRadarBannerIgnoresALateAnswerOfAnOlderSend() {
+        func accepts(send: Int, latest: Int, shown: String?, banner: String?) -> Bool {
+            CrewRadarSheetView.acceptsStatus(ofSend: send, latestSend: latest, shown: shown, banner: banner)
+        }
+        // The first status replaces whatever the banner shows.
+        #expect(accepts(send: 1, latest: 1, shown: nil, banner: nil))
+        #expect(accepts(send: 2, latest: 2, shown: nil, banner: "sending"))
+        // The relay's answer follows while the banner still shows this send.
+        #expect(accepts(send: 1, latest: 1, shown: "sending", banner: "sending"))
+        // Two pins show the same text, so the text alone cannot tell them apart.
+        #expect(!accepts(send: 1, latest: 2, shown: "sending", banner: "sending"))
+        // Another message, such as "invite copied", took over the banner.
+        #expect(!accepts(send: 1, latest: 1, shown: "sending", banner: "copied"))
+        #expect(!accepts(send: 1, latest: 1, shown: "sending", banner: nil))
+    }
+
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {
         let founder = makeTestMember("Alice")
         let nostrID = try NostrIdentity.generate()

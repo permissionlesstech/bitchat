@@ -494,8 +494,8 @@ struct ObservableStoresAndViewDITests {
                 radarStore: services.crewRadarStore,
                 locationManager: services.locationStateManager,
                 triBandRadio: services.triBandRadioCoordinator,
-                onSendLocationBeacon: { _ in },
-                onSendCheckIn: { _, _ in },
+                onSendLocationBeacon: { _, _ in },
+                onSendCheckIn: { _, _, _ in },
                 onOpenWalkieTalkie: {}
             )
         )
