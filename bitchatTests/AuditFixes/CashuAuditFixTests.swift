@@ -139,14 +139,14 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
         return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: 0)]
     }
 
-    func fetchKeys(mintURL _: String, keysetID requestedID: String) async throws -> [Int: String] {
+    func fetchKeys(mintURL _: String, keysetID requestedID: String) async throws -> CashuMintKeys {
         lock.withLock { _fetchKeysCallCount += 1 }
         if isOffline { throw CashuMintError.torUnavailable }
         guard requestedID.lowercased() == keysetID.lowercased() else {
             throw CashuMintError.invalidResponse
         }
         return lock.withLock {
-            pubKeysByAmount.filter { !omittedKeyAmounts.contains($0.key) }
+            CashuMintKeys(keys: pubKeysByAmount.filter { !omittedKeyAmounts.contains($0.key) }, verifiedV2: nil)
         }
     }
 

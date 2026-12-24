@@ -93,9 +93,15 @@ enum CashuMintError: Error, Equatable, LocalizedError {
     }
 }
 
+/// V1 authenticates the order of the keys but omits their amount labels.
+struct CashuMintKeys: Sendable {
+    let keys: [Int: String]
+    let verifiedV2: (id: String, unit: String, inputFeePPK: Int)?
+}
+
 protocol CashuMintClientProtocol: Sendable {
     func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo]
-    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> CashuMintKeys
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
@@ -292,7 +298,7 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
         return idBytes.hexEncodedString()
     }
 
-    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> CashuMintKeys {
         let trimmedID = keysetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty,
               trimmedID.count <= 128,
@@ -342,11 +348,10 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
                   Self.deriveNUT02V1KeysetID(from: result) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
+            return CashuMintKeys(keys: result, verifiedV2: nil)
         } else if normalizedID.hasPrefix("01") {
-            if let fee = entry.inputFeePPK, fee > CashuKeysetInfo.maxInputFeePPK {
-                throw CashuMintError.invalidResponse
-            }
-            guard normalizedID.count == 66,
+            let fee = entry.inputFeePPK ?? 0
+            guard normalizedID.count == 66, fee <= CashuKeysetInfo.maxInputFeePPK,
                   let unit = entry.unit,
                   Self.deriveNUT02V2KeysetID(
                       from: result,
@@ -356,10 +361,11 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
                   ) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
-        } else {
-            throw CashuMintError.invalidResponse
+            // Keep existing full-coverage decoding. Only a complete response can authorize a subset.
+            let complete = fee >= 0 && result.count == entry.keys.count
+            return CashuMintKeys(keys: result, verifiedV2: complete ? (normalizedID, unit, fee) : nil)
         }
-        return result
+        throw CashuMintError.invalidResponse
     }
 
     /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields
