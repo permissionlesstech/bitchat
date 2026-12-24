@@ -6,6 +6,7 @@
 // offline-first receive/send, online NUT-03 swap/split, reclaim, and panic wipe.
 //
 
+import BitFoundation
 import BitSecp256k1
 import CryptoKit
 import Foundation
@@ -2985,6 +2986,89 @@ struct CashuWalletTests {
         #expect(sent)
         #expect(store.spendableBalance(unit: "sat") == 12)
         #expect(!store.isTokenClaimed(incomingToken))
+    }
+
+    /// The mint has used the 16 sat proof when the restore happens. A cancelled
+    /// request then throws, and a mint without `/v1/restore` cannot give the new
+    /// outputs back. So the swap must finish, and only the delivery must stop.
+    @Test @MainActor func identityRestoreDuringPayReturnsFundsWhenMintRequestObeysCancellation() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mint = try MockCashuMint()
+            let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+            defer { cleanup() }
+            let proof16 = try mint.mintProof(amount: 16, secret: "pay-restore-16")
+            let seededToken = try CashuProtocol.encodeV4Token(
+                CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [proof16])
+            )
+            _ = try await store.claimToken(seededToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+
+            let suiteName = "cashu-pay-restore-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+            let transport = MockTransport()
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                locationManager: LocationChannelManager(storage: defaults),
+                userDefaults: defaults,
+                panicNetworkLifecycle: .noop
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+            let peerID = PeerID(str: "9988776655443322")
+            transport.connectedPeers.insert(peerID)
+            transport.peerNicknames[peerID] = "Carol"
+            viewModel.startPrivateChat(with: peerID)
+
+            let processor = viewModel.commandProcessor
+            processor.cashuSpendableBalance = { store.spendableBalance(unit: $0) }
+            processor.prepareCashuSendToken = { amount, unit, memo, allowOnlineSplit, maxBytes in
+                try await store.prepareSendToken(
+                    amount: amount,
+                    unit: unit,
+                    memo: memo,
+                    allowOnlineSplit: allowOnlineSplit,
+                    maxEncodedUTF8Bytes: maxBytes
+                )
+            }
+            processor.cancelPreparedCashuSendToken = { _ = store.cancelUnsentPreparedToken($0) }
+
+            let swapGate = CashuAsyncGate()
+            mint.restoreOverrideError = .httpError(501)
+            mint.onSwapAfterSigning = {
+                try await swapGate.waitCancellable()
+            }
+
+            guard case .success = processor.process("/pay 4") else {
+                Issue.record("Expected /pay 4 to start")
+                return
+            }
+            await swapGate.waitUntilWaiting()
+
+            _ = try idBridge.importNostrIdentity(identityB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+            await swapGate.open()
+
+            #expect(await TestHelpers.waitUntil(
+                { processor.activePayTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(store.spendableBalance(unit: "sat") == 16)
+            #expect(store.pendingSwaps.isEmpty)
+            #expect(!store.transactions.contains { $0.direction == .sent })
+            #expect(transport.sentPrivateMessages.isEmpty)
+        }
     }
 
     @MainActor
