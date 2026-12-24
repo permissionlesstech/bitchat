@@ -36,6 +36,10 @@ CI automatically verifies every vendored file under `localPackages/BitSecp256k1/
 bash scripts/verify-secp256k1-provenance.sh
 ```
 
+This check proves that the vendored files match the manifest in the same commit. It does not compare them with upstream: a pull request that changes a file and the manifest together passes. The manual steps below compare the files with upstream.
+
+CI also fails a pull request from a fork that changes a vendored file or `scripts/secp256k1.sha256` (`.github/workflows/secp256k1-provenance.yml`). To ask for an update, name the upstream tag in an issue or in the pull request text; a maintainer updates the files as [Updating](#updating) describes.
+
 From the repo root, you can also list the vendored blob hashes directly:
 
 ```sh
