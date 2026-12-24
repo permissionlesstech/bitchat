@@ -148,7 +148,19 @@ final class PrivateConversationModel {
     var selectedPeerID: PeerID? {
         conversations.selectedPrivatePeerID
     }
-    private(set) var selectedHeaderState: PrivateConversationHeaderState?
+    /// Header of the selected conversation, never of the previous one.
+    ///
+    /// `selectedPeerID` changes with the store, but the stored header is
+    /// refreshed one main-actor turn later. Until then, build the header here,
+    /// so that no view pairs the new peer with the old name.
+    var selectedHeaderState: PrivateConversationHeaderState? {
+        guard let selectedPeerID else { return nil }
+        if let storedHeaderState, storedHeaderState.conversationPeerID == selectedPeerID {
+            return storedHeaderState
+        }
+        return makeHeaderState(for: selectedPeerID)
+    }
+    private var storedHeaderState: PrivateConversationHeaderState?
     private(set) var settingsRevision: UInt64 = 0
     /// Tracked revision read by `group(for:)` and `sharedGroups(for:)` so open
     /// `GroupInfoSheet` and `ContactDetailSheet` views invalidate under
@@ -219,7 +231,7 @@ final class PrivateConversationModel {
         self.nostrProfileStore = nostrProfileStore ?? .shared
         self.prekeyBundleStore = prekeyBundleStore ?? .shared
         let initialPeerID = conversations.selectedPrivatePeerID
-        self.selectedHeaderState = initialPeerID.flatMap { peerID in
+        self.storedHeaderState = initialPeerID.flatMap { peerID in
             makeHeaderState(for: peerID)
         }
 
@@ -864,8 +876,8 @@ final class PrivateConversationModel {
         let nextHeaderState = nextPeerID.flatMap { peerID in
             makeHeaderState(for: peerID)
         }
-        if selectedHeaderState != nextHeaderState {
-            selectedHeaderState = nextHeaderState
+        if storedHeaderState != nextHeaderState {
+            storedHeaderState = nextHeaderState
         }
     }
 
