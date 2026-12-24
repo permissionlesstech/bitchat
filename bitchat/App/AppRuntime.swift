@@ -57,6 +57,17 @@ final class AppRuntime {
         foregroundTorReconnectTask = nil
     }
 
+    /// Reconnect after waiting for a Tor that was not ready. The session was
+    /// rebuilt before the wait, and `NostrRelayManager` drops its sockets on
+    /// `.TorWillRestart` and reconnects on `.TorDidBecomeReady`. Only dial
+    /// what is still missing: `resetAllNostrConnections()` would disconnect
+    /// again, which fires the EOSE callbacks parked during the bootstrap with
+    /// no data and drops the sockets the ready handler just opened.
+    private func connectMissingNostrRelaysAfterTorWait() {
+        dependencies.recoverFailedNostrRelays()
+        dependencies.connectNostrRelays()
+    }
+
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
         idBridge: NostrIdentityBridge = .shared,
@@ -786,7 +797,10 @@ final class AppRuntime {
             cancelForegroundTorReconnectTask()
             let reconnectGen = foregroundTorReconnectGeneration
             dependencies.rebuildTorURLSession()
-            if !dependencies.torIsReady() {
+            // With Tor already ready no restart follows, so sockets on the
+            // session that was just rebuilt still need the full reset.
+            let torWasReady = dependencies.torIsReady()
+            if !torWasReady {
                 dependencies.torEnsureRunningOnForeground()
             }
             foregroundTorReconnectTask = Task { @MainActor [weak self] in
@@ -803,7 +817,11 @@ final class AppRuntime {
                       self.chatViewModel.networkActivationAllowed,
                       self.dependencies.activationAllowed(),
                       self.dependencies.userTorEnabled() else { return }
-                self.dependencies.resetAllNostrConnections()
+                if torWasReady {
+                    self.dependencies.resetAllNostrConnections()
+                } else {
+                    self.connectMissingNostrRelaysAfterTorWait()
+                }
             }
         }
 
@@ -891,7 +909,7 @@ final class AppRuntime {
                       self.chatViewModel.networkActivationAllowed,
                       self.dependencies.activationAllowed(),
                       self.dependencies.userTorEnabled() else { return }
-                self.dependencies.resetAllNostrConnections()
+                self.connectMissingNostrRelaysAfterTorWait()
             }
         } else {
             dependencies.rebuildTorURLSession()
