@@ -240,10 +240,12 @@ final class BridgeService {
         }
         return resolveCell()?.fromOwnLocation ?? false
     }
-    @ObservationIgnored private var inboundEventTimes: [Date] = []
-    @ObservationIgnored private var inboundEventTimesBySigner: [String: [Date]] = [:]
+    // The ingress budgets run on `monotonicNow`, not the wall clock. A
+    // wall-clock step then cannot hold a full window shut or refill a budget.
+    @ObservationIgnored private var inboundEventTimes: [ContinuousClock.Instant] = []
+    @ObservationIgnored private var inboundEventTimesBySigner: [String: [ContinuousClock.Instant]] = [:]
     @ObservationIgnored private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
-    @ObservationIgnored private var signatureVerificationLastRefillAt: Date?
+    @ObservationIgnored private var signatureVerificationLastRefillAt: ContinuousClock.Instant?
     @ObservationIgnored private var presenceTimerArmed = false
     @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var lastPresenceAt = Date.distantPast
@@ -254,6 +256,7 @@ final class BridgeService {
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let monotonicNow: () -> ContinuousClock.Instant
     @ObservationIgnored private let verifyEventSignature: (NostrEvent) -> Bool
     @ObservationIgnored private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
@@ -272,11 +275,13 @@ final class BridgeService {
     init(
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
+        monotonicNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
         verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() },
         notificationCenter: NotificationCenter = .default
     ) {
         self.defaults = defaults
         self.now = now
+        self.monotonicNow = monotonicNow
         self.verifyEventSignature = verifyEventSignature
         self.isEnabled = Self.effectiveEnabled(in: defaults)
         self.relayEngine = CarrierRelayEngine(
@@ -289,7 +294,8 @@ final class BridgeService {
                 maxEventAgeSeconds: Limits.maxEventAgeSeconds,
                 maxTrackedEventIDs: Limits.maxTrackedEventIDs
             ),
-            now: now
+            now: now,
+            monotonicNow: monotonicNow
         )
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
@@ -759,8 +765,8 @@ final class BridgeService {
     /// A valid signature proves control of one key, not that the sender is
     /// entitled to unbounded main-actor state or CPU.
     private func allowInboundEvent(from signer: String) -> Bool {
-        let date = now()
-        let cutoff = date.addingTimeInterval(-60)
+        let instant = monotonicNow()
+        let cutoff = instant.advanced(by: .seconds(-60))
         inboundEventTimes.removeAll { $0 < cutoff }
         guard inboundEventTimes.count < Limits.inboundEventsPerMinute else { return false }
 
@@ -771,8 +777,8 @@ final class BridgeService {
             return false
         }
 
-        inboundEventTimes.append(date)
-        signerTimes.append(date)
+        inboundEventTimes.append(instant)
+        signerTimes.append(instant)
         inboundEventTimesBySigner[signer] = signerTimes
         if inboundEventTimesBySigner.count > Limits.maxTrackedEventIDs {
             inboundEventTimesBySigner = inboundEventTimesBySigner.filter { entry in
@@ -786,16 +792,16 @@ final class BridgeService {
     /// Kept independent from accepted-event accounting so invalid events do
     /// not create signer state or poison any dedup cache.
     private func allowSignatureVerificationAttempt() -> Bool {
-        let date = now()
+        let instant = monotonicNow()
         if let lastRefillAt = signatureVerificationLastRefillAt {
-            let elapsed = max(0, date.timeIntervalSince(lastRefillAt))
+            let elapsed = max(0, lastRefillAt.duration(to: instant) / .seconds(1))
             let refillPerSecond = Double(Limits.signatureVerificationAttemptsPerMinute) / 60
             signatureVerificationTokens = min(
                 Double(Limits.signatureVerificationAttemptsPerMinute),
                 signatureVerificationTokens + elapsed * refillPerSecond
             )
         }
-        signatureVerificationLastRefillAt = date
+        signatureVerificationLastRefillAt = instant
         guard signatureVerificationTokens >= 1 else { return false }
         signatureVerificationTokens -= 1
         return true
