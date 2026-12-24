@@ -442,6 +442,95 @@ struct ChatViewModelEncryptedHistoryTests {
         }
     }
 
+    enum RefusedPush: CaseIterable {
+        case senderBlocked
+        case chatDeleted
+        case alreadyReadInJoinedChat
+    }
+
+    @Test("A pushed NIP-17 message that is not added leaves no unread chat", arguments: RefusedPush.allCases)
+    func refusedPushedNIP17MessageLeavesNoUnreadChat(refusal: RefusedPush) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            let transport = try #require(vm.meshService as? MockTransport)
+            let sender = try NostrIdentity.generate()
+            let stablePeerID = PeerID(hexData: Data(repeating: 0xC4, count: 32))
+            let shortPeerID = stablePeerID.toShort()
+            let sentAt = Date()
+            let ingestPush = { @MainActor (markAsRead: Bool) in
+                _ = vm.ingestPushDecryptedStandardNIP17Message(
+                    messageID: "push-refused",
+                    content: "hello from push",
+                    senderPubkeyHex: sender.publicKeyHex,
+                    peerID: stablePeerID,
+                    recipientPubkeyHex: String(repeating: "ab", count: 32),
+                    timestamp: sentAt,
+                    markAsRead: markAsRead
+                )
+            }
+
+            switch refusal {
+            case .senderBlocked:
+                vm.identityManager.setNostrBlocked(sender.publicKeyHex, isBlocked: true)
+            case .chatDeleted:
+                ingestPush(true)
+                #expect(vm.privateMessages(for: stablePeerID).map(\.id) == ["push-refused"])
+                vm.deleteInboxConversation(peerID: stablePeerID, pinKey: stablePeerID.id, isGroup: false)
+            case .alreadyReadInJoinedChat:
+                // A Bluetooth connection keeps the joined chat on the short ID.
+                transport.connectedPeers.insert(shortPeerID)
+                ingestPush(true)
+                #expect(vm.privateMessages(for: shortPeerID).map(\.id) == ["push-refused"])
+                vm.markPrivateChatRead(shortPeerID)
+            }
+
+            ingestPush(false)
+
+            #expect(vm.conversations.unreadConversations.isEmpty)
+            #expect(vm.conversations.conversationsByID[.directPeer(stablePeerID)] == nil)
+        }
+    }
+
+    @Test("A new pushed NIP-17 message changes only the joined chat that gets it", arguments: [false, true])
+    func newPushedNIP17MessageChangesOnlyTheJoinedChat(isChatOpen: Bool) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            let transport = try #require(vm.meshService as? MockTransport)
+            let sender = try NostrIdentity.generate()
+            let stablePeerID = PeerID(hexData: Data(repeating: 0xC5, count: 32))
+            let shortPeerID = stablePeerID.toShort()
+            transport.connectedPeers.insert(shortPeerID)
+            if isChatOpen {
+                vm.selectedPrivateChatPeer = shortPeerID
+            }
+
+            _ = vm.ingestPushDecryptedStandardNIP17Message(
+                messageID: "push-joined",
+                content: "hello from push",
+                senderPubkeyHex: sender.publicKeyHex,
+                peerID: stablePeerID,
+                recipientPubkeyHex: String(repeating: "ab", count: 32),
+                timestamp: Date(),
+                markAsRead: isChatOpen
+            )
+
+            let joinedChat = ConversationID.directPeer(shortPeerID)
+            #expect(vm.privateMessages(for: shortPeerID).map(\.id) == ["push-joined"])
+            #expect(vm.conversations.unreadConversations == (isChatOpen ? [] : [joinedChat]))
+            let anchor = vm.conversations.activeSessionUnreadAnchor
+            #expect(anchor?.conversationID == (isChatOpen ? joinedChat : nil))
+            #expect(anchor?.firstUnreadMessageID == (isChatOpen ? "push-joined" : nil))
+        }
+    }
+
     @Test("Persisted history restore and clearPersistedPrivateHistory round-trip direct messages and metadata")
     func restoreAndClearPersistedPrivateHistory() async throws {
         let keychain = MockKeychain()
