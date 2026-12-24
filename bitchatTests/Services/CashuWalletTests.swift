@@ -1194,6 +1194,36 @@ struct CashuWalletTests {
         #expect(store.proofs.contains { $0.proof.secret == spentProof.secret && $0.status == .spent })
     }
 
+    @Test @MainActor func pendingClaimWithAmountTheMintCannotSignDoesNotBlockOtherClaims() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        let healthyProof = try mint.mintProof(amount: 16)
+        // The mint's largest key is 1024, so it has no key for this forged amount.
+        let forgedProof = CashuProof(id: mint.keysetID, amount: 1 << 32, secret: "forged-amount", C: healthyProof.C)
+
+        // Both tokens are claimed with no connection, so both wait for the next sync.
+        mint.isOffline = true
+        for (memo, proof) in [("healthy", healthyProof), ("forged", forgedProof)] {
+            let token = CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: memo, proofs: [proof])
+            _ = try await store.claimToken(try CashuProtocol.encodeV4Token(token), allowUntrustedMint: true)
+        }
+        mint.isOffline = false
+
+        // An unreadable answer can clear up, so the batch stays whole and is tried once.
+        mint.fetchKeysOverrideError = .invalidResponse
+        await store.syncPendingWithMints()
+        #expect(mint.fetchKeysCallCount == 1)
+        mint.fetchKeysOverrideError = nil
+
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.transactions.first { $0.memo == "healthy" }?.state == .confirmed)
+        #expect(store.transactions.first { $0.memo == "forged" }?.state == .pendingOffline)
+        #expect(store.proofs.filter { $0.status == .pendingClaim }.map(\.proof.secret) == ["forged-amount"])
+        #expect(store.pendingSwaps.isEmpty)
+    }
+
     @Test @MainActor func partiallyRedeemedTransferRemainsReclaimableForUnspentRemainder() async throws {
         let mint = try MockCashuMint()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-partial-redeem-\(UUID().uuidString)")

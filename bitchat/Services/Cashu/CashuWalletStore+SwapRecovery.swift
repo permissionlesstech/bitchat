@@ -19,7 +19,8 @@ extension CashuWalletStore {
     /// Attempts to swap a set of `.pendingClaim` entries into fresh `.unspent` proofs.
     /// Returns `true` if the swap succeeded or hit a transient/non-definitive error
     /// (meaning individual fallback would not help); returns `false` on a definitive
-    /// mint rejection so a multi-entry batch can be split and isolated per entry.
+    /// mint rejection or an amount the mint has no key for, so a multi-entry batch
+    /// can be split and isolated per entry.
     func swapPendingClaimEntries(
         _ entries: [StoredCashuProof],
         mintURL: String,
@@ -81,7 +82,7 @@ extension CashuWalletStore {
                 SecureLogger.warning("CashuWallet: failed to persist settled pending claim swap", category: .session)
             }
             return true
-        } catch let error as CashuMintError where isDefinitiveRejection(error) {
+        } catch let error as CashuMintError where isDefinitiveRejection(error) || error == .unsupportedAmount {
             guard wipeGeneration == gen else { return true }
             lastSyncError = error.localizedDescription
             if quarantineOnDefinitiveRejection {
@@ -882,7 +883,7 @@ extension CashuWalletStore {
                 throw CashuMintError.invalidResponse
             }
             guard Self.hasCompleteValidKeys(merged, for: requiredDenominations) else {
-                throw CashuMintError.invalidResponse
+                throw CashuMintError.unsupportedAmount
             }
             cachedKeysets[mintURL, default: [:]][activeKeyset.id] = merged
             keys = merged

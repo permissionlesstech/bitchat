@@ -74,6 +74,8 @@ enum CashuMintError: Error, Equatable, LocalizedError {
     case invalidMintURL
     case httpError(Int)
     case invalidResponse
+    /// The mint's keyset has no key for an amount the swap has to produce.
+    case unsupportedAmount
     case responseTooLarge
     case mintRejected(String)
 
@@ -84,6 +86,7 @@ enum CashuMintError: Error, Equatable, LocalizedError {
         case .invalidMintURL: return "Invalid or disallowed mint URL."
         case .httpError(let code): return "Mint returned HTTP \(code)."
         case .invalidResponse: return "Mint returned an unreadable response."
+        case .unsupportedAmount: return "Mint does not support this amount."
         case .responseTooLarge: return "Mint response exceeded safety limit."
         case .mintRejected(let detail): return detail
         }
