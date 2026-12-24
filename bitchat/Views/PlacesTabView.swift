@@ -427,7 +427,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         Button(String(localized: "location_notes.action.retry")) {
-                            locationChannelsModel.refreshChannels()
+                            // Restarts the updates that this tab holds.
+                            // refreshChannels() does nothing while they run.
+                            locationChannelsModel.beginLiveRefresh(owner: "placesTab")
                         }
                         .bitchatFont(size: 13, weight: .semibold)
                         .foregroundColor(palette.accent)
