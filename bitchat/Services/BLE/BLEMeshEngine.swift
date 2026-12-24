@@ -415,7 +415,7 @@ final class BLEMeshEngine: @unchecked Sendable {
     }
 
     /// The panic lifecycle and the identity that an app event belongs to.
-    struct DeliveryGeneration: Equatable {
+    struct DeliveryGeneration {
         let panic: UInt64
         let identity: UInt64
     }
@@ -429,7 +429,11 @@ final class BLEMeshEngine: @unchecked Sendable {
     }
 
     func isCurrentDeliveryGeneration(_ generation: DeliveryGeneration) -> Bool {
-        captureDeliveryGeneration() == generation
+        panicLifecycleLock.withLock {
+            !_isPanicSuspended
+                && panicLifecycleGeneration == generation.panic
+                && identityGeneration == generation.identity
+        }
     }
 
     private func advanceIdentityGeneration() {
