@@ -746,6 +746,51 @@ struct BinaryProtocolTests {
         // The important thing is no crash occurs - result might be nil or valid
         // We don't assert the result, just that no crash happens
     }
+
+    // MARK: - Frame Length Pre-check
+
+    @Test(arguments: [UInt8(1), UInt8(2)])
+    func compressedPayloadTooShortForItsSizeFieldStillReportsItsLength(version: UInt8) throws {
+        var packet = BitchatPacket(
+            type: 0x02,
+            senderID: Data(repeating: 0x11, count: BinaryProtocol.senderIDSize),
+            recipientID: Data(repeating: 0x22, count: BinaryProtocol.recipientIDSize),
+            timestamp: 1_720_000_000_000,
+            payload: Data([0x42]),
+            signature: Data(repeating: 0x33, count: BinaryProtocol.signatureSize),
+            ttl: 3,
+            version: version
+        )
+        if version == 2 {
+            packet.route = [Data(repeating: 0x44, count: 8), Data(repeating: 0x55, count: 8)]
+        }
+        var frame = try #require(BinaryProtocol.encode(packet, padding: false))
+        #expect(BinaryProtocol.expectedFrameLength(for: frame) == .length(frame.count))
+
+        // A 1-byte payload flagged as compressed cannot hold the 2-byte (v1) or
+        // 4-byte (v2) original-size field. The header still gives the length.
+        frame[frame.startIndex + BinaryProtocol.Offsets.flags] |= BinaryProtocol.Flags.isCompressed
+        #expect(BinaryProtocol.decode(frame) == nil)
+        #expect(BinaryProtocol.expectedFrameLength(for: frame) == .length(frame.count))
+
+        // The length is reported as soon as the header is whole, before the rest arrives.
+        let headerEnd = try #require(BinaryProtocol.headerSize(for: version)) + BinaryProtocol.senderIDSize
+            + BinaryProtocol.recipientIDSize + (version == 2 ? 1 + 2 * 8 : 0)
+        #expect(BinaryProtocol.expectedFrameLength(for: frame.prefix(headerEnd)) == .length(frame.count))
+        if version == 2 {
+            // The route count byte is still needed to know the length.
+            #expect(BinaryProtocol.expectedFrameLength(for: frame.prefix(headerEnd - 17)) == .incomplete)
+        }
+    }
+
+    @Test func unknownVersionIsStillInvalid() {
+        var frame = Data([0x03, 0x02, 0x03])
+        frame.append(Data(repeating: 0, count: 8))
+        frame.append(BinaryProtocol.Flags.isCompressed)
+        frame.append(contentsOf: [0x00, 0x01])
+        frame.append(Data(repeating: 0x11, count: 8))
+        #expect(BinaryProtocol.expectedFrameLength(for: frame) == .invalid)
+    }
 }
 
 private extension Data {

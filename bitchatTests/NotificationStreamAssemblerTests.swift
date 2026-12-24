@@ -180,4 +180,98 @@ struct NotificationStreamAssemblerTests {
         #expect(decodedFile.content.count == largeContent.count)
         #expect(decodedFile.content.prefix(32) == largeContent.prefix(32))
     }
+
+    // MARK: - Undecodable frames (#2659)
+    // The assembler cuts these like any other frame, and `decode` rejects them.
+
+    /// A v1 public message whose header is whole but whose compressed payload
+    /// (1 byte) is shorter than its 2-byte original-size field, so it can
+    /// never decode. Its header still gives its length: 23 bytes.
+    private func undecodableV1Frame() -> Data {
+        var bad = Data([0x01, MessageType.message.rawValue, 0x03])
+        bad.append(Data(repeating: 0, count: 7)); bad.append(0x01)
+        bad.append(BinaryProtocol.Flags.isCompressed)
+        bad.append(contentsOf: [0x00, 0x01])
+        bad.append(Data(repeating: 0x11, count: 8))
+        bad.append(0x42)
+        return bad
+    }
+
+    @Test func undecodableFrameDoesNotDropTheFrameBehindIt() throws {
+        let bad = undecodableV1Frame()
+        #expect(bad.count == 23)
+        #expect(BinaryProtocol.decode(bad) == nil)
+        let good = try #require(makePacket().toBinaryData(padding: false))
+
+        var assembler = NotificationStreamAssembler()
+        let result = assembler.append(bad + good)
+        #expect(result.frames == [bad, good])
+        #expect(result.droppedPrefixes.isEmpty)
+        #expect(!result.reset)
+    }
+
+    @Test func undecodableFrameIsCutOutWhereverTheStreamIsSplit() throws {
+        let bad = undecodableV1Frame()
+        let good = try #require(makePacket().toBinaryData(padding: false))
+        let stream = bad + good
+
+        for split in 1..<stream.count {
+            var assembler = NotificationStreamAssembler()
+            let first = assembler.append(stream.prefix(split))
+            let second = assembler.append(stream.suffix(from: split))
+            #expect(first.frames + second.frames == [bad, good], "split at \(split)")
+            #expect(!first.reset && !second.reset, "split at \(split)")
+        }
+    }
+
+    @Test func goodFramesSurviveUndecodableFramesAtBLENotificationSizes() throws {
+        let goods = try (1...4).map { index in
+            try #require(makePacket(timestamp: UInt64(index)).toBinaryData(padding: index.isMultiple(of: 2)))
+        }
+        let bad = undecodableV1Frame()
+        let stream = goods[0] + bad + goods[1] + bad + bad + goods[2] + goods[3] + bad
+
+        // Notification payload sizes for common ATT MTUs (23, 185, 247, 515).
+        for size in [20, 182, 244, 512] {
+            var assembler = NotificationStreamAssembler()
+            var timestamps: [UInt64] = []
+            var offset = 0
+            while offset < stream.count {
+                let result = assembler.append(stream.subdata(in: offset..<min(offset + size, stream.count)))
+                #expect(!result.reset, "chunk size \(size)")
+                timestamps += result.frames.compactMap { BinaryProtocol.decode($0)?.timestamp }
+                offset += size
+            }
+            #expect(timestamps == [1, 2, 3, 4], "chunk size \(size)")
+        }
+    }
+
+    @Test func undecodableV2FrameWithRecipientRouteAndSignatureIsCutOut() throws {
+        // A real v2 frame with a 1-byte payload, then flagged as compressed:
+        // too short for the 4-byte original-size field, same length as before.
+        var packet = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data(repeating: 0x11, count: 8),
+            recipientID: Data(repeating: 0x22, count: 8),
+            timestamp: 0x0102030405,
+            payload: Data([0x42]),
+            signature: Data(repeating: 0x33, count: BinaryProtocol.signatureSize),
+            ttl: 3,
+            version: 2
+        )
+        packet.route = [Data(repeating: 0x44, count: 8), Data(repeating: 0x55, count: 8)]
+        var bad = try #require(packet.toBinaryData(padding: false))
+        bad[bad.startIndex + BinaryProtocol.Offsets.flags] |= BinaryProtocol.Flags.isCompressed
+        #expect(BinaryProtocol.decode(bad) == nil)
+
+        let good = try #require(makePacket(timestamp: 0x333).toBinaryData(padding: true))
+
+        var assembler = NotificationStreamAssembler()
+        let result = assembler.append(bad + good)
+        #expect(result.frames.count == 2)
+        #expect(result.frames.first == bad)
+        #expect(!result.reset)
+        let decoded = try #require(result.frames.last.flatMap { BinaryProtocol.decode($0) })
+        #expect(decoded.timestamp == 0x333)
+    }
 }
