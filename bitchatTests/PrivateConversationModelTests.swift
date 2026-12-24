@@ -1008,7 +1008,7 @@ struct PrivateConversationModelTests {
             )
             let followsStore = NostrFollowsStore(keychain: keychain, favoritesService: favorites)
             #expect(followsStore.follow(followedAuthor.publicKeyHex, alias: "Alice", sourceGeohash: "9q8yy"))
-            #expect(followsStore.isFollowing(favNostrA.publicKeyHex))
+            #expect(followsStore.localAlias(for: favNostrA.publicKeyHex) == "FavA")
 
             let profileDeps = NostrProfileStoreDependencies(
                 subscribe: { _, _, _, _ in },
@@ -1097,7 +1097,7 @@ struct PrivateConversationModelTests {
             )
             model.reloadIdentityAfterRestore(previousNostrIdentity: previousSame)
 
-            #expect(followsStore.isExplicitlyFollowing(followedAuthor.publicKeyHex))
+            #expect(followsStore.isFollowing(followedAuthor.publicKeyHex))
             #expect(followsStore.followedPubkeysByGeohash["9q8yy"] == [followedAuthor.publicKeyHex.lowercased()])
             #expect(followsStore.localAlias(for: followedAuthor.publicKeyHex) == "Alice")
             #expect(profileStore.isPublicHandleEnabled)
@@ -1154,12 +1154,10 @@ struct PrivateConversationModelTests {
             #expect(followsNoticeCount.count >= 1)
             #expect(profileNoticeCount.count == 1)
             #expect(followsStore.explicitFollows.isEmpty)
-            #expect(!followsStore.isExplicitlyFollowing(followedAuthor.publicKeyHex))
             #expect(!followsStore.isFollowing(followedAuthor.publicKeyHex))
-            #expect(!followsStore.isFollowing(favNostrA.publicKeyHex))
+            #expect(followsStore.localAlias(for: favNostrA.publicKeyHex) == nil)
             #expect(followsStore.followedPubkeysByGeohash.isEmpty)
-            #expect(followsStore.favoriteFollowPubkeys == [favNostrB.publicKeyHex.lowercased()])
-            #expect(followsStore.allFollowedPubkeys == [favNostrB.publicKeyHex.lowercased()])
+            #expect(followsStore.allFollowedPubkeys.isEmpty)
             #expect(followsStore.localAlias(for: favNostrB.publicKeyHex) == "FavB")
 
             let reloadedFollows = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })

@@ -76,10 +76,6 @@ struct FeedAuthorProfileSheet: View {
             : Color(peerSeed: normalizedHex, isDark: colorScheme == .dark)
     }
 
-    private var isExplicitlyFollowing: Bool {
-        followsStore.isExplicitlyFollowing(normalizedHex)
-    }
-
     private var isFollowing: Bool {
         followsStore.isFollowing(normalizedHex)
     }
@@ -116,7 +112,7 @@ struct FeedAuthorProfileSheet: View {
         .themedSheetBackground()
         .foregroundColor(palette.primary)
         .onAppear {
-            if isExplicitlyFollowing, let gh = normalizedSourceGeohash {
+            if isFollowing, let gh = normalizedSourceGeohash {
                 followsStore.recordSourceGeohash(gh, for: normalizedHex)
             }
             if isFollowing || normalizedSourceGeohash == nil {
@@ -250,9 +246,8 @@ struct FeedAuthorProfileSheet: View {
 
     private var followActionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            let isContactOnlyFollow = isFollowing && !isExplicitlyFollowing
             Button {
-                if isExplicitlyFollowing {
+                if isFollowing {
                     followsStore.unfollow(normalizedHex)
                 } else if followsStore.follow(
                     normalizedHex,
@@ -283,9 +278,8 @@ struct FeedAuthorProfileSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(isContactOnlyFollow)
 
-            Text(String(localized: "public_profile.following.privacy_note", defaultValue: "Stored only in your device Keychain and never published as a public follow list. Contacts with Nostr keys are included automatically.", comment: "Privacy explanation for private local-only following"))
+            Text(String(localized: "public_profile.following.privacy_note", defaultValue: "Stored only in your device Keychain and never published as a public follow list. The Nostr relays you use can see which accounts you follow.", comment: "Privacy explanation for private local-only following"))
                 .bitchatFont(size: 11)
                 .foregroundColor(palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)

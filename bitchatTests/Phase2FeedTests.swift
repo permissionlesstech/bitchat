@@ -89,7 +89,7 @@ struct Phase2ProtocolTests {
 struct Phase2StoresAndHomeFeedTests {
 
     @Test
-    func followsStore_persistsPrivatelyMergesFavoritesAndWipesOnPanic() throws {
+    func followsStore_persistsPrivatelyNeverFollowsFavoritesAndWipesOnPanic() throws {
         let keychain = PreviewKeychainManager()
         let explicitPeer = try NostrIdentity.generate()
         let favPeer = try NostrIdentity.generate()
@@ -105,17 +105,20 @@ struct Phase2StoresAndHomeFeedTests {
         )
 
         let store = NostrFollowsStore(keychain: keychain, favoritesProvider: { [favRel] })
-        #expect(store.isFollowing(favPeer.publicKeyHex))
+        // A favorite gets a local name but is not followed until the user asks,
+        // because relays see the list of followed accounts.
+        #expect(!store.isFollowing(favPeer.publicKeyHex))
+        #expect(store.allFollowedPubkeys.isEmpty)
+        #expect(store.localAlias(for: favPeer.publicKeyHex) == "mesh-friend")
         #expect(!store.isFollowing(explicitPeer.publicKeyHex))
 
         #expect(store.follow(explicitPeer.npub, alias: "alice"))
         #expect(store.isFollowing(explicitPeer.publicKeyHex))
-        #expect(store.isExplicitlyFollowing(explicitPeer.publicKeyHex))
-        #expect(store.allFollowedPubkeys.count == 2)
+        #expect(store.allFollowedPubkeys == [explicitPeer.publicKeyHex.lowercased()])
 
         // Reload from same Keychain verifies persistence
         let reloaded = NostrFollowsStore(keychain: keychain, favoritesProvider: { [favRel] })
-        #expect(reloaded.isExplicitlyFollowing(explicitPeer.publicKeyHex))
+        #expect(reloaded.isFollowing(explicitPeer.publicKeyHex))
         #expect(reloaded.localAlias(for: explicitPeer.publicKeyHex) == "alice")
 
         // Panic wipe removes both in-memory and Keychain state
@@ -159,7 +162,7 @@ struct Phase2StoresAndHomeFeedTests {
             accessible: nil
         )
         let legacyLoaded = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
-        #expect(legacyLoaded.isExplicitlyFollowing(bob.publicKeyHex))
+        #expect(legacyLoaded.isFollowing(bob.publicKeyHex))
         #expect(legacyLoaded.followedPubkeysByGeohash.isEmpty)
         legacyLoaded.resetForPanic()
         #expect(legacyLoaded.followedPubkeysByGeohash.isEmpty)

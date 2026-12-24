@@ -258336,377 +258336,6 @@
         }
       }
     },
-    "public_profile.following.favorites_included": {
-      "comment": "Caption showing count of favorited mesh peers automatically included in Following",
-      "localizations": {
-        "am": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld የNostr ቁልፎች ያሏቸው እውቂያዎች"
-          }
-        },
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld جهات اتصال بمفاتيح Nostr"
-          }
-        },
-        "az": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr açarı olan %lld kontakt"
-          }
-        },
-        "be": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ яшчэ %lld (кантакты з ключамі Nostr)"
-          }
-        },
-        "bg": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld контакта с Nostr ключове"
-          }
-        },
-        "bn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr কী সহ %lld জন কন্টাক্ট"
-          }
-        },
-        "ckb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld کۆنتاکت بە کلیلی Nostr"
-          }
-        },
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ kontakty s Nostr klíči: %lld"
-          }
-        },
-        "da": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld kontakter med Nostr-nøgler"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld Kontakte mit Nostr-Schlüsseln"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld επαφές με κλειδιά Nostr"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contacts with Nostr keys"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contactos con claves Nostr"
-          }
-        },
-        "es-419": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contactos con claves Nostr"
-          }
-        },
-        "fa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld مخاطب با کلید Nostr"
-          }
-        },
-        "fi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld yhteystietoa, joilla on Nostr-avain"
-          }
-        },
-        "fil": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contact na may Nostr key"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contacts avec clés Nostr"
-          }
-        },
-        "gu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr કી ધરાવતા %lld સંપર્કો"
-          }
-        },
-        "ha": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ abokan hira %lld masu maɓallan Nostr"
-          }
-        },
-        "he": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld אנשי קשר עם מפתחות Nostr"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr कुंजी वाले %lld संपर्क"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld (kontakti s Nostr ključevima)"
-          }
-        },
-        "hu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld Nostr kulccsal rendelkező kontakt"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld kontak dengan kunci Nostr"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contatti con chiavi Nostr"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostrキーを持つ連絡先 %lld件"
-          }
-        },
-        "ka": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld კონტაქტი Nostr-ის გასაღებებით"
-          }
-        },
-        "kk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr кілттері бар %lld контакт"
-          }
-        },
-        "km": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ ទំនាក់ទំនង %lld ដែលមានសោ Nostr"
-          }
-        },
-        "kn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr ಕೀಗಳಿರುವ %lld ಸಂಪರ್ಕಗಳು"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr 키가 있는 연락처 %lld명"
-          }
-        },
-        "ml": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr കീകളുള്ള %lld കോൺടാക്റ്റുകൾ"
-          }
-        },
-        "mr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr की असलेले %lld संपर्क"
-          }
-        },
-        "ms": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld kenalan dengan kunci Nostr"
-          }
-        },
-        "my": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr သော့ရှိသော အဆက်အသွယ် %lld ဦး"
-          }
-        },
-        "nb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld kontakter med Nostr-nøkler"
-          }
-        },
-        "ne": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr कुञ्जी भएका %lld सम्पर्क"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contacten met Nostr-sleutels"
-          }
-        },
-        "pa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr ਕੁੰਜੀਆਂ ਵਾਲੇ %lld ਸੰਪਰਕ"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld kontaktów z kluczami Nostr"
-          }
-        },
-        "ps": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld اړیکې چې د Nostr کیلي‌ګانې لري"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contatos com chaves Nostr"
-          }
-        },
-        "pt-PT": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contactos com chaves Nostr"
-          }
-        },
-        "ro": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld contacte cu chei Nostr"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld контактов с ключами Nostr"
-          }
-        },
-        "si": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr යතුරු සහිත සම්බන්ධතා %lld"
-          }
-        },
-        "sr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Укључени контакти са Nostr кључевима: +%lld"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld kontakter med Nostr-nycklar"
-          }
-        },
-        "sw": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ anwani %lld zenye funguo za Nostr"
-          }
-        },
-        "ta": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr விசைகளுடன் %lld தொடர்புகள்"
-          }
-        },
-        "te": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr కీలు ఉన్న %lld కాంటాక్ట్‌లు"
-          }
-        },
-        "th": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ รายชื่อติดต่อที่มีคีย์ Nostr %lld ราย"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr anahtarlı %lld kişi"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld контактів із ключами Nostr"
-          }
-        },
-        "ur": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr کلیدوں والے %lld رابطے"
-          }
-        },
-        "uz": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ Nostr kalitli %lld ta kontakt"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld liên hệ có khóa Nostr"
-          }
-        },
-        "zh-HK": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld 位擁有 Nostr 密鑰的聯絡人"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld 位带有 Nostr 密钥的联系人"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+ %lld 位擁有 Nostr 金鑰的聯絡人"
-          }
-        }
-      }
-    },
     "public_profile.following.invalid_key": {
       "comment": "Validation error when adding an invalid Nostr pubkey",
       "localizations": {
@@ -259455,367 +259084,367 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በመሣሪያዎ Keychain ውስጥ ብቻ የሚቀመጥ ሲሆን እንደ ይፋዊ የክትትል ዝርዝር በጭራሽ አይታተምም። የNostr ቁልፎች ያሏቸው እውቂያዎች በራስ-ሰር ይካተታሉ።"
+            "value": "በመሣሪያዎ Keychain ውስጥ ብቻ የሚቀመጥ ሲሆን እንደ ይፋዊ የክትትል ዝርዝር በጭራሽ አይታተምም። የምትጠቀምባቸው የNostr ሪሌዮች የትኞቹን መለያዎች እንደምትከተል ማየት ይችላሉ።"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "تُخزَّن فقط في سلسلة مفاتيح جهازك ولا تُنشر أبدًا كقائمة متابعة عامة. تُضمَّن جهات الاتصال التي لديها مفاتيح Nostr تلقائيًا."
+            "value": "تُخزَّن فقط في سلسلة مفاتيح جهازك ولا تُنشر أبدًا كقائمة متابعة عامة. يمكن لمُرحِّلات Nostr التي تستخدمها رؤية الحسابات التي تتابعها."
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yalnız cihazınızın Keychain yaddaşında saxlanılır və heç vaxt ictimai izləmə siyahısı kimi dərc olunmur. Nostr açarı olan kontaktlar avtomatik əlavə edilir."
+            "value": "Yalnız cihazınızın Keychain yaddaşında saxlanılır və heç vaxt ictimai izləmə siyahısı kimi dərc olunmur. İstifadə etdiyiniz Nostr releyləri hansı hesabları izlədiyinizi görə bilər."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Захоўваецца толькі ў Keychain вашай прылады і ніколі не публікуецца як адкрыты спіс падпісак. Кантакты з ключамі Nostr уключаюцца аўтаматычна."
+            "value": "Захоўваецца толькі ў Keychain вашай прылады і ніколі не публікуецца як адкрыты спіс падпісак. Рэтранслятары Nostr, якімі вы карыстаецеся, бачаць, на якія ўліковыя запісы вы падпісаны."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Съхранява се само в Keychain на устройството ви и никога не се публикува като публичен списък със следвани. Контактите с Nostr ключове се включват автоматично."
+            "value": "Съхранява се само в Keychain на устройството ви и никога не се публикува като публичен списък със следвани. Nostr релетата, които използвате, могат да видят кои акаунти следвате."
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "শুধু তোমার ডিভাইসের Keychain-এ সংরক্ষিত থাকে এবং কখনো পাবলিক ফলো তালিকা হিসেবে প্রকাশিত হয় না। Nostr কী থাকা কন্টাক্টগুলো স্বয়ংক্রিয়ভাবে যুক্ত হয়।"
+            "value": "শুধু তোমার ডিভাইসের Keychain-এ সংরক্ষিত থাকে এবং কখনো পাবলিক ফলো তালিকা হিসেবে প্রকাশিত হয় না। তুমি যে Nostr রিলেগুলো ব্যবহার করো, সেগুলো দেখতে পারে তুমি কোন অ্যাকাউন্টগুলো ফলো করো।"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "تەنها لە Keychain لەسەر ئامێرەکەت هەڵدەگیرێت و هەرگیز وەک لیستی گشتیی شوێنکەوتن بڵاو ناکرێتەوە. کۆنتاکتەکان کە کلیلی Nostr یان هەیە خۆکار زیاد دەکرێن."
+            "value": "تەنها لە Keychain لەسەر ئامێرەکەت هەڵدەگیرێت و هەرگیز وەک لیستی گشتیی شوێنکەوتن بڵاو ناکرێتەوە. ئەو گوازەرەوانەی Nostr کە بەکاریان دەهێنیت دەتوانن ببینن شوێن کام هەژمارانە دەکەویت."
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uloženo pouze v Klíčence vašeho zařízení a nikdy nezveřejněno jako veřejný seznam sledovaných. Kontakty s Nostr klíči se zahrnou automaticky."
+            "value": "Uloženo pouze v Klíčence vašeho zařízení a nikdy nezveřejněno jako veřejný seznam sledovaných. Nostr relaye, které používáte, vidí, které účty sledujete."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gemmes kun i enhedens nøglering og offentliggøres aldrig som en offentlig følgerliste. Kontakter med Nostr-nøgler inkluderes automatisk."
+            "value": "Gemmes kun i enhedens nøglering og offentliggøres aldrig som en offentlig følgerliste. De Nostr-relays, du bruger, kan se, hvilke konti du følger."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wird nur im Schlüsselbund deines Geräts gespeichert und niemals als öffentliche Follower-Liste veröffentlicht. Kontakte mit Nostr-Schlüsseln werden automatisch einbezogen."
+            "value": "Wird nur im Schlüsselbund deines Geräts gespeichert und niemals als öffentliche Follower-Liste veröffentlicht. Die Nostr-Relays, die du verwendest, können sehen, welchen Konten du folgst."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Αποθηκεύεται μόνο στην Κλειδοθήκη της συσκευής σας και δεν δημοσιεύεται ποτέ ως δημόσια λίστα ακολούθησης. Οι επαφές με κλειδιά Nostr περιλαμβάνονται αυτόματα."
+            "value": "Αποθηκεύεται μόνο στην Κλειδοθήκη της συσκευής σας και δεν δημοσιεύεται ποτέ ως δημόσια λίστα ακολούθησης. Οι αναμεταδότες Nostr που χρησιμοποιείτε μπορούν να δουν ποιους λογαριασμούς ακολουθείτε."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stored only in your device Keychain and never published as a public follow list. Contacts with Nostr keys are included automatically."
+            "value": "Stored only in your device Keychain and never published as a public follow list. The Nostr relays you use can see which accounts you follow."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Se guarda solo en el llavero de tu dispositivo y nunca se publica como lista pública. Los contactos con claves Nostr se incluyen automáticamente."
+            "value": "Se guarda solo en el llavero de tu dispositivo y nunca se publica como lista pública. Los relays de Nostr que usas pueden ver qué cuentas sigues."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Se guarda solo en el Llavero de tu dispositivo y nunca se publica como lista pública. Los contactos con claves Nostr se incluyen automáticamente."
+            "value": "Se guarda solo en el Llavero de tu dispositivo y nunca se publica como lista pública. Los relays de Nostr que usas pueden ver qué cuentas sigues."
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "فقط در Keychain دستگاه شما ذخیره می‌شود و هرگز به‌عنوان فهرست دنبال‌شوندگان عمومی منتشر نمی‌شود. مخاطبان دارای کلید Nostr به‌طور خودکار اضافه می‌شوند."
+            "value": "فقط در Keychain دستگاه شما ذخیره می‌شود و هرگز به‌عنوان فهرست دنبال‌شوندگان عمومی منتشر نمی‌شود. رله‌های Nostr که استفاده می‌کنید می‌توانند ببینند کدام حساب‌ها را دنبال می‌کنید."
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tallennetaan vain laitteesi Avainnippuun, eikä sitä koskaan julkaista julkisena seurantalistana. Nostr-avaimelliset yhteystiedot sisällytetään automaattisesti."
+            "value": "Tallennetaan vain laitteesi Avainnippuun, eikä sitä koskaan julkaista julkisena seurantalistana. Käyttämäsi Nostr-välityspalvelimet näkevät, mitä tilejä seuraat."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Naka-store lang sa Keychain ng device mo at hindi kailanman inilalathala bilang pampublikong listahan. Awtomatikong kasama ang mga contact na may Nostr key."
+            "value": "Naka-store lang sa Keychain ng device mo at hindi kailanman inilalathala bilang pampublikong listahan. Nakikita ng mga Nostr relay na ginagamit mo kung aling mga account ang sinusundan mo."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stockée uniquement dans le trousseau de votre appareil et jamais publiée comme liste publique. Les contacts disposant d’une clé Nostr sont inclus automatiquement."
+            "value": "Stockée uniquement dans le trousseau de votre appareil et jamais publiée comme liste publique. Les relais Nostr que vous utilisez peuvent voir quels comptes vous suivez."
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "ફક્ત તમારા ડિવાઇસની Keychain માં સંગ્રહિત થાય છે અને ક્યારેય જાહેર ફૉલો યાદી તરીકે પ્રકાશિત થતી નથી. Nostr કી ધરાવતા સંપર્કો આપમેળે ઉમેરાય છે."
+            "value": "ફક્ત તમારા ડિવાઇસની Keychain માં સંગ્રહિત થાય છે અને ક્યારેય જાહેર ફૉલો યાદી તરીકે પ્રકાશિત થતી નથી. તમે ઉપયોગ કરો છો તે Nostr રિલે જોઈ શકે છે કે તમે કયા એકાઉન્ટ ફૉલો કરો છો."
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ana adana shi a cikin Keychain na na'urarka kaɗai kuma ba a taɓa wallafa shi a matsayin jerin bin jama'a ba. Abokan hira masu maɓallan Nostr suna shiga ta atomatik."
+            "value": "Ana adana shi a cikin Keychain na na'urarka kaɗai kuma ba a taɓa wallafa shi a matsayin jerin bin jama'a ba. Sabobin relay na Nostr da kake amfani da su suna iya ganin asusun da kake bi."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "נשמר רק במחזיק המפתחות של המכשיר ולא מתפרסם לעולם כרשימת מעקב ציבורית. אנשי קשר עם מפתחות Nostr נכללים אוטומטית."
+            "value": "נשמר רק במחזיק המפתחות של המכשיר ולא מתפרסם לעולם כרשימת מעקב ציבורית. ממסרי Nostr שבהם אתם משתמשים יכולים לראות אחרי אילו חשבונות אתם עוקבים."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "केवल आपके डिवाइस के Keychain में संग्रहीत होता है और कभी सार्वजनिक फॉलो सूची के रूप में प्रकाशित नहीं होता। Nostr कुंजी वाले संपर्क अपने आप शामिल हो जाते हैं।"
+            "value": "केवल आपके डिवाइस के Keychain में संग्रहीत होता है और कभी सार्वजनिक फॉलो सूची के रूप में प्रकाशित नहीं होता। आप जिन Nostr रिले का उपयोग करते हैं, वे देख सकते हैं कि आप किन खातों को फ़ॉलो करते हैं।"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pohranjeno samo u Privjesku ključeva vašeg uređaja i nikada se ne objavljuje kao javni popis praćenja. Kontakti s Nostr ključevima uključuju se automatski."
+            "value": "Pohranjeno samo u Privjesku ključeva vašeg uređaja i nikada se ne objavljuje kao javni popis praćenja. Nostr releji koje koristite mogu vidjeti koje račune pratite."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Csak az eszközöd Kulcskarikájában tárolódik, és soha nem jelenik meg nyilvános követési listaként. A Nostr kulccsal rendelkező kontaktok automatikusan szerepelnek benne."
+            "value": "Csak az eszközöd Kulcskarikájában tárolódik, és soha nem jelenik meg nyilvános követési listaként. Az általad használt Nostr-relék látják, mely fiókokat követed."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hanya disimpan di Keychain perangkat Anda dan tidak pernah dipublikasikan sebagai daftar ikuti publik. Kontak dengan kunci Nostr otomatis disertakan."
+            "value": "Hanya disimpan di Keychain perangkat Anda dan tidak pernah dipublikasikan sebagai daftar ikuti publik. Relay Nostr yang Anda gunakan dapat melihat akun mana yang Anda ikuti."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Salvata solo nel portachiavi del dispositivo e mai pubblicata come elenco pubblico. I contatti con chiavi Nostr vengono inclusi automaticamente."
+            "value": "Salvata solo nel portachiavi del dispositivo e mai pubblicata come elenco pubblico. I relay Nostr che usi possono vedere quali account segui."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デバイスのキーチェーンにのみ保存され、公開フォローリストとして公開されることはありません。Nostrキーを持つ連絡先は自動的に含まれます。"
+            "value": "デバイスのキーチェーンにのみ保存され、公開フォローリストとして公開されることはありません。使用しているNostrリレーには、あなたがフォローしているアカウントが見えます。"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "ინახება მხოლოდ თქვენი მოწყობილობის Keychain-ში და არასდროს ქვეყნდება საჯარო გამოწერების სიად. Nostr-ის გასაღებების მქონე კონტაქტები ავტომატურად ემატება."
+            "value": "ინახება მხოლოდ თქვენი მოწყობილობის Keychain-ში და არასდროს ქვეყნდება საჯარო გამოწერების სიად. თქვენ მიერ გამოყენებულ Nostr-ის რელეებს შეუძლიათ დაინახონ, რომელ ანგარიშებს მიჰყვებით."
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Тек құрылғыңыздың Keychain қоймасында сақталады және ешқашан ашық жазылымдар тізімі ретінде жарияланбайды. Nostr кілттері бар контактілер автоматты түрде қосылады."
+            "value": "Тек құрылғыңыздың Keychain қоймасында сақталады және ешқашан ашық жазылымдар тізімі ретінде жарияланбайды. Сіз пайдаланатын Nostr релелері қай аккаунттарға жазылғаныңызды көре алады."
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "រក្សាទុកតែក្នុង Keychain របស់ឧបករណ៍អ្នកប៉ុណ្ណោះ ហើយមិនដែលផ្សាយជាបញ្ជីតាមដានសាធារណៈឡើយ។ ទំនាក់ទំនងដែលមានសោ Nostr ត្រូវបានបញ្ចូលដោយស្វ័យប្រវត្តិ។"
+            "value": "រក្សាទុកតែក្នុង Keychain របស់ឧបករណ៍អ្នកប៉ុណ្ណោះ ហើយមិនដែលផ្សាយជាបញ្ជីតាមដានសាធារណៈឡើយ។ ម៉ាស៊ីនបញ្ជូនបន្ត Nostr ដែលអ្នកប្រើអាចមើលឃើញថាអ្នកតាមដានគណនីណាខ្លះ។"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ನಿಮ್ಮ ಸಾಧನದ ಕೀಚೈನ್‌ನಲ್ಲಿ ಮಾತ್ರ ಸಂಗ್ರಹಿಸಲಾಗುತ್ತದೆ ಮತ್ತು ಸಾರ್ವಜನಿಕ ಅನುಸರಣೆ ಪಟ್ಟಿಯಾಗಿ ಎಂದಿಗೂ ಪ್ರಕಟಿಸಲಾಗುವುದಿಲ್ಲ. Nostr ಕೀಗಳಿರುವ ಸಂಪರ್ಕಗಳನ್ನು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ಸೇರಿಸಲಾಗುತ್ತದೆ."
+            "value": "ನಿಮ್ಮ ಸಾಧನದ ಕೀಚೈನ್‌ನಲ್ಲಿ ಮಾತ್ರ ಸಂಗ್ರಹಿಸಲಾಗುತ್ತದೆ ಮತ್ತು ಸಾರ್ವಜನಿಕ ಅನುಸರಣೆ ಪಟ್ಟಿಯಾಗಿ ಎಂದಿಗೂ ಪ್ರಕಟಿಸಲಾಗುವುದಿಲ್ಲ. ನೀವು ಬಳಸುವ Nostr ರಿಲೇಗಳು ನೀವು ಯಾವ ಖಾತೆಗಳನ್ನು ಅನುಸರಿಸುತ್ತೀರಿ ಎಂಬುದನ್ನು ನೋಡಬಹುದು."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "기기 키체인에만 저장되며 공개 팔로우 목록으로 게시되지 않습니다. Nostr 키가 있는 연락처는 자동으로 포함됩니다."
+            "value": "기기 키체인에만 저장되며 공개 팔로우 목록으로 게시되지 않습니다. 사용 중인 Nostr 릴레이는 회원님이 어떤 계정을 팔로우하는지 볼 수 있습니다."
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "നിങ്ങളുടെ ഉപകരണത്തിലെ കീചെയിനിൽ മാത്രം സംരക്ഷിക്കുന്നു, ഒരിക്കലും പൊതു ഫോളോ പട്ടികയായി പ്രസിദ്ധീകരിക്കില്ല. Nostr കീകളുള്ള കോൺടാക്റ്റുകൾ സ്വയമേവ ഉൾപ്പെടുത്തും."
+            "value": "നിങ്ങളുടെ ഉപകരണത്തിലെ കീചെയിനിൽ മാത്രം സംരക്ഷിക്കുന്നു, ഒരിക്കലും പൊതു ഫോളോ പട്ടികയായി പ്രസിദ്ധീകരിക്കില്ല. നിങ്ങൾ ഉപയോഗിക്കുന്ന Nostr റിലേകൾക്ക് നിങ്ങൾ ഏതൊക്കെ അക്കൗണ്ടുകൾ ഫോളോ ചെയ്യുന്നു എന്ന് കാണാനാകും."
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "फक्त तुमच्या डिव्हाइस कीचेनमध्ये जतन केलेले आणि सार्वजनिक फॉलो यादी म्हणून कधीही प्रकाशित केले जात नाही. Nostr की असलेले संपर्क आपोआप समाविष्ट होतात."
+            "value": "फक्त तुमच्या डिव्हाइस कीचेनमध्ये जतन केलेले आणि सार्वजनिक फॉलो यादी म्हणून कधीही प्रकाशित केले जात नाही. तुम्ही वापरत असलेले Nostr रिले तुम्ही कोणती खाती फॉलो करता ते पाहू शकतात."
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disimpan hanya dalam Keychain peranti anda dan tidak pernah diterbitkan sebagai senarai ikutan awam. Kenalan dengan kunci Nostr disertakan secara automatik."
+            "value": "Disimpan hanya dalam Keychain peranti anda dan tidak pernah diterbitkan sebagai senarai ikutan awam. Geganti Nostr yang anda gunakan boleh melihat akaun mana yang anda ikuti."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "သင့်စက်၏ Keychain တွင်သာ သိမ်းဆည်းထားပြီး အများသုံး နောက်လိုက်စာရင်းအဖြစ် မည်သည့်အခါမျှ မထုတ်ဝေပါ။ Nostr သော့ရှိသော အဆက်အသွယ်များ အလိုအလျောက် ပါဝင်သည်။"
+            "value": "သင့်စက်၏ Keychain တွင်သာ သိမ်းဆည်းထားပြီး အများသုံး နောက်လိုက်စာရင်းအဖြစ် မည်သည့်အခါမျှ မထုတ်ဝေပါ။ သင်အသုံးပြုသော Nostr ရီလေးများသည် သင်မည်သည့်အကောင့်များကို နောက်လိုက်ထားသည်ကို မြင်နိုင်သည်။"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lagres kun i enhetens Nøkkelring og publiseres aldri som en offentlig følgerliste. Kontakter med Nostr-nøkler inkluderes automatisk."
+            "value": "Lagres kun i enhetens Nøkkelring og publiseres aldri som en offentlig følgerliste. Nostr-reléene du bruker, kan se hvilke kontoer du følger."
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "तपाईंको डिभाइसको Keychain मा मात्र भण्डारण हुन्छ र सार्वजनिक फलो सूचीको रूपमा कहिल्यै प्रकाशित हुँदैन। Nostr कुञ्जी भएका सम्पर्कहरू स्वतः समावेश हुन्छन्।"
+            "value": "तपाईंको डिभाइसको Keychain मा मात्र भण्डारण हुन्छ र सार्वजनिक फलो सूचीको रूपमा कहिल्यै प्रकाशित हुँदैन। तपाईंले प्रयोग गर्ने Nostr रिलेहरूले तपाईं कुन खाताहरू फलो गर्नुहुन्छ भनेर देख्न सक्छन्।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alleen opgeslagen in de sleutelhanger van je apparaat en nooit gepubliceerd als openbare volglijst. Contacten met Nostr-sleutels worden automatisch opgenomen."
+            "value": "Alleen opgeslagen in de sleutelhanger van je apparaat en nooit gepubliceerd als openbare volglijst. De Nostr-relays die je gebruikt, kunnen zien welke accounts je volgt."
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "ਸਿਰਫ਼ ਤੁਹਾਡੇ ਡਿਵਾਈਸ ਕੀਚੇਨ ਵਿੱਚ ਸਟੋਰ ਕੀਤਾ ਜਾਂਦਾ ਹੈ ਅਤੇ ਕਦੇ ਵੀ ਜਨਤਕ ਫ਼ਾਲੋ ਸੂਚੀ ਵਜੋਂ ਪ੍ਰਕਾਸ਼ਿਤ ਨਹੀਂ ਹੁੰਦਾ। Nostr ਕੁੰਜੀਆਂ ਵਾਲੇ ਸੰਪਰਕ ਆਪਣੇ ਆਪ ਸ਼ਾਮਲ ਹੋ ਜਾਂਦੇ ਹਨ।"
+            "value": "ਸਿਰਫ਼ ਤੁਹਾਡੇ ਡਿਵਾਈਸ ਕੀਚੇਨ ਵਿੱਚ ਸਟੋਰ ਕੀਤਾ ਜਾਂਦਾ ਹੈ ਅਤੇ ਕਦੇ ਵੀ ਜਨਤਕ ਫ਼ਾਲੋ ਸੂਚੀ ਵਜੋਂ ਪ੍ਰਕਾਸ਼ਿਤ ਨਹੀਂ ਹੁੰਦਾ। ਤੁਸੀਂ ਜਿਹੜੇ Nostr ਰੀਲੇਅ ਵਰਤਦੇ ਹੋ, ਉਹ ਦੇਖ ਸਕਦੇ ਹਨ ਕਿ ਤੁਸੀਂ ਕਿਹੜੇ ਖਾਤਿਆਂ ਨੂੰ ਫ਼ਾਲੋ ਕਰਦੇ ਹੋ।"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Przechowywana wyłącznie w pęku kluczy urządzenia i nigdy nie publikowana jako publiczna lista obserwowanych. Kontakty z kluczami Nostr są dodawane automatycznie."
+            "value": "Przechowywana wyłącznie w pęku kluczy urządzenia i nigdy nie publikowana jako publiczna lista obserwowanych. Przekaźniki Nostr, których używasz, widzą, które konta obserwujesz."
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "یوازې ستاسو د وسیلې په Keychain کې خوندي کېږي او هېڅکله د عامه فالو لېست په توګه نه خپرېږي. هغه اړیکې چې د Nostr کیلي‌ګانې لري په اوتومات ډول شاملېږي."
+            "value": "یوازې ستاسو د وسیلې په Keychain کې خوندي کېږي او هېڅکله د عامه فالو لېست په توګه نه خپرېږي. د Nostr هغه ریلې‌ګانې چې تاسو یې کاروئ لیدلی شي چې کوم حسابونه فالو کوئ."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Armazenada apenas nas Chaves do dispositivo e nunca publicada como lista pública. Contatos com chaves Nostr são incluídos automaticamente."
+            "value": "Armazenada apenas nas Chaves do dispositivo e nunca publicada como lista pública. Os relays Nostr que você usa podem ver quais contas você segue."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Guardada apenas no Porta-chaves do dispositivo e nunca publicada como lista pública. Contactos com chaves Nostr são incluídos automaticamente."
+            "value": "Guardada apenas no Porta-chaves do dispositivo e nunca publicada como lista pública. Os relays Nostr que utiliza podem ver que contas segue."
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stocat doar în Keychain pe dispozitivul tău și nu este publicat niciodată ca listă publică de urmăriri. Contactele cu chei Nostr sunt incluse automat."
+            "value": "Stocat doar în Keychain pe dispozitivul tău și nu este publicat niciodată ca listă publică de urmăriri. Releele Nostr pe care le folosești pot vedea ce conturi urmărești."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Хранится только в связке ключей вашего устройства и никогда не публикуется как публичный список подписок. Контакты с ключами Nostr включаются автоматически."
+            "value": "Хранится только в связке ключей вашего устройства и никогда не публикуется как публичный список подписок. Релеи Nostr, которыми вы пользуетесь, видят, на какие аккаунты вы подписаны."
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "ඔබේ උපාංගයේ Keychain තුළ පමණක් ගබඩා වන අතර කිසිවිටෙක පොදු අනුගමන ලැයිස්තුවක් ලෙස ප්‍රකාශයට පත් නොවේ. Nostr යතුරු සහිත සම්බන්ධතා ස්වයංක්‍රීයව ඇතුළත් වේ."
+            "value": "ඔබේ උපාංගයේ Keychain තුළ පමණක් ගබඩා වන අතර කිසිවිටෙක පොදු අනුගමන ලැයිස්තුවක් ලෙස ප්‍රකාශයට පත් නොවේ. ඔබ භාවිත කරන Nostr රිලේවලට ඔබ අනුගමනය කරන ගිණුම් මොනවාදැයි දැකිය හැක."
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Чува се само у Keychain-у вашег уређаја и никада се не објављује као јавна листа праћења. Контакти са Nostr кључевима се укључују аутоматски."
+            "value": "Чува се само у Keychain-у вашег уређаја и никада се не објављује као јавна листа праћења. Nostr релеји које користите могу да виде које налоге пратите."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lagras endast i enhetens nyckelring och publiceras aldrig som en offentlig följlista. Kontakter med Nostr-nycklar inkluderas automatiskt."
+            "value": "Lagras endast i enhetens nyckelring och publiceras aldrig som en offentlig följlista. De Nostr-reläer du använder kan se vilka konton du följer."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Huhifadhiwa kwenye Keychain ya kifaa chako pekee na haichapishwi kamwe kama orodha ya umma ya wanaofuatwa. Anwani zenye funguo za Nostr hujumuishwa kiotomatiki."
+            "value": "Huhifadhiwa kwenye Keychain ya kifaa chako pekee na haichapishwi kamwe kama orodha ya umma ya wanaofuatwa. Relay za Nostr unazotumia zinaweza kuona akaunti unazofuata."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "உங்கள் சாதன Keychain-இல் மட்டுமே சேமிக்கப்படும்; பொது பின்தொடர்பு பட்டியலாக ஒருபோதும் வெளியிடப்படாது. Nostr விசைகள் கொண்ட தொடர்புகள் தானாகவே சேர்க்கப்படும்."
+            "value": "உங்கள் சாதன Keychain-இல் மட்டுமே சேமிக்கப்படும்; பொது பின்தொடர்பு பட்டியலாக ஒருபோதும் வெளியிடப்படாது. நீங்கள் பயன்படுத்தும் Nostr ரிலேக்கள் நீங்கள் எந்தக் கணக்குகளைப் பின்தொடர்கிறீர்கள் என்பதைப் பார்க்க முடியும்."
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "మీ పరికర కీచైన్‌లో మాత్రమే నిల్వ చేయబడుతుంది మరియు పబ్లిక్ ఫాలో జాబితాగా ఎప్పటికీ ప్రచురించబడదు. Nostr కీలు ఉన్న కాంటాక్ట్‌లు ఆటోమేటిక్‌గా చేర్చబడతాయి."
+            "value": "మీ పరికర కీచైన్‌లో మాత్రమే నిల్వ చేయబడుతుంది మరియు పబ్లిక్ ఫాలో జాబితాగా ఎప్పటికీ ప్రచురించబడదు. మీరు ఉపయోగించే Nostr రిలేలు మీరు ఏ ఖాతాలను ఫాలో అవుతున్నారో చూడగలవు."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "จัดเก็บไว้ในพวงกุญแจของอุปกรณ์เท่านั้นและจะไม่เผยแพร่เป็นรายการติดตามสาธารณะ รายชื่อติดต่อที่มีคีย์ Nostr จะถูกรวมไว้โดยอัตโนมัติ"
+            "value": "จัดเก็บไว้ในพวงกุญแจของอุปกรณ์เท่านั้นและจะไม่เผยแพร่เป็นรายการติดตามสาธารณะ รีเลย์ Nostr ที่คุณใช้สามารถเห็นได้ว่าคุณติดตามบัญชีใดบ้าง"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yalnızca cihazınızın Anahtar Zinciri’nde saklanır ve hiçbir zaman herkese açık takip listesi olarak yayınlanmaz. Nostr anahtarına sahip kişiler otomatik olarak eklenir."
+            "value": "Yalnızca cihazınızın Anahtar Zinciri’nde saklanır ve hiçbir zaman herkese açık takip listesi olarak yayınlanmaz. Kullandığınız Nostr röleleri hangi hesapları takip ettiğinizi görebilir."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Зберігається лише у в’язці ключів вашого пристрою й ніколи не публікується як публічний список підписок. Контакти з ключами Nostr додаються автоматично."
+            "value": "Зберігається лише у в’язці ключів вашого пристрою й ніколи не публікується як публічний список підписок. Релеї Nostr, якими ви користуєтеся, бачать, на які акаунти ви підписані."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "صرف آپ کے آلے کے Keychain میں محفوظ ہوتی ہے اور کبھی عوامی فالو فہرست کے طور پر شائع نہیں ہوتی۔ Nostr کلیدوں والے رابطے خودکار طور پر شامل ہو جاتے ہیں۔"
+            "value": "صرف آپ کے آلے کے Keychain میں محفوظ ہوتی ہے اور کبھی عوامی فالو فہرست کے طور پر شائع نہیں ہوتی۔ آپ جو Nostr ریلے استعمال کرتے ہیں وہ دیکھ سکتے ہیں کہ آپ کن اکاؤنٹس کو فالو کرتے ہیں۔"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "Faqat qurilmangiz Keychain xotirasida saqlanadi va hech qachon ommaviy obunalar ro‘yxati sifatida e’lon qilinmaydi. Nostr kalitli kontaktlar avtomatik qo‘shiladi."
+            "value": "Faqat qurilmangiz Keychain xotirasida saqlanadi va hech qachon ommaviy obunalar ro‘yxati sifatida e’lon qilinmaydi. Siz foydalanadigan Nostr releylari qaysi hisoblarga obuna bo‘lganingizni ko‘ra oladi."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chỉ lưu trong Keychain của thiết bị và không bao giờ được công khai như danh sách theo dõi. Các liên hệ có khóa Nostr sẽ tự động được thêm vào."
+            "value": "Chỉ lưu trong Keychain của thiết bị và không bao giờ được công khai như danh sách theo dõi. Các relay Nostr bạn dùng có thể thấy bạn theo dõi những tài khoản nào."
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "只儲存在你裝置的鑰匙圈中，絕不會作為公開追蹤名單發佈。擁有 Nostr 密鑰的聯絡人會自動包括在內。"
+            "value": "只儲存在你裝置的鑰匙圈中，絕不會作為公開追蹤名單發佈。你使用的 Nostr 中繼站可以看到你追蹤了哪些帳戶。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅保存在设备的钥匙串中，绝不会作为公开关注列表发布。带有 Nostr 密钥的联系人会自动包含在内。"
+            "value": "仅保存在设备的钥匙串中，绝不会作为公开关注列表发布。你使用的 Nostr 中继可以看到你关注了哪些账号。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "僅儲存在裝置的鑰匙圈中，絕不會作為公開追蹤名單發布。擁有 Nostr 金鑰的聯絡人會自動包含在內。"
+            "value": "僅儲存在裝置的鑰匙圈中，絕不會作為公開追蹤名單發布。你使用的 Nostr 中繼站可以看到你追蹤了哪些帳號。"
           }
         }
       }
