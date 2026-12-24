@@ -1166,6 +1166,104 @@ struct CommandProcessorTests {
         }
     }
 
+    /// `/block` must list a name that `/unblock` accepts, also when a second
+    /// person has the same nickname. That person can be blocked or not, and
+    /// the first person can be in range or gone.
+    @MainActor
+    @Test(arguments: [true, false], [true, false])
+    func blockListsNamesThatUnblockAcceptsWhenTwoPeopleShareANickname(
+        secondIsBlocked: Bool,
+        firstIsGone: Bool
+    ) async throws {
+        try await withSelectedChannel(.mesh) {
+            let env = try makePersistentIdentityViewModel(keychain: MockKeychain())
+            defer { env.cleanup() }
+            let vm = env.viewModel
+            let nickname = "twin-\(UUID().uuidString.prefix(8))"
+            let first = makeLivePeer(nickname: nickname, keyByte: 0xC1)
+            let second = makeLivePeer(nickname: nickname, keyByte: 0xC2)
+
+            setLivePeers([first, second], in: vm)
+            vm.blockMeshPeer(peerID: first.peerID, displayName: nickname)
+            if secondIsBlocked {
+                vm.blockMeshPeer(peerID: second.peerID, displayName: nickname)
+            }
+            if firstIsGone {
+                setLivePeers([second], in: vm)
+            }
+
+            let listed = try listedMeshBlocks(in: vm)
+            #expect(listed.count == (secondIsBlocked ? 2 : 1), "listed: \(listed)")
+            #expect(listed.allSatisfy { $0.hasPrefix("\(nickname)#") }, "listed: \(listed)")
+
+            for name in listed {
+                if case .error(let message) = vm.commandProcessor.process("/unblock \(name)") {
+                    Issue.record("/unblock refused a listed name: \(message)")
+                }
+            }
+            #expect(env.identityManager.getBlockedSocialIdentities().isEmpty)
+        }
+    }
+
+    /// A nickname that only one person has stays as it is in the list.
+    @MainActor
+    @Test func blockListsAUniqueNicknameWithoutASuffix() async throws {
+        try await withSelectedChannel(.mesh) {
+            let env = try makePersistentIdentityViewModel(keychain: MockKeychain())
+            defer { env.cleanup() }
+            let vm = env.viewModel
+            let nickname = "single-\(UUID().uuidString.prefix(8))"
+            let peer = makeLivePeer(nickname: nickname, keyByte: 0xC3)
+            let other = makeLivePeer(nickname: "other-\(UUID().uuidString.prefix(8))", keyByte: 0xC4)
+
+            setLivePeers([peer, other], in: vm)
+            vm.blockMeshPeer(peerID: peer.peerID, displayName: nickname)
+            #expect(try listedMeshBlocks(in: vm) == [nickname])
+
+            setLivePeers([], in: vm)
+            #expect(try listedMeshBlocks(in: vm) == [nickname])
+        }
+    }
+
+    private func makeLivePeer(nickname: String, keyByte: UInt8) -> TransportPeerSnapshot {
+        let noiseKey = Data(repeating: keyByte, count: 32)
+        return TransportPeerSnapshot(
+            peerID: PeerID(publicKey: noiseKey),
+            nickname: nickname,
+            isConnected: true,
+            noisePublicKey: noiseKey,
+            lastSeen: Date()
+        )
+    }
+
+    /// Replaces the peers in range, as the mesh does when people come and go.
+    @MainActor
+    private func setLivePeers(_ snapshots: [TransportPeerSnapshot], in viewModel: ChatViewModel) {
+        guard let transport = viewModel.meshService as? MockTransport else {
+            Issue.record("Expected a MockTransport")
+            return
+        }
+        transport.peerNicknames = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.peerID, $0.nickname) })
+        transport.peerFingerprints = Dictionary(uniqueKeysWithValues: snapshots.compactMap { snapshot in
+            snapshot.noisePublicKey.map { (snapshot.peerID, $0.sha256Fingerprint()) }
+        })
+        transport.connectedPeers = Set(snapshots.map(\.peerID))
+        transport.updatePeerSnapshots(snapshots)
+        viewModel.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+    }
+
+    /// The names in the mesh part of the `/block` reply.
+    @MainActor
+    private func listedMeshBlocks(in viewModel: ChatViewModel) throws -> [String] {
+        guard case .success(let message) = viewModel.commandProcessor.process("/block") else {
+            Issue.record("Expected /block to list the blocked people")
+            return []
+        }
+        let meshPart = try #require(message?.components(separatedBy: " | ").first)
+        let names = meshPart.replacingOccurrences(of: "blocked peers: ", with: "")
+        return names == "none" ? [] : names.components(separatedBy: ", ")
+    }
+
     // MARK: - /pay
 
     @MainActor
