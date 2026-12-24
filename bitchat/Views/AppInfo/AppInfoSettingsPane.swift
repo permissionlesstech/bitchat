@@ -673,6 +673,11 @@ extension AppInfoView {
                         )
                     )
                     .accessibilityIdentifier("bitchat.settings.spam_filter")
+
+                    if spamFilterEnabled {
+                        Divider().opacity(0.35)
+                        BlockedWordsEditor()
+                    }
                 }
             }
 

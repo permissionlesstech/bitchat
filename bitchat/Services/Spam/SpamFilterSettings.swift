@@ -8,9 +8,17 @@
 
 import Foundation
 
-/// The user's on/off choice for `SpamFilter.shared`, on by default.
+/// The user's choices for `SpamFilter.shared`: on or off (on by default), and
+/// the words that hide a public message.
 enum SpamFilterSettings {
     private static let enabledKey = "spamFilter.enabled"
+    private static let blockedWordsKey = "spamFilter.blockedWords"
+
+    /// Every message is searched for every word, so the list is bounded.
+    static let maxBlockedWords = 50
+    static let maxBlockedWordLength = 100
+
+    static let blockedWordsDidChange = Notification.Name("bitchat.blockedWordsDidChange")
 
     static var isEnabled: Bool {
         get { isEnabled(in: .standard) }
@@ -31,11 +39,49 @@ enum SpamFilterSettings {
         filter.reset()
     }
 
-    /// Panic-wipe hook: restores the default and forgets the recent message
-    /// text and sender keys the filter keeps for its repeat checks.
+    /// The words on disk. `SpamFilter.blockedWords` is the full list: words
+    /// added while private history is off stay in memory only.
+    static func savedBlockedWords(in defaults: UserDefaults) -> [String] {
+        defaults.stringArray(forKey: blockedWordsKey) ?? []
+    }
+
+    /// Ignores a word that is empty, already listed, or over the limit.
+    static func addBlockedWord(_ rawValue: String, in defaults: UserDefaults = .standard, filter: SpamFilter = .shared) {
+        let word = String(rawValue.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxBlockedWordLength))
+        let folded = SpamFilter.foldForWords(word)
+        let current = filter.blockedWords
+        guard !folded.isEmpty,
+              current.count < maxBlockedWords,
+              !current.contains(where: { SpamFilter.foldForWords($0) == folded })
+        else { return }
+        filter.blockedWords = current + [word]
+        if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+            defaults.set(savedBlockedWords(in: defaults) + [word], forKey: blockedWordsKey)
+        }
+        NotificationCenter.default.post(name: blockedWordsDidChange, object: nil)
+    }
+
+    static func removeBlockedWord(_ word: String, in defaults: UserDefaults = .standard, filter: SpamFilter = .shared) {
+        filter.blockedWords.removeAll { $0 == word }
+        defaults.set(savedBlockedWords(in: defaults).filter { $0 != word }, forKey: blockedWordsKey)
+        NotificationCenter.default.post(name: blockedWordsDidChange, object: nil)
+    }
+
+    /// Called when private history is turned off. The words stay in memory
+    /// until the app quits.
+    static func deleteSavedBlockedWords(in defaults: UserDefaults) {
+        defaults.removeObject(forKey: blockedWordsKey)
+    }
+
+    /// Panic-wipe hook: restores the default, deletes the blocked words and
+    /// forgets the recent message text and sender keys the filter keeps for
+    /// its repeat checks.
     static func reset(in defaults: UserDefaults = .standard, filter: SpamFilter = .shared) {
         defaults.removeObject(forKey: enabledKey)
+        deleteSavedBlockedWords(in: defaults)
         filter.enabled = isEnabled(in: defaults)
+        filter.blockedWords = []
         filter.reset()
+        NotificationCenter.default.post(name: blockedWordsDidChange, object: nil)
     }
 }
