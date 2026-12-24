@@ -97,6 +97,7 @@
     "crypto.nostrSchnorrVerify": 350,
     "crypto.nostrDMDecrypt": 70,
     "crypto.xchacha20RoundTrip": 6000,
+    "crypto.nip44v2RoundTrip": 2500,
     "crypto.noiseCipherAndReplay": 28000,
     "rateLimiter.steadyStateEvict": 100000,
     "feed.mergeAndOrganizeTop": 45,
