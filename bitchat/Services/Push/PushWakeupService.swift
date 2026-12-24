@@ -287,6 +287,8 @@ final class PushWakeupService {
     @ObservationIgnored private var wipeGeneration: UInt64 = 0
     // A delayed removal must not clear a newer handoff, even for the same tuple.
     @ObservationIgnored private var submissionGeneration: UInt64 = 0
+    // Set while `configure` waits for the old gateway. That call registers the stored token itself afterwards.
+    @ObservationIgnored private var switchingGatewayGeneration: UInt64?
     @ObservationIgnored private var inFlightRegistrationGeneration: UInt64?
     @ObservationIgnored nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
@@ -439,11 +441,13 @@ final class PushWakeupService {
         guard keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) else { return }
         hasDeviceToken = true
         let rotated = previousHex != hex
+        let isSwitchingGateway = switchingGatewayGeneration == wipeGeneration
         if rotated {
-            wipeGeneration &+= 1
+            // A new generation would stop the switch before it saves the new gateway.
+            if !isSwitchingGateway { wipeGeneration &+= 1 }
             forgetRegistration()
         }
-        guard PushWakeupSettings.isEnabled(in: defaults) else { return }
+        guard !isSwitchingGateway, PushWakeupSettings.isEnabled(in: defaults) else { return }
         let gen = wipeGeneration
         Task {
             guard wipeGeneration == gen else { return }
@@ -498,8 +502,10 @@ final class PushWakeupService {
         // gateway first so it stops sending notifications and cannot duplicate alerts.
         if !previousRegistered.isEmpty,
            Self.normalizedGatewayURL(previousRegistered).lowercased() != normalizedNew.lowercased() {
+            switchingGatewayGeneration = gen
             await unregisterFromGateway(gatewayURL: previousRegistered)
             guard wipeGeneration == gen else { return }
+            switchingGatewayGeneration = nil
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         }
@@ -875,7 +881,7 @@ final class PushWakeupService {
             return
         }
         let gen = wipeGeneration
-        if state == .registering || inFlightRegistrationGeneration == gen {
+        if state == .registering || inFlightRegistrationGeneration == gen || switchingGatewayGeneration == gen {
             return
         }
         let now = dependencies.now()

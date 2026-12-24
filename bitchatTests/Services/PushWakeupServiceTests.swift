@@ -747,6 +747,51 @@ struct PushWakeupServiceTests {
         #expect(service.preparePanicRevocation() == nil)
     }
 
+    #if DEBUG
+    // Only Debug builds can switch the gateway.
+    @Test(arguments: [true, false]) @MainActor
+    func tokenCallbackDuringGatewaySwitchKeepsTheNewGateway(rotated: Bool) async throws {
+        let suite = "push-switch-callback-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = MockKeychain()
+        let requests = RequestRecorder()
+        let oldGatewayReply = AsyncGate()
+        let service = makeRevocationService(defaults: defaults, keychain: keychain, identity: try NostrIdentity.generate()) { request in
+            requests.record(request)
+            if request.url?.path == "/v1/unregister" {
+                await oldGatewayReply.wait()
+            }
+        }
+        let firstToken = Data(repeating: 10, count: 32)
+        let latestToken = rotated ? Data(repeating: 11, count: 32) : firstToken
+        service.updateDeviceToken(firstToken)
+        await service.configure(enabled: true, gatewayURL: "https://old.example")
+        let gatewaySwitch = Task { await service.configure(enabled: true, gatewayURL: "https://new.example") }
+        await oldGatewayReply.waitUntilWaiting()
+
+        service.updateDeviceToken(latestToken)
+        await TestHelpers.waitForMainQueueTurn()
+        // The app calls this each time it becomes active.
+        await service.refreshRegistrationIfNeeded()
+        // The record of a replaced token goes at once, as outside a switch.
+        #expect((keychain.getIdentityKey(forKey: "pushRegistrationScope.v1") == nil) == rotated)
+        await oldGatewayReply.open()
+        await gatewaySwitch.value
+
+        #expect(PushWakeupSettings.gatewayURL(in: defaults) == "https://new.example")
+        #expect(requests.all.compactMap { $0.url?.absoluteString } == [
+            "https://old.example/v1/register",
+            "https://old.example/v1/unregister",
+            "https://new.example/v1/register"
+        ])
+        let registration = try #require(requests.last?.httpBody)
+        #expect(String(decoding: registration, as: UTF8.self).contains(latestToken.hexEncodedString()))
+        // A panic wipe must reach the gateway that has the latest token.
+        #expect(service.preparePanicRevocation()?.request.url?.host == "new.example")
+    }
+    #endif
+
     @Test @MainActor func panicWipeRevokesSystemPushAndDispatchesPreSignedUnregisterAfterKeychainClear() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-panic-revoke-\(UUID().uuidString)"
