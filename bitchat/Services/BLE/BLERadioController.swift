@@ -334,24 +334,6 @@ final class BLERadioController: @unchecked Sendable {
     @discardableResult
     func handleDiscovery(
         _ peripheral: CBPeripheral,
-        advertisementData: [String: Any],
-        rssi: NSNumber
-    ) -> Bool {
-        let peripheralID = peripheral.identifier.uuidString
-        let advertisedName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-            ?? (String(peripheralID.prefix(6)) + "…")
-        let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? true
-        return handleDiscovery(
-            peripheral,
-            advertisedName: advertisedName,
-            isConnectable: isConnectable,
-            rssi: rssi.intValue
-        )
-    }
-
-    @discardableResult
-    func handleDiscovery(
-        _ peripheral: CBPeripheral,
         advertisedName: String,
         isConnectable: Bool,
         rssi: Int

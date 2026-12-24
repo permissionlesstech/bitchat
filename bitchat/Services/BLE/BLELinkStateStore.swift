@@ -83,10 +83,6 @@ struct BLELinkStateSnapshot: @unchecked Sendable {
         Array(peripherals.values)
     }
 
-    var subscribedCentralCount: Int {
-        subscribedCentrals.count
-    }
-
     var hasActiveLinks: Bool {
         !subscribedCentrals.isEmpty || peripherals.values.contains { $0.isConnected }
     }
