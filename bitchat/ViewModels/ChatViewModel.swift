@@ -324,21 +324,22 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     }
 
     @ObservationIgnored @MainActor
-    private var voiceCapturePanicHandlers: [UUID: @MainActor () -> Void] = [:]
+    private var voiceCaptureAbortHandlers: [UUID: @MainActor (VoiceNoteTarget?) -> Void] = [:]
 
+    /// The handler gets the conversation to abort, or nil for every capture.
     @MainActor
-    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
+    func setVoiceCaptureAbortHandler(_ handler: (@MainActor (VoiceNoteTarget?) -> Void)?, id: UUID) {
         if let handler {
-            voiceCapturePanicHandlers[id] = handler
+            voiceCaptureAbortHandlers[id] = handler
         } else {
-            voiceCapturePanicHandlers.removeValue(forKey: id)
+            voiceCaptureAbortHandlers.removeValue(forKey: id)
         }
     }
 
     @MainActor
-    func abortActiveVoiceCaptures() {
-        for handler in Array(voiceCapturePanicHandlers.values) {
-            handler()
+    func abortActiveVoiceCaptures(for target: VoiceNoteTarget? = nil) {
+        for handler in Array(voiceCaptureAbortHandlers.values) {
+            handler(target)
         }
     }
 

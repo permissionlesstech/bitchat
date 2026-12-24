@@ -359,6 +359,8 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {
+        // A hold captures its peers when it starts and has no transfer yet.
+        abortActiveVoiceCaptures(for: .privateChat(peerID))
         mediaTransferCoordinator.cancelPendingImagePreparations(forPeerID: peerID)
         for message in outgoingMediaMessages(in: privateMessages(for: peerID)) {
             mediaTransferCoordinator.cancelMediaTransferForConversationClear(messageID: message.id)
