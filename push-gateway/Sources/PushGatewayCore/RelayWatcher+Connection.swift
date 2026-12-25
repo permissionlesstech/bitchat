@@ -381,9 +381,15 @@ extension RelayWatcher {
             execute: timeoutWorkItem
         )
 
+        // `maxFrameSize` bounds one frame only. Without the other two limits WebSocketKit
+        // collects the fragments of an unfinished message without end; with them it closes
+        // the connection once a message passes the size the watcher accepts anyway.
+        var webSocketConfiguration = WebSocketClient.Configuration(maxFrameSize: maxInboundFrameBytes)
+        webSocketConfiguration.maxAccumulatedFrameSize = maxInboundFrameBytes
+        webSocketConfiguration.maxAccumulatedFrameCount = Self.maxInboundMessageFragments
         WebSocket.connect(
             to: url.absoluteString,
-            configuration: WebSocketClient.Configuration(maxFrameSize: maxInboundFrameBytes),
+            configuration: webSocketConfiguration,
             on: eventLoopGroup
         ) { [weak self] ws in
             guard let self else {
