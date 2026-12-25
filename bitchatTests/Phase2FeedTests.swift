@@ -58,6 +58,12 @@ struct Phase2ProtocolTests {
         #expect(NostrProtocol.normalizePubkeyHex(identity.publicKeyHex.uppercased()) == identity.publicKeyHex.lowercased())
         #expect(NostrProtocol.normalizePubkeyHex("not-a-key") == nil)
         #expect(NostrProtocol.normalizePubkeyHex("deadbeef") == nil)
+        #expect(NostrProtocol.normalizePubkeyHex(identity.npub.uppercased()) == identity.publicKeyHex.lowercased())
+        #expect(NostrProtocol.normalizePubkeyHex("NPUB1" + identity.npub.dropFirst(5)) == nil)
+        let kelvin = identity.npub.uppercased().replacingOccurrences(of: "K", with: "\u{212A}")
+        if kelvin.unicodeScalars.contains("\u{212A}") {
+            #expect(NostrProtocol.normalizePubkeyHex(kelvin) == nil)
+        }
     }
 
     @Test
