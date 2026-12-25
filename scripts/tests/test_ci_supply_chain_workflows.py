@@ -1,4 +1,9 @@
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
 from pathlib import Path
 import unittest
 
@@ -10,6 +15,8 @@ ARTI_PROVENANCE_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/arti-provenance.
 SWIFT_TESTS_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/swift-tests.yml"
 PUSH_GATEWAY_DOCKERFILE = REPOSITORY_ROOT / "push-gateway/Dockerfile"
 BUILD_IOS_SCRIPT = REPOSITORY_ROOT / "localPackages/Arti/build-ios.sh"
+ARTI_PROVENANCE_DOC = REPOSITORY_ROOT / "docs/ARTI-BINARY-PROVENANCE.md"
+ARTI_BUILD_INPUTS_DIGEST_SCRIPT = REPOSITORY_ROOT / "scripts/arti-build-inputs-digest.sh"
 ROOT_PACKAGE_RESOLVED = REPOSITORY_ROOT / "Package.resolved"
 XCODE_PACKAGE_RESOLVED = (
     REPOSITORY_ROOT
@@ -200,6 +207,218 @@ class ArtiProvenanceWorkflowTests(unittest.TestCase):
         # Checkout already has full history. A second --depth fetch cuts the
         # history of a newer base tip, and "base...HEAD" has no merge base.
         self.assertNotIn("--depth", self.directives)
+
+
+class ArtiBuildInputsDigestTests(unittest.TestCase):
+    """The provenance doc records the digest of the inputs the vendored library
+    was built from. These tests run the workflow's own shell against a small
+    repository, so they hold for what CI executes, not for its text.
+    """
+
+    DIGEST_LINE = re.compile(r"^[0-9a-f]{64}  arti build inputs$", re.MULTILINE)
+    BINARY = "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a"
+    PLIST = "localPackages/Arti/Frameworks/arti.xcframework/Info.plist"
+    BUILD_SCRIPT = "localPackages/Arti/build-ios.sh"
+    SOURCE = "localPackages/Arti/arti-bitchat/src/lib.rs"
+    DOC = "docs/ARTI-BINARY-PROVENANCE.md"
+
+    def setUp(self) -> None:
+        self.repo = Path(tempfile.mkdtemp(prefix="arti-provenance-"))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        for path, text in {
+            "localPackages/Arti/Cargo.toml": "[workspace]\n",
+            "localPackages/Arti/Cargo.lock": "version = 4\n",
+            self.BUILD_SCRIPT: "#!/bin/sh\n",
+            "localPackages/Arti/arti-bitchat/Cargo.toml": "[package]\n",
+            self.SOURCE: "// first\n",
+            self.BINARY: "first build\n",
+            self.PLIST: "first plist\n",
+        }.items():
+            self.write(path, text)
+        script = self.repo / "scripts/arti-build-inputs-digest.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy(ARTI_BUILD_INPUTS_DIGEST_SCRIPT, script)
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.git("add", "--all")
+        self.write(self.DOC, f"{self.digest()}  arti build inputs\n")
+        self.base = self.commit("first build")
+
+    def write(self, path: str, text: str) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def git(self, *arguments: str) -> str:
+        result = subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *arguments],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        )
+        return result.stdout.strip()
+
+    def commit(self, message: str) -> str:
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--message", message)
+        return self.git("rev-parse", "HEAD")
+
+    def digest(self) -> str:
+        result = subprocess.run(
+            ["bash", "scripts/arti-build-inputs-digest.sh"],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        )
+        return result.stdout.strip()
+
+    def run_block(self, marker: str, **environment: str) -> subprocess.CompletedProcess:
+        workflow = strip_comments(ARTI_PROVENANCE_WORKFLOW.read_text(encoding="utf-8"))
+        blocks = [block for block in extract_run_blocks(workflow) if marker in block]
+        self.assertEqual(1, len(blocks), f"expected one run block containing {marker!r}")
+        return subprocess.run(
+            ["bash", "-c", textwrap.dedent(blocks[0])],
+            cwd=self.repo, capture_output=True, text=True,
+            env={**os.environ, **environment},
+        )
+
+    def compare_inputs(self, ref_type: str) -> subprocess.CompletedProcess:
+        return self.run_block("$GITHUB_REF_TYPE", GITHUB_REF_TYPE=ref_type)
+
+    def check_changed_files(self) -> subprocess.CompletedProcess:
+        return self.run_block(
+            'git diff --name-only "$base"...HEAD',
+            MERGE_GROUP_BASE_SHA=self.base, BASE_REF="",
+        )
+
+    def test_digest_follows_tracked_build_inputs_only(self) -> None:
+        first = self.digest()
+        self.assertRegex(first, r"\A[0-9a-f]{64}\Z")
+
+        self.write("localPackages/Arti/arti-bitchat/target/release/build.o", "output\n")
+        self.write(self.BINARY, "second build\n")
+        self.assertEqual(first, self.digest())
+
+        self.write(self.SOURCE, "// second\n")
+        self.assertNotEqual(first, self.digest())
+
+    def test_inputs_that_match_the_recorded_digest_pass_on_a_release_tag(self) -> None:
+        result = self.compare_inputs("tag")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_library_older_than_its_source_fails_a_release_tag(self) -> None:
+        self.write(self.SOURCE, "// changed without a rebuild\n")
+        self.commit("source only")
+
+        result = self.compare_inputs("tag")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("::error::", result.stdout)
+
+    def test_library_older_than_its_source_warns_off_release_tags(self) -> None:
+        self.write(self.SOURCE, "// changed without a rebuild\n")
+        self.commit("source only")
+
+        result = self.compare_inputs("branch")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("::warning::", result.stdout)
+
+    def test_missing_or_repeated_digest_fails(self) -> None:
+        recorded = (self.repo / self.DOC).read_text(encoding="utf-8")
+        for text in ("no digest here\n", recorded + recorded):
+            with self.subTest(text=text):
+                self.write(self.DOC, text)
+                result = self.compare_inputs("branch")
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+
+    def test_digest_cannot_change_without_the_binary(self) -> None:
+        self.write(self.SOURCE, "// changed without a rebuild\n")
+        self.write(self.DOC, f"{self.digest()}  arti build inputs\n")
+        self.commit("source and digest, no rebuild")
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("digest changed but no libarti_bitchat.a did", result.stdout)
+
+    def test_digest_cannot_change_with_another_framework_file_only(self) -> None:
+        self.write(self.SOURCE, "// changed without a rebuild\n")
+        self.write(self.PLIST, "second plist\n")
+        self.write(self.DOC, f"{self.digest()}  arti build inputs\n")
+        self.commit("source, plist and digest, no rebuild")
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("digest changed but no libarti_bitchat.a did", result.stdout)
+
+    def test_rebuild_with_the_same_bytes_needs_a_line_for_the_new_digest(self) -> None:
+        first = self.digest()
+        self.write(self.BUILD_SCRIPT, "#!/bin/sh\n# a comment\n")
+        recorded = f"{self.digest()}  arti build inputs\n"
+        for line, expected in (
+            ("", 1),
+            (f"{first}  rebuilt byte-identical\n", 1),
+            (f"{self.digest()}  rebuilt byte-identical\n", 0),
+        ):
+            with self.subTest(line=line):
+                self.write(self.DOC, recorded + line)
+                self.commit("build script and digest, same library")
+                result = self.check_changed_files()
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+
+        result = self.compare_inputs("tag")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_library_can_follow_source_that_landed_earlier(self) -> None:
+        self.write(self.SOURCE, "// landed first\n")
+        self.base = self.commit("source only")
+        self.write(self.BINARY, "second build\n")
+        for digest, expected in (("0" * 64, 1), (self.digest(), 0)):
+            with self.subTest(digest=digest):
+                self.write(self.DOC, f"{digest}  arti build inputs\n")
+                self.commit("library and digest")
+                result = self.check_changed_files()
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+
+    def test_library_cannot_change_alone(self) -> None:
+        self.write(self.BINARY, "unexplained build\n")
+        self.commit("library only")
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+
+    def test_moving_the_digest_line_is_no_evidence_for_a_new_library(self) -> None:
+        recorded = f"{self.digest()}  arti build inputs\n"
+        self.write(self.DOC, recorded + "first line\nsecond line\n")
+        self.base = self.commit("longer document")
+        self.write(self.DOC, "first line\nsecond line\n" + recorded)
+        self.write(self.BINARY, "unexplained build\n")
+        self.commit("library and a moved digest")
+        self.assertIn(f"-{recorded}", self.git("diff", self.base, "HEAD", "--", self.DOC))
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+
+    def test_digest_changes_together_with_a_rebuilt_binary(self) -> None:
+        self.write(self.SOURCE, "// changed and rebuilt\n")
+        self.write(self.BINARY, "second build\n")
+        self.write(self.DOC, f"{self.digest()}  arti build inputs\n")
+        self.commit("source, binary and digest")
+
+        result = self.check_changed_files()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_first_recorded_digest_needs_no_rebuild(self) -> None:
+        self.write(self.DOC, "no digest yet\n")
+        self.base = self.commit("before the digest was recorded")
+        self.write(self.DOC, f"{self.digest()}  arti build inputs\n")
+        self.commit("record the digest")
+
+        result = self.check_changed_files()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_document_records_exactly_one_digest(self) -> None:
+        document = ARTI_PROVENANCE_DOC.read_text(encoding="utf-8")
+        self.assertEqual(1, len(self.DIGEST_LINE.findall(document)))
+
+    def test_release_tags_run_the_workflow(self) -> None:
+        workflow = strip_comments(ARTI_PROVENANCE_WORKFLOW.read_text(encoding="utf-8"))
+        push = re.search(r"^  push:\n(.*?)(?=^  \S)", workflow, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(push)
+        self.assertIn('tags:\n      - "v*"', push.group(1))
 
 
 class AllWorkflowFilesTests(unittest.TestCase):

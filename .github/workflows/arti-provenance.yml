@@ -4,12 +4,23 @@ name: Arti Binary Provenance
 # docs/ARTI-BINARY-PROVENANCE.md into an enforced gate:
 #  1. The checked-in binary must match the hash manifest in the provenance doc.
 #  2. A PR that changes the binary must also change at least one build input
-#     (Rust source, Cargo manifest/lockfile, or build script).
+#     (Rust source, Cargo manifest/lockfile, or build script). If the source
+#     landed earlier, a new digest that matches it is enough.
+#  3. The build inputs must match the digest the doc records for the binary.
+#     A difference means the library is older than its source: a warning on
+#     pull requests and main, a failure on a release tag.
+#  4. The recorded digest changes only together with the library, or with a
+#     line in the doc that says that the rebuild gave the same bytes.
+# No job rebuilds the library, so these checks show that the document, the
+# binary and the source agree, not that the binary was built from the source.
 
 on:
   push:
     branches:
       - main
+    # Path filters are not applied to tag pushes, so every release tag is checked.
+    tags:
+      - "v*"
     paths:
       - "localPackages/Arti/**"
       - "docs/ARTI-BINARY-PROVENANCE.md"
@@ -62,6 +73,30 @@ jobs:
           fi
           echo "All $(wc -l < actual.txt) artifact hashes match the provenance manifest."
 
+      - name: Compare build inputs with the digest the binary was built from
+        run: |
+          set -euo pipefail
+          doc="docs/ARTI-BINARY-PROVENANCE.md"
+
+          recorded=$(sed -n -E 's/^([0-9a-f]{64})  arti build inputs$/\1/p' "$doc")
+          if [ "$(printf '%s\n' "$recorded" | grep -c .)" -ne 1 ]; then
+            echo "::error::Expected exactly one build inputs digest in $doc"
+            exit 1
+          fi
+
+          actual=$(bash scripts/arti-build-inputs-digest.sh)
+          if [ "$recorded" = "$actual" ]; then
+            echo "Build inputs match the digest the vendored binary was built from."
+            exit 0
+          fi
+
+          message="arti.xcframework was built from older inputs than the Rust source, lockfile or build script in this tree (recorded $recorded, now $actual). Rebuild per $doc and update the hashes and the digest."
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "::error::$message A release must not ship a library that its own source does not describe."
+            exit 1
+          fi
+          echo "::warning::$message"
+
   require-provenance-evidence:
     name: Binary changes must ship with provenance inputs
     runs-on: ubuntu-latest
@@ -90,6 +125,24 @@ jobs:
           echo "Changed files:"
           echo "$changed"
 
+          # The digest records what the library was built from. Replacing it
+          # without a rebuild would silence the stale-library check above. A
+          # rebuild can give the same bytes. Then this change must add a line
+          # to the doc that says so for the new digest.
+          library='^localPackages/Arti/Frameworks/arti\.xcframework/.*/libarti_bitchat\.a$'
+          doc_diff=$(git diff "$base"...HEAD -- docs/ARTI-BINARY-PROVENANCE.md)
+          old_digest=$(sed -n -E 's/^-([0-9a-f]{64})  arti build inputs$/\1/p' <<< "$doc_diff")
+          new_digest=$(sed -n -E 's/^\+([0-9a-f]{64})  arti build inputs$/\1/p' <<< "$doc_diff")
+          digest_changed=false
+          if [ -n "$old_digest" ] && [ "$old_digest" != "$new_digest" ]; then
+            digest_changed=true
+            if ! grep -Eq "$library" <<< "$changed" \
+              && ! grep -Fxq "+$new_digest  rebuilt byte-identical" <<< "$doc_diff"; then
+              echo "::error::The build inputs digest changed but no libarti_bitchat.a did. Rebuild the library. If the rebuild gives the same bytes, add the line \"$new_digest  rebuilt byte-identical\" to docs/ARTI-BINARY-PROVENANCE.md."
+              exit 1
+            fi
+          fi
+
           if ! echo "$changed" | grep -q '^localPackages/Arti/Frameworks/arti\.xcframework/'; then
             echo "No binary artifact changes; nothing to verify."
             exit 0
@@ -97,6 +150,14 @@ jobs:
 
           if echo "$changed" | grep -Eq '^localPackages/Arti/(Cargo\.(toml|lock)|build-ios\.sh|arti-bitchat/)'; then
             echo "Binary change is accompanied by build provenance inputs."
+            exit 0
+          fi
+
+          # The source can land first, with the stale-library warning. The
+          # change that only rebuilds then records the digest of this tree.
+          if [ "$digest_changed" = true ] \
+            && [ "$new_digest" = "$(bash scripts/arti-build-inputs-digest.sh)" ]; then
+            echo "Binary change is accompanied by the digest of the current build inputs."
             exit 0
           fi
 
