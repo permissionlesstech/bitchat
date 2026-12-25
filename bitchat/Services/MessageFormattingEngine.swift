@@ -103,13 +103,6 @@ enum MessageFormattingEngine {
                     && utf8[i + 3] == UInt8(ascii: ".") {
                     hints.hasURLs = true
                 }
-            case UInt8(ascii: "h"):
-                if !hints.hasURLs && i + 3 < count
-                    && utf8[i + 1] == UInt8(ascii: "t")
-                    && utf8[i + 2] == UInt8(ascii: "t")
-                    && utf8[i + 3] == UInt8(ascii: "p") {
-                    hints.hasURLs = true
-                }
             case UInt8(ascii: "l"), UInt8(ascii: "L"):
                 if !hints.hasLightning {
                     if i + 3 < count && (utf8[i + 1] | 0x20) == UInt8(ascii: "n") {
