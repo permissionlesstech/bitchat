@@ -18,9 +18,15 @@ import BitLogger
 import BitSecp256k1
 import CryptoKit
 import Foundation
+import Synchronization
 import Tor
 
 struct CashuKeysetInfo: Codable, Equatable, Sendable {
+    /// Upper bound on NUT-02 `input_fee_ppk` (parts per thousand per input proof:
+    /// 1_000_000 ppk = 1_000 base units per proof). Rejects malicious mints that
+    /// advertise absurd fee rates (e.g. `Int.max`) to trigger overflow traps.
+    static let maxInputFeePPK = 1_000_000
+
     let id: String
     let unit: String
     let active: Bool
@@ -36,7 +42,7 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         self.id = id
         self.unit = unit
         self.active = active
-        self.inputFeePPK = max(0, inputFeePPK)
+        self.inputFeePPK = min(Self.maxInputFeePPK, max(0, inputFeePPK))
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +51,13 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         unit = try c.decode(String.self, forKey: .unit)
         active = try c.decode(Bool.self, forKey: .active)
         let rawFee = try c.decodeIfPresent(Int.self, forKey: .inputFeePPK) ?? 0
+        guard rawFee <= Self.maxInputFeePPK else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .inputFeePPK,
+                in: c,
+                debugDescription: "input_fee_ppk exceeds maximum allowed bound (\(Self.maxInputFeePPK))"
+            )
+        }
         inputFeePPK = max(0, rawFee)
     }
 }
@@ -95,23 +108,12 @@ protocol CashuMintClientProtocol: Sendable {
 }
 
 extension CashuMintClientProtocol {
-    func fetchVerifiedKeyset(mintURL: String, keysetID: String) async throws -> CashuVerifiedKeysetMetadata {
-        let keys = try await fetchKeys(mintURL: mintURL, keysetID: keysetID)
-        return CashuVerifiedKeysetMetadata(
-            id: keysetID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            unit: nil,
-            inputFeePPK: nil,
-            finalExpiry: nil,
-            keys: keys
-        )
-    }
-
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
         []
     }
 }
 
-final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
+final class CashuMintClient: CashuMintClientProtocol, Sendable {
     struct Dependencies: Sendable {
         var isNetworkActivationAllowed: @Sendable () async -> Bool
         var isTorEnabled: @Sendable () -> Bool
@@ -129,11 +131,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 await TorManager.shared.awaitReady()
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .cashu)
                 do {
                     return try await BoundedHTTPDataReader.fetchResponse(
                         request: request,
-                        using: session,
+                        using: TorURLSession.shared,
+                        context: .cashu,
                         maximumBytes: CashuMintClient.maxResponseBytes
                     )
                 } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
@@ -149,8 +151,7 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     static let maxResponseBytes = 256 * 1024
 
     private let dependencies: Dependencies
-    private let panicGenerationLock = NSLock()
-    private var panicGeneration: UInt64 = 0
+    private let panicGeneration = Mutex<UInt64>(0)
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
@@ -160,15 +161,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     /// panic wipe so it cannot proceed to `performRequest` if Tor later
     /// becomes ready (including under a temporary post-panic Tor lease).
     func resetForPanic() {
-        panicGenerationLock.lock()
-        panicGeneration &+= 1
-        panicGenerationLock.unlock()
+        panicGeneration.withLock { $0 &+= 1 }
     }
 
     private func currentPanicGeneration() -> UInt64 {
-        panicGenerationLock.lock()
-        defer { panicGenerationLock.unlock() }
-        return panicGeneration
+        panicGeneration.withLock { $0 }
     }
 
     static func validatedMintBaseURL(_ raw: String, allowOnion: Bool) -> URL? {
@@ -355,14 +352,10 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                   Self.deriveNUT02V1KeysetID(from: result) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
-            return CashuVerifiedKeysetMetadata(
-                id: normalizedID,
-                unit: entry.unit?.lowercased(),
-                inputFeePPK: entry.inputFeePPK.map { max(0, $0) },
-                finalExpiry: entry.finalExpiry,
-                keys: result
-            )
         } else if normalizedID.hasPrefix("01") {
+            if let fee = entry.inputFeePPK, fee > CashuKeysetInfo.maxInputFeePPK {
+                throw CashuMintError.invalidResponse
+            }
             guard normalizedID.count == 66,
                   let unit = entry.unit,
                   Self.deriveNUT02V2KeysetID(
@@ -373,16 +366,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                   ) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
-            return CashuVerifiedKeysetMetadata(
-                id: normalizedID,
-                unit: unit.lowercased(),
-                inputFeePPK: max(0, entry.inputFeePPK ?? 0),
-                finalExpiry: entry.finalExpiry,
-                keys: result
-            )
         } else {
             throw CashuMintError.invalidResponse
         }
+        return CashuVerifiedKeysetMetadata(
+            id: normalizedID,
+            unit: entry.unit?.lowercased(),
+            inputFeePPK: entry.inputFeePPK.map { max(0, $0) },
+            finalExpiry: entry.finalExpiry,
+            keys: result
+        )
     }
 
     /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields
@@ -432,8 +425,8 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         lhs == rhs ? lhs : .pending
     }
 
-    /// Normalizes `(Y, state)` entries by trimming whitespace, lowercasing `Y`, skipping
-    /// empty keys, and folding duplicate keys with `mergeCheckState`.
+    /// Normalizes `(Y, state)` entries by lowercasing `Y`, skipping empty keys, and
+    /// folding duplicate keys with `mergeCheckState`.
     static func normalizeCheckStates<S: Sequence>(
         _ entries: S
     ) -> [String: CashuProofState] where S.Element == (String, CashuProofState) {
@@ -448,20 +441,20 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         _ entries: S
     ) -> (states: [String: CashuProofState], conflictCount: Int) where S.Element == (String, CashuProofState) {
         var result: [String: CashuProofState] = [:]
-        var conflictCount = 0
+        var conflictedKeys = Set<String>()
         for (rawY, state) in entries {
-            let key = rawY.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key = rawY.lowercased()
             guard !key.isEmpty else { continue }
             if let existing = result[key] {
                 if existing != state {
-                    conflictCount += 1
+                    conflictedKeys.insert(key)
                 }
                 result[key] = mergeCheckState(existing, state)
             } else {
                 result[key] = state
             }
         }
-        return (result, conflictCount)
+        return (result, conflictedKeys.count)
     }
 
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState] {
@@ -480,10 +473,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         guard let decoded = try? JSONDecoder().decode(CheckResponse.self, from: data) else {
             throw CashuMintError.invalidResponse
         }
-        let normalized = Self.normalizeCheckStatesWithConflicts(decoded.states.map { ($0.Y, $0.state) })
-        if normalized.conflictCount > 0 {
+        // A row counts only when its `Y` is one of the requested proofs (hex case aside).
+        // Rows for other proofs, and rows whose `Y` is padded or empty, are ignored, so a
+        // malformed row can neither set a proof's state nor create a conflict for it.
+        let requested = Set(ys.map { $0.lowercased() })
+        let answered = decoded.states.filter { requested.contains($0.Y.lowercased()) }
+        let ignoredCount = decoded.states.count - answered.count
+        let normalized = Self.normalizeCheckStatesWithConflicts(answered.map { ($0.Y, $0.state) })
+        if normalized.conflictCount > 0 || ignoredCount > 0 {
             SecureLogger.warning(
-                "CashuMintClient: conflicting duplicate /v1/checkstate rows collapsed to pending (\(normalized.conflictCount))",
+                "CashuMintClient: /v1/checkstate had \(normalized.conflictCount) proof(s) with conflicting rows (collapsed to pending) and \(ignoredCount) row(s) for proofs not requested (ignored)",
                 category: .session
             )
         }

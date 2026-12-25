@@ -127,10 +127,12 @@ protocol MeshGroupMessaging: AnyObject {
     func sendGroupKeyUpdate(_ statePayload: Data, to peerID: PeerID)
     func broadcastGroupMessage(_ envelope: Data)
     func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID)
+    func discardPendingNostrRouteExchanges()
 }
 
 extension MeshGroupMessaging {
     func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {}
+    func discardPendingNostrRouteExchanges() {}
 }
 
 /// Bulletin board: broadcast a pre-signed board payload (post or
@@ -199,7 +201,7 @@ protocol MeshBridgingTransport: AnyObject {
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool
     func verifiedPeersWithNoiseKeys() -> [(peerID: PeerID, noiseKey: Data)]
     /// Fired (off-main) when a signature-verified announce is processed.
-    var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? { get set }
+    var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? { get set }
 }
 
 /// Tri-Band Radio Fabric transport surface (UWB, P2P Wi-Fi bulk, LoRa bridge).
@@ -213,6 +215,8 @@ protocol MeshTriBandTransporting: AnyObject {
     func sendUWBHandshake(_ payload: Data, to peerID: PeerID)
     func sendWiFiBulkOffer(_ payload: Data, to peerID: PeerID)
     func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID)
+    /// Drops any queued pre-handshake Tri-Band control payloads for a blocked peer.
+    func cancelPendingTriBandPayloads(for peerID: PeerID)
 
     /// Delivers a verified private file received over P2P Wi-Fi directly into
     /// the mesh transport's private media admission & receipt pipeline.

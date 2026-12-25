@@ -2,7 +2,7 @@
 // main.swift
 // bitchat-push-gateway
 //
-// Entry point for the BitChat zero-knowledge APNs push gateway.
+// Entry point for the BitChat content-blind APNs push gateway.
 //
 // Usage:
 //   APNS_KEY_PATH=~/Downloads/AuthKey_XXXXXXXXXX.p8 \
@@ -19,17 +19,14 @@ import Glibc
 import Dispatch
 import Foundation
 import PushGatewayCore
+import Synchronization
 
 signal(SIGPIPE, SIG_IGN)
-#if os(Linux)
-setbuf(stdout, nil)
-setbuf(stderr, nil)
-#endif
 
 let env = ProcessInfo.processInfo.environment
 
 func fail(_ message: String) -> Never {
-    fputs("error: \(message)\n", stderr)
+    PushGatewayIO.writeStderr("error: \(message)")
     exit(1)
 }
 
@@ -140,7 +137,7 @@ let clusterAuthToken: String? = {
     case .explicit(let token):
         return token
     case .derivedFallback(let token, let warning):
-        fputs("WARNING: \(warning)\n", stderr)
+        PushGatewayIO.writeStderr("WARNING: \(warning)")
         return token
     case .missingRequired:
         fail("CLUSTER_SECRET must be set when REQUIRE_EXPLICIT_CLUSTER_SECRET=1 and clustering is enabled.")
@@ -191,20 +188,19 @@ let clusterConfig: ClusterConfiguration? = {
             syncIntervalSeconds: clusterSyncInterval
         )
         if cfg == nil {
-            fputs("WARNING: FLY_APP_NAME is set ('\(flyApp)'), but Fly 6PN cluster initialization failed (could not resolve fly-local-6pn or FLY_PRIVATE_IP). Running standalone without peer replication!\n", stderr)
+            PushGatewayIO.writeStderr("WARNING: FLY_APP_NAME is set ('\(flyApp)'), but Fly 6PN cluster initialization failed (could not resolve fly-local-6pn or FLY_PRIVATE_IP). Running standalone without peer replication!")
         }
         return cfg
     }
     return nil
 }()
 
-final class WatcherBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: RelayWatcher?
+final class WatcherBox: Sendable {
+    private let storage = Mutex<RelayWatcher?>(nil)
 
     var watcher: RelayWatcher? {
-        get { lock.withLock { storage } }
-        set { lock.withLock { storage = newValue } }
+        get { storage.withLock { $0 } }
+        set { storage.withLock { $0 = newValue } }
     }
 }
 let watcherBox = WatcherBox()
@@ -250,6 +246,15 @@ let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = cluste
     }
 }
 
+let maxPubkeysPerSub = env["RELAY_MAX_PUBKEYS_PER_SUB"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(1, min(RelayWatcher.maxAdaptivePubkeysPerSubscription, $0)) }
+    ?? RelayWatcher.defaultMaxPubkeysPerSubscription
+let minRegisterPoWBits = env["REGISTER_MIN_POW_BITS"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(0, min(32, $0)) }
+    ?? 0
+
 let watcher = RelayWatcher(
     relayURLs: relays,
     store: store,
@@ -257,6 +262,7 @@ let watcher = RelayWatcher(
     ownedPubkeysFilter: ownedPubkeysFilter,
     topologyGenerationProvider: topologyGenerationProvider,
     onTokenInvalidated: onTokenInvalidated,
+    maxPubkeysPerSubscription: maxPubkeysPerSub,
     incrementalChunkRefresh: true,
     subscriptionRefreshDebounceSeconds: 0.5
 )
@@ -277,12 +283,13 @@ let publicRouter = PushGatewayRouter(
     region: region,
     routeScope: internalPort == nil ? .all : .publicOnly,
     trustFlyClientIP: trustFlyClientIP,
+    minRegisterPoWBits: minRegisterPoWBits,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
 )
 
-let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
-    let internalRouter = PushGatewayRouter(
+let internalRouter: PushGatewayRouter? = internalPort.map { _ in
+    PushGatewayRouter(
         store: store,
         apns: apns,
         allowedOrigins: configuredOrigins,
@@ -298,21 +305,45 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
         onRegisterReplicated: onRegisterReplicated,
         onUnregisterReplicated: onUnregisterReplicated
     )
-    return POSIXHTTPServer(
-        port: iPort,
-        router: internalRouter,
-        bindHost: internalBindHost,
-        maxConcurrentReads: 8,
-        maxConcurrentWrites: 4
-    )
+}
+
+#if os(Linux)
+let internalServer: NIOHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        NIOHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost
+        )
+    }
+}
+
+let server = NIOHTTPServer(
+    port: port,
+    router: publicRouter
+)
+#else
+let internalServer: POSIXHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        POSIXHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost,
+            maxConnectionsPerIP: 2,
+            maxConcurrentReads: 8,
+            maxConcurrentWrites: 4
+        )
+    }
 }
 
 let server = POSIXHTTPServer(
     port: port,
     router: publicRouter,
+    maxConnectionsPerIP: 4,
     maxConcurrentReads: 16,
     maxConcurrentWrites: 8
 )
+#endif
 
 // Synchronize SIGINT/SIGTERM and normal return paths so `store.flush()` ALWAYS completes
 // before the process exits (preventing `server.stop()` from unblocking `startBlocking()`
@@ -351,22 +382,22 @@ if let internalServer, let internalPort {
 // so cloned/restarted machines subscribe only to their Rendezvous shard.
 cluster?.startAndWaitForInitialDiscovery(timeoutSeconds: 2.0)
 watcher.start()
-print("bitchat-push-gateway listening on :\(port)")
+PushGatewayIO.writeStdout("bitchat-push-gateway listening on :\(port)")
 if let internalPort {
     let hostLabel = (internalBindHost?.isEmpty == false ? internalBindHost! : "*")
-    print("  Internal    : \(hostLabel):\(internalPort)")
+    PushGatewayIO.writeStdout("  Internal    : \(hostLabel):\(internalPort)")
 }
-print("  APNs Key ID : \(resolvedKeyID)")
-print("  Team ID     : \(teamID)")
-print("  Bundle ID   : \(bundleID)")
-print("  Relays      : \(relays.joined(separator: ", "))")
-print("  TTL         : \(ttlDays) day(s)")
-print("  Registered  : \(store.pubkeyCount) pubkey(s)")
+PushGatewayIO.writeStdout("  APNs Key ID : \(resolvedKeyID)")
+PushGatewayIO.writeStdout("  Team ID     : \(teamID)")
+PushGatewayIO.writeStdout("  Bundle ID   : \(bundleID)")
+PushGatewayIO.writeStdout("  Relays      : \(relays.joined(separator: ", "))")
+PushGatewayIO.writeStdout("  TTL         : \(ttlDays) day(s)")
+PushGatewayIO.writeStdout("  Registered  : \(store.pubkeyCount) pubkey(s)")
 if let region, !region.isEmpty {
-    print("  Region      : \(region)")
+    PushGatewayIO.writeStdout("  Region      : \(region)")
 }
 if let cluster {
-    print("  Cluster     : enabled (node=\(cluster.selfNodeID), sync=\(Int(clusterSyncInterval))s)")
+    PushGatewayIO.writeStdout("  Cluster     : enabled (node=\(cluster.selfNodeID), sync=\(Int(clusterSyncInterval))s)")
 }
 
 do {

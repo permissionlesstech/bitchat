@@ -8,11 +8,12 @@
 
 import BitFoundation
 import BitLogger
+import BitNostrCore
 import Combine
 import CryptoKit
 import Foundation
-import os
 import Security
+import Synchronization
 #if os(iOS)
 import UIKit
 #endif
@@ -54,24 +55,24 @@ enum PushWakeupSettings {
     static let bgRefreshTaskIdentifier = "chat.bitchat.refresh"
     #endif
 
-    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+    static func isEnabled(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         guard PrivacyModeSettings.currentMode(in: defaults) != .stealth else { return false }
         return defaults.bool(forKey: enabledKey)
     }
 
-    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.set(enabled && PrivacyModeSettings.currentMode(in: defaults) != .stealth, forKey: enabledKey)
     }
 
-    static func gatewayURL(in defaults: UserDefaults = .standard) -> String {
+    static func gatewayURL(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> String {
         defaults.string(forKey: gatewayURLKey) ?? ""
     }
 
-    static func registeredGatewayURL(in defaults: UserDefaults = .standard) -> String {
+    static func registeredGatewayURL(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> String {
         defaults.string(forKey: registeredGatewayURLKey) ?? ""
     }
 
-    static func setRegisteredGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
+    static func setRegisteredGatewayURL(_ url: String, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             defaults.removeObject(forKey: registeredGatewayURLKey)
@@ -80,13 +81,13 @@ enum PushWakeupSettings {
         }
     }
 
-    static func lastSyncedAt(in defaults: UserDefaults = .standard) -> Date? {
+    static func lastSyncedAt(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Date? {
         guard defaults.object(forKey: lastSyncedAtKey) != nil else { return nil }
         let ts = defaults.double(forKey: lastSyncedAtKey)
         return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
     }
 
-    static func setLastSyncedAt(_ date: Date?, in defaults: UserDefaults = .standard) {
+    static func setLastSyncedAt(_ date: Date?, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         if let date {
             defaults.set(date.timeIntervalSince1970, forKey: lastSyncedAtKey)
         } else {
@@ -98,7 +99,7 @@ enum PushWakeupSettings {
     /// default gateway (`https://bitchat-push.fly.dev`) in Release builds, and
     /// user-overridable in Debug builds.
     static func effectiveGatewayURL(
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         allowCustom: Bool = allowsCustomGatewayURL
     ) -> String {
         guard allowCustom else { return defaultGatewayURL }
@@ -106,11 +107,11 @@ enum PushWakeupSettings {
         return saved.isEmpty ? defaultGatewayURL : saved
     }
 
-    static func setGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
+    static func setGatewayURL(_ url: String, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.set(url.trimmingCharacters(in: .whitespacesAndNewlines), forKey: gatewayURLKey)
     }
 
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.removeObject(forKey: enabledKey)
         defaults.removeObject(forKey: gatewayURLKey)
         defaults.removeObject(forKey: registeredGatewayURLKey)
@@ -158,6 +159,13 @@ struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
         self.isBitChatEmbedded = isBitChatEmbedded
         self.isLegacyV2 = isLegacyV2
         self.isGroupMessage = isGroupMessage
+    }
+
+    var preferredMessageID: String? {
+        if isBitChatEmbedded == true {
+            return embeddedMessageID?.nilIfEmpty ?? rumorID?.nilIfEmpty
+        }
+        return rumorID?.nilIfEmpty
     }
 }
 
@@ -255,7 +263,7 @@ enum PushNotificationExtensionBridge {
         var flushScheduled = false
         var generation: UInt64 = 0
     }
-    private static let pendingSeenState = OSAllocatedUnfairLock(initialState: PendingSeenState())
+    private static let pendingSeenState = Mutex(PendingSeenState())
 
     private static func runProtectedOnBridgeQueue(
         synchronous: Bool,
@@ -281,19 +289,18 @@ enum PushNotificationExtensionBridge {
     }
 
     #if os(iOS)
-    private final class BackgroundTaskToken: @unchecked Sendable {
-        private let lock = NSLock()
-        private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private final class BackgroundTaskToken: Sendable {
+        private let taskID = Mutex<UIBackgroundTaskIdentifier>(.invalid)
 
         func set(_ id: UIBackgroundTaskIdentifier) {
-            lock.withLock { taskID = id }
+            taskID.withLock { $0 = id }
         }
 
         func end() {
-            let id = lock.withLock { () -> UIBackgroundTaskIdentifier in
-                let current = taskID
-                taskID = .invalid
-                return current
+            let id = taskID.withLock { current -> UIBackgroundTaskIdentifier in
+                let active = current
+                current = .invalid
+                return active
             }
             guard id != .invalid else { return }
             DispatchQueue.main.async {
@@ -414,28 +421,14 @@ enum PushNotificationExtensionBridge {
         }
     }
 
-    private static func zeroize(_ data: inout Data) {
-        let count = data.count
-        guard count > 0 else { return }
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = memset_s(base, count, 0, count)
-        }
-    }
-
     private static func pruneContentBearingHandoffs(in store: UserDefaults, nostrPrivateKey: Data) {
         guard let raw = store.data(forKey: pendingHandoffsKey) else { return }
         guard nostrPrivateKey.count == 32,
-              let box = try? ChaChaPoly.SealedBox(combined: raw),
-              var plaintext = try? ChaChaPoly.open(
-                  box,
+              let handoffs = try? SealedEnvelopeCodec.openJSON(
+                  [PushAuthenticatedHandoff].self,
+                  from: raw,
                   using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
               ) else {
-            store.removeObject(forKey: pendingHandoffsKey)
-            return
-        }
-        defer { zeroize(&plaintext) }
-        guard let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
             store.removeObject(forKey: pendingHandoffsKey)
             return
         }
@@ -459,15 +452,15 @@ enum PushNotificationExtensionBridge {
         lockFileURL: URL? = nil
     ) {
         let isDefaultContainer = defaults == nil
+        #if DEBUG
+        if isDefaultContainer && TestEnvironment.isUITesting { return }
+        #endif
         guard let resolvedStore = defaults ?? sharedDefaults else { return }
         let storeBox = SendableDefaultsBox(defaults: resolvedStore)
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
         let work: @Sendable () -> Void = {
             guard let store = storeBox.defaults else { return }
-            _ = NotificationServiceProcessor.withSharedStateLock(
-                defaults: store,
-                lockFileURL: resolvedLockURL
-            ) { _ in
+            withPreferenceWriteLock(tightening: hide, store: store, lockFileURL: resolvedLockURL) {
                 _ = store.synchronize()
                 store.set(hide, forKey: hidePreviewsKey)
                 _ = store.synchronize()
@@ -480,22 +473,47 @@ enum PushNotificationExtensionBridge {
         }
     }
 
+    /// Runs a preference write under the shared lock. A write that tightens
+    /// privacy is never skipped: when the lock file cannot be taken it still
+    /// runs under the in-process lock, like `clearAll`. A loosening write
+    /// fails closed.
+    private static func withPreferenceWriteLock(
+        tightening: Bool,
+        store: UserDefaults,
+        lockFileURL: URL?,
+        _ body: () -> Void
+    ) {
+        if tightening {
+            NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+                defaults: store,
+                lockFileURL: lockFileURL
+            ) { _ in body() }
+        } else {
+            _ = NotificationServiceProcessor.withSharedStateLock(
+                defaults: store,
+                lockFileURL: lockFileURL
+            ) { _ in body() }
+        }
+    }
+
     static func syncPersistPrivateHistory(
         _ persist: Bool,
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
         let isDefaultContainer = defaults == nil
+        #if DEBUG
+        if isDefaultContainer && TestEnvironment.isUITesting { return }
+        #endif
         guard let resolvedStore = defaults ?? sharedDefaults else { return }
         let storeBox = SendableDefaultsBox(defaults: resolvedStore)
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
         let work: @Sendable () -> Void = {
             guard let store = storeBox.defaults else { return }
-            _ = NotificationServiceProcessor.withSharedStateLock(
-                defaults: store,
-                lockFileURL: resolvedLockURL
-            ) { _ in
+            withPreferenceWriteLock(tightening: !persist, store: store, lockFileURL: resolvedLockURL) {
                 _ = store.synchronize()
+                // Preference first, removal second: an extension commit that is in
+                // flight re-reads the preference after its own writes.
                 store.set(persist, forKey: persistHistoryKey)
                 SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
                 if !persist {
@@ -514,7 +532,8 @@ enum PushNotificationExtensionBridge {
     static func clearAll(
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil,
-        preserveEphemeralPrivacyMode: Bool? = nil
+        preserveEphemeralPrivacyMode: Bool? = nil,
+        lockWaitLimit: TimeInterval = NotificationServiceProcessor.boundedLockWait
     ) {
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
@@ -537,12 +556,16 @@ enum PushNotificationExtensionBridge {
         let work: @Sendable () -> Void = {
             let store = storeBox.defaults
             // Panic wipe must remain fail-safe even if the lock file cannot be opened
-            // or locked: still advance UserDefaults panic generation and wipe state.
+            // or locked, or another process holds it past `lockWaitLimit`: still
+            // advance UserDefaults panic generation and wipe state.
             NotificationServiceProcessor.withSharedStateLockAllowingFailure(
                 defaults: store,
-                lockFileURL: resolvedLockURL
+                lockFileURL: resolvedLockURL,
+                maxWait: lockWaitLimit
             ) { lockFD in
                 _ = store?.synchronize()
+                // Generation first, removal second: an extension commit that is in
+                // flight re-reads the generation after its own writes.
                 _ = NotificationServiceProcessor.advancePanicGenerationLocked(
                     in: store,
                     lockFileFD: lockFD ?? -1
@@ -585,18 +608,11 @@ enum PushNotificationExtensionBridge {
         _ handoffs: [PushAuthenticatedHandoff],
         nostrPrivateKey: Data
     ) -> Data? {
-        guard nostrPrivateKey.count == 32,
-              var encoded = try? JSONEncoder().encode(handoffs) else {
-            return nil
-        }
-        defer { zeroize(&encoded) }
-        guard let sealed = try? ChaChaPoly.seal(
-            encoded,
+        guard nostrPrivateKey.count == 32 else { return nil }
+        return try? SealedEnvelopeCodec.sealJSON(
+            handoffs,
             using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-        ) else {
-            return nil
-        }
-        return sealed.combined
+        )
     }
 
     /// Consumes a one-time ChaCha20-Poly1305-sealed authenticated push handoff
@@ -630,12 +646,11 @@ enum PushNotificationExtensionBridge {
             }
 
             let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
-                return nil
-            }
-            defer { zeroize(&plaintext) }
-            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            guard var handoffs = try? SealedEnvelopeCodec.openJSON(
+                [PushAuthenticatedHandoff].self,
+                from: raw,
+                using: sealingKey
+            ) else {
                 return nil
             }
 
@@ -704,12 +719,11 @@ enum PushNotificationExtensionBridge {
             }
 
             let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
-                return []
-            }
-            defer { zeroize(&plaintext) }
-            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            guard var handoffs = try? SealedEnvelopeCodec.openJSON(
+                [PushAuthenticatedHandoff].self,
+                from: raw,
+                using: sealingKey
+            ) else {
                 return []
             }
 

@@ -1,5 +1,6 @@
 import CommonCrypto
 import Foundation
+import Synchronization
 
 /// A single raw socket frame awaiting off-main parse + Schnorr verification.
 struct InboundFrame: Sendable {
@@ -19,15 +20,48 @@ struct InboundFrame: Sendable {
 
 /// Bounded per-relay frame queue enforcing both frame-count and total-byte caps
 /// with newest-wins shedding so a flooding relay cannot accumulate 100+ MiB in RAM.
-private final class BoundedRelayFrameQueue: @unchecked Sendable {
-    private let lock = NSLock()
+private final class BoundedRelayFrameQueue: Sendable {
+    private struct State: Sendable {
+        var entries: [(frame: InboundFrame, bytes: Int)?] = []
+        var head = 0
+        var bufferedBytes = 0
+        var isFinished = false
+        var waiter: CheckedContinuation<InboundFrame?, Never>?
+
+        mutating func popNextEntryNoCompact() -> InboundFrame? {
+            guard head < entries.count else { return nil }
+            let item = entries[head]
+            entries[head] = nil
+            head += 1
+            if let item {
+                bufferedBytes -= item.bytes
+            }
+            return item?.frame
+        }
+
+        mutating func popNextEntry(maxFrames: Int) -> InboundFrame? {
+            let frame = popNextEntryNoCompact()
+            if frame != nil {
+                compactIfNeeded(maxFrames: maxFrames)
+            }
+            return frame
+        }
+
+        mutating func compactIfNeeded(maxFrames: Int) {
+            if head == entries.count {
+                entries.removeAll(keepingCapacity: entries.capacity <= maxFrames * 2)
+                head = 0
+                bufferedBytes = 0
+            } else if head > 64 && head * 2 >= entries.count {
+                entries.removeFirst(head)
+                head = 0
+            }
+        }
+    }
+
+    private let state = Mutex(State())
     private let maxFrames: Int
     private let maxBytes: Int
-    private var entries: [(frame: InboundFrame, bytes: Int)?] = []
-    private var head = 0
-    private var bufferedBytes = 0
-    private var isFinished = false
-    private var waiter: CheckedContinuation<InboundFrame?, Never>?
 
     init(maxFrames: Int, maxBytes: Int) {
         self.maxFrames = max(1, maxFrames)
@@ -35,64 +69,66 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
     }
 
     func yield(_ frame: InboundFrame, bytes: Int) {
-        lock.lock()
-        guard !isFinished else {
-            lock.unlock()
-            return
-        }
-        if let activeWaiter = waiter {
-            waiter = nil
-            lock.unlock()
-            activeWaiter.resume(returning: frame)
-            return
-        }
-        entries.append((frame: frame, bytes: bytes))
-        bufferedBytes += bytes
-        while (entries.count - head) > maxFrames
-            || ((entries.count - head) > 1 && bufferedBytes > maxBytes) {
-            if let shed = entries[head] {
-                bufferedBytes -= shed.bytes
-                entries[head] = nil
+        let waiterToResume: CheckedContinuation<InboundFrame?, Never>? = state.withLock { state in
+            guard !state.isFinished else { return nil }
+            if let activeWaiter = state.waiter {
+                state.waiter = nil
+                return activeWaiter
             }
-            head += 1
+            state.entries.append((frame: frame, bytes: bytes))
+            state.bufferedBytes += bytes
+            while (state.entries.count - state.head) > maxFrames
+                || ((state.entries.count - state.head) > 1 && state.bufferedBytes > maxBytes) {
+                if let shed = state.entries[state.head] {
+                    state.bufferedBytes -= shed.bytes
+                    state.entries[state.head] = nil
+                }
+                state.head += 1
+            }
+            state.compactIfNeeded(maxFrames: maxFrames)
+            return nil
         }
-        compactIfNeededLocked()
-        lock.unlock()
+        waiterToResume?.resume(returning: frame)
     }
 
     func finish(dropBuffered: Bool = false) {
-        lock.lock()
-        isFinished = true
-        if dropBuffered {
-            entries.removeAll(keepingCapacity: false)
-            head = 0
-            bufferedBytes = 0
+        let activeWaiter: CheckedContinuation<InboundFrame?, Never>? = state.withLock { state in
+            state.isFinished = true
+            if dropBuffered {
+                state.entries.removeAll(keepingCapacity: false)
+                state.head = 0
+                state.bufferedBytes = 0
+            }
+            let waiter = state.waiter
+            state.waiter = nil
+            return waiter
         }
-        let activeWaiter = waiter
-        waiter = nil
-        lock.unlock()
         activeWaiter?.resume(returning: nil)
     }
 
     func next() async -> InboundFrame? {
-        if let immediate = popBufferedLocked() {
+        if let immediate = popBuffered() {
             return immediate
         }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                lock.lock()
-                if let frame = popNextEntryLocked() {
-                    lock.unlock()
-                    continuation.resume(returning: frame)
-                    return
+                enum Decision {
+                    case resume(InboundFrame?)
+                    case suspended
                 }
-                if isFinished || Task.isCancelled {
-                    lock.unlock()
-                    continuation.resume(returning: nil)
-                    return
+                let decision: Decision = state.withLock { state in
+                    if let frame = state.popNextEntry(maxFrames: maxFrames) {
+                        return .resume(frame)
+                    }
+                    if state.isFinished || Task.isCancelled {
+                        return .resume(nil)
+                    }
+                    state.waiter = continuation
+                    return .suspended
                 }
-                waiter = continuation
-                lock.unlock()
+                if case .resume(let value) = decision {
+                    continuation.resume(returning: value)
+                }
             }
         } onCancel: {
             finish(dropBuffered: true)
@@ -101,67 +137,35 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
 
     func nextBatch(maxCount: Int = 64) async -> [InboundFrame] {
         let cap = max(1, maxCount)
-        if let immediate = popBatchLocked(maxCount: cap) {
+        if let immediate = popBatch(maxCount: cap) {
             return immediate
         }
         guard let first = await next() else { return [] }
         var batch: [InboundFrame] = [first]
-        if cap > 1, let extra = popBatchLocked(maxCount: cap - 1) {
+        if cap > 1, let extra = popBatch(maxCount: cap - 1) {
             batch.append(contentsOf: extra)
         }
         return batch
     }
 
-    private func popBatchLocked(maxCount: Int) -> [InboundFrame]? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard head < entries.count else { return nil }
-        let available = min(maxCount, entries.count - head)
-        var batch: [InboundFrame] = []
-        batch.reserveCapacity(available)
-        for _ in 0..<available {
-            if let frame = popNextEntryNoCompactLocked() {
-                batch.append(frame)
+    private func popBatch(maxCount: Int) -> [InboundFrame]? {
+        state.withLock { state in
+            guard state.head < state.entries.count else { return nil }
+            let available = min(maxCount, state.entries.count - state.head)
+            var batch: [InboundFrame] = []
+            batch.reserveCapacity(available)
+            for _ in 0..<available {
+                if let frame = state.popNextEntryNoCompact() {
+                    batch.append(frame)
+                }
             }
+            state.compactIfNeeded(maxFrames: maxFrames)
+            return batch.isEmpty ? nil : batch
         }
-        compactIfNeededLocked()
-        return batch.isEmpty ? nil : batch
     }
 
-    private func popBufferedLocked() -> InboundFrame? {
-        lock.lock()
-        defer { lock.unlock() }
-        return popNextEntryLocked()
-    }
-
-    private func popNextEntryNoCompactLocked() -> InboundFrame? {
-        guard head < entries.count else { return nil }
-        let item = entries[head]
-        entries[head] = nil
-        head += 1
-        if let item {
-            bufferedBytes -= item.bytes
-        }
-        return item?.frame
-    }
-
-    private func popNextEntryLocked() -> InboundFrame? {
-        let frame = popNextEntryNoCompactLocked()
-        if frame != nil {
-            compactIfNeededLocked()
-        }
-        return frame
-    }
-
-    private func compactIfNeededLocked() {
-        if head == entries.count {
-            entries.removeAll(keepingCapacity: entries.capacity <= maxFrames * 2)
-            head = 0
-            bufferedBytes = 0
-        } else if head > 64 && head * 2 >= entries.count {
-            entries.removeFirst(head)
-            head = 0
-        }
+    private func popBuffered() -> InboundFrame? {
+        state.withLock { $0.popNextEntry(maxFrames: maxFrames) }
     }
 }
 
@@ -258,6 +262,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     enum PrecheckOutcome {
         case proceed(resetEpoch: UInt64, subscriptionGeneration: UInt64)
         case duplicate(totalDrops: Int, subscriptionDrops: Int)
+        case rejectedScopeMismatch
     }
 
     enum RecordOutcome {
@@ -289,6 +294,10 @@ final class InboundFrameRouter: @unchecked Sendable {
     private var subscriptionGenerations: [String: UInt64] = [:]
     private var subscriptionGenerationOrder: [String] = []
     private var subscriptionGenerationHead = 0
+    /// Off-main mirror of active subscriptions' isolation context and target
+    /// relay URLs so cross-pool or unsubscribed `EVENT` frames are rejected
+    /// BEFORE Schnorr verification and BEFORE entering `recentInboundEventKeys`.
+    private var activeSubscriptionScopes: [String: (contextKey: String, relayURLs: Set<String>)] = [:]
     /// Monotonic epoch bumped on every full reset (e.g. panic wipe) so
     /// in-flight verifications for active subscriptions that were never
     /// unsubscribed (and therefore absent from `subscriptionGenerations`)
@@ -327,6 +336,21 @@ final class InboundFrameRouter: @unchecked Sendable {
         return true
     }
 
+    /// Marks `connectionID` as the active socket for `relayUrl` without allocating
+    /// a frame queue or spawning an off-main verify task yet. The pipeline starts
+    /// lazily once the socket proves connected (pong) or delivers its first frame.
+    func registerActiveConnection(_ connectionID: ObjectIdentifier, for relayUrl: String) {
+        lock.lock()
+        activeConnections[relayUrl] = connectionID
+        lock.unlock()
+    }
+
+    func hasRunningPipeline(for relayUrl: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return queues[relayUrl] != nil
+    }
+
     /// Batched variant of `startPipeline` that yields up to `maxBatchSize`
     /// already-buffered socket frames per consumer iteration, amortizing
     /// downstream `@MainActor` delivery hops during relay backfill bursts.
@@ -334,11 +358,16 @@ final class InboundFrameRouter: @unchecked Sendable {
         for relayUrl: String,
         connectionID: ObjectIdentifier,
         maxBatchSize: Int = 64,
+        requireRegisteredConnection: Bool = false,
         makeConsumer: (AsyncStream<[InboundFrame]>) -> Task<Void, Never>
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        activeConnections[relayUrl] = connectionID
+        if requireRegisteredConnection {
+            guard activeConnections[relayUrl] == connectionID else { return false }
+        } else {
+            activeConnections[relayUrl] = connectionID
+        }
         if queues[relayUrl] != nil { return false }
         let queue = BoundedRelayFrameQueue(
             maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
@@ -417,15 +446,24 @@ final class InboundFrameRouter: @unchecked Sendable {
         }
     }
 
-    /// Finish a relay's stream. The consumer drains any already-buffered frames
-    /// before exiting, so in-flight verified events are still delivered.
-    func finishPipeline(for relayUrl: String) {
+    /// Finish a relay's stream. By default the consumer drains any already-buffered
+    /// frames before exiting so in-flight verified events are still delivered;
+    /// quarantined relays pass `dropBuffered: true, cancelTask: true` to stop
+    /// verifying queued forged frames immediately.
+    func finishPipeline(
+        for relayUrl: String,
+        dropBuffered: Bool = false,
+        cancelTask: Bool = false
+    ) {
         lock.lock()
         activeConnections.removeValue(forKey: relayUrl)
         let queue = queues.removeValue(forKey: relayUrl)
-        tasks.removeValue(forKey: relayUrl)
+        let task = tasks.removeValue(forKey: relayUrl)
         lock.unlock()
-        queue?.finish()
+        queue?.finish(dropBuffered: dropBuffered)
+        if cancelTask {
+            task?.cancel()
+        }
     }
 
     func finishAll(cancelTasks: Bool = false) {
@@ -448,18 +486,50 @@ final class InboundFrameRouter: @unchecked Sendable {
 
     // MARK: - Off-Main Inbound Event Accounting & Dedup
 
+    /// Registers or updates the expected isolation context and relay URLs for an
+    /// active subscription so off-main `precheckInboundEvent` and
+    /// `recordVerifiedInboundEvent` reject cross-pool and unsubscribed frames
+    /// before signature verification or dedup cache insertion.
+    func registerSubscriptionScope(
+        subscriptionID: String,
+        contextKey: String,
+        relayURLs: Set<String>
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSubscriptionScopes[subscriptionID] = (contextKey: contextKey, relayURLs: relayURLs)
+    }
+
+    func unregisterSubscriptionScope(subscriptionID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSubscriptionScopes.removeValue(forKey: subscriptionID)
+    }
+
     /// Off-main first-pass accounting and duplicate lookup (no recording).
     /// Recording only happens after signature verification in
     /// `recordVerifiedInboundEvent`, so a forged-signature copy can never
     /// poison the cache and suppress the genuine event.
+    /// When `isolationContextKey` is supplied, validates that `subscriptionID`
+    /// is actively registered on that exact isolation pool (and relay URL when
+    /// supplied) before running signature verification or touching dedup state.
     func precheckInboundEvent(
         subscriptionID: String,
         eventID: String,
-        relayUrl: String
+        relayUrl: String,
+        isolationContextKey: String? = nil,
+        expectedRelayURL: String? = nil
     ) -> PrecheckOutcome {
         lock.lock()
         defer { lock.unlock() }
         messagesReceivedByRelay[relayUrl, default: 0] += 1
+        if let isolationContextKey {
+            guard let scope = activeSubscriptionScopes[subscriptionID],
+                  scope.contextKey == isolationContextKey,
+                  expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
+                return .rejectedScopeMismatch
+            }
+        }
         let epoch = resetEpoch
         let generation = subscriptionGenerations[subscriptionID] ?? 0
         guard !eventID.isEmpty else {
@@ -482,13 +552,22 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionID: String,
         eventID: String,
         expectedResetEpoch: UInt64,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        isolationContextKey: String? = nil,
+        expectedRelayURL: String? = nil
     ) -> RecordOutcome {
         lock.lock()
         defer { lock.unlock() }
         guard resetEpoch == expectedResetEpoch,
               (subscriptionGenerations[subscriptionID] ?? 0) == expectedGeneration else {
             return .staleSubscription
+        }
+        if let isolationContextKey {
+            guard let scope = activeSubscriptionScopes[subscriptionID],
+                  scope.contextKey == isolationContextKey,
+                  expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
+                return .staleSubscription
+            }
         }
         guard !eventID.isEmpty else {
             return .recorded
@@ -513,6 +592,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     func removeRecentInboundEvents(forSubscriptionID subscriptionID: String) {
         lock.lock()
         defer { lock.unlock() }
+        activeSubscriptionScopes.removeValue(forKey: subscriptionID)
         if subscriptionGenerations[subscriptionID] == nil {
             subscriptionGenerationOrder.append(subscriptionID)
         }
@@ -547,6 +627,12 @@ final class InboundFrameRouter: @unchecked Sendable {
         // never be prematurely trimmed by a stale order entry.
     }
 
+    func currentResetEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return resetEpoch
+    }
+
     func resetInboundTracking(clearReceivedCounts: Bool) {
         lock.lock()
         defer { lock.unlock() }
@@ -558,6 +644,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionGenerations.removeAll(keepingCapacity: false)
         subscriptionGenerationOrder.removeAll(keepingCapacity: false)
         subscriptionGenerationHead = 0
+        activeSubscriptionScopes.removeAll(keepingCapacity: false)
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
         duplicateInboundEventDropOrder.removeAll(keepingCapacity: false)

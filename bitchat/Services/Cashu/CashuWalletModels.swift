@@ -16,8 +16,8 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
         makeID(canonicalMintURL: CashuProtocol.canonicalMintURL(mintURL), keysetID: keysetID, secret: secret)
     }
 
-    static func makeID(canonicalMintURL: String, keysetID: String, secret: String) -> String {
-        "\(canonicalMintURL)|\(keysetID)|\(secret)"
+    static func makeID(canonicalMintURL: String, keysetID _: String, secret: String) -> String {
+        "\(canonicalMintURL)||\(secret)"
     }
 
     /// Cached in-memory canonical proof ID (omitted from `CodingKeys` so JSON
@@ -169,6 +169,7 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
     case storageUnavailable
     case mintSwapFailed(String)
     case transactionNotReclaimable
+    case untrustedMint(String)
 
     var errorDescription: String? {
         switch self {
@@ -187,6 +188,8 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
             return "Mint swap failed: \(reason)"
         case .transactionNotReclaimable:
             return "This transfer cannot be reclaimed."
+        case .untrustedMint(let mintURL):
+            return "Untrusted mint (\(mintURL)). Confirm before contacting this mint."
         }
     }
 }
