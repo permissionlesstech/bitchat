@@ -14,7 +14,6 @@ import BitFoundation
 import BitLogger
 import CryptoKit
 import Foundation
-import os
 
 @MainActor
 final class GroupOutboxStore {
@@ -578,7 +577,7 @@ final class GroupOutboxStore {
         }
     }
 
-    private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let writeGate = GenerationFence()
 
     private func persist() {
         guard fileStore.fileURL != nil else { return }
@@ -598,13 +597,10 @@ final class GroupOutboxStore {
             needsPersistAfterLoad = true
             return
         }
-        let expectedWrite = writeGate.withLock { state -> UInt64 in
-            state &+= 1
-            return state
-        }
+        let expectedWrite = writeGate.advance()
         let gate = writeGate
         if entries.isEmpty {
-            fileStore.removeOffMain(shouldExecute: { gate.withLock { $0 == expectedWrite } })
+            fileStore.removeOffMain(shouldExecute: { gate.isCurrent(expectedWrite) })
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
@@ -612,10 +608,10 @@ final class GroupOutboxStore {
         let store = fileStore
         let sealed = sealedStore
         AppSupportFileStore.performOffMain {
-            guard gate.withLock({ $0 == expectedWrite }) else { return }
+            guard gate.isCurrent(expectedWrite) else { return }
             do {
                 let payload = try sealed.sealJSON(snapshot, using: key)
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
+                guard gate.isCurrent(expectedWrite) else { return }
                 try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)
