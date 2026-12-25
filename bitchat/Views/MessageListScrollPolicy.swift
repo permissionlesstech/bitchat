@@ -30,13 +30,12 @@ enum MessageListScrollPolicy {
 
     /// Messages that landed after a mark's newest message.
     struct Appended: Equatable {
-        /// Every such message: rows the window has to make room for.
+        /// Raw entries, including hidden controls, for suffix-window sizing.
         var total = 0
-        /// Messages that render a row (excluding whitespace-only and consumed
-        /// reaction control messages).
-        var rendered = 0
-        /// Those the jump-to-latest pill counts.
+        /// Human messages counted by the jump-to-latest pill.
         var unseen = 0
+        /// Whether the last row rendered by these appends is mine. False if none render.
+        var newestIsOwn = false
     }
 
     /// What the list does about a change to the timeline it shows.
@@ -67,17 +66,11 @@ enum MessageListScrollPolicy {
         case unreadDivider(messageID: String)
     }
 
-    /// The reaction to a timeline change. `mark` is the mark taken in this
-    /// timeline's context, if any; `appendedCount` what `appended(since:in:)`
-    /// counted after it; `renderedAppendedCount` the subset that actually
-    /// rendered a row (defaults to `appendedCount`); `windowCount` the window
-    /// size the list renders.
+    /// The reaction to a timeline change since the last mark in this context.
     static func reaction(
         mark: TimelineMark?,
         messages: [BitchatMessage],
-        newestIsOwn: Bool,
-        appendedCount: Int,
-        renderedAppendedCount: Int? = nil,
+        appended: Appended,
         windowCount: Int,
         isAtBottom: Bool
     ) -> TimelineReaction {
@@ -93,11 +86,9 @@ enum MessageListScrollPolicy {
         if mark.count == 0 {
             return .land
         }
-        // A new message of mine takes the reader to it from anywhere. New
-        // means a rendered message appended since the mark (the newest
-        // rendered message is then the last one counted): an older message of
-        // mine that a removal or hidden control message left newest is not.
-        if newestIsOwn && (renderedAppendedCount ?? appendedCount) > 0 {
+        // A removal or a hidden control can leave an older row of mine last.
+        // Only a new row of mine takes a scrolled-up reader to the bottom.
+        if appended.newestIsOwn {
             return .follow
         }
         if !isAtBottom {
@@ -110,7 +101,7 @@ enum MessageListScrollPolicy {
         // layout pass: the reader's next drag, which it snaps back down.
         let isWindowUnchanged = isRenderedWindowUnchanged(
             since: mark,
-            appendedCount: appendedCount,
+            appendedCount: appended.total,
             windowCount: windowCount,
             in: messages
         )
@@ -185,18 +176,11 @@ enum MessageListScrollPolicy {
         var firstRenderedID: String?
         var count = 0
         for message in messages[startIndex...] {
-            guard message.content.hasNonWhitespaceContent,
-                  !consumedControlMessageIDs.contains(message.id) else {
-                continue
-            }
-            let isOwn = isSentByCurrentUser(message)
-            if firstRenderedID == nil {
-                guard !isOwn, isUnseenEligible(message) else { continue }
-                firstRenderedID = message.id
-            }
-            if !isOwn && isUnseenEligible(message) {
-                count += 1
-            }
+            guard message.sender != "system",
+                  rendersRow(message, consumedControlMessageIDs: consumedControlMessageIDs),
+                  !isSentByCurrentUser(message) else { continue }
+            if firstRenderedID == nil { firstRenderedID = message.id }
+            count += 1
         }
         guard let firstRenderedID, count > 0 else { return nil }
         return UnreadBoundary(firstUnreadMessageID: firstRenderedID, unreadCount: count)
@@ -235,22 +219,11 @@ enum MessageListScrollPolicy {
         in messages: [BitchatMessage],
         consumedControlMessageIDs: Set<String>
     ) -> BitchatMessage? {
-        messages.last {
-            $0.content.hasNonWhitespaceContent && !consumedControlMessageIDs.contains($0.id)
-        }
+        messages.last { rendersRow($0, consumedControlMessageIDs: consumedControlMessageIDs) }
     }
 
-    /// Messages the unseen counters may book as "new": rows that render as
-    /// human messages. System lines render as narration, whitespace-only
-    /// content never renders, and consumed reaction control messages fold
-    /// into their target row, so none belong in the pill count.
-    static func isUnseenEligible(
-        _ message: BitchatMessage,
-        consumedControlMessageIDs: Set<String> = []
-    ) -> Bool {
-        message.sender != "system"
-            && message.content.hasNonWhitespaceContent
-            && !consumedControlMessageIDs.contains(message.id)
+    static func rendersRow(_ message: BitchatMessage, consumedControlMessageIDs: Set<String>) -> Bool {
+        message.content.hasNonWhitespaceContent && !consumedControlMessageIDs.contains(message.id)
     }
 
     /// Messages after `mark`'s newest one. Located by ID, not by count: at
@@ -260,7 +233,8 @@ enum MessageListScrollPolicy {
     static func appended(
         since mark: TimelineMark,
         in messages: [BitchatMessage],
-        consumedControlMessageIDs: Set<String> = []
+        consumedControlMessageIDs: Set<String>,
+        isSentByCurrentUser: (BitchatMessage) -> Bool
     ) -> Appended {
         let start: Int
         if let newestID = mark.newestMessageID, let newestTimestamp = mark.newestTimestamp {
@@ -274,17 +248,14 @@ enum MessageListScrollPolicy {
             start = 0
         }
 
-        var appended = Appended()
-        for message in messages[start...] {
-            appended.total += 1
-            if message.content.hasNonWhitespaceContent && !consumedControlMessageIDs.contains(message.id) {
-                appended.rendered += 1
-            }
-            if isUnseenEligible(message, consumedControlMessageIDs: consumedControlMessageIDs) {
-                appended.unseen += 1
-            }
+        let suffix = messages[start...]
+        var newestRow: BitchatMessage?
+        var unseen = 0
+        for message in suffix where rendersRow(message, consumedControlMessageIDs: consumedControlMessageIDs) {
+            newestRow = message
+            if message.sender != "system" { unseen += 1 }
         }
-        return appended
+        return Appended(total: suffix.count, unseen: unseen, newestIsOwn: newestRow.map(isSentByCurrentUser) ?? false)
     }
 
     /// Window size that keeps a scrolled-up reader's rows in place. The
