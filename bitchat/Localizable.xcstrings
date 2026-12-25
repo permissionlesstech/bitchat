@@ -315873,6 +315873,377 @@
         }
       }
     },
+    "verification.uwb.error.peer_incompatible": {
+      "comment": "Error message when the peer's app does not complete the commit-then-reveal Ultra Wideband verification exchange",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ከዚህ አቻ ጋር ደህንነቱ የተጠበቀ የUltra Wideband ማረጋገጫ ማድረግ አይቻልም። bitchatን እንዲያዘምኑ ይጠይቋቸው ወይም በQR ኮድ ያረጋግጡ።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "التحقق الآمن عبر Ultra Wideband غير ممكن مع هذا الطرف. اطلب منه تحديث bitchat، أو تحقّق برمز QR."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu qarşı tərəflə təhlükəsiz Ultra Wideband doğrulaması mümkün deyil. Ondan bitchat tətbiqini yeniləməsini xahiş edin və ya QR kodu ilə doğrulayın."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бяспечная праверка Ultra Wideband з гэтым суразмоўцам немагчымая. Папрасіце яго абнавіць bitchat або праверце праз QR-код."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сигурната проверка чрез Ultra Wideband не е възможна с тази отсрещна страна. Помолете я да актуализира bitchat или потвърдете с QR код."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "এই পিয়ারের সাথে নিরাপদ Ultra Wideband যাচাইকরণ সম্ভব নয়। তাদের bitchat আপডেট করতে বলুন, অথবা QR কোড দিয়ে যাচাই করুন।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پشتڕاستکردنەوەی پارێزراوی Ultra Wideband لەگەڵ ئەم هاوتایە ناکرێت. داوای لێ بکە bitchat نوێ بکاتەوە، یان بە کۆدی QR پشتڕاستی بکەرەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bezpečné ověření přes Ultra Wideband není s tímto protějškem možné. Požádejte ho o aktualizaci bitchat, nebo ověřte pomocí QR kódu."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sikker Ultra Wideband-bekræftelse er ikke mulig med denne modpart. Bed dem om at opdatere bitchat, eller bekræft med en QR-kode."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sichere Ultra-Wideband-Verifizierung ist mit dieser Gegenstelle nicht möglich. Bitte sie, bitchat zu aktualisieren, oder verifiziere per QR-Code."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η ασφαλής επαλήθευση Ultra Wideband δεν είναι δυνατή με αυτόν τον συνομιλητή. Ζητήστε του να ενημερώσει το bitchat ή επαληθεύστε με κωδικό QR."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Secure Ultra Wideband verification is not possible with this peer. Ask them to update bitchat, or verify with a QR code."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La verificación segura por Ultra Wideband no es posible con este contacto. Pídele que actualice bitchat o verifica con un código QR."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La verificación segura por Ultra Wideband no es posible con este contacto. Pídele que actualice bitchat o verifica con un código QR."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تأیید امن Ultra Wideband با این همتا ممکن نیست. از او بخواهید bitchat را به‌روزرسانی کند، یا با کد QR تأیید کنید."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suojattu Ultra Wideband -vahvistus ei ole mahdollinen tämän vastapuolen kanssa. Pyydä häntä päivittämään bitchat tai vahvista QR-koodilla."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hindi posible ang ligtas na pag-verify gamit ang Ultra Wideband sa kausap na ito. Hilingin sa kanya na i-update ang bitchat, o mag-verify gamit ang QR code."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La vérification Ultra Wideband sécurisée n’est pas possible avec ce pair. Demandez-lui de mettre à jour bitchat, ou vérifiez avec un code QR."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "આ પીઅર સાથે સુરક્ષિત Ultra Wideband ચકાસણી શક્ય નથી. તેમને bitchat અપડેટ કરવા કહો, અથવા QR કોડ વડે ચકાસો."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ba za a iya yin tantancewar Ultra Wideband mai tsaro da wannan abokin haɗi ba. Ka nemi ya sabunta bitchat, ko ka tabbatar da lambar QR."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "אימות Ultra Wideband מאובטח אינו אפשרי עם עמית זה. בקשו ממנו לעדכן את bitchat, או אמתו באמצעות קוד QR."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "इस पीयर के साथ सुरक्षित Ultra Wideband सत्यापन संभव नहीं है। उनसे bitchat अपडेट करने को कहें, या QR कोड से सत्यापित करें।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sigurna Ultra Wideband provjera nije moguća s ovim sugovornikom. Zamolite ga da ažurira bitchat ili potvrdite QR kôdom."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A biztonságos Ultra Wideband hitelesítés ezzel a partnerrel nem lehetséges. Kérd meg, hogy frissítse a bitchat alkalmazást, vagy hitelesíts QR-kóddal."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifikasi Ultra Wideband yang aman tidak dapat dilakukan dengan rekan ini. Minta mereka memperbarui bitchat, atau verifikasi dengan kode QR."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La verifica Ultra Wideband sicura non è possibile con questo contatto. Chiedigli di aggiornare bitchat, oppure verifica con un codice QR."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この相手とは安全な Ultra Wideband 検証ができません。相手に bitchat の更新を依頼するか、QRコードで検証してください。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ამ პარტნიორთან უსაფრთხო Ultra Wideband დადასტურება შეუძლებელია. სთხოვეთ, განაახლოს bitchat, ან დაადასტურეთ QR კოდით."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бұл қарсы тараппен қауіпсіз Ultra Wideband растауы мүмкін емес. Одан bitchat қолданбасын жаңартуды сұраңыз немесе QR кодымен растаңыз."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការផ្ទៀងផ្ទាត់ Ultra Wideband ដោយសុវត្ថិភាពមិនអាចធ្វើបានជាមួយដៃគូនេះទេ។ សូមស្នើឱ្យពួកគេអាប់ដេត bitchat ឬផ្ទៀងផ្ទាត់ដោយប្រើកូដ QR។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಈ ಸಹವರ್ತಿಯೊಂದಿಗೆ ಸುರಕ್ಷಿತ Ultra Wideband ಪರಿಶೀಲನೆ ಸಾಧ್ಯವಿಲ್ಲ. bitchat ಅಪ್‌ಡೇಟ್ ಮಾಡಲು ಅವರನ್ನು ಕೇಳಿ, ಅಥವಾ QR ಕೋಡ್ ಮೂಲಕ ಪರಿಶೀಲಿಸಿ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 상대방과는 안전한 Ultra Wideband 인증을 할 수 없습니다. 상대방에게 bitchat 업데이트를 요청하거나 QR 코드로 인증하세요."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഈ പിയറുമായി സുരക്ഷിതമായ Ultra Wideband സ്ഥിരീകരണം സാധ്യമല്ല. bitchat അപ്ഡേറ്റ് ചെയ്യാൻ അവരോട് ആവശ്യപ്പെടുക, അല്ലെങ്കിൽ QR കോഡ് ഉപയോഗിച്ച് സ്ഥിരീകരിക്കുക."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "या पीअरसोबत सुरक्षित Ultra Wideband पडताळणी शक्य नाही. त्यांना bitchat अपडेट करण्यास सांगा, किंवा QR कोडने पडताळणी करा."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pengesahan Ultra Wideband yang selamat tidak dapat dilakukan dengan rakan ini. Minta mereka mengemas kini bitchat, atau sahkan dengan kod QR."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဤတစ်ဖက်လူနှင့် လုံခြုံသော Ultra Wideband အတည်ပြုချက်ကို မလုပ်ဆောင်နိုင်ပါ။ bitchat ကို အပ်ဒိတ်လုပ်ရန် ၎င်းတို့ကို တောင်းဆိုပါ၊ သို့မဟုတ် QR ကုဒ်ဖြင့် အတည်ပြုပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sikker Ultra Wideband-verifisering er ikke mulig med denne motparten. Be dem oppdatere bitchat, eller verifiser med en QR-kode."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यस पियरसँग सुरक्षित Ultra Wideband प्रमाणीकरण सम्भव छैन। उनीहरूलाई bitchat अपडेट गर्न भन्नुहोस्, वा QR कोडबाट प्रमाणित गर्नुहोस्।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veilige Ultra Wideband-verificatie is niet mogelijk met dit contact. Vraag hen bitchat bij te werken, of verifieer met een QR-code."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇਸ ਪੀਅਰ ਨਾਲ ਸੁਰੱਖਿਅਤ Ultra Wideband ਤਸਦੀਕ ਸੰਭਵ ਨਹੀਂ ਹੈ। ਉਨ੍ਹਾਂ ਨੂੰ bitchat ਅੱਪਡੇਟ ਕਰਨ ਲਈ ਕਹੋ, ਜਾਂ QR ਕੋਡ ਨਾਲ ਤਸਦੀਕ ਕਰੋ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bezpieczna weryfikacja Ultra Wideband z tym rozmówcą nie jest możliwa. Poproś go o aktualizację bitchat lub zweryfikuj kodem QR."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "له دې سیال سره خوندي Ultra Wideband تایید ممکن نه دی. له هغه وغواړئ چې bitchat تازه کړي، یا د QR کوډ له لارې تایید کړئ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A verificação segura por Ultra Wideband não é possível com este par. Peça para ele atualizar o bitchat ou verifique com um código QR."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A verificação segura por Ultra Wideband não é possível com este par. Peça-lhe que atualize o bitchat ou verifique com um código QR."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verificarea Ultra Wideband securizată nu este posibilă cu acest partener. Roagă-l să actualizeze bitchat sau verifică printr-un cod QR."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Безопасная проверка Ultra Wideband с этим собеседником невозможна. Попросите его обновить bitchat или проверьте по QR-коду."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "මෙම සගයා සමඟ ආරක්ෂිත Ultra Wideband සත්‍යාපනය කළ නොහැක. bitchat යාවත්කාලීන කරන ලෙස ඔවුන්ගෙන් ඉල්ලන්න, නැතහොත් QR කේතයකින් සත්‍යාපනය කරන්න."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Безбедна Ultra Wideband провера није могућа са овим саговорником. Замолите га да ажурира bitchat или потврдите QR кодом."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Säker Ultra Wideband-verifiering är inte möjlig med den här motparten. Be dem uppdatera bitchat, eller verifiera med en QR-kod."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uthibitishaji salama wa Ultra Wideband hauwezekani na mwenzako huyu. Mwombe asasishe bitchat, au thibitisha kwa msimbo wa QR."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இந்தச் சகாவுடன் பாதுகாப்பான Ultra Wideband சரிபார்ப்பு சாத்தியமில்லை. bitchat-ஐப் புதுப்பிக்குமாறு அவர்களிடம் கேளுங்கள், அல்லது QR குறியீட்டின் மூலம் சரிபார்க்கவும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఈ పీర్‌తో సురక్షితమైన Ultra Wideband ధృవీకరణ సాధ్యం కాదు. bitchat ను అప్‌డేట్ చేయమని వారిని అడగండి, లేదా QR కోడ్‌తో ధృవీకరించండి."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่สามารถยืนยันด้วย Ultra Wideband อย่างปลอดภัยกับเพียร์นี้ได้ โปรดขอให้อีกฝ่ายอัปเดต bitchat หรือยืนยันด้วยรหัส QR"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu karşı tarafla güvenli Ultra Wideband doğrulaması mümkün değil. bitchat'i güncellemesini isteyin veya QR koduyla doğrulayın."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Безпечна перевірка Ultra Wideband із цим співрозмовником неможлива. Попросіть його оновити bitchat або перевірте за QR-кодом."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اس ساتھی کے ساتھ محفوظ Ultra Wideband تصدیق ممکن نہیں۔ ان سے bitchat اپ ڈیٹ کرنے کو کہیں، یا QR کوڈ سے تصدیق کریں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu hamkor bilan xavfsiz Ultra Wideband tekshiruvi imkonsiz. Undan bitchat ilovasini yangilashni so‘rang yoki QR kod orqali tasdiqlang."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không thể xác minh Ultra Wideband an toàn với đối phương này. Hãy yêu cầu họ cập nhật bitchat, hoặc xác minh bằng mã QR."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法與對方進行安全的超寬頻（UWB）驗證。請對方更新 bitchat，或改用 QR 碼驗證。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法与对方进行安全的超宽带（UWB）验证。请对方更新 bitchat，或改用 QR 码验证。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法與對方進行安全的超寬頻（UWB）驗證。請對方更新 bitchat，或改用 QR 碼驗證。"
+          }
+        }
+      }
+    },
     "verification.uwb.error.peer_unavailable": {
       "comment": "Error message when the remote peer declines or has UWB disabled during proximity verification",
       "localizations": {

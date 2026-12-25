@@ -31,10 +31,28 @@ enum UWBRangingPurpose: UInt8, Equatable, Sendable {
     case stop = 0x03
 }
 
+/// The three messages of a Point-to-Verify exchange (payload version 2).
+///
+/// The side that starts sends only a commitment to its nonce. The other side
+/// answers with its own nonce in the clear, and only then does the first side
+/// show the nonce it committed to. Neither side can pick its nonce after it
+/// has seen the other's, so neither can steer the 6-digit code.
+enum UWBProximityVerifyStep: Equatable, Sendable {
+    case commit(nonceCommitment: Data)
+    case answer(nonce: Data, inReplyToCommitment: Data)
+    case reveal(nonce: Data, inReplyToNonce: Data)
+}
+
 struct UWBHandshakePayload: Equatable, Sendable {
+    /// Crew Radar and stop payloads, and the Point-to-Verify handshake of
+    /// earlier builds, which sent its nonce without committing to it first.
     static let currentVersion: UInt8 = 1
+    /// Point-to-Verify handshakes that commit to the nonce before showing it.
+    /// A build that only knows version 1 fails to decode these and drops them.
+    static let committedVerifyVersion: UInt8 = 2
     static let maxDiscoveryTokenBytes = 1024
     static let nonceBytes = 16
+    static let nonceCommitmentBytes = 32
     static let maxGroupIDBytes = 32
 
     let version: UInt8
@@ -42,10 +60,17 @@ struct UWBHandshakePayload: Equatable, Sendable {
     /// Archived `NIDiscoveryToken` bytes (empty when `purpose == .stop`).
     let discoveryTokenData: Data
     /// Random 16-byte nonce binding a `.proximityVerify` session to this Noise peer.
+    /// Version 2 carries it in the answer and in the reveal, never in the commit.
     let challengeNonce: Data?
-    /// Optional 16-byte initiator nonce echoed on reciprocal replies so delayed
-    /// responses to timed-out or replaced verification attempts cannot reopen sessions.
+    /// The 16-byte nonce of the message this one replies to. In version 2 a
+    /// reveal names the answer's nonce, so a reveal for a timed-out or
+    /// replaced attempt is not taken for the live one.
     let inReplyToNonce: Data?
+    /// SHA-256 commitment to the sender's nonce and discovery token
+    /// (`UWBProximityVerificationPolicy.nonceCommitment`), sent in place of the nonce.
+    let nonceCommitment: Data?
+    /// The commitment a Point-to-Verify answer replies to.
+    let inReplyToCommitment: Data?
     /// Optional 16-byte private group ID when `purpose == .crewRadar`.
     let groupID: Data?
     let timestampMs: UInt64
@@ -58,6 +83,8 @@ struct UWBHandshakePayload: Equatable, Sendable {
         case groupID = 0x05
         case timestampMs = 0x06
         case inReplyToNonce = 0x07
+        case nonceCommitment = 0x08
+        case inReplyToCommitment = 0x09
     }
 
     init?(
@@ -66,23 +93,99 @@ struct UWBHandshakePayload: Equatable, Sendable {
         discoveryTokenData: Data,
         challengeNonce: Data? = nil,
         inReplyToNonce: Data? = nil,
+        nonceCommitment: Data? = nil,
+        inReplyToCommitment: Data? = nil,
         groupID: Data? = nil,
         timestampMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     ) {
-        guard version == Self.currentVersion else { return nil }
         guard discoveryTokenData.count <= Self.maxDiscoveryTokenBytes else { return nil }
-        if purpose != .stop, discoveryTokenData.isEmpty { return nil }
         if let challengeNonce, challengeNonce.count != Self.nonceBytes { return nil }
         if let inReplyToNonce, inReplyToNonce.count != Self.nonceBytes { return nil }
+        if let nonceCommitment, nonceCommitment.count != Self.nonceCommitmentBytes { return nil }
+        if let inReplyToCommitment, inReplyToCommitment.count != Self.nonceCommitmentBytes { return nil }
         if let groupID, groupID.isEmpty || groupID.count > Self.maxGroupIDBytes { return nil }
+
+        var requiresDiscoveryToken = purpose != .stop
+        switch version {
+        case Self.currentVersion:
+            guard nonceCommitment == nil, inReplyToCommitment == nil else { return nil }
+        case Self.committedVerifyVersion:
+            // Exactly one of the three `UWBProximityVerifyStep` shapes.
+            guard purpose == .proximityVerify else { return nil }
+            switch (nonceCommitment, challengeNonce, inReplyToCommitment, inReplyToNonce) {
+            case (_?, nil, nil, nil), (nil, _?, _?, nil):
+                break
+            case (nil, _?, nil, _?):
+                // The reveal's token already travelled with the commitment that binds it.
+                guard discoveryTokenData.isEmpty else { return nil }
+                requiresDiscoveryToken = false
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+        if requiresDiscoveryToken, discoveryTokenData.isEmpty { return nil }
 
         self.version = version
         self.purpose = purpose
         self.discoveryTokenData = discoveryTokenData
         self.challengeNonce = challengeNonce
         self.inReplyToNonce = inReplyToNonce
+        self.nonceCommitment = nonceCommitment
+        self.inReplyToCommitment = inReplyToCommitment
         self.groupID = groupID
         self.timestampMs = timestampMs
+    }
+
+    /// Builds one message of a version 2 Point-to-Verify exchange.
+    init?(
+        proximityVerify step: UWBProximityVerifyStep,
+        discoveryTokenData: Data = Data(),
+        timestampMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        var challengeNonce: Data?
+        var inReplyToNonce: Data?
+        var nonceCommitment: Data?
+        var inReplyToCommitment: Data?
+        switch step {
+        case .commit(let commitment):
+            nonceCommitment = commitment
+        case .answer(let nonce, let commitment):
+            challengeNonce = nonce
+            inReplyToCommitment = commitment
+        case .reveal(let nonce, let answeredNonce):
+            challengeNonce = nonce
+            inReplyToNonce = answeredNonce
+        }
+        self.init(
+            version: Self.committedVerifyVersion,
+            purpose: .proximityVerify,
+            discoveryTokenData: discoveryTokenData,
+            challengeNonce: challengeNonce,
+            inReplyToNonce: inReplyToNonce,
+            nonceCommitment: nonceCommitment,
+            inReplyToCommitment: inReplyToCommitment,
+            timestampMs: timestampMs
+        )
+    }
+
+    /// The step of a version 2 Point-to-Verify exchange this payload carries.
+    /// `nil` for every other payload, including a version 1 Point-to-Verify
+    /// handshake, which shows its nonce without committing to it first.
+    var proximityVerifyStep: UWBProximityVerifyStep? {
+        guard version == Self.committedVerifyVersion else { return nil }
+        if let nonceCommitment {
+            return .commit(nonceCommitment: nonceCommitment)
+        }
+        guard let challengeNonce else { return nil }
+        if let inReplyToCommitment {
+            return .answer(nonce: challengeNonce, inReplyToCommitment: inReplyToCommitment)
+        }
+        if let inReplyToNonce {
+            return .reveal(nonce: challengeNonce, inReplyToNonce: inReplyToNonce)
+        }
+        return nil
     }
 
     func encode() -> Data {
@@ -105,6 +208,12 @@ struct UWBHandshakePayload: Equatable, Sendable {
         if let inReplyToNonce {
             writer.append(TLVType.inReplyToNonce.rawValue, inReplyToNonce)
         }
+        if let nonceCommitment {
+            writer.append(TLVType.nonceCommitment.rawValue, nonceCommitment)
+        }
+        if let inReplyToCommitment {
+            writer.append(TLVType.inReplyToCommitment.rawValue, inReplyToCommitment)
+        }
         return writer.data
     }
 
@@ -117,6 +226,8 @@ struct UWBHandshakePayload: Equatable, Sendable {
         var tokenData = Data()
         var challengeNonce: Data?
         var inReplyToNonce: Data?
+        var nonceCommitment: Data?
+        var inReplyToCommitment: Data?
         var groupID: Data?
         var timestampMs: UInt64?
 
@@ -146,6 +257,12 @@ struct UWBHandshakePayload: Equatable, Sendable {
                 case .inReplyToNonce:
                     guard value.count == nonceBytes else { return nil }
                     inReplyToNonce = Data(value)
+                case .nonceCommitment:
+                    guard value.count == nonceCommitmentBytes else { return nil }
+                    nonceCommitment = Data(value)
+                case .inReplyToCommitment:
+                    guard value.count == nonceCommitmentBytes else { return nil }
+                    inReplyToCommitment = Data(value)
                 case .groupID:
                     guard !value.isEmpty, value.count <= maxGroupIDBytes else { return nil }
                     groupID = Data(value)
@@ -166,6 +283,8 @@ struct UWBHandshakePayload: Equatable, Sendable {
             discoveryTokenData: tokenData,
             challengeNonce: challengeNonce,
             inReplyToNonce: inReplyToNonce,
+            nonceCommitment: nonceCommitment,
+            inReplyToCommitment: inReplyToCommitment,
             groupID: groupID,
             timestampMs: timestampMs
         )
