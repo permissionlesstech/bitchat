@@ -169,4 +169,21 @@ struct BLEQueueContractTests {
             "Protocol engine state, handlers, and link/gossip delegates must remain isolated inside BLEMeshEngine: \(hits)"
         )
     }
+
+    @Test func centralRoleCallbacksNeverCancelPeripheralsSynchronously() throws {
+        let lines = try Self.bleLines().filter {
+            $0.file == "BLELinkLayer+CentralRole.swift" && !$0.waived
+        }
+        let hits = lines
+            .filter {
+                let trimmed = $0.text.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.hasPrefix("//") else { return false }
+                return $0.text.contains("cancelPeripheralConnectionIfPoweredOn(")
+            }
+            .map { "\($0.file):\($0.number): \($0.text.trimmingCharacters(in: .whitespaces))" }
+        #expect(
+            hits.isEmpty,
+            "Central-role CoreBluetooth callbacks must defer cancelPeripheralConnection via scheduleCancelPeripheralConnectionIfPoweredOn / bleQueue.async so _handleMsg: unwinds before CBXpcConnection _sendBarrier: \(hits)"
+        )
+    }
 }

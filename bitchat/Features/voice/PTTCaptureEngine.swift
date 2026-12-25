@@ -152,20 +152,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
         let file = try Self.makeCaptureOutputFile(at: outputURL, pcmFormat: pcmFormat)
 
-        queue.sync {
-            self.resampler = resampler
-            self.encoder = encoder
-            self.file = file
-            self.fileURL = outputURL
-            self.encodedFrameCount = 0
-            self.captureStart = Date()
-            self.running = true
-        }
-
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            guard let copied = Self.copyPCMBuffer(buffer) else { return }
-            self?.queue.async { [weak self] in self?.process(copied, generation: generation) }
-        }
+        startCaptureStateOnQueue(
+            resampler: resampler,
+            encoder: encoder,
+            file: file,
+            outputURL: outputURL
+        )
+        installInputTap(on: engine.inputNode, format: inputFormat, generation: generation)
         // Route/category changes reconfigure the engine underneath the tap;
         // stop and finalize cleanly — the .m4a captured so far still sends.
         // Registered before start() so no reconfigure lands unobserved
@@ -202,7 +195,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
                 NotificationCenter.default.removeObserver(failedObserver.value)
             }
             engine.inputNode.removeTap(onBus: 0)
-            queue.sync { self.teardown(deleteFile: true) }
+            teardownOnQueue(deleteFile: true)
             throw error
         }
         engineStarted = true
@@ -215,15 +208,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
     func stop() -> (url: URL?, encodedFrames: Int) {
         captureGeneration.invalidate()
         stopEngineIfStarted()
-        let result: (URL?, Int) = queue.sync {
-            let url = fileURL
-            let frames = encodedFrameCount
-            teardown(deleteFile: false)
-            if let url {
-                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
-            }
-            return (url, frames)
-        }
+        let result = finalizeCaptureOnQueue()
         releaseSessionToken()
         return result
     }
@@ -232,7 +217,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
     func cancel() {
         captureGeneration.invalidate()
         stopEngineIfStarted()
-        queue.sync { teardown(deleteFile: true) }
+        teardownOnQueue(deleteFile: true)
         releaseSessionToken()
     }
 
@@ -252,16 +237,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             return
         }
         stopEngineIfStarted()
-        queue.sync {
-            running = false
-            // Releasing the AVAudioFile finalizes the .m4a container.
-            file = nil
-            encoder = nil
-            resampler = nil
-            if let url = fileURL {
-                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
-            }
-        }
+        finalizeInterruptedCaptureOnQueue()
         releaseSessionToken()
         SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
     }
@@ -293,6 +269,80 @@ final class PTTCaptureEngine: @unchecked Sendable {
     }
 
     // MARK: - Capture queue
+
+    /// Builds the `AVAudioInputNode` tap closure from a `nonisolated` context
+    /// so Swift 6 does not infer `@MainActor` isolation on the non-`@Sendable`
+    /// Objective-C `AVAudioNodeTapBlock` (which CoreAudio invokes on its
+    /// real-time audio render thread).
+    nonisolated func makeInputTapBlock(generation: UInt) -> AVAudioNodeTapBlock {
+        { [weak self] buffer, _ in
+            guard let copied = Self.copyPCMBuffer(buffer) else { return }
+            self?.queue.async { [weak self] in
+                self?.process(copied, generation: generation)
+            }
+        }
+    }
+
+    private nonisolated func installInputTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        generation: UInt
+    ) {
+        inputNode.installTap(
+            onBus: 0,
+            bufferSize: 4096,
+            format: format,
+            block: makeInputTapBlock(generation: generation)
+        )
+    }
+
+    private nonisolated func startCaptureStateOnQueue(
+        resampler: PTTInputResampler,
+        encoder: PTTFrameEncoder,
+        file: AVAudioFile,
+        outputURL: URL
+    ) {
+        queue.sync {
+            self.resampler = resampler
+            self.encoder = encoder
+            self.file = file
+            self.fileURL = outputURL
+            self.encodedFrameCount = 0
+            self.captureStart = Date()
+            self.running = true
+        }
+    }
+
+    private nonisolated func finalizeCaptureOnQueue() -> (url: URL?, encodedFrames: Int) {
+        queue.sync {
+            let url = fileURL
+            let frames = encodedFrameCount
+            teardown(deleteFile: false)
+            if let url {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
+            return (url, frames)
+        }
+    }
+
+    private nonisolated func teardownOnQueue(deleteFile: Bool) {
+        queue.sync {
+            teardown(deleteFile: deleteFile)
+        }
+    }
+
+    private nonisolated func finalizeInterruptedCaptureOnQueue() {
+        queue.sync {
+            running = false
+            // Releasing the AVAudioFile finalizes the .m4a container.
+            file = nil
+            encoder = nil
+            resampler = nil
+            if let url = fileURL {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
+        }
+    }
 
     private func process(_ buffer: AVAudioPCMBuffer, generation: UInt) {
         guard captureGeneration.isCurrent(generation),
