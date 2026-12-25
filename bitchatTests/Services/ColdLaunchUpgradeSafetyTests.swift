@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import CryptoKit
 import Foundation
 import XCTest
 @testable import bitchat
@@ -18,6 +19,21 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             .appendingPathComponent("bitchat-upgrade-safety-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// Writes a sealed file as v2.2.3 did, without the app's own seal code.
+    /// A changed key name, AAD, magic or JSON field in a store then fails its test.
+    private func writeV223File(
+        _ json: String,
+        to url: URL,
+        keyName: String,
+        magic: Data = Data(),
+        in keychain: MockKeychain
+    ) throws {
+        let key = Data(repeating: 0x42, count: 32)
+        XCTAssertTrue(keychain.saveIdentityKey(key, forKey: keyName))
+        let box = try ChaChaPoly.seal(Data(json.utf8), using: SymmetricKey(data: key), authenticating: magic)
+        try (magic + box.combined).write(to: url)
     }
 
     func test_encryptedHistoryStore_saveWhileAsyncLoadInFlightPreservesExistingHistory() async {
@@ -399,6 +415,144 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
 
         await fulfillment(of: [exp], timeout: TestConstants.settleTimeout)
         XCTAssertEqual(restoredIDs, ["m-recover"])
+    }
+
+    func test_nostrPeerRouteStore_opensV223File() throws {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let route = NostrPeerRouteStore.Route(
+            peerNoisePublicKey: Data(repeating: 0x11, count: 32),
+            nostrPubkeyHex: String(repeating: "a", count: 64),
+            peerNickname: "alice",
+            updatedAt: Date(timeIntervalSinceReferenceDate: 780_000_000)
+        )
+        try writeV223File(
+            """
+            [{"peerNoisePublicKey":"\(route.peerNoisePublicKey.base64EncodedString())",
+              "nostrPubkeyHex":"\(route.nostrPubkeyHex)",
+              "peerNickname":"alice",
+              "updatedAt":780000000}]
+            """,
+            to: url,
+            keyName: "nostrPeerRoutesEncryptionKey",
+            in: keychain
+        )
+
+        let store = NostrPeerRouteStore(
+            keychain: keychain,
+            notificationCenter: NotificationCenter(),
+            fileURL: url,
+            loadSynchronously: true,
+            persistenceEnabledProvider: { true }
+        )
+        XCTAssertEqual(store.routes, [route.peerNoisePublicKey: route])
+    }
+
+    func test_groupOutboxStore_opensV223File() throws {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        let suiteName = "v223-outbox-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("group_outbox.sealed")
+        let entry = GroupOutboxStore.Entry(
+            groupID: Data(repeating: 0x33, count: 16),
+            messageID: "m1",
+            payload: Data([1, 2, 3]),
+            pendingMemberFingerprints: ["fp1"],
+            hadMeshDeliveryAtSend: true,
+            createdAt: Date(timeIntervalSinceReferenceDate: 780_000_000),
+            attemptsByMember: ["fp1": 2]
+        )
+        try writeV223File(
+            """
+            [{"groupID":"\(entry.groupID.base64EncodedString())",
+              "messageID":"m1",
+              "payload":"\(entry.payload.base64EncodedString())",
+              "pendingMemberFingerprints":["fp1"],
+              "hadMeshDeliveryAtSend":true,
+              "hadAnyNostrConfirmation":false,
+              "createdAt":780000000,
+              "attemptsByMember":{"fp1":2}}]
+            """,
+            to: url,
+            keyName: "groupOutboxEncryptionKey",
+            in: keychain
+        )
+
+        let store = GroupOutboxStore(
+            keychain: keychain,
+            fileURL: url,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: true
+        )
+        XCTAssertEqual(store.entries, [entry])
+    }
+
+    func test_groupStore_opensV223File() throws {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        let suiteName = "v223-groups-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("groups.json")
+        let founder = GroupMember(
+            fingerprint: String(repeating: "c", count: 64),
+            signingKey: Data(repeating: 0x55, count: 32),
+            nickname: "alice"
+        )
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x44, count: 16),
+            name: "crew",
+            epoch: 3,
+            members: [founder],
+            creatorFingerprint: founder.fingerprint
+        )
+        let groupKey = Data(repeating: 0x66, count: 32)
+        let groupHex = String(repeating: "44", count: 16)
+        XCTAssertTrue(keychain.saveIdentityKey(groupKey, forKey: "groupKey-\(groupHex)"))
+        try writeV223File(
+            """
+            {"version":1,
+             "removedMemberships":[],
+             "groups":[{"groupID":"\(group.groupID.base64EncodedString())",
+                        "name":"crew",
+                        "epoch":3,
+                        "members":[{"fingerprint":"\(founder.fingerprint)",
+                                    "signingKey":"\(founder.signingKey.base64EncodedString())",
+                                    "nickname":"alice"}],
+                        "creatorFingerprint":"\(founder.fingerprint)",
+                        "adminFingerprints":["\(founder.fingerprint)"],
+                        "crewModeEnabled":false}],
+             "verifiedMemberBindingsByGroupHex":{},
+             "locallyParticipatedGroupHexes":["\(groupHex)"],
+             "pendingKeyDeliveriesByGroupHex":{}}
+            """,
+            to: url,
+            keyName: "groupStoreEncryptionKey",
+            magic: Data("BCGS1\0".utf8),
+            in: keychain
+        )
+
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: url,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: true
+        )
+        XCTAssertEqual(store.groups, [group])
+        XCTAssertEqual(store.key(forGroupID: group.groupID), groupKey)
+        XCTAssertEqual(store.locallyParticipatedGroupIDs, [group.groupID])
     }
 
     func test_gossipMessageArchive_readsLegacyJSONAndRoundTripsBinaryFormat() throws {

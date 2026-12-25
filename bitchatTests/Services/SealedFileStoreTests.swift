@@ -127,6 +127,18 @@ struct SealedFileStoreTests {
             Issue.record("Expected .loaded for valid sealed file")
         }
 
+        // Damaged ciphertext while the key still exists -> .corrupt
+        var damaged = sealed
+        damaged[damaged.count - 1] ^= 0x01
+        try appStore.writeRaw(damaged)
+        switch store.readAndOpenJSON(SamplePayload.self, keychain: keychain) {
+        case .corrupt:
+            break
+        default:
+            Issue.record("Expected .corrupt for damaged ciphertext")
+        }
+        try appStore.writeRaw(sealed)
+
         // Locked Keychain -> .unavailable (never reports .corrupt)
         keychain.simulatedReadError = .deviceLocked
         switch store.readAndOpenJSON(SamplePayload.self, keychain: keychain) {
@@ -191,16 +203,21 @@ struct SealedFileStoreTests {
         }
     }
 
-    @Test("secureDeleteFile removes existing file and tolerates missing file")
-    func secureDeleteFileRemovesTarget() throws {
+    @Test("secureDeleteFile overwrites and removes existing file and tolerates missing file")
+    func secureDeleteFileOverwritesAndRemovesTarget() throws {
         let fileURL = makeTempFileURL("shred-me.dat")
         defer { cleanup(fileURL) }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("secret bytes".utf8).write(to: fileURL)
-        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        // Longer than one 64 KiB chunk, so the overwrite needs a full and a partial write.
+        let size = 64 * 1024 + 5
+        try Data(repeating: 0xAB, count: size).write(to: fileURL)
+        // A second hard link keeps the file contents readable after the delete.
+        let linkURL = fileURL.deletingLastPathComponent().appendingPathComponent("link.dat")
+        try FileManager.default.linkItem(at: fileURL, to: linkURL)
 
         SealedFileStore.secureDeleteFile(at: fileURL)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(try Data(contentsOf: linkURL) == Data(count: size))
 
         // Second call on missing file is a clean no-op
         SealedFileStore.secureDeleteFile(at: fileURL)
