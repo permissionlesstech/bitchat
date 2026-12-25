@@ -79,6 +79,12 @@ extension ChatViewModel {
         // `wipeMedia` will still attempt deletion if neither write succeeds.
         let recoveryIntent = panicRecoveryOperations.begin()
 
+        // The mesh stop below waits for the Bluetooth queue without a time
+        // limit. Delete the keys first, so a blocked queue cannot keep them on
+        // the device. The mesh can still save keys until it stops, so the same
+        // delete runs again below, and only that second result counts.
+        _ = keychain.deleteAllKeychainData()
+
         // Quiesce the mesh before clearing stores. Identity replacement below
         // deliberately stays stopped until media deletion and marker commit.
         if let panicTransport = meshService as? PanicResettingTransport {
@@ -124,7 +130,8 @@ extension ChatViewModel {
         InboxPinnedChats.clear()
         InboxMutedChats.clear()
 
-        // Delete all keychain data (including Noise and Nostr keys)
+        // Delete all keychain data (including Noise and Nostr keys) again, now
+        // that the mesh can no longer save any
         let keychainWipeCompleted = keychain.deleteAllKeychainData()
         if !keychainWipeCompleted {
             SecureLogger.error(
