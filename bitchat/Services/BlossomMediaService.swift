@@ -333,18 +333,31 @@ final class BlossomMediaService {
     }
 
     final class LockedLegacySweepState: Sendable {
-        private let sweptScopes = Mutex<Set<String>>([])
+        private struct State: Sendable {
+            var sweptScopes: Set<String> = []
+            var wipeGenerations: [String: UInt64] = [:]
+        }
+
+        private let state = Mutex(State())
 
         func hasSwept(scope: String) -> Bool {
-            sweptScopes.withLock { $0.contains(scope) }
+            state.withLock { $0.sweptScopes.contains(scope) }
         }
 
         func markSwept(scope: String) {
-            sweptScopes.withLock { _ = $0.insert(scope) }
+            state.withLock { _ = $0.sweptScopes.insert(scope) }
         }
 
+        /// Called when a wipe starts, before it removes any file.
         func reset(scope: String) {
-            sweptScopes.withLock { _ = $0.remove(scope) }
+            state.withLock {
+                $0.sweptScopes.remove(scope)
+                $0.wipeGenerations[scope, default: 0] &+= 1
+            }
+        }
+
+        func wipeGeneration(scope: String) -> UInt64 {
+            state.withLock { $0.wipeGenerations[scope, default: 0] }
         }
     }
 

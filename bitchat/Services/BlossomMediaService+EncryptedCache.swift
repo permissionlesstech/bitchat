@@ -278,6 +278,8 @@ extension BlossomMediaService {
     /// One-time per-scope upgrade sweep removing pre-upgrade `<p>.<ext>`
     /// decrypted cache files (anything lacking the `v2-` prefix) so orphaned
     /// plaintext attachments from earlier versions are not left behind on disk.
+    /// On macOS it also seals the plaintext `v2-` files of versions 2.2.0 to
+    /// 2.2.3, because their Blossom blob may no longer be available.
     nonisolated static func purgeLegacyDecryptedCacheFilesIfNeeded() {
         guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
         purgeLegacyDecryptedCacheFilesIfNeeded(in: dir)
@@ -286,6 +288,9 @@ extension BlossomMediaService {
     nonisolated private static func purgeLegacyDecryptedCacheFilesIfNeeded(in dir: URL) {
         let scope = cacheScopeKey()
         guard !legacySweepState.hasSwept(scope: scope) else { return }
+        #if os(macOS)
+        let wipeGeneration = legacySweepState.wipeGeneration(scope: scope)
+        #endif
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
@@ -296,20 +301,73 @@ extension BlossomMediaService {
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else { return }
-        var removedAll = true
-        for url in urls where !url.lastPathComponent.hasPrefix(decryptedCacheFilenamePrefix) {
+        var sweptAll = true
+        for url in urls {
+            if url.lastPathComponent.hasPrefix(decryptedCacheFilenamePrefix) {
+                #if os(macOS)
+                if !sealPlaintextCacheFile(at: url, scope: scope, wipeGeneration: wipeGeneration) {
+                    sweptAll = false
+                }
+                #endif
+                continue
+            }
             let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
             if (try? FileManager.default.removeItem(at: url)) != nil {
                 purgeDecodedCaches(targets: purgeTargets)
             } else {
-                removedAll = false
+                sweptAll = false
             }
         }
-        // Not marked after a failed delete, so a later cache access tries again.
-        if removedAll {
+        // Not marked after a failure, so a later cache access tries again.
+        if sweptAll {
             legacySweepState.markSwept(scope: scope)
         }
     }
+
+    #if os(macOS)
+    /// Replaces a plaintext `v2-` cache file with its sealed form. Returns
+    /// `false` when the file is still plaintext on disk.
+    nonisolated private static func sealPlaintextCacheFile(
+        at url: URL,
+        scope: String,
+        wipeGeneration: UInt64
+    ) -> Bool {
+        do {
+            // One handle for both reads, so a file that another thread seals in
+            // between is never sealed twice.
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let header = try handle.read(upToCount: macOSCacheMagic.count) ?? Data()
+            guard header != macOSCacheMagic else { return true }
+            let plaintext = header + (try handle.readToEnd() ?? Data())
+            guard let key = macOSCacheKeyStore.resolveOrCreateKey(scope: scope) else { return false }
+            // The cache cap evicts the oldest file first, so the date must stay.
+            let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            try writeSealedCacheFile(plaintext, to: url, key: key)
+            if let modified {
+                try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            }
+        } catch {
+            return AppSupportFileStore.isMissingFileError(error)
+        }
+        // A wipe that ran meanwhile must not get this file back.
+        if legacySweepState.wipeGeneration(scope: scope) != wipeGeneration {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return true
+    }
+
+    nonisolated private static func writeSealedCacheFile(_ plaintext: Data, to url: URL, key: SymmetricKey) throws {
+        let envelope = try SealedEnvelopeCodec.seal(
+            plaintext,
+            using: key,
+            magic: macOSCacheMagic,
+            aad: macOSCacheAAD(for: url.lastPathComponent)
+        )
+        try envelope.write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+    #endif
 
     /// Returns the lowercased extension-qualified cache filename (`v2-<key>.<ext>`)
     /// matching `expectedDecryptedFileURL(for:createDirectory:false)?.lastPathComponent`.
@@ -342,7 +400,6 @@ extension BlossomMediaService {
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             )) ?? []
-            var removedAllLegacy = true
             for url in urls {
                 let fileName = url.lastPathComponent.lowercased()
                 if fileName.hasPrefix(decryptedCacheFilenamePrefix) {
@@ -353,15 +410,8 @@ extension BlossomMediaService {
                         let cacheKey = String(stem.dropFirst(decryptedCacheFilenamePrefix.count)).lowercased()
                         guard !retainedKeys.contains(cacheKey) else { continue }
                     }
-                    _ = removeDecryptedFile(url, in: dir)
-                } else {
-                    if !removeDecryptedFile(url, in: dir) {
-                        removedAllLegacy = false
-                    }
                 }
-            }
-            if removedAllLegacy {
-                legacySweepState.markSwept(scope: scope)
+                removeDecryptedFile(url, in: dir)
             }
         }
     }
@@ -510,14 +560,7 @@ extension BlossomMediaService {
             guard let key = macOSCacheKeyStore.resolveOrCreateKey(scope: scope) else {
                 return nil
             }
-            let envelope = try SealedEnvelopeCodec.seal(
-                plaintext,
-                using: key,
-                magic: macOSCacheMagic,
-                aad: macOSCacheAAD(for: target.lastPathComponent)
-            )
-            try envelope.write(to: target, options: [.atomic])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            try writeSealedCacheFile(plaintext, to: target, key: key)
             #endif
             enforceEncryptedMediaCacheCap(in: dir, preserving: target)
             return target
@@ -576,13 +619,10 @@ extension BlossomMediaService {
         }
     }
 
-    nonisolated private static func removeDecryptedFile(_ url: URL, in dir: URL) -> Bool {
+    nonisolated private static func removeDecryptedFile(_ url: URL, in dir: URL) {
         let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
-        guard (try? FileManager.default.removeItem(at: url)) != nil else {
-            return false
-        }
+        guard (try? FileManager.default.removeItem(at: url)) != nil else { return }
         purgeDecodedCaches(targets: purgeTargets)
-        return true
     }
 
     nonisolated private static func removeCandidateDecryptedFiles(
