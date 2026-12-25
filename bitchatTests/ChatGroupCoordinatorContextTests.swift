@@ -1139,7 +1139,9 @@ struct ChatGroupCoordinatorContextTests {
     // MARK: Group send start status and outbox drops
 
     /// A group I created. `others` are the other members; `withNostrKey`
-    /// gives each of them a Nostr pubkey in the roster.
+    /// gives each of them a Nostr pubkey in the roster that this device also
+    /// maps to them itself, as from a favorite, so it may send them the
+    /// group key over Nostr.
     private func myGroup(
         in context: MockChatGroupContext,
         others: [TestIdentity],
@@ -1148,7 +1150,9 @@ struct ChatGroupCoordinatorContextTests {
         let otherMembers = others.enumerated().map { index, identity -> GroupMember in
             var rosterEntry = identity.member
             if withNostrKey {
-                rosterEntry.nostrPubkeyHex = String(repeating: String(format: "%02x", 0x50 + index), count: 32)
+                let pubkeyHex = String(repeating: String(format: "%02x", 0x50 + index), count: 32)
+                rosterEntry.nostrPubkeyHex = pubkeyHex
+                context.nostrPubkeyHexByFingerprint[identity.fingerprint] = pubkeyHex
             }
             return rosterEntry
         }
