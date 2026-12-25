@@ -154,14 +154,14 @@ extension EncryptedHistoryStore {
         if !orphanedMedia.isEmpty {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    for descriptor in orphanedMedia {
-                        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                    for media in orphanedMedia {
+                        media.removeFromCache()
                     }
                 }
             } else {
                 Task { @MainActor in
-                    for descriptor in orphanedMedia {
-                        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                    for media in orphanedMedia {
+                        media.removeFromCache()
                     }
                 }
             }
@@ -172,7 +172,7 @@ extension EncryptedHistoryStore {
     nonisolated static func pruneSnapshotCollectingOrphanedMedia(
         _ snapshot: Snapshot,
         now: Date
-    ) -> (snapshot: Snapshot, orphanedDescriptors: [EncryptedRemoteMediaDescriptor]) {
+    ) -> (snapshot: Snapshot, orphanedMedia: [BlossomMediaService.OrphanedCachedMedia]) {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
         var validFirstUnread: [String: String] = [:]
@@ -209,28 +209,10 @@ extension EncryptedHistoryStore {
             }
         }
 
-        var orphanedDescriptors: [EncryptedRemoteMediaDescriptor] = []
-        if !droppedMessages.isEmpty {
-            var survivingCacheKeys = Set<String>()
-            for messages in prunedMessages.values {
-                for message in messages {
-                    if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
-                       let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
-                        survivingCacheKeys.insert(cacheKey)
-                    }
-                }
-            }
-            var seenRemovedKeys = Set<String>()
-            for message in droppedMessages {
-                if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
-                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
-                    if !survivingCacheKeys.contains(cacheKey),
-                       seenRemovedKeys.insert(cacheKey).inserted {
-                        orphanedDescriptors.append(descriptor)
-                    }
-                }
-            }
-        }
+        let orphanedMedia = BlossomMediaService.orphanedCachedMedia(
+            dropped: droppedMessages,
+            surviving: prunedMessages.values.flatMap { $0 }
+        )
 
         let activeTimers = snapshot.timersByPeerID.filter { $0.value != .off }
         let keptKeys = snapshot.nostrKeyMapping.filter { prunedMessages[$0.key] != nil }
@@ -279,7 +261,7 @@ extension EncryptedHistoryStore {
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
         )
-        return (pruned, orphanedDescriptors)
+        return (pruned, orphanedMedia)
     }
 
     static func mergeSnapshots(

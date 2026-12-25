@@ -315,7 +315,52 @@ extension BlossomMediaService {
     /// matching `expectedDecryptedFileURL(for:createDirectory:false)?.lastPathComponent`.
     nonisolated static func decryptedCacheFileName(for descriptor: EncryptedRemoteMediaDescriptor) -> String? {
         guard let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
-        return "\(decryptedCacheFilenamePrefix)\(cacheKey).\(descriptor.safeFileExtension)".lowercased()
+        return decryptedCacheFileName(for: descriptor, cacheKey: cacheKey)
+    }
+
+    nonisolated private static func decryptedCacheFileName(
+        for descriptor: EncryptedRemoteMediaDescriptor,
+        cacheKey: String
+    ) -> String {
+        "\(decryptedCacheFilenamePrefix)\(cacheKey).\(descriptor.safeFileExtension)".lowercased()
+    }
+
+    /// Cached media that only dropped messages used.
+    struct OrphanedCachedMedia: Sendable {
+        let descriptor: EncryptedRemoteMediaDescriptor
+        /// A kept message uses the same key under another file extension, so
+        /// only this extension's file may go.
+        let sharesCacheKey: Bool
+
+        func removeFromCache() {
+            if sharesCacheKey {
+                BlossomMediaService.removeCachedDecryptedFileOnly(for: descriptor)
+            } else {
+                BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            }
+        }
+    }
+
+    /// The cache files that `dropped` messages use and `surviving` ones do not.
+    nonisolated static func orphanedCachedMedia(
+        dropped: [BitchatMessage],
+        surviving: [BitchatMessage]
+    ) -> [OrphanedCachedMedia] {
+        guard !dropped.isEmpty else { return [] }
+        func cacheEntry(_ message: BitchatMessage) -> (EncryptedRemoteMediaDescriptor, key: String, fileName: String)? {
+            guard let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
+                  let key = decryptedCacheKey(for: descriptor) else { return nil }
+            return (descriptor, key, decryptedCacheFileName(for: descriptor, cacheKey: key))
+        }
+        var survivingKeys = Set<String>()
+        var seenFileNames = Set<String>()
+        for entry in surviving.compactMap(cacheEntry) {
+            survivingKeys.insert(entry.key)
+            seenFileNames.insert(entry.fileName)
+        }
+        return dropped.compactMap(cacheEntry)
+            .filter { seenFileNames.insert($0.fileName).inserted }
+            .map { OrphanedCachedMedia(descriptor: $0.0, sharesCacheKey: survivingKeys.contains($0.key)) }
     }
 
     nonisolated private static func pruneDecryptedCache(

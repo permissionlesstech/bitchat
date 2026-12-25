@@ -402,7 +402,7 @@ final class EncryptedHistoryStore {
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
                 case empty
-                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], SymmetricKey)
+                case loaded(Snapshot, [BlossomMediaService.OrphanedCachedMedia], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
                 case failed
@@ -493,8 +493,8 @@ final class EncryptedHistoryStore {
                     // Publish readiness only after installing persisted timers.
                     self.isLoadInFlight = false
                     runWithTestCacheScope {
-                        for descriptor in orphanedMedia {
-                            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                        for media in orphanedMedia {
+                            media.removeFromCache()
                         }
                         completion(pruned, true)
                     }
@@ -574,8 +574,8 @@ final class EncryptedHistoryStore {
             let decoded = try sealedStore.openJSON(Snapshot.self, from: sealedBytes, using: key)
                 .movingLocationThreadsToGeohashKeys()
             let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
-            for descriptor in orphanedMedia {
-                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            for media in orphanedMedia {
+                media.removeFromCache()
             }
             loadUnavailable = false
             applyLoadedTimers(pruned.timersByPeerID)
