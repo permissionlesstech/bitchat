@@ -15,7 +15,7 @@ import Foundation
 /// through `peripheralRemoved`/`centralRemoved`/`clear*` on an engine hop
 /// queued by the physical teardown. A binding can therefore briefly
 /// outlive its departed link; queries that need liveness join against the
-/// physical store, and everything converges once the queued retirement
+/// link snapshot, and everything converges once the queued retirement
 /// runs.
 struct BLELinkBindings {
     private var peripheralPeers: [String: PeerID] = [:]

@@ -54,7 +54,7 @@ final class BLEMeshEngine: @unchecked Sendable {
     //
     // A binding can briefly outlive its physical link (the delegate's
     // retirement hop is async) — every query that needs liveness joins against
-    // the physical store via `readLinkState`.
+    // the link snapshot via `readLinkState`.
     private var _linkAuth = BLELinkAuthState()
     private var _linkBindings = BLELinkBindings()
     var linkAuth: BLELinkAuthState {

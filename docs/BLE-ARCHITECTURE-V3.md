@@ -51,10 +51,10 @@ The transport also dispatches to the main queue asynchronously.
   the other.
 - Pass engine-derived values into bleQueue operations such as physical
   writes. A call to `onEngine` from bleQueue triggers a debug precondition.
-- CoreBluetooth can block bleQueue for seconds. Read link state through
-  `readLinkState`. It reads the copy that bleQueue updates, so it does not
-  wait for bleQueue. Only the accepted sends and the shutdown and panic
-  calls of `BLELinkLayer` still wait.
+- CoreBluetooth can block bleQueue for 10 seconds or more. Read link state
+  through `readLinkState`. It reads the copy that bleQueue updates, so it
+  does not wait for bleQueue. Only the accepted sends and the shutdown and
+  panic calls of `BLELinkLayer` still wait.
 
 ## Where to make changes
 
