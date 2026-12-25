@@ -281,10 +281,7 @@ extension ChatViewModelBootstrapper {
             viewModel.syncDirectNostrRoutes()
         }
         ObservationToken.observe { [weak viewModel] in
-            guard let viewModel else { return }
-            _ = viewModel.groupStore.groups
-            _ = viewModel.groupStore.locallyParticipatedGroupIDs
-            _ = viewModel.groupStore.verifiedMemberBindingsByGroupID
+            _ = viewModel?.groupStore.rosterRevision
         } onChange: {
             syncGroupState()
         }
