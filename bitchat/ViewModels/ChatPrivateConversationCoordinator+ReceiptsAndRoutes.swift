@@ -95,6 +95,9 @@ extension ChatPrivateConversationCoordinator {
             pendingDeliveryAcks.removeAll { $0.key == key }
             return
         }
+        if !isGeohashDM {
+            context.recordUnconfirmedDeliveryAck(messageId, fromIdentity: id.publicKeyHex)
+        }
         guard context.isNostrOutboundAllowed && context.isNostrRelayConnected else {
             queueDeferredDeliveryAck(
                 messageID: messageId,

@@ -536,6 +536,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// (read receipts disabled, Stealth Mode, or plaintext NIP-17 peer) and
     /// must remain marked handled without retrying.
     var onReadReceiptCompleted: (@MainActor (_ messageID: String, _ peerID: PeerID?, _ accepted: Bool, _ suppressedByPolicy: Bool) -> Void)?
+    /// Invoked on the main actor when a relay accepts a DELIVERED ACK sent
+    /// with `sendDeliveryAckGeohash`, for account and location identities.
+    var onDeliveryAckAccepted: (@MainActor (_ messageID: String, _ identity: NostrIdentity) -> Void)?
     /// Invoked on the main actor when a confirmed Nostr DELIVERED ACK fails to
     /// receive NIP-01 `OK` while no panic wipe occurred.
     var onDeliveryAckSendFailed: (@MainActor (DeliveryAckFailure) -> Void)?
@@ -1572,8 +1575,12 @@ extension NostrTransport {
                     isolationContext: context,
                     expectedGeneration: generation
                 ) { [weak self = self] accepted in
-                    guard !accepted, let self, self.dependencies.ackPacer.fastGeneration() == generation else { return }
-                    self.onDeliveryAckSendFailed?(.geohash(messageID: messageID, recipientHex: recipientHex, identity: identity))
+                    guard let self, self.dependencies.ackPacer.fastGeneration() == generation else { return }
+                    if accepted {
+                        self.onDeliveryAckAccepted?(messageID, identity)
+                    } else {
+                        self.onDeliveryAckSendFailed?(.geohash(messageID: messageID, recipientHex: recipientHex, identity: identity))
+                    }
                 }
 
             case .readGeohash(let messageID, let recipientHex, let identity, let threadPeerID):
