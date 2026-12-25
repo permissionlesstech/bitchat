@@ -197056,6 +197056,378 @@
         }
       }
     },
+    "location_channels.location_unavailable": {
+      "comment": "Shown in Places tab when CoreLocation fails to produce a fix",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አሁን አካባቢዎን ማግኘት አልተቻለም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعذر تحديد موقعك حاليًا."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hazırda məkanınızı tapmaq mümkün deyil."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зараз немагчыма вызначыць ваша месцазнаходжанне."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В момента не може да се определи местоположението ви."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "এই মুহূর্তে আপনার অবস্থান খুঁজে পাওয়া যাচ্ছে না।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئێستا ناتوانرێت شوێنەکەت بدۆزرێتەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vaši polohu se teď nedaří určit."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan ikke finde din placering lige nu."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dein Standort kann derzeit nicht ermittelt werden."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν είναι δυνατός ο εντοπισμός της τοποθεσίας σας αυτήν τη στιγμή."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to find your location right now."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se puede encontrar tu ubicación ahora mismo."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se puede encontrar tu ubicación en este momento."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "در حال حاضر امکان یافتن موقعیت مکانی شما وجود ندارد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sijaintiasi ei voi määrittää juuri nyt."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hindi mahanap ang iyong lokasyon ngayon."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de trouver votre position pour le moment."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "હાલમાં તમારું સ્થાન શોધી શકાતું નથી."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ba a iya gano wurinka a yanzu ba."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לא ניתן לאתר את המיקום שלך כרגע."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "अभी आपका स्थान नहीं मिल सका।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trenutačno nije moguće pronaći vašu lokaciju."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jelenleg nem sikerült meghatározni a helyzetedet."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat menemukan lokasi Anda saat ini."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile rilevare la tua posizione al momento."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在位置を取得できません。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ამჟამად თქვენი მდებარეობის განსაზღვრა ვერ მოხერხდა."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Қазір орналасқан жеріңізді анықтау мүмкін емес."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនអាចរកទីតាំងរបស់អ្នកបាននៅពេលនេះទេ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಈಗ ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಕಂಡುಹಿಡಿಯಲು ಸಾಧ್ಯವಾಗುತ್ತಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지금은 현재 위치를 확인할 수 없습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഇപ്പോൾ നിങ്ങളുടെ ലൊക്കേഷൻ കണ്ടെത്താനായില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सध्या तुमचे स्थान शोधता येत नाही."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat mencari lokasi anda sekarang."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "လက်ရှိတွင် သင့်တည်နေရာကို ရှာမတွေ့ပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan ikke finne posisjonen din akkurat nå."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "अहिले तपाईंको स्थान पत्ता लगाउन सकिएन।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Je locatie kan nu niet worden bepaald."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇਸ ਵੇਲੇ ਤੁਹਾਡਾ ਟਿਕਾਣਾ ਨਹੀਂ ਲੱਭ ਸਕਿਆ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można teraz ustalić Twojej lokalizacji."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اوس مهال ستاسو موقعیت نه شي موندل کېدای."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível encontrar sua localização agora."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não é possível obter a sua localização neste momento."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locația ta nu poate fi determinată acum."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось определить ваше местоположение."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "දැනට ඔබගේ ස්ථානය සොයාගත නොහැක."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тренутно није могуће одредити вашу локацију."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Det går inte att hitta din plats just nu."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imeshindwa kupata eneo lako sasa hivi."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "தற்போது உங்கள் இருப்பிடத்தைக் கண்டறிய முடியவில்லை."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ప్రస్తుతం మీ స్థానాన్ని కనుగొనలేకపోయాము."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่สามารถค้นหาตำแหน่งของคุณได้ในขณะนี้"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Şu anda konumunuz bulunamıyor."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зараз не вдається визначити ваше місцезнаходження."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اس وقت آپ کا مقام تلاش نہیں کیا جا سکا۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hozirda joylashuvingizni aniqlab bo‘lmadi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hiện không thể xác định vị trí của bạn."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前無法取得你的位置。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前无法获取你的位置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前無法取得你的位置。"
+          }
+        }
+      }
+    },
     "location_channels.permission_denied": {
       "extractionState": "manual",
       "localizations": {
@@ -285448,25 +285820,25 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor يعاد تشغيله لاستعادة الاتصال..."
+            "value": "Tor يعاد تشغيله لاستعادة الاتصال..."
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "bağlantını bərpa etmək üçün tor yenidən başladılır..."
+            "value": "Bağlantını bərpa etmək üçün tor yenidən başladılır..."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "перазапуск Tor для аднаўлення сувязі..."
+            "value": "Перазапуск Tor для аднаўлення сувязі..."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "рестартиране на Tor за възстановяване на връзката..."
+            "value": "Рестартиране на Tor за възстановяване на връзката..."
           }
         },
         "bn": {
@@ -285484,43 +285856,43 @@
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "restartování toru pro obnovení připojení..."
+            "value": "Restartování toru pro obnovení připojení..."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "genstarter tor for at gendanne forbindelsen..."
+            "value": "Genstarter tor for at gendanne forbindelsen..."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor startet neu, um die verbindung herzustellen..."
+            "value": "Tor startet neu, um die Verbindung herzustellen..."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "επανεκκίνηση του Tor για αποκατάσταση συνδεσιμότητας..."
+            "value": "Επανεκκίνηση του Tor για αποκατάσταση συνδεσιμότητας..."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor restarting to recover connectivity..."
+            "value": "Restarting Tor…"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor se está reiniciando para recuperar la conectividad..."
+            "value": "Tor se está reiniciando para recuperar la conectividad..."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "reiniciando Tor para recuperar la conectividad..."
+            "value": "Reiniciando Tor para recuperar la conectividad..."
           }
         },
         "fa": {
@@ -285532,19 +285904,19 @@
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor käynnistyy uudelleen yhteyden palauttamiseksi..."
+            "value": "Tor käynnistyy uudelleen yhteyden palauttamiseksi..."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "nagre-restart ang tor upang ibalik ang koneksyon..."
+            "value": "Nagre-restart ang tor upang ibalik ang koneksyon..."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor redémarre pour rétablir la connectivité..."
+            "value": "Tor redémarre pour rétablir la connectivité..."
           }
         },
         "gu": {
@@ -285556,13 +285928,13 @@
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor yana sake kunnawa don dawo da haɗi..."
+            "value": "Tor yana sake kunnawa don dawo da haɗi..."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor מופעל מחדש להשבת החיבור..."
+            "value": "Tor מופעל מחדש להשבת החיבור..."
           }
         },
         "hi": {
@@ -285574,25 +285946,25 @@
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor se ponovno pokreće radi uspostave veze..."
+            "value": "Tor se ponovno pokreće radi uspostave veze..."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "a tor újraindul a kapcsolat helyreállításához..."
+            "value": "A tor újraindul a kapcsolat helyreállításához..."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor sedang dimulai ulang untuk memulihkan konektivitas..."
+            "value": "Tor sedang dimulai ulang untuk memulihkan konektivitas..."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor si sta riavviando per ripristinare la connettività..."
+            "value": "Tor si sta riavviando per ripristinare la connettività..."
           }
         },
         "ja": {
@@ -285610,7 +285982,7 @@
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "байланысты қалпына келтіру үшін Tor қайта іске қосылуда..."
+            "value": "Байланысты қалпына келтіру үшін Tor қайта іске қосылуда..."
           }
         },
         "km": {
@@ -285646,7 +286018,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor sedang dimulai ulang untuk memulihkan konektivitas..."
+            "value": "Tor sedang dimulai ulang untuk memulihkan konektivitas..."
           }
         },
         "my": {
@@ -285658,19 +286030,19 @@
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "starter tor på nytt for å gjenopprette tilkoblingen…"
+            "value": "Starter tor på nytt for å gjenopprette tilkoblingen…"
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor जडान फर्काउन पुनः सुरु हुँदैछ..."
+            "value": "Tor जडान फर्काउन पुनः सुरु हुँदैछ..."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor wordt opnieuw gestart om verbinding te herstellen..."
+            "value": "Tor wordt opnieuw gestart om verbinding te herstellen..."
           }
         },
         "pa": {
@@ -285682,7 +286054,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor uruchamia się ponownie, aby przywrócić łączność..."
+            "value": "Tor uruchamia się ponownie, aby przywrócić łączność..."
           }
         },
         "ps": {
@@ -285694,7 +286066,7 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor está reiniciando para recuperar conectividade..."
+            "value": "Tor está reiniciando para recuperar conectividade..."
           }
         },
         "pt-PT": {
@@ -285706,13 +286078,13 @@
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor repornește pentru a restabili conectivitatea..."
+            "value": "Tor repornește pentru a restabili conectivitatea..."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor перезапускается, чтобы вернуть связь..."
+            "value": "Tor перезапускается, чтобы вернуть связь..."
           }
         },
         "si": {
@@ -285724,19 +286096,19 @@
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "поновно покретање Tor-а ради опоравка везе..."
+            "value": "Поновно покретање Tor-а ради опоравка везе..."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor startas om för att återställa anslutningen..."
+            "value": "Tor startas om för att återställa anslutningen..."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor inaanzishwa upya ili kurejesha muunganisho..."
+            "value": "Tor inaanzishwa upya ili kurejesha muunganisho..."
           }
         },
         "ta": {
@@ -285754,7 +286126,7 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor กำลังเริ่มใหม่เพื่อกู้คืนการเชื่อมต่อ..."
+            "value": "Tor กำลังเริ่มใหม่เพื่อกู้คืนการเชื่อมต่อ..."
           }
         },
         "tr": {
@@ -285766,25 +286138,25 @@
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor перезапускається, щоб відновити підключення..."
+            "value": "Tor перезапускається, щоб відновити підключення..."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor کنکشن بحال کرنے کیلئے دوبارہ شروع ہو رہا ہے..."
+            "value": "Tor کنکشن بحال کرنے کیلئے دوبارہ شروع ہو رہا ہے..."
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "ulanishni tiklash uchun tor qayta ishga tushirilmoqda..."
+            "value": "Ulanishni tiklash uchun tor qayta ishga tushirilmoqda..."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor đang khởi động lại để phục hồi kết nối..."
+            "value": "Tor đang khởi động lại để phục hồi kết nối..."
           }
         },
         "zh-HK": {
@@ -285796,13 +286168,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor 正在重启以恢复连接..."
+            "value": "Tor 正在重启以恢复连接..."
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor 正在重啟以恢復連線..."
+            "value": "Tor 正在重啟以恢復連線..."
           }
         }
       }
@@ -285825,19 +286197,19 @@
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor başladılır..."
+            "value": "Tor başladılır..."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "запуск Tor..."
+            "value": "Запуск Tor..."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "стартиране на Tor..."
+            "value": "Стартиране на Tor..."
           }
         },
         "bn": {
@@ -285855,43 +286227,43 @@
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "spouštění toru..."
+            "value": "Spouštění toru..."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "starter tor..."
+            "value": "Starter tor..."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor wird gestartet..."
+            "value": "Tor wird gestartet..."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "εκκίνηση Tor..."
+            "value": "Εκκίνηση Tor..."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "starting tor..."
+            "value": "Starting Tor…"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "iniciando Tor..."
+            "value": "Iniciando Tor..."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "iniciando Tor..."
+            "value": "Iniciando Tor..."
           }
         },
         "fa": {
@@ -285903,19 +286275,19 @@
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "käynnistetään tor..."
+            "value": "Käynnistetään tor..."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "sinisimulan ang tor..."
+            "value": "Sinisimulan ang tor..."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "lancement de tor..."
+            "value": "Lancement de tor..."
           }
         },
         "gu": {
@@ -285927,13 +286299,13 @@
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "ana kunna tor..."
+            "value": "Ana kunna tor..."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor מופעל..."
+            "value": "Tor מופעל..."
           }
         },
         "hi": {
@@ -285945,31 +286317,31 @@
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "pokretanje tora..."
+            "value": "Pokretanje tora..."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor indítása..."
+            "value": "Tor indítása..."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "menjalankan tor..."
+            "value": "Menjalankan tor..."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "avvio tor..."
+            "value": "Avvio tor..."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "torを起動中..."
+            "value": "Torを起動中..."
           }
         },
         "ka": {
@@ -285999,7 +286371,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor 시작 중..."
+            "value": "Tor 시작 중..."
           }
         },
         "ml": {
@@ -286017,7 +286389,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "menjalankan tor..."
+            "value": "Menjalankan tor..."
           }
         },
         "my": {
@@ -286029,19 +286401,19 @@
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "starter tor…"
+            "value": "Starter tor…"
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor सुरु हुँदै..."
+            "value": "Tor सुरु हुँदै..."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor wordt gestart..."
+            "value": "Tor wordt gestart..."
           }
         },
         "pa": {
@@ -286053,7 +286425,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "uruchamianie tor..."
+            "value": "Uruchamianie tor..."
           }
         },
         "ps": {
@@ -286065,7 +286437,7 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "iniciando tor..."
+            "value": "Iniciando tor..."
           }
         },
         "pt-PT": {
@@ -286077,13 +286449,13 @@
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "se pornește tor..."
+            "value": "Se pornește tor..."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "запуск tor..."
+            "value": "Запуск tor..."
           }
         },
         "si": {
@@ -286095,25 +286467,25 @@
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "покретање Tor-а..."
+            "value": "Покретање Tor-а..."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor startar..."
+            "value": "Tor startar..."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "inaanzisha tor..."
+            "value": "Inaanzisha tor..."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor தொடங்குகிறது..."
+            "value": "Tor தொடங்குகிறது..."
           }
         },
         "te": {
@@ -286137,25 +286509,25 @@
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "запуск tor..."
+            "value": "Запуск tor..."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor شروع ہو رہا ہے..."
+            "value": "Tor شروع ہو رہا ہے..."
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor ishga tushirilmoqda..."
+            "value": "Tor ishga tushirilmoqda..."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "đang khởi động tor..."
+            "value": "Đang khởi động tor..."
           }
         },
         "zh-HK": {

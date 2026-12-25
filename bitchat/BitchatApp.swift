@@ -211,22 +211,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             Self.hasActiveRAMOnlySurface(in: self?.resolvedRuntime)
         }
         PrivacyScreen.shared.install()
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
-            using: nil
-        ) { [weak self] task in
-            guard let refreshTask = task as? BGAppRefreshTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            Task { @MainActor [weak self] in
-                guard let runtime = self?.resolvedRuntime else {
-                    refreshTask.setTaskCompleted(success: false)
-                    return
-                }
-                await runtime.handleBackgroundRefreshTask(refreshTask)
-            }
-        }
+        Self.registerBackgroundRefreshTask(appDelegate: self)
         Task { @MainActor in
             PushWakeupService.shared.syncExtensionBridgeIfAvailable()
         }
@@ -274,6 +259,47 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationWillTerminate(_ application: UIApplication) {
         resolvedRuntime?.applicationWillTerminate()
+    }
+
+    /// Registers `BGTaskScheduler` from a `nonisolated` context so Swift 6 does
+    /// not infer `@MainActor` isolation on the non-`@Sendable` Objective-C
+    /// `(BGTask) -> Void` launch block. When `using: nil` is passed,
+    /// `BackgroundTasks` invokes the block on a private background serial queue,
+    /// where an inherited `@MainActor` check crashes with `_dispatch_assert_queue_fail`.
+    private nonisolated static func registerBackgroundRefreshTask(appDelegate: AppDelegate) {
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
+            using: nil
+        ) { [weak appDelegate] task in
+            dispatchBackgroundRefreshLaunch(
+                task,
+                appDelegate: appDelegate,
+                asRefreshTask: { $0 as? BGAppRefreshTask },
+                complete: { task, success in
+                    task.setTaskCompleted(success: success)
+                }
+            )
+        }
+    }
+
+    nonisolated static func dispatchBackgroundRefreshLaunch<TaskObject: AnyObject>(
+        _ task: TaskObject,
+        appDelegate: AppDelegate?,
+        asRefreshTask: (TaskObject) -> BGAppRefreshTask?,
+        complete: (TaskObject, Bool) -> Void
+    ) {
+        guard let refreshTask = asRefreshTask(task) else {
+            complete(task, false)
+            return
+        }
+        nonisolated(unsafe) let boxedTask = refreshTask
+        Task { @MainActor [weak appDelegate] in
+            guard let runtime = appDelegate?.resolvedRuntime else {
+                boxedTask.setTaskCompleted(success: false)
+                return
+            }
+            await runtime.handleBackgroundRefreshTask(boxedTask)
+        }
     }
 }
 #endif

@@ -173,6 +173,9 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Services/Push/NotificationServiceProcessor.swift,
+				"Services/Push/NotificationServiceProcessor+Delivery.swift",
+				"Services/Push/NotificationServiceProcessor+Locking.swift",
+				"Services/Push/NotificationServiceProcessor+MetadataAndCrypto.swift",
 			);
 			target = F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */;
 		};
