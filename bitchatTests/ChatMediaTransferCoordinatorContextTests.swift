@@ -1863,21 +1863,31 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func cleanupLocalFile_purgesTheDecodedWaveformOfAVoiceNote() async throws {
+    func cleanupOutgoingLocalFile_purgesTheDecodedWaveformOfAVoiceNote() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleanup-voice-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let cache = WaveformCache()
         let context = MockChatMediaTransferContext()
-        let coordinator = ChatMediaTransferCoordinator(context: context)
-        let directory = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        ).appendingPathComponent("files/voicenotes/outgoing", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let name = "cleanup-voice-\(UUID().uuidString).wav"
-        let url = directory.appendingPathComponent(name)
-        defer { try? FileManager.default.removeItem(at: url) }
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            waveformCache: cache,
+            mediaBaseDirectory: base
+        )
+        let name = "voice.wav"
+        let url = try coordinator.applicationFilesDirectory()
+            .appendingPathComponent("voicenotes/outgoing", isDirectory: true)
+            .appendingPathComponent(name)
         try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: url)
-        let message = BitchatMessage(
+        let loaded = await withCheckedContinuation { continuation in
+            cache.waveformAndDuration(for: url, bins: 16) { samples, _ in
+                continuation.resume(returning: !samples.isEmpty)
+            }
+        }
+        #expect(loaded)
+        #expect(cache.cachedWaveform(for: url) != nil)
+
+        coordinator.cleanupOutgoingLocalFile(forMessage: BitchatMessage(
             id: UUID().uuidString,
             sender: "Me",
             content: "\(MimeType.Category.audio.messagePrefix)\(name)",
@@ -1885,19 +1895,10 @@ struct ChatMediaTransferCoordinatorContextTests {
             isRelay: false,
             isPrivate: true,
             recipientNickname: "Peer"
-        )
-        await SharedStateTestGate.shared.withExclusiveAccess {
-            let loaded = await withCheckedContinuation { continuation in
-                WaveformCache.shared.waveformAndDuration(for: url, bins: 16) { samples, _ in
-                    continuation.resume(returning: !samples.isEmpty)
-                }
-            }
-            #expect(loaded)
-            #expect(WaveformCache.shared.cachedWaveform(for: url) != nil)
-            coordinator.cleanupLocalFile(forMessage: message)
-            #expect(!FileManager.default.fileExists(atPath: url.path))
-            #expect(WaveformCache.shared.cachedWaveform(for: url) == nil)
-        }
+        ))
+
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(cache.cachedWaveform(for: url) == nil)
     }
 
     @Test @MainActor

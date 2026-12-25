@@ -88,6 +88,8 @@ final class ChatMediaTransferCoordinator {
     let pendingImageWriteBarrier = ImagePreparationBarrier()
     private let prepareVoiceNotePacket: @Sendable (URL) throws -> BitchatFilePacket
     let purgeImageCache: @Sendable (URL) -> Void
+    let waveformCache: WaveformCache
+    let mediaBaseDirectory: URL?
     let blossomMediaService: BlossomMediaService
     let reconnectRetryLimits: PrivateMediaReconnectRetryLimits
     let now: () -> Date
@@ -177,6 +179,8 @@ final class ChatMediaTransferCoordinator {
         purgeImageCache: @escaping @Sendable (URL) -> Void = {
             ImageDownsampler.purge(url: $0)
         },
+        waveformCache: WaveformCache = .shared,
+        mediaBaseDirectory: URL? = nil,
         blossomMediaService: BlossomMediaService? = nil,
         reconnectRetryLimits: PrivateMediaReconnectRetryLimits =
             PrivateMediaReconnectRetryLimits(),
@@ -189,6 +193,8 @@ final class ChatMediaTransferCoordinator {
         self.prepareImagePacket = prepareImagePacket
         self.prepareVoiceNotePacket = prepareVoiceNotePacket
         self.purgeImageCache = purgeImageCache
+        self.waveformCache = waveformCache
+        self.mediaBaseDirectory = mediaBaseDirectory
         self.blossomMediaService = blossomMediaService ?? .shared
         self.reconnectRetryLimits = reconnectRetryLimits
         self.now = now
