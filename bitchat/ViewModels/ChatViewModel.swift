@@ -855,9 +855,15 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             guard let self else { return false }
             return self.networkActivationAllowed && self.isNostrActivationAllowed()
         }
+        // Both outboxes follow a chat's RAM-only setting, also when the chat
+        // is known under another routing ID than the one its queue is keyed by.
         self.messageRouter.shouldPersistOutboxForPeer = { [weak self] peerID in
             guard let self else { return false }
-            return self.encryptedHistoryStore.timer(for: peerID) != .ephemeral
+            return !self.isRAMOnlyConversation(for: peerID)
+        }
+        self.groupOutboxStore?.isRAMOnlyGroup = { [weak self] groupID in
+            guard let self else { return true }
+            return self.isRAMOnlyConversation(for: PeerID(groupID: groupID))
         }
 
         // Changes touching the ACTIVE public conversation invalidate the

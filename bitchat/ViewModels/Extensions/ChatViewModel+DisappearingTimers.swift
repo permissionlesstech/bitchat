@@ -142,6 +142,7 @@ extension ChatViewModel {
             cleanupLocalBLEMedia(in: existing, forceUnlinkEvenIfInMemory: true)
         }
         messageRouter.refreshOutboxPersistence()
+        groupOutboxStore?.refreshPersistence()
         PushWakeupService.shared.syncExtensionBridgeIfAvailable()
         pruneExpiredPrivateMessages(for: peerID)
         scheduleNextExpirationSweep()
