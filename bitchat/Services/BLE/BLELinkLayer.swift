@@ -43,7 +43,10 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     var linkStateStore = BLELinkStateStore()
     var centralManager: CBCentralManager?
     var peripheralManager: CBPeripheralManager?
-    var characteristic: CBMutableCharacteristic?
+    var characteristic: CBMutableCharacteristic? {
+        get { linkStateStore.publishedCharacteristic }
+        set { linkStateStore.setPublishedCharacteristic(newValue) }
+    }
 
     // Queue for notifications that failed due to full queue (bleQueue-owned).
     var pendingNotifications = BLEOutboundNotificationBuffer<CBCentral>()
@@ -215,6 +218,15 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         _ = radio.cancelPeripheralConnection(peripheral, using: central, expected: expected)
     }
 
+    /// Defers `cancelPeripheralConnection` onto the next `bleQueue` turn so
+    /// CoreBluetooth delegate callbacks (`_handleMsg:`) finish unwinding before
+    /// issuing a synchronous XPC barrier (`-[CBXpcConnection _sendBarrier]`).
+    func scheduleCancelPeripheralConnectionIfPoweredOn(_ peripheral: CBPeripheral, expected: Bool = false) {
+        bleQueue.async { [weak self] in
+            self?.cancelPeripheralConnectionIfPoweredOn(peripheral, expected: expected)
+        }
+    }
+
     /// Ensures the BitChat GATT service is published and peripheral advertising
     /// is running when Bluetooth is `.poweredOn`. Must run on `bleQueue`.
     func ensurePeripheralAdvertisingIfPoweredOn() {
@@ -291,36 +303,32 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         }
     }
 
-    // MARK: - Synchronous Physical Snapshots (engine ──sync──▶ bleQueue)
+    // MARK: - Lock-Backed Physical Snapshots (never blocks on bleQueue)
 
-    func readLinkState<T>(_ body: (BLELinkStateStore) -> T) -> T {
-        if isOnBLEQueue {
-            return body(linkStateStore)
-        } else {
-            return bleQueue.sync { body(linkStateStore) }
-        }
+    func readLinkState<T>(_ body: (BLELinkStateSnapshot) -> T) -> T {
+        linkStateStore.readSnapshot(body)
     }
 
     func snapshotAllLinks() -> (
-        peripheralStates: [BLEPeripheralLinkState],
+        peripheralStates: [BLEPeripheralLinkSnapshot],
         subscribedCentrals: [CBCentral],
         characteristic: CBMutableCharacteristic?
     ) {
-        readLinkState { store in
-            (store.peripheralStates, store.subscribedCentrals, self.characteristic)
+        readLinkState { snapshot in
+            (snapshot.peripheralStates, snapshot.subscribedCentrals, snapshot.publishedCharacteristic)
         }
     }
 
     func snapshotDirectLinks(preferredPeripheralUUID: String?) -> (
-        peripheralState: BLEPeripheralLinkState?,
+        peripheralState: BLEPeripheralLinkSnapshot?,
         subscribedCentrals: [CBCentral],
         characteristic: CBMutableCharacteristic?
     ) {
-        readLinkState { store in
+        readLinkState { snapshot in
             (
-                preferredPeripheralUUID.flatMap { store.state(forPeripheralID: $0) },
-                store.subscribedCentrals,
-                self.characteristic
+                preferredPeripheralUUID.flatMap { snapshot.state(forPeripheralID: $0) },
+                snapshot.subscribedCentrals,
+                snapshot.publishedCharacteristic
             )
         }
     }
@@ -544,7 +552,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     // MARK: - Maintenance & Cadence (bleQueue-confined)
 
     func startMaintenanceTimer() {
-        let start = { [weak self] in
+        let start: @Sendable () -> Void = { [weak self] in
             guard let self,
                   !self.isPanicSuspended,
                   self.meshBackgroundEnabled,
@@ -565,7 +573,9 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         if isOnBLEQueue {
             start()
         } else {
-            bleQueue.sync(execute: start)
+            // Async preserves FIFO ordering ahead of `startRadio`'s scan/advert
+            // block without ever stalling the main thread behind CoreBluetooth XPC.
+            bleQueue.async(execute: start)
         }
     }
 
@@ -674,19 +684,17 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     func sendLeaveFrameToActiveLinks(_ data: Data, priority: BLEOutboundWritePriority) {
-        let (peripheralStates, centralsCount, char) = bleQueue.sync {
-            (linkStateStore.peripheralStates, linkStateStore.subscribedCentralCount, characteristic)
-        }
+        let snapshot = snapshotAllLinks()
 
-        for state in peripheralStates where state.isConnected {
+        for state in snapshot.peripheralStates where state.isConnected {
             if let characteristic = state.characteristic {
                 writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: priority)
             }
         }
 
-        if centralsCount > 0, let ch = char {
-            bleQueue.sync {
-                _ = self.peripheralManager?.updateValue(data, for: ch, onSubscribedCentrals: nil)
+        if !snapshot.subscribedCentrals.isEmpty, let ch = snapshot.characteristic {
+            bleQueue.async { [weak self] in
+                _ = self?.peripheralManager?.updateValue(data, for: ch, onSubscribedCentrals: nil)
             }
         }
     }
