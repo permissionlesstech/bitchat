@@ -132,7 +132,13 @@ extension BLEMeshEngine {
         )
     }
 
-    func applyRouteIfAvailable(_ packet: BitchatPacket, to recipient: PeerID) -> BitchatPacket {
+    /// `receiptMessageID` names the private message inside `packet`, when it
+    /// carries one: the recipient answers it with a receipt for that ID.
+    func applyRouteIfAvailable(
+        _ packet: BitchatPacket,
+        to recipient: PeerID,
+        receiptMessageID: String? = nil
+    ) -> BitchatPacket {
         let route = BLESourceRouteOriginationPolicy.route(
             for: packet,
             to: recipient,
@@ -171,8 +177,21 @@ extension BLEMeshEngine {
         } else {
             finalPacket = routedPacket
         }
-        onEngine {
-            sourceRouteFailures.noteRoutedSend(to: recipient)
+        // Only a send the recipient answers promptly can show whether the
+        // route works. Everything else rides the route without starting a
+        // wait that nothing would end in time.
+        let confirmation: BLESourceRouteConfirmation?
+        if let receiptMessageID {
+            confirmation = .receipt(messageID: receiptMessageID)
+        } else if packet.type == MessageType.noiseHandshake.rawValue {
+            confirmation = .handshake
+        } else {
+            confirmation = nil
+        }
+        if let confirmation {
+            onEngine {
+                sourceRouteFailures.noteRoutedSend(to: recipient, awaiting: confirmation)
+            }
         }
         return finalPacket
     }
@@ -280,6 +299,10 @@ extension BLEMeshEngine {
         // yet to run on the engine when another transport reports delivery.
         messageQueue.async { [weak self] in
             self?.pendingNoiseSessionQueues.removePrivateMessage(messageID, for: peerID)
+            // The outbox retired the message: its receipt came over another
+            // transport, or it was deleted or expired. No receipt will come
+            // through the mesh, and that says nothing about the route.
+            self?.sourceRouteFailures.stopAwaiting(.receipt(messageID: messageID), from: peerID.toShort())
         }
     }
 
@@ -322,7 +345,10 @@ extension BLEMeshEngine {
                     return
                 }
                 
-                broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: recipientID))
+                broadcastPacket(
+                    try makeEncryptedNoisePacket(messagePayload, to: recipientID),
+                    routeReceiptMessageID: messageID
+                )
                 // A live send can race the session-established callback that
                 // drains an earlier handoff of the same ID.
                 pendingNoiseSessionQueues.removePrivateMessage(messageID, for: recipientID)
@@ -457,7 +483,10 @@ extension BLEMeshEngine {
                 }
 
                 // We're already on messageQueue from the callback
-                broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: peerID))
+                broadcastPacket(
+                    try makeEncryptedNoisePacket(messagePayload, to: peerID),
+                    routeReceiptMessageID: message.messageID
+                )
 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in
@@ -816,9 +845,10 @@ extension BLEMeshEngine {
         // Update peer info without verbose logging - update the peer we received from, not the original sender
         updatePeerLastSeen(peerID)
 
-        // Already executing on the serial engine queue; record traffic and route health inline.
+        // Already executing on the serial engine queue; record traffic inline.
+        // Route health is not updated here: the sender field of a packet
+        // proves nothing about who sent it.
         recentTrafficTracker.recordPacket(at: Date())
-        sourceRouteFailures.noteInboundActivity(from: senderID)
 
         #if os(iOS)
         // The maintenance timer is suspended with the app, so a packet arriving

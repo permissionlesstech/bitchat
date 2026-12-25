@@ -523,9 +523,13 @@ final class MessageRouter {
         let targetPeers = peerIDs.map(Array.init) ?? Array(outbox.snapshot.keys)
         var cleared = false
         for peerID in targetPeers {
-            guard outbox.remove(messageID, for: peerID) else { continue }
-            cancelPendingHandoff(messageID, for: peerID)
-            cleared = true
+            let removed = outbox.remove(messageID, for: peerID)
+            // A receipt can name a message that never had an outbox entry,
+            // such as a favorite notice. The mesh may still wait for it.
+            if removed || peerIDs != nil {
+                cancelPendingHandoff(messageID, for: peerID)
+            }
+            if removed { cleared = true }
         }
         if let peerIDs {
             for peerID in peerIDs {

@@ -75,8 +75,12 @@ extension BLEService {
         engine.handleLinkEvent(event)
     }
 
-    func applyRouteIfAvailable(_ packet: BitchatPacket, to recipient: PeerID) -> BitchatPacket {
-        engine.applyRouteIfAvailable(packet, to: recipient)
+    func applyRouteIfAvailable(
+        _ packet: BitchatPacket,
+        to recipient: PeerID,
+        receiptMessageID: String? = nil
+    ) -> BitchatPacket {
+        engine.applyRouteIfAvailable(packet, to: recipient, receiptMessageID: receiptMessageID)
     }
 
     func _test_emitTransportEvent(_ event: TransportEvent) {
