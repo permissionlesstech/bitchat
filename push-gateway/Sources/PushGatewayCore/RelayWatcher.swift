@@ -34,6 +34,20 @@ public final class RelayWatcher: @unchecked Sendable {
         "wss://offchain.pub"
     ]
 
+    /// Relay list for a `NOSTR_RELAYS` value. An unset or blank value means the default relays.
+    /// Returns `nil` when the value is set but lists no `wss://` URL: the operator named
+    /// relays, so the caller must stop and not watch the public default relays.
+    public static func relays(fromEnvironmentValue raw: String?) -> [String]? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return defaultRelays
+        }
+        let parsed = raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix("wss://") }
+        return parsed.isEmpty ? nil : parsed
+    }
+
     /// NIP-59 randomizes outer kind-1059 `created_at` up to 48 hours in the past;
     /// allow 6 hours of clock skew before rejecting an event as stale.
     public static let maxGiftWrapLookbackSeconds: TimeInterval = 54 * 60 * 60
