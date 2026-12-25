@@ -248,7 +248,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                             ConnectivityStatusBanner(issue: .panicWipeBlocked, isInset: true)
                         }
                         if let torIssue {
-                            ConnectivityStatusBanner(issue: torIssue, isInset: true)
+                            ConnectivityStatusBanner(issue: torIssue, isInset: true, onRetryTor: appChromeModel.retryTor)
                                 .transition(.opacity)
                         }
 

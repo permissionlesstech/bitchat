@@ -87,6 +87,7 @@ final class AppChromeModel {
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateInboxModel: PrivateInboxModel
     @ObservationIgnored private let onPanicWipe: () -> Void
+    @ObservationIgnored private var onRetryTorHandler: () -> Void
     /// Adds a crew link's inviter as a favorite. Set by `AppRuntime`.
     @ObservationIgnored var acceptCrewInvite: (@MainActor (CrewInvite) -> Void)?
     @ObservationIgnored private var observations = Set<ObservationToken>()
@@ -101,11 +102,13 @@ final class AppChromeModel {
     init(
         chatViewModel: ChatViewModel,
         privateInboxModel: PrivateInboxModel,
-        onPanicWipe: @escaping () -> Void = {}
+        onPanicWipe: @escaping () -> Void = {},
+        onRetryTor: @escaping () -> Void = {}
     ) {
         self.chatViewModel = chatViewModel
         self.privateInboxModel = privateInboxModel
         self.onPanicWipe = onPanicWipe
+        self.onRetryTorHandler = onRetryTor
         self.nickname = chatViewModel.nickname
         self.showBluetoothAlert = chatViewModel.showBluetoothAlert
         self.bluetoothAlertMessage = chatViewModel.bluetoothAlertMessage
@@ -199,6 +202,14 @@ final class AppChromeModel {
 
     func requestPlaceChatMode() {
         requestPlaceChatModeToken &+= 1
+    }
+
+    func setOnRetryTor(_ handler: @escaping () -> Void) {
+        onRetryTorHandler = handler
+    }
+
+    func retryTor() {
+        onRetryTorHandler()
     }
 
     /// Builds the mesh topology map model from the transport's gossiped
