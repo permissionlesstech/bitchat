@@ -207,11 +207,15 @@ struct ContentPeopleSheetView: View {
         // This sheet covers the root header where the connectivity
         // banner lives; a person sitting in the people list or a DM
         // would otherwise get no persistent signal that the radio is
-        // off or tor is stalled. Mirror it here.
+        // off or tor is stalled. Mirror it here. A DM or hybrid group
+        // that routes over Nostr shows its own Tor banner, so leave
+        // Tor to it then.
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let issue = ConnectivityIssue.resolve(
+            if let issue = ConnectivityIssue.resolveForPeopleSheet(
                 bluetoothState: appChromeModel.bluetoothState,
-                torBlocked: appChromeModel.torBlocked
+                torBlocked: appChromeModel.torBlocked,
+                openChatRoutesOverNostr: privateConversationModel.selectedPeerID != nil
+                    && privateConversationModel.selectedHeaderState?.routesOverNostr == true
             ) {
                 ConnectivityStatusBanner(issue: issue)
             }
