@@ -958,6 +958,32 @@ struct ChatNostrCoordinatorContextTests {
         )
         #expect(relayManager.hasRegisteredSubscription(id: "bridge-rendezvous"))
     }
+
+    @Test @MainActor
+    func accountInboxSubscribesOnTheDefaultRelayManagerWhenTheContextHasNone() throws {
+        let relayManager = makeIsolatedRelayManager(hasLocationPermission: true)
+        let context = MockChatNostrContext()
+        context.nostrRelayManager = nil
+        context.nostrIdentity = try NostrIdentity.generate()
+        let presence = GeoPresenceTracker(context: context)
+        let subscriptions = GeohashSubscriptionManager(
+            context: context,
+            inbound: NostrInboundPipeline(context: context, presence: presence),
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { relayManager },
+                closestRelays: { _, _ in [] },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+
+        subscriptions.setupNostrMessageHandling()
+
+        #expect(relayManager.hasRegisteredSubscription(id: "chat-messages"))
+    }
 }
 
 // MARK: - GeoPresenceTracker Tests
