@@ -208,4 +208,66 @@ struct AppClipHandoffTests {
         #endif
         #expect(store.pending() == payload)
     }
+
+    @Test
+    func stageTrimmingMessagesHandlesOversizedContentAndEnvelopeBudget() throws {
+        let suiteName = "bitchat.tests.appclip.budget.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keyStore = InMemoryAppClipHandoffKeyStore(scope: suiteName)
+        let store = AppClipHandoffStore(defaults: defaults, keyStore: keyStore)
+        let noiseKey = Curve25519.KeyAgreement.PrivateKey()
+        let signingKey = Curve25519.Signing.PrivateKey()
+
+        // 1. Oversized individual message (6,000+ UTF-8 bytes with multi-byte emoji) is cleanly bounded.
+        let hugeContent = String(repeating: "a🔥", count: 1_500) // 7,500 UTF-8 bytes
+        let boundedPayload = AppClipHandoffPayload(
+            nickname: "clip-budget",
+            noiseStaticPrivateKey: noiseKey.rawRepresentation,
+            ed25519SigningPrivateKey: signingKey.rawRepresentation,
+            messages: [
+                AppClipHandoffMessage(
+                    id: "huge-1",
+                    senderNickname: "alice",
+                    senderPeerIDHex: "0123456789abcdef",
+                    recipientPeerIDHex: nil,
+                    content: hugeContent,
+                    timestamp: Date(),
+                    isFromSelf: false
+                )
+            ]
+        )
+        #expect(boundedPayload.messages.count == 1)
+        #expect(boundedPayload.messages[0].content.utf8.count <= AppClipHandoffPayload.maxMessageContentBytes)
+        try store.stageTrimmingMessagesIfNeeded(boundedPayload)
+        #expect(store.pending()?.messages.first?.id == "huge-1")
+
+        // 2. 200 × ~3,000 B messages (~600 KiB > 192 KiB cap) evicts oldest messages while keeping identity & newest.
+        let largeBody = String(repeating: "x", count: 3_000)
+        let manyMessages = (0..<200).map { idx in
+            AppClipHandoffMessage(
+                id: "m-\(idx)",
+                senderNickname: "alice",
+                senderPeerIDHex: "0123456789abcdef",
+                recipientPeerIDHex: nil,
+                content: largeBody,
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isFromSelf: false
+            )
+        }
+        let oversizedHistory = AppClipHandoffPayload(
+            nickname: "clip-budget",
+            noiseStaticPrivateKey: noiseKey.rawRepresentation,
+            ed25519SigningPrivateKey: signingKey.rawRepresentation,
+            messages: manyMessages
+        )
+        try store.stageTrimmingMessagesIfNeeded(oversizedHistory)
+        let restored = try #require(store.pending())
+        #expect(restored.noiseStaticPrivateKey == noiseKey.rawRepresentation)
+        #expect(restored.ed25519SigningPrivateKey == signingKey.rawRepresentation)
+        #expect(!restored.messages.isEmpty)
+        #expect(restored.messages.count < 200)
+        #expect(restored.messages.last?.id == "m-199")
+    }
 }

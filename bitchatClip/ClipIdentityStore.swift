@@ -274,6 +274,6 @@ final class ClipIdentityStore: Sendable {
             messages: messages,
             lastActivePeerIDHex: lastActivePeerIDHex
         )
-        try? store.stage(payload)
+        try? store.stageTrimmingMessagesIfNeeded(payload)
     }
 }

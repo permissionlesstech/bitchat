@@ -196,9 +196,57 @@ struct AppClipHandoffPayload: Codable, Equatable, Sendable {
         self.noiseStaticPrivateKey = noiseStaticPrivateKey
         self.ed25519SigningPrivateKey = ed25519SigningPrivateKey
         self.nostrPrivateKey = nostrPrivateKey
-        self.peers = Array(peers.prefix(Self.maxPeers))
-        self.messages = Array(messages.suffix(Self.maxMessages))
+        self.peers = peers
+            .filter { $0.noisePublicKey.count == 32 && $0.signingPublicKey.count == 32 }
+            .prefix(Self.maxPeers)
+            .map { peer in
+                AppClipHandoffPeer(
+                    noisePublicKey: peer.noisePublicKey,
+                    signingPublicKey: peer.signingPublicKey,
+                    nickname: String(peer.nickname.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxNicknameLength)),
+                    nostrNpub: peer.nostrNpub,
+                    isVerified: peer.isVerified
+                )
+            }
+        self.messages = messages
+            .filter { !$0.id.isEmpty }
+            .suffix(Self.maxMessages)
+            .map { message in
+                let boundedContent = Self.truncatedUTF8(
+                    message.content,
+                    maxBytes: Self.maxMessageContentBytes
+                )
+                return AppClipHandoffMessage(
+                    id: message.id,
+                    senderNickname: String(message.senderNickname.prefix(Self.maxNicknameLength)),
+                    senderPeerIDHex: message.senderPeerIDHex,
+                    recipientPeerIDHex: message.recipientPeerIDHex,
+                    content: boundedContent,
+                    timestamp: message.timestamp,
+                    isFromSelf: message.isFromSelf
+                )
+            }
         self.lastActivePeerIDHex = lastActivePeerIDHex
+    }
+
+    /// Truncates `string` on extended grapheme cluster boundaries so its UTF-8
+    /// encoding never exceeds `maxBytes`.
+    // periphery:ignore - called by AppClipHandoffPayload.init in bitchatClip
+    static func truncatedUTF8(_ string: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        if string.utf8.count <= maxBytes { return string }
+        var result = ""
+        result.reserveCapacity(maxBytes)
+        var byteCount = 0
+        for character in string {
+            let charBytes = character.utf8.count
+            if byteCount + charBytes > maxBytes {
+                break
+            }
+            result.append(character)
+            byteCount += charBytes
+        }
+        return result
     }
 
     func validate(
@@ -532,6 +580,37 @@ final class AppClipHandoffStore {
         }
         defaults.set(combined, forKey: Self.storageKey)
         defaults.synchronize()
+    }
+
+    /// Stages `payload`, progressively evicting the oldest messages if the
+    /// encoded envelope exceeds `maxEnvelopeBytes` so identity keys, peers,
+    /// and the most recent conversation always survive upgrade.
+    // periphery:ignore - called by ClipIdentityStore in bitchatClip
+    func stageTrimmingMessagesIfNeeded(
+        _ payload: AppClipHandoffPayload,
+        now: Date = Date()
+    ) throws {
+        var remainingMessages = payload.messages
+        while true {
+            let candidate = AppClipHandoffPayload(
+                version: payload.version,
+                createdAt: payload.createdAt,
+                nickname: payload.nickname,
+                noiseStaticPrivateKey: payload.noiseStaticPrivateKey,
+                ed25519SigningPrivateKey: payload.ed25519SigningPrivateKey,
+                nostrPrivateKey: payload.nostrPrivateKey,
+                peers: payload.peers,
+                messages: remainingMessages,
+                lastActivePeerIDHex: payload.lastActivePeerIDHex
+            )
+            do {
+                try stage(candidate, now: now)
+                return
+            } catch AppClipHandoffError.envelopeTooLarge where !remainingMessages.isEmpty {
+                let dropCount = max(1, remainingMessages.count / 2)
+                remainingMessages = Array(remainingMessages.dropFirst(dropCount))
+            }
+        }
     }
 
     func pending(now: Date = Date()) -> AppClipHandoffPayload? {

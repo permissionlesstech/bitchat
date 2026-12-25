@@ -61,6 +61,9 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
     private static let maxSeenPacketIDs = 1024
     private static let maxPendingNotifications = 256
     private static let maxBLEChunkBytes = 460
+    /// Directed v1 frame overhead: 14-byte header + 8-byte sender + 8-byte recipient + 13-byte fragment header.
+    private static let fragmentFrameOverhead =
+        BinaryProtocol.v1HeaderSize + BinaryProtocol.senderIDSize + BinaryProtocol.recipientIDSize + 13
 
     let identity: ClipIdentityStore
     private let bleQueue = DispatchQueue(label: "chat.bitchat.clip.ble", qos: .userInitiated)
@@ -642,22 +645,50 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
             || packet.type == MessageType.noiseHandshake.rawValue
         guard let encoded = packet.toBinaryData(padding: shouldPad) else { return }
 
-        if encoded.count > Self.maxBLEChunkBytes && packet.type != MessageType.fragment.rawValue {
-            transmitFragmented(originalPacket: packet, fullData: encoded)
-            return
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.sendPacketOnBLEQueue(packet, encoded: encoded)
         }
-        sendRawFrameOnAllLinks(encoded)
     }
 
-    private func transmitFragmented(originalPacket: BitchatPacket, fullData: Data) {
+    /// Runs on `bleQueue` so fragmentation respects each active peripheral's
+    /// write limit and each subscribed central's negotiated notification MTU.
+    private func sendPacketOnBLEQueue(_ packet: BitchatPacket, encoded: Data) {
+        var activeLimits: [Int] = []
+        for entry in connectedPeripherals.values where entry.peripheral.state == .connected && entry.characteristic != nil {
+            let writeLimit = entry.peripheral.maximumWriteValueLength(for: .withoutResponse)
+            if writeLimit > Self.fragmentFrameOverhead {
+                activeLimits.append(writeLimit)
+            }
+        }
+        for central in subscribedCentrals.values {
+            let notifyLimit = central.maximumUpdateValueLength
+            if notifyLimit > Self.fragmentFrameOverhead {
+                activeLimits.append(notifyLimit)
+            }
+        }
+
+        let effectiveLimit = min(Self.maxBLEChunkBytes, activeLimits.min() ?? Self.maxBLEChunkBytes)
+        if encoded.count > effectiveLimit && packet.type != MessageType.fragment.rawValue {
+            let maxPayloadChunk = max(1, effectiveLimit - Self.fragmentFrameOverhead)
+            for fragFrame in makeFragmentFrames(originalPacket: packet, fullData: encoded, chunkSize: maxPayloadChunk) {
+                sendRawFrameOnBLEQueue(fragFrame)
+            }
+            return
+        }
+        sendRawFrameOnBLEQueue(encoded)
+    }
+
+    private func makeFragmentFrames(originalPacket: BitchatPacket, fullData: Data, chunkSize: Int) -> [Data] {
         var fragmentIDBytes = [UInt8](repeating: 0, count: 8)
         _ = SecRandomCopyBytes(kSecRandomDefault, fragmentIDBytes.count, &fragmentIDBytes)
         let fragmentID = Data(fragmentIDBytes)
 
-        let chunkSize = 400
         let totalChunks = (fullData.count + chunkSize - 1) / chunkSize
-        guard totalChunks > 0, totalChunks <= Int(UInt16.max) else { return }
+        guard totalChunks > 0, totalChunks <= Int(UInt16.max) else { return [] }
 
+        var frames: [Data] = []
+        frames.reserveCapacity(totalChunks)
         for index in 0..<totalChunks {
             let start = index * chunkSize
             let end = min(start + chunkSize, fullData.count)
@@ -686,39 +717,37 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
                 version: 1
             )
             if let encodedFrag = fragPacket.toBinaryData(padding: false) {
-                sendRawFrameOnAllLinks(encodedFrag)
+                frames.append(encodedFrag)
             }
         }
+        return frames
     }
 
-    private func sendRawFrameOnAllLinks(_ data: Data) {
-        bleQueue.async { [weak self] in
-            guard let self else { return }
-
-            for (_, entry) in self.connectedPeripherals {
-                guard entry.peripheral.state == .connected,
-                      let characteristic = entry.characteristic else {
-                    continue
-                }
-                let maxNoResp = entry.peripheral.maximumWriteValueLength(for: .withoutResponse)
-                if data.count <= maxNoResp && characteristic.properties.contains(.writeWithoutResponse) {
-                    entry.peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
-                } else {
-                    entry.peripheral.writeValue(data, for: characteristic, type: .withResponse)
-                }
+    private func sendRawFrameOnBLEQueue(_ data: Data) {
+        for (_, entry) in connectedPeripherals {
+            guard entry.peripheral.state == .connected,
+                  let characteristic = entry.characteristic else {
+                continue
             }
+            let maxNoResp = entry.peripheral.maximumWriteValueLength(for: .withoutResponse)
+            if data.count <= maxNoResp && characteristic.properties.contains(.writeWithoutResponse) {
+                entry.peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
+            } else {
+                entry.peripheral.writeValue(data, for: characteristic, type: .withResponse)
+            }
+        }
 
-            if let pm = self.peripheralManager,
-               pm.state == .poweredOn,
-               let char = self.localCharacteristic,
-               !self.subscribedCentrals.isEmpty {
-                let targets = Array(self.subscribedCentrals.values)
-                if !pm.updateValue(data, for: char, onSubscribedCentrals: targets) {
-                    if self.pendingNotifications.count >= Self.maxPendingNotifications {
-                        self.pendingNotifications.removeFirst()
-                    }
-                    self.pendingNotifications.append((data: data, centrals: targets))
+        if let pm = peripheralManager,
+           pm.state == .poweredOn,
+           let char = localCharacteristic,
+           !subscribedCentrals.isEmpty {
+            let eligibleTargets = subscribedCentrals.values.filter { $0.maximumUpdateValueLength >= data.count }
+            guard !eligibleTargets.isEmpty else { return }
+            if !pm.updateValue(data, for: char, onSubscribedCentrals: eligibleTargets) {
+                if pendingNotifications.count >= Self.maxPendingNotifications {
+                    pendingNotifications.removeFirst()
                 }
+                pendingNotifications.append((data: data, centrals: eligibleTargets))
             }
         }
     }
@@ -942,7 +971,12 @@ extension ClipBLEMeshTransport: CBPeripheralManagerDelegate {
         guard let char = localCharacteristic else { return }
         while !pendingNotifications.isEmpty {
             let next = pendingNotifications[0]
-            if peripheral.updateValue(next.data, for: char, onSubscribedCentrals: next.centrals) {
+            let eligible = next.centrals?.filter { $0.maximumUpdateValueLength >= next.data.count }
+            if let eligible, eligible.isEmpty {
+                pendingNotifications.removeFirst()
+                continue
+            }
+            if peripheral.updateValue(next.data, for: char, onSubscribedCentrals: eligible) {
                 pendingNotifications.removeFirst()
             } else {
                 break
@@ -1115,7 +1149,7 @@ final class ClipBLEMeshEngine {
                 signingPublicKey: peer.signingPublicKey,
                 nickname: peer.nickname,
                 nostrNpub: peer.nostrNpub,
-                isVerified: peer.isVerifiedInvite || peer.isNoiseEstablished
+                isVerified: peer.isVerifiedInvite
             )
         }
 
