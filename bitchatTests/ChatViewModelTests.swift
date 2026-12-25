@@ -3126,7 +3126,10 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
-    func panicClearAllData_clearsRetiredUserDefaults() async {
+    func panicClearAllData_clearsRetiredUserDefaults() async throws {
+        let suiteName = "panic-defaults-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         await SharedStateTestGate.shared.withExclusiveAccess {
             let legacyKeys = [
                 "meshSightings.dayKey",
@@ -3135,21 +3138,20 @@ struct ChatViewModelPanicTests {
                 "meshSightings.lastSeenAt",
                 "locationNotes.enabled"
             ]
-            defer {
-                legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-            }
             // Startup deletes these keys too, so write them after the view model exists.
-            let (viewModel, _) = makeTestableViewModel(userDefaults: .standard)
-            UserDefaults.standard.set("2026-11-28", forKey: "meshSightings.dayKey")
-            UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
-            UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
-            UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
-            UserDefaults.standard.set(false, forKey: "locationNotes.enabled")
+            let (viewModel, _) = makeTestableViewModel(userDefaults: defaults)
+            defaults.set("2026-11-28", forKey: "meshSightings.dayKey")
+            defaults.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
+            defaults.set(["abc"], forKey: "meshSightings.hashes")
+            defaults.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+            defaults.set(false, forKey: "locationNotes.enabled")
+            AppRootTab.persist(.places, in: defaults)
+            defaults.set(AppInfoView.Pane.settings.rawValue, forKey: AppInfoView.selectedPaneStorageKey)
 
             viewModel.panicClearAllData()
 
-            for key in legacyKeys {
-                #expect(UserDefaults.standard.object(forKey: key) == nil)
+            for key in legacyKeys + [AppRootTab.storageKey, AppInfoView.selectedPaneStorageKey] {
+                #expect(defaults.object(forKey: key) == nil)
             }
         }
     }

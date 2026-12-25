@@ -137,6 +137,8 @@ extension ChatViewModel {
         userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
         userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
         userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
+        userDefaults.removeObject(forKey: AppRootTab.storageKey)
+        userDefaults.removeObject(forKey: AppInfoView.selectedPaneStorageKey)
         PostExpiry.clearPersisted(in: userDefaults)
 
         // Wipe persisted location state (selected channel, teleport set,
