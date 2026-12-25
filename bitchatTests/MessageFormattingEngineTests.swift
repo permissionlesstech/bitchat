@@ -148,14 +148,20 @@ struct MessageFormattingEngineTests {
             "WWW",
             "Www ",
             "ww.",
-            "HTTP 404 on example.com",
-            "hTtP example.com"
+            "HTTP 404",
+            "It costs 3.50. Bye.",
+            "He said \u{201C}yes.\u{201D}",
+            "Done.\u{2705}"
         ]
         for content in plainInputs {
             let hints = MessageFormattingEngine.scanContentHints(in: content)
             #expect(!hints.hasURLs, "Did not expect URL hint for \(content)")
             #expect(!hints.any)
         }
+    }
+
+    @Test func scanContentHints_hintsABareDomain() {
+        #expect(MessageFormattingEngine.scanContentHints(in: "see example.com").hasURLs)
     }
 
     // MARK: - String Extension Tests

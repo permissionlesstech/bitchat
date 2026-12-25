@@ -47,12 +47,16 @@ enum MessageFormattingEngine {
     /// The URL that a tap on a detected link opens. A web link typed without a
     /// scheme (`www.example.com`) gets `https://`; a URL with no scheme cannot open.
     static func linkURL(for matchText: String) -> URL? {
-        if let url = URL(string: matchText), url.scheme != nil {
+        // `example.com:8443` parses with `example.com` as its scheme, but an app
+        // scheme such as `com.example.app:/callback` must stay as typed.
+        if let url = URL(string: matchText), let scheme = url.scheme,
+           matchText.contains("://") || !scheme.contains(".") {
             return url
         }
         let range = NSRange(location: 0, length: (matchText as NSString).length)
-        let detectedScheme = Patterns.linkDetector?.firstMatch(in: matchText, options: [], range: range)?.url?.scheme?.lowercased()
-        guard detectedScheme == "http" || detectedScheme == "https" else {
+        let match = Patterns.linkDetector?.firstMatch(in: matchText, options: [], range: range)
+        let detectedScheme = match?.url?.scheme?.lowercased()
+        guard match?.range == range, detectedScheme == "http" || detectedScheme == "https" else {
             return URL(string: matchText)
         }
         return URL(string: "https://" + matchText)
@@ -79,6 +83,14 @@ enum MessageFormattingEngine {
         return Array(content.utf8).withUnsafeBufferPointer { scanContentHintsBuffer($0) }
     }
 
+    private static func isDigit(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+    }
+
+    private static func isASCIILetter(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte | 0x20)
+    }
+
     private static func scanContentHintsBuffer(_ utf8: UnsafeBufferPointer<UInt8>) -> ContentHints {
         var hints = ContentHints()
         let count = utf8.count
@@ -94,6 +106,13 @@ enum MessageFormattingEngine {
                 if !hints.hasURLs && i + 2 < count
                     && utf8[i + 1] == UInt8(ascii: "/")
                     && utf8[i + 2] == UInt8(ascii: "/") {
+                    hints.hasURLs = true
+                }
+            case UInt8(ascii: "."):
+                // `example.com`: the link detector decides whether it is a domain.
+                if !hints.hasURLs && i > 0 && i + 1 < count
+                    && (isASCIILetter(utf8[i - 1]) || isDigit(utf8[i - 1]))
+                    && isASCIILetter(utf8[i + 1]) {
                     hints.hasURLs = true
                 }
             case UInt8(ascii: "w"), UInt8(ascii: "W"):
