@@ -66,11 +66,15 @@ final class GossipSyncManager: @unchecked Sendable {
             return count
         }
 
-        func forEachFreshEntry(isFresh: (BitchatPacket) -> Bool, _ body: (StoredEntry) -> Void) {
+        func forEachFreshItem(isFresh: (BitchatPacket) -> Bool, _ body: (String, StoredEntry) -> Void) {
             for key in order[orderHead...] {
                 guard let entry = packets[key], isFresh(entry.packet) else { continue }
-                body(entry)
+                body(key, entry)
             }
+        }
+
+        func forEachFreshEntry(isFresh: (BitchatPacket) -> Bool, _ body: (StoredEntry) -> Void) {
+            forEachFreshItem(isFresh: isFresh) { _, entry in body(entry) }
         }
 
         func allEntries(isFresh: (BitchatPacket) -> Bool) -> [StoredEntry] {
@@ -160,6 +164,8 @@ final class GossipSyncManager: @unchecked Sendable {
     private let config: Config
     private let requestSyncManager: RequestSyncManager
     private let archive: GossipMessageArchive?
+    private let notificationCenter: NotificationCenter
+    private var protectedDataObserver: NSObjectProtocol?
     weak var delegate: Delegate?
 
     /// Source of raw signed board packets (posts + tombstones). The board
@@ -179,6 +185,12 @@ final class GossipSyncManager: @unchecked Sendable {
     // sender while the owner is away.
     private var latestPrekeyBundleByPeer: [PeerID: StoredEntry] = [:]
     private var archiveDirty = false
+    /// A protected archive can be present on disk yet unreadable during an iOS
+    /// wake before first unlock. Keep that distinct from an absent file so live
+    /// writes never clobber unread history.
+    private var diskLoadDeferred = false
+    private var purgedSendersWhileDeferred: Set<PeerID> = []
+    private var deferredLeavePurgesOverflowed = false
     private var isStopped = false
 
     // Timer
@@ -188,11 +200,18 @@ final class GossipSyncManager: @unchecked Sendable {
     private var syncSchedules: [SyncSchedule] = []
     private var responseRateLimiter: SyncResponseRateLimiter
 
-    init(myPeerID: PeerID, config: Config = Config(), requestSyncManager: RequestSyncManager, archive: GossipMessageArchive? = nil) {
+    init(
+        myPeerID: PeerID,
+        config: Config = Config(),
+        requestSyncManager: RequestSyncManager,
+        archive: GossipMessageArchive? = nil,
+        notificationCenter: NotificationCenter = .default
+    ) {
         self.mySenderIDData = Data(hexString: myPeerID.id) ?? Data()
         self.config = config
         self.requestSyncManager = requestSyncManager
         self.archive = archive
+        self.notificationCenter = notificationCenter
         self.responseRateLimiter = SyncResponseRateLimiter(
             maxResponses: config.responseRateLimitMaxResponses,
             window: config.responseRateLimitWindowSeconds
@@ -222,13 +241,28 @@ final class GossipSyncManager: @unchecked Sendable {
         syncSchedules = schedules
 
         if archive != nil {
+            protectedDataObserver = notificationCenter.addObserver(
+                forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    self?.flushArchiveLocked()
+                }
+            }
             queue.async { [weak self] in
-                self?.restoreArchivedMessages()
+                guard let self else { return }
+                if self.restoreArchivedMessages() {
+                    self.persistArchiveIfDirty()
+                }
             }
         }
     }
 
     deinit {
+        if let protectedDataObserver {
+            notificationCenter.removeObserver(protectedDataObserver)
+        }
         periodicTimer?.cancel()
         periodicTimer = nil
     }
@@ -279,6 +313,7 @@ final class GossipSyncManager: @unchecked Sendable {
             groupMessages.remove { _ in true }
             latestAnnouncementByPeer.removeAll()
             latestPrekeyBundleByPeer.removeAll()
+            clearDeferredArchiveState()
             archiveDirty = false
             archive?.wipe()
         }
@@ -840,57 +875,133 @@ final class GossipSyncManager: @unchecked Sendable {
     ///
     /// Group packets that an older build archived are dropped and purged:
     /// they can hold Crew Radar coordinates, which must not outlive RAM.
-    private func restoreArchivedMessages() {
-        guard !isStopped, let archive else { return }
+    @discardableResult
+    private func restoreArchivedMessages() -> Bool {
+        guard !isStopped, let archive else {
+            clearDeferredArchiveState()
+            return true
+        }
+        let archivedData: [Data]
+        var shouldRewrite: Bool
+        switch archive.loadWithStatus() {
+        case .loaded(let packets, let needsRewrite):
+            archivedData = packets
+            shouldRewrite = needsRewrite
+        case .missing:
+            clearDeferredArchiveState()
+            return true
+        case .unavailable:
+            diskLoadDeferred = true
+            return false
+        }
+
+        if deferredLeavePurgesOverflowed {
+            clearDeferredArchiveState()
+            archiveDirty = true
+            return true
+        }
+
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let publicCapacity = max(1, config.seenCapacity)
-        var keptPublic: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
-        var keptPublicBytes = 0
-        var droppedAny = false
-        for data in archive.load().reversed() {
+        var keptIDs: Set<String> = []
+        var keptLiveEntries: [(idHex: String, entry: StoredEntry)] = []
+        var keptBytes = 0
+        messages.forEachFreshItem(isFresh: { isPacketFresh($0, nowMs: nowMs) }) { idHex, entry in
+            keptIDs.insert(idHex)
+            keptLiveEntries.append((idHex, entry))
+            keptBytes += entry.packet.retainedPayloadBytes
+        }
+
+        var keptDurable: [(idHex: String, entry: StoredEntry)] = []
+        for data in archivedData.reversed() {
             guard let packet = BitchatPacket.from(data),
                   packet.type == MessageType.message.rawValue,
+                  BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                   isPacketFresh(packet, nowMs: nowMs) else {
-                droppedAny = true
+                shouldRewrite = true
+                continue
+            }
+            if !purgedSendersWhileDeferred.isEmpty,
+               purgedSendersWhileDeferred.contains(PeerID(hexData: packet.senderID)) {
+                shouldRewrite = true
+                continue
+            }
+            let (idHex, entry) = Self.makeEntry(packet)
+            guard !keptIDs.contains(idHex) else {
+                shouldRewrite = true
                 continue
             }
             let packetBytes = packet.retainedPayloadBytes
-            guard keptPublic.count < publicCapacity,
-                  keptPublicBytes + packetBytes <= config.messageByteBudget else {
-                droppedAny = true
+            guard keptLiveEntries.count + keptDurable.count < publicCapacity,
+                  keptBytes + packetBytes <= config.messageByteBudget else {
+                shouldRewrite = true
                 continue
             }
-            keptPublicBytes += packetBytes
-            let (idHex, entry) = Self.makeEntry(packet)
-            keptPublic.append((idHex, entry.hash64, packet))
+            keptIDs.insert(idHex)
+            keptBytes += packetBytes
+            keptDurable.append((idHex, entry))
         }
-        for entry in keptPublic.reversed() {
-            messages.insert(idHex: entry.idHex, hash64: entry.hash64, packet: entry.packet, capacity: publicCapacity, byteBudget: config.messageByteBudget)
+
+        clearDeferredArchiveState()
+
+        if !keptDurable.isEmpty {
+            if !messages.packets.isEmpty {
+                messages.remove { _ in true }
+            }
+            for item in keptDurable.reversed() {
+                messages.insert(
+                    idHex: item.idHex,
+                    hash64: item.entry.hash64,
+                    packet: item.entry.packet,
+                    capacity: publicCapacity,
+                    byteBudget: config.messageByteBudget
+                )
+            }
+            for item in keptLiveEntries {
+                messages.insert(
+                    idHex: item.idHex,
+                    hash64: item.entry.hash64,
+                    packet: item.entry.packet,
+                    capacity: publicCapacity,
+                    byteBudget: config.messageByteBudget
+                )
+            }
+            SecureLogger.debug("Restored \(keptDurable.count) public message(s) for gossip sync", category: .sync)
         }
-        if !keptPublic.isEmpty {
-            SecureLogger.debug("Restored \(keptPublic.count) public message(s) for gossip sync", category: .sync)
-        }
-        if droppedAny {
-            // Rewrite now rather than at the first maintenance pass, so dropped
-            // group packets leave the disk even if the app ends before it.
+        if shouldRewrite {
             archiveDirty = true
-            persistArchiveIfDirty()
         }
+        return true
+    }
+
+    private func clearDeferredArchiveState() {
+        diskLoadDeferred = false
+        purgedSendersWhileDeferred.removeAll()
+        deferredLeavePurgesOverflowed = false
+    }
+
+    private func flushArchiveLocked() {
+        guard !isStopped else { return }
+        if diskLoadDeferred && !restoreArchivedMessages() {
+            return
+        }
+        persistArchiveIfDirty()
     }
 
     private func persistArchiveIfDirty() {
         guard !isStopped, archiveDirty, let archive else { return }
-        archiveDirty = false
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let packets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
             .compactMap { $0.toBinaryData(padding: false) }
-        archive.save(packets)
+        if archive.save(packets) {
+            archiveDirty = false
+        }
     }
 
     /// Flush the archive outside the maintenance cadence (app backgrounding).
     func persistNow() {
         queue.async { [weak self] in
-            self?.persistArchiveIfDirty()
+            self?.flushArchiveLocked()
         }
     }
 
@@ -903,6 +1014,9 @@ final class GossipSyncManager: @unchecked Sendable {
                 completion([])
                 return
             }
+            if self.diskLoadDeferred, self.restoreArchivedMessages() {
+                self.persistArchiveIfDirty()
+            }
             let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
             completion(self.messages.allPackets { self.isPacketFresh($0, nowMs: nowMs) })
         }
@@ -910,10 +1024,15 @@ final class GossipSyncManager: @unchecked Sendable {
 
     private func performPeriodicMaintenance(now: Date = Date()) {
         guard !isStopped else { return }
+        if diskLoadDeferred {
+            _ = restoreArchivedMessages()
+        }
         let nowMs = UInt64(now.timeIntervalSince1970 * 1000)
         cleanupExpiredMessages(nowMs: nowMs)
         cleanupStaleAnnouncementsIfNeeded(now: now)
-        persistArchiveIfDirty()
+        if !diskLoadDeferred {
+            persistArchiveIfDirty()
+        }
         requestSyncManager.cleanup() // Cleanup expired sync requests
         responseRateLimiter.prune(now: ContinuousClock.now)
 
@@ -989,17 +1108,29 @@ final class GossipSyncManager: @unchecked Sendable {
         }
     }
 
+    private static func canonicalSenderPeerID(_ peerID: PeerID) -> PeerID {
+        (peerID.prefix == .empty || peerID.prefix == .noise) && peerID.isNoiseKeyHex ? peerID.toShort() : peerID
+    }
+
     /// Block-time hygiene: drop the carried public messages from a blocked
     /// sender and persist immediately, so nothing of theirs can resurface as
     /// an archived echo on the next launch. Narrower than `removeState(for:)`
     /// — the peer's announcement and in-flight fragments are untouched.
     func removePublicMessages(from peerID: PeerID) {
+        let senderPeerID = Self.canonicalSenderPeerID(peerID)
         queue.async { [weak self] in
             guard let self else { return }
             let countBefore = self.messages.packets.count
-            self.messages.remove { PeerID(hexData: $0.senderID) == peerID }
-            guard self.messages.packets.count != countBefore else { return }
-            self.archiveDirty = true
+            self.messages.remove { PeerID(hexData: $0.senderID) == senderPeerID }
+            if self.messages.packets.count != countBefore {
+                self.archiveDirty = true
+            }
+            if self.diskLoadDeferred {
+                if !self.deferredLeavePurgesOverflowed {
+                    self.purgedSendersWhileDeferred.insert(senderPeerID)
+                }
+                guard self.restoreArchivedMessages() else { return }
+            }
             // Persist now rather than waiting for maintenance: a relaunch in
             // the gap would restore the purged messages from disk.
             self.persistArchiveIfDirty()
@@ -1018,10 +1149,11 @@ final class GossipSyncManager: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.messages.remove { _ in true }
+            self.clearDeferredArchiveState()
             // Wipe the file now rather than waiting for maintenance: a
             // relaunch in the gap would restore the purged messages from disk.
-            self.archiveDirty = false
-            self.archive?.wipe()
+            let wiped = self.archive?.wipe() ?? true
+            self.archiveDirty = !wiped
         }
     }
 
@@ -1036,22 +1168,33 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     private func expireStalePresence(for peerID: PeerID) {
-        _ = latestAnnouncementByPeer.removeValue(forKey: peerID)
-        fragments.remove { PeerID(hexData: $0.senderID) == peerID }
+        let senderPeerID = Self.canonicalSenderPeerID(peerID)
+        _ = latestAnnouncementByPeer.removeValue(forKey: senderPeerID)
+        fragments.remove { PeerID(hexData: $0.senderID) == senderPeerID }
     }
 
     private func removeState(for peerID: PeerID) {
+        let senderPeerID = Self.canonicalSenderPeerID(peerID)
         // Deliberately keeps the peer's prekey bundle: bundles exist to reach
         // owners who left the mesh, and they age out on their own schedule.
-        _ = latestAnnouncementByPeer.removeValue(forKey: peerID)
+        _ = latestAnnouncementByPeer.removeValue(forKey: senderPeerID)
         let messageCountBefore = messages.packets.count
-        messages.remove { PeerID(hexData: $0.senderID) == peerID }
-        if messages.packets.count != messageCountBefore {
+        messages.remove { PeerID(hexData: $0.senderID) == senderPeerID }
+        if diskLoadDeferred {
+            if !deferredLeavePurgesOverflowed, !purgedSendersWhileDeferred.contains(senderPeerID) {
+                if purgedSendersWhileDeferred.count >= max(config.seenCapacity * 2, 64) {
+                    deferredLeavePurgesOverflowed = true
+                    purgedSendersWhileDeferred.removeAll()
+                } else {
+                    purgedSendersWhileDeferred.insert(senderPeerID)
+                }
+            }
+        } else if messages.packets.count != messageCountBefore {
             archiveDirty = true
         }
-        fragments.remove { PeerID(hexData: $0.senderID) == peerID }
-        fileTransfers.remove { PeerID(hexData: $0.senderID) == peerID }
-        groupMessages.remove { PeerID(hexData: $0.senderID) == peerID }
+        fragments.remove { PeerID(hexData: $0.senderID) == senderPeerID }
+        fileTransfers.remove { PeerID(hexData: $0.senderID) == senderPeerID }
+        groupMessages.remove { PeerID(hexData: $0.senderID) == senderPeerID }
     }
 }
 
