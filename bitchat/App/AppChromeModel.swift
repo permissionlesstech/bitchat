@@ -24,8 +24,11 @@ final class AppChromeModel {
     /// `ChatViewModel.torTransientStatus`.
     private(set) var torTransientStatus: TorTransientStatus? = nil
     var showScreenshotPrivacyWarning = false
-    /// Triple-tapping the logo asks first; the dialog lives on the header.
-    var showPanicConfirmation = false
+    enum PanicAlert {
+        case confirm
+        case disabled
+    }
+    var panicAlert: PanicAlert?
     /// Mirrors `ChatViewModel.panicRecoveryBlocked` for the chrome: a wipe
     /// that did not commit must be visible, not just logged — the person who
     /// triggered it needs to know data may remain on the device.
@@ -259,11 +262,16 @@ final class AppChromeModel {
         chatViewModel.setLocalMediaWipePreparation(preparation, id: id)
     }
 
-    /// Entry point for the header triple-tap: confirm before destroying.
-    /// The Settings-pane button has always confirmed; the gesture now goes
-    /// through the same dialog so a mis-tap can't wipe the device.
+    /// All top bars share this entry point. The Settings button always
+    /// confirms independently and never goes through the gesture preference.
     func requestPanicWipe() {
-        showPanicConfirmation = true
+        let defaults = chatViewModel.userDefaults
+        guard PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults) else { return }
+        switch PanicGestureMode.stored(in: defaults) {
+        case .confirm: panicAlert = .confirm
+        case .instant: panicClearAllData()
+        case .off: panicAlert = .disabled
+        }
     }
 
     func panicClearAllData() {
@@ -275,6 +283,7 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
+        panicAlert = nil
         panicResetToken &+= 1
         pendingFriendInvite = nil
         activeFriendInviteConfirmations.removeAll()

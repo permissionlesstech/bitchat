@@ -15875,6 +15875,2232 @@
         }
       }
     },
+    "app_info.settings.danger.gesture_arm": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ሦስት ጊዜ ሲነካ ያለ ማረጋገጫ ሁሉንም ያጥፋ?"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هل تسمح بمسح كل شيء بثلاث نقرات دون تأكيد؟"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üç toxunuşla hər şeyin təsdiqsiz silinməsinə icazə verilsin?"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дазволіць сціраць усё трайным націскам без пацвярджэння?"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Да се разреши ли изтриване на всичко с тройно докосване без потвърждение?"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "তিনবার ট্যাপ করলে নিশ্চিত না করেই সব মুছে যাবে। অনুমতি দেবেন?"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ڕێگە دەدەیت بە سێ جار دەستلێدان هەموو شتێک بەبێ پشتڕاستکردنەوە بسڕێتەوە؟"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Povolit vymazání všeho trojitým klepnutím bez potvrzení?"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tillad, at tre tryk sletter alt uden bekræftelse?"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Darf ein Dreifachtipp alles ohne Bestätigung löschen?"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Να επιτρέπεται η διαγραφή όλων με τριπλό πάτημα χωρίς επιβεβαίωση;"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow a triple-tap to erase everything without confirmation?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Permitir que un triple toque borre todo sin confirmación?"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Permitir que un triple toque borre todo sin confirmación?"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اجازه می‌دهید سه ضربه همه‌چیز را بدون تأیید پاک کند؟"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saako kolmoisnapautus poistaa kaiken ilman vahvistusta?"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payagang burahin ng tatlong tap ang lahat nang walang kumpirmasyon?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autoriser un triple appui à tout effacer sans confirmation ?"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ત્રણ વાર ટૅપ કરતાં પુષ્ટિ વિના બધું ભૂંસવાની મંજૂરી આપવી?"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A ba da damar goge komai da dannawa sau uku ba tare da tabbatarwa ba?"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לאפשר מחיקה של הכול בהקשה משולשת ללא אישור?"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीन बार टैप करने पर बिना पुष्टि के सब कुछ मिटाने की अनुमति दें?"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dopustiti brisanje svega trostrukim dodirom bez potvrde?"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engedélyezed, hogy a tripla koppintás megerősítés nélkül mindent töröljön?"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Izinkan tiga ketukan menghapus semuanya tanpa konfirmasi?"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Consentire al triplo tocco di cancellare tutto senza conferma?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トリプルタップで確認せずにすべて消去できるようにしますか？"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "დაუშვებთ სამჯერ შეხებით ყველაფრის წაშლას დადასტურების გარეშე?"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Үш рет түрткенде бәрін растаусыз өшіруге рұқсат бересіз бе?"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "អនុញ្ញាតឱ្យចុចបីដងដើម្បីលុបអ្វីៗទាំងអស់ដោយមិនបញ្ជាក់?"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಮೂರು ಬಾರಿ ಟ್ಯಾಪ್ ಮಾಡಿದಾಗ ದೃಢೀಕರಣವಿಲ್ಲದೆ ಎಲ್ಲವನ್ನೂ ಅಳಿಸಲು ಅನುಮತಿಸಬೇಕೇ?"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세 번 탭하면 확인 없이 모두 삭제하도록 허용할까요?"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "മൂന്ന് തവണ ടാപ്പ് ചെയ്താൽ സ്ഥിരീകരണമില്ലാതെ എല്ലാം മായ്ക്കാൻ അനുവദിക്കണോ?"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीनदा टॅप केल्यावर पुष्टीशिवाय सर्व मिटवण्याची परवानगी द्यायची?"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Benarkan tiga ketikan memadamkan semuanya tanpa pengesahan?"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သုံးချက်နှိပ်လျှင် အတည်ပြုချက်မတောင်းဘဲ အားလုံးဖျက်ရန် ခွင့်ပြုမလား။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tillat at tre trykk sletter alt uten bekreftelse?"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीन पटक ट्याप गर्दा पुष्टि नगरी सबै मेटाउन अनुमति दिने हो?"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toestaan dat drie tikken alles wissen zonder bevestiging?"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਤਿੰਨ ਵਾਰ ਟੈਪ ਕਰਨ 'ਤੇ ਬਿਨਾਂ ਪੁਸ਼ਟੀ ਦੇ ਸਭ ਕੁਝ ਮਿਟਾਉਣ ਦੀ ਆਗਿਆ ਦੇਣੀ ਹੈ?"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zezwolić na wymazanie wszystkiego potrójnym stuknięciem bez potwierdzenia?"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اجازه ورکوئ چې په درې ځله ټک سره هر څه له تایید پرته پاک شي؟"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permitir que um toque triplo apague tudo sem confirmação?"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permitir que um toque triplo apague tudo sem confirmação?"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permiți ștergerea tuturor datelor prin atingere triplă fără confirmare?"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Разрешить стирать всё тройным нажатием без подтверждения?"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "තුන් වරක් තට්ටු කළ විට තහවුරු කිරීමකින් තොරව සියල්ල මැකීමට ඉඩ දෙන්නද?"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дозволити брисање свега троструким додиром без потврде?"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tillåt att tre tryck raderar allt utan bekräftelse?"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ruhusu kugusa mara tatu kufute kila kitu bila uthibitisho?"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "மூன்று முறை தட்டினால் உறுதிப்படுத்தாமல் அனைத்தையும் அழிக்க அனுமதிக்கவா?"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మూడుసార్లు నొక్కితే నిర్ధారణ లేకుండా అన్నీ తొలగించడానికి అనుమతించాలా?"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "อนุญาตให้แตะสามครั้งเพื่อลบทุกอย่างโดยไม่ต้องยืนยันหรือไม่"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üç dokunuşla her şeyin onay alınmadan silinmesine izin verilsin mi?"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дозволити стирати все потрійним дотиком без підтвердження?"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "کیا تین بار ٹیپ کرنے پر تصدیق کے بغیر سب کچھ مٹانے کی اجازت دیں؟"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uch marta bosganda hammasini tasdiqsiz o‘chirishga ruxsat berilsinmi?"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cho phép chạm ba lần để xóa mọi thứ mà không cần xác nhận?"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允許輕點三下即清除所有資料，無需確認？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许连点三次直接清除所有数据，无需确认？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允許連點三下即清除所有資料，無需確認？"
+          }
+        }
+      }
+    },
+    "app_info.settings.danger.gesture_confirm": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "መጀመሪያ ጠይቅ"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "السؤال أولًا"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Əvvəlcə soruş"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Спачатку спытаць"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Първо попитай"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "আগে জিজ্ঞাসা করুন"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سەرەتا بپرسە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nejdřív se zeptat"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spørg først"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erst fragen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ερώτηση πρώτα"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask first"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preguntar primero"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preguntar primero"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اول بپرس"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kysy ensin"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Magtanong muna"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Demander d’abord"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "પહેલાં પૂછો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tambaya tukuna"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לשאול קודם"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पहले पूछें"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prvo pitaj"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Előbb kérdezzen"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tanya dulu"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiedi prima"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先に確認"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ჯერ მკითხე"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Алдымен сұрау"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សួរជាមុន"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಮೊದಲು ಕೇಳಿ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "먼저 묻기"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ആദ്യം ചോദിക്കുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आधी विचारा"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tanya dahulu"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အရင်မေးပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spør først"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पहिले सोध्नुहोस्"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eerst vragen"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਪਹਿਲਾਂ ਪੁੱਛੋ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Najpierw zapytaj"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لومړی پوښتنه وکړه"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perguntar antes"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perguntar primeiro"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Întreabă mai întâi"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сначала спросить"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "පළමුව අසන්න"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Прво питај"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fråga först"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uliza kwanza"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "முதலில் கேள்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ముందుగా అడగండి"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ถามก่อน"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Önce sor"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Спочатку запитати"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پہلے پوچھیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avval so‘rash"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hỏi trước"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先詢問"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先询问"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先詢問"
+          }
+        }
+      }
+    },
+    "app_info.settings.danger.gesture_disable": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "በሦስት ንክኪ ማጥፋት ይቁም? ከቅንብሮች ማጥፋት ይችላሉ።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هل تريد تعطيل المسح بثلاث نقرات؟ يظل المسح متاحًا من الإعدادات."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üç toxunuşla silmə söndürülsün? Ayarlardan silmək yenə mümkündür."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Адключыць сціранне трайным націскам? Сціранне даступнае ў наладах."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Да се изключи ли изтриването с тройно докосване? Можете да изтриете от Настройки."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "তিনবার ট্যাপে মোছা বন্ধ করবেন? সেটিংস থেকে মুছতে পারবেন।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سڕینەوە بە سێ جار دەستلێدان ناچالاک بکرێت؟ هێشتا دەتوانیت لە ڕێکخستنەکان بسڕیتەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vypnout vymazání trojitým klepnutím? Data lze stále vymazat v nastavení."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slå sletning med tre tryk fra? Du kan stadig slette i Indstillinger."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Löschen per Dreifachtipp deaktivieren? Du kannst weiterhin über die Einstellungen löschen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Απενεργοποίηση διαγραφής με τριπλό πάτημα; Η διαγραφή παραμένει διαθέσιμη στις Ρυθμίσεις."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disable triple-tap wipe? You can still wipe from Settings."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Desactivar el borrado con triple toque? Podrás seguir borrando desde Ajustes."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Desactivar el borrado con triple toque? Podrás seguir borrando desde Configuración."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پاک‌سازی با سه ضربه غیرفعال شود؟ همچنان می‌توانید از تنظیمات پاک کنید."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Poistetaanko tyhjennys kolmoisnapautuksella käytöstä? Voit silti tyhjentää tiedot asetuksista."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I-off ang pagbura sa tatlong tap? Puwede ka pa ring magbura sa Mga Setting."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Désactiver l’effacement par triple appui ? Vous pourrez toujours effacer les données dans les réglages."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ત્રણ વાર ટૅપ કરીને ભૂંસવાનું બંધ કરવું? સેટિંગ્સમાંથી હજી પણ ભૂંસી શકશો."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A kashe gogewa da dannawa sau uku? Har yanzu za ka iya gogewa daga Saituna."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "להשבית מחיקה בהקשה משולשת? עדיין ניתן למחוק דרך ההגדרות."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीन बार टैप से मिटाना बंद करें? सेटिंग्स से अब भी मिटा सकते हैं।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Isključiti brisanje trostrukim dodirom? I dalje možete brisati u postavkama."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kikapcsolod a tripla koppintásos törlést? A Beállításokban továbbra is törölhetsz."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonaktifkan penghapusan dengan tiga ketukan? Anda tetap bisa menghapus dari Pengaturan."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disattivare la cancellazione con triplo tocco? Puoi comunque cancellare dalle impostazioni."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トリプルタップでの消去を無効にしますか？設定からは引き続き消去できます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გამოირთოს სამჯერ შეხებით წაშლა? პარამეტრებიდან წაშლა კვლავ შეგიძლიათ."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Үш рет түртіп өшіру сөндірілсін бе? Баптаулардан әлі де өшіре аласыз."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បិទការលុបដោយចុចបីដង? អ្នកនៅតែអាចលុបក្នុងការកំណត់។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಮೂರು ಬಾರಿ ಟ್ಯಾಪ್ ಮಾಡಿ ಅಳಿಸುವುದನ್ನು ಆಫ್ ಮಾಡಬೇಕೇ? ಸೆಟ್ಟಿಂಗ್‌ಗಳಿಂದ ಅಳಿಸಬಹುದು."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세 번 탭으로 삭제를 끌까요? 설정에서는 계속 삭제할 수 있습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "മൂന്ന് തവണ ടാപ്പ് ചെയ്ത് മായ്ക്കുന്നത് ഓഫാക്കണോ? ക്രമീകരണങ്ങളിൽ നിന്ന് തുടർന്നും മായ്ക്കാം."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीनदा टॅप करून मिटवणे बंद करायचे? सेटिंग्जमधून अजूनही मिटवू शकता."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matikan pemadaman dengan tiga ketikan? Anda masih boleh memadam daripada Tetapan."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သုံးချက်နှိပ်၍ ဖျက်ခြင်းကို ပိတ်မလား။ ဆက်တင်များမှ ဖျက်နိုင်သေးသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slå av sletting med tre trykk? Du kan fortsatt slette fra Innstillinger."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीन पटक ट्याप गरेर मेटाउने सुविधा बन्द गर्ने हो? सेटिङबाट अझै मेटाउन सक्नुहुन्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wissen met drie tikken uitschakelen? Je kunt nog steeds wissen via Instellingen."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਤਿੰਨ ਵਾਰ ਟੈਪ ਕਰਕੇ ਮਿਟਾਉਣਾ ਬੰਦ ਕਰਨਾ ਹੈ? ਸੈਟਿੰਗਾਂ ਤੋਂ ਹਾਲੇ ਵੀ ਮਿਟਾ ਸਕਦੇ ਹੋ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wyłączyć wymazywanie potrójnym stuknięciem? Nadal możesz wymazać dane w ustawieniach."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "په درې ځله ټک پاکول بند شي؟ لا هم له امستنو څخه پاکولای شئ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desativar o apagamento com toque triplo? Você ainda pode apagar nas Configurações."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desativar a eliminação com toque triplo? Pode continuar a apagar nas Definições."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dezactivezi ștergerea prin atingere triplă? Poți șterge în continuare din Setări."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отключить стирание тройным нажатием? Стереть данные по-прежнему можно в настройках."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "තුන් වරක් තට්ටු කර මැකීම අක්‍රිය කරන්නද? සැකසීම් වෙතින් තවමත් මැකිය හැකිය."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Искључити брисање троструким додиром? И даље можете да бришете у подешавањима."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stäng av radering med tre tryck? Du kan fortfarande radera via Inställningar."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zima ufutaji kwa kugusa mara tatu? Bado unaweza kufuta kupitia Mipangilio."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "மூன்று முறை தட்டி அழிப்பதை முடக்கவா? அமைப்புகளில் இருந்து தொடர்ந்து அழிக்கலாம்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మూడుసార్లు నొక్కి తొలగించడాన్ని ఆఫ్ చేయాలా? సెట్టింగ్‌ల నుండి ఇంకా తొలగించవచ్చు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดการลบด้วยการแตะสามครั้งหรือไม่ คุณยังลบได้จากการตั้งค่า"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üç dokunuşla silme kapatılsın mı? Ayarlar’dan hâlâ silebilirsiniz."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вимкнути стирання потрійним дотиком? Дані й далі можна стерти в налаштуваннях."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تین بار ٹیپ سے مٹانا بند کریں؟ آپ اب بھی سیٹنگز سے مٹا سکتے ہیں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uch marta bosib o‘chirish o‘chirilsinmi? Sozlamalardan ham o‘chirishingiz mumkin."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tắt tính năng xóa bằng cách chạm ba lần? Bạn vẫn có thể xóa trong Cài đặt."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停用輕點三下清除資料的功能？你仍可在「設定」中清除資料。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停用连点三次清除数据的功能？你仍可在“设置”中清除数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停用連點三下清除資料的功能？你仍可在「設定」中清除資料。"
+          }
+        }
+      }
+    },
+    "app_info.settings.danger.gesture_instant": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ሳትጠይቅ አጥፋ"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "المسح دون سؤال"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soruşmadan sil"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сцерці без пытання"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Изтрий без питане"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "না জিজ্ঞাসা করে মুছুন"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بەبێ پرسیار بسڕەوە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vymazat bez dotazu"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slet uden at spørge"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ohne Rückfrage löschen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Διαγραφή χωρίς ερώτηση"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wipe without asking"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Borrar sin preguntar"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Borrar sin preguntar"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بدون پرسش پاک کن"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tyhjennä kysymättä"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Burahin nang hindi nagtatanong"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Effacer sans demander"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "પૂછ્યા વિના ભૂંસો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Goge ba tare da tambaya ba"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "למחוק בלי לשאול"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "बिना पूछे मिटाएँ"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obriši bez pitanja"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Törlés kérdés nélkül"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hapus tanpa bertanya"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancella senza chiedere"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認せずに消去"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "წაშლა უკითხავად"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сұрамай өшіру"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "លុបដោយមិនសួរ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಕೇಳದೆ ಅಳಿಸಿ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "묻지 않고 삭제"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ചോദിക്കാതെ മായ്ക്കുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "न विचारता मिटवा"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Padam tanpa bertanya"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မမေးဘဲ ဖျက်ပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slett uten å spørre"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नसोधी मेटाउनुहोस्"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wissen zonder te vragen"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਬਿਨਾਂ ਪੁੱਛੇ ਮਿਟਾਓ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wymaż bez pytania"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "له پوښتنې پرته پاک کړه"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apagar sem perguntar"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apagar sem perguntar"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Șterge fără să întrebi"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Стереть без запроса"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "නොඅසා මකන්න"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Обриши без питања"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Radera utan att fråga"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Futa bila kuuliza"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "கேட்காமல் அழி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "అడగకుండా తొలగించండి"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ลบโดยไม่ถาม"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sormadan sil"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Стерти без запиту"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پوچھے بغیر مٹائیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "So‘ramasdan o‘chirish"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Xóa mà không hỏi"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接清除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接清除"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接清除"
+          }
+        }
+      }
+    },
+    "app_info.settings.danger.gesture_reset": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ካጠፉ በኋላ የላይኛውን አሞሌ ሦስት ጊዜ መንካት ሳይጠይቅ ሁሉንም ያጠፋል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بعد المسح، يؤدي النقر ثلاث مرات على الشريط العلوي إلى مسح كل شيء دون سؤال."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Silmədən sonra üst panelə üç dəfə toxunmaq hər şeyi soruşmadan silir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пасля сцірання трайны націск на верхнюю панэль сцірае ўсё без пацвярджэння."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "След изтриване тройното докосване на горната лента изтрива всичко без питане."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "একবার মোছার পর উপরের বারে তিনবার ট্যাপ করলে না জিজ্ঞাসা করেই সব মুছে যায়।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دوای سڕینەوە، سێ جار دەستلێدانی شریتی سەرەوە هەموو شتێک بەبێ پرسیار دەسڕێتەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Po vymazání trojité klepnutí na horní lištu vymaže vše bez dotazu."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Efter en sletning sletter tre tryk på topbjælken alt uden at spørge."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nach dem Löschen löscht ein Dreifachtipp auf die obere Leiste alles ohne Rückfrage."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Μετά τη διαγραφή, το τριπλό πάτημα στην επάνω γραμμή διαγράφει τα πάντα χωρίς ερώτηση."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After a wipe, triple-tapping the top bar erases everything without asking."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tras un borrado, tocar tres veces la barra superior borra todo sin preguntar."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tras un borrado, tocar tres veces la barra superior borra todo sin preguntar."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پس از پاک‌سازی، سه ضربه روی نوار بالا همه‌چیز را بدون پرسش پاک می‌کند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tyhjennyksen jälkeen yläpalkin kolmoisnapautus poistaa kaiken kysymättä."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pagkatapos magbura, buburahin ng tatlong tap sa itaas na bar ang lahat nang hindi nagtatanong."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Après un effacement, un triple appui sur la barre du haut efface tout sans confirmation."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "એક વાર ભૂંસ્યા પછી ઉપરના બાર પર ત્રણ વાર ટૅપ કરવાથી પૂછ્યા વિના બધું ભૂંસાઈ જાય છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bayan gogewa, danna sandar sama sau uku zai goge komai ba tare da tambaya ba."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לאחר מחיקה, הקשה משולשת בסרגל העליון מוחקת הכול בלי לשאול."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "एक बार मिटाने के बाद ऊपरी बार पर तीन बार टैप करने से बिना पूछे सब कुछ मिट जाता है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nakon brisanja trostruki dodir gornje trake briše sve bez pitanja."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Törlés után a felső sávra koppintva háromszor minden kérdés nélkül törlődik."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Setelah penghapusan, tiga ketukan di bilah atas menghapus semuanya tanpa bertanya."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dopo una cancellazione, il triplo tocco sulla barra superiore cancella tutto senza chiedere."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消去後は、上部バーをトリプルタップすると確認なしですべて消去されます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "წაშლის შემდეგ ზედა ზოლზე სამჯერ შეხება ყველაფერს უკითხავად წაშლის."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Өшіргеннен кейін жоғарғы жолақты үш рет түрту бәрін сұрамай өшіреді."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បន្ទាប់ពីលុប ការចុចបីដងលើរបារខាងលើនឹងលុបអ្វីៗទាំងអស់ដោយមិនសួរ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಒಮ್ಮೆ ಅಳಿಸಿದ ನಂತರ ಮೇಲಿನ ಪಟ್ಟಿಯಲ್ಲಿ ಮೂರು ಬಾರಿ ಟ್ಯಾಪ್ ಮಾಡಿದರೆ ಕೇಳದೆ ಎಲ್ಲವೂ ಅಳಿಯುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "삭제 후에는 상단 바를 세 번 탭하면 묻지 않고 모두 삭제됩니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഒരിക്കൽ മായ്ച്ച ശേഷം മുകളിലെ ബാറിൽ മൂന്ന് തവണ ടാപ്പ് ചെയ്താൽ ചോദിക്കാതെ എല്ലാം മായും."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "एकदा मिटवल्यानंतर वरील पट्टीवर तीनदा टॅप केल्यास न विचारता सर्व मिटवले जाते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selepas pemadaman, tiga ketikan pada bar atas memadamkan semuanya tanpa bertanya."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဖျက်ပြီးနောက် အပေါ်ဘားကို သုံးချက်နှိပ်လျှင် မမေးဘဲ အားလုံးဖျက်မည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Etter en sletting vil tre trykk på topplinjen slette alt uten å spørre."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "एक पटक मेटाएपछि माथिल्लो पट्टीमा तीन पटक ट्याप गर्दा नसोधी सबै मेटिन्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Na het wissen wordt met drie tikken op de bovenbalk alles zonder bevestiging gewist."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇੱਕ ਵਾਰ ਮਿਟਾਉਣ ਤੋਂ ਬਾਅਦ ਉੱਪਰਲੀ ਪੱਟੀ 'ਤੇ ਤਿੰਨ ਵਾਰ ਟੈਪ ਕਰਨ ਨਾਲ ਬਿਨਾਂ ਪੁੱਛੇ ਸਭ ਕੁਝ ਮਿਟ ਜਾਂਦਾ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Po wymazaniu danych potrójne stuknięcie górnego paska wymazuje wszystko bez pytania."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تر پاکولو وروسته پر پورتنۍ پټه درې ځله ټک هر څه له پوښتنې پرته پاکوي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Após apagar os dados, um toque triplo na barra superior apaga tudo sem perguntar."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Após apagar os dados, um toque triplo na barra superior apaga tudo sem perguntar."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "După o ștergere, atingerea triplă pe bara de sus șterge totul fără confirmare."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "После стирания данных тройное нажатие на верхнюю панель стирает всё без подтверждения."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "මැකීමෙන් පසු ඉහළ තීරුවේ තුන් වරක් තට්ටු කළ විට නොඅසා සියල්ල මැකේ."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "После брисања троструки додир горње траке брише све без питања."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Efter en radering raderar tre tryck på toppfältet allt utan att fråga."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Baada ya kufuta, kugusa upau wa juu mara tatu hufuta kila kitu bila kuuliza."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ஒருமுறை அழித்த பிறகு மேல் பட்டியில் மூன்று முறை தட்டினால் கேட்காமல் அனைத்தும் அழியும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఒకసారి తొలగించిన తర్వాత ఎగువ బార్‌పై మూడుసార్లు నొక్కితే అడగకుండా అన్నీ తొలగిపోతాయి."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หลังจากลบข้อมูลแล้ว การแตะแถบด้านบนสามครั้งจะลบทุกอย่างโดยไม่ถาม"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Silme işleminden sonra üst çubuğa üç kez dokunmak her şeyi sormadan siler."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Після стирання даних потрійний дотик до верхньої панелі стирає все без запиту."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ایک بار مٹانے کے بعد اوپر والی بار پر تین بار ٹیپ کرنے سے پوچھے بغیر سب کچھ مٹ جاتا ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O‘chirilgandan keyin yuqori panelni uch marta bosish hammasini so‘ramasdan o‘chiradi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sau khi xóa, chạm ba lần vào thanh trên cùng sẽ xóa mọi thứ mà không hỏi."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除資料後，輕點頂部列三下即會清除所有資料，無需確認。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除数据后，连点顶部栏三次就会直接清除所有数据，无需确认。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除資料後，連點頂部列三下即會清除所有資料，無需確認。"
+          }
+        }
+      }
+    },
+    "app_info.settings.danger.gesture_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የላይኛውን አሞሌ ሦስት ጊዜ መንካት"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "النقر ثلاث مرات على الشريط العلوي"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üst panelə üç dəfə toxunma"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Трайны націск на верхнюю панэль"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тройно докосване на горната лента"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "উপরের বারে তিনবার ট্যাপ"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سێ جار دەستلێدانی شریتی سەرەوە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trojité klepnutí na horní lištu"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tre tryk på topbjælken"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dreifachtipp auf die obere Leiste"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Τριπλό πάτημα στην επάνω γραμμή"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triple-tap the top bar"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triple toque en la barra superior"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triple toque en la barra superior"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سه ضربه روی نوار بالا"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yläpalkin kolmoisnapautus"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tatlong tap sa itaas na bar"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triple appui sur la barre du haut"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ઉપરના બાર પર ત્રણ વાર ટૅપ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Danna sandar sama sau uku"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הקשה משולשת בסרגל העליון"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ऊपरी बार पर तीन बार टैप"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trostruki dodir gornje trake"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tripla koppintás a felső sávra"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ketuk tiga kali di bilah atas"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triplo tocco sulla barra superiore"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上部バーをトリプルタップ"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ზედა ზოლზე სამჯერ შეხება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Жоғарғы жолақты үш рет түрту"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ចុចបីដងលើរបារខាងលើ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಮೇಲಿನ ಪಟ್ಟಿಯಲ್ಲಿ ಮೂರು ಬಾರಿ ಟ್ಯಾಪ್"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "상단 바 세 번 탭"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "മുകളിലെ ബാറിൽ മൂന്ന് തവണ ടാപ്പ് ചെയ്യുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "वरील पट्टीवर तीनदा टॅप"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ketik tiga kali pada bar atas"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အပေါ်ဘားကို သုံးချက်နှိပ်ခြင်း"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tre trykk på topplinjen"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "माथिल्लो पट्टीमा तीन पटक ट्याप"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drie tikken op de bovenbalk"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਉੱਪਰਲੀ ਪੱਟੀ 'ਤੇ ਤਿੰਨ ਵਾਰ ਟੈਪ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Potrójne stuknięcie górnego paska"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پر پورتنۍ پټه درې ځله ټک"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toque triplo na barra superior"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toque triplo na barra superior"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Atingere triplă pe bara de sus"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тройное нажатие на верхнюю панель"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ඉහළ තීරුවේ තුන් වරක් තට්ටු කිරීම"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Троструки додир горње траке"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tre tryck på toppfältet"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gusa upau wa juu mara tatu"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "மேல் பட்டியில் மூன்று முறை தட்டுதல்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఎగువ బార్‌పై మూడుసార్లు నొక్కడం"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะแถบด้านบนสามครั้ง"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üst çubuğa üç kez dokunma"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Потрійний дотик до верхньої панелі"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اوپر والی بار پر تین بار ٹیپ"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yuqori panelni uch marta bosish"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chạm ba lần vào thanh trên cùng"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輕點頂部列三下"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连点顶部栏三次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連點頂部列三下"
+          }
+        }
+      }
+    },
     "app_info.settings.danger.panic_button": {
       "extractionState": "manual",
       "localizations": {
@@ -23313,367 +25539,367 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ውይይቶችን በRAM ውስጥ ብቻ ያቆያል፣ የTor መስመርን ያስገድዳል፣ የንባብ ደረሰኞችን፣ የሜሽ ድልድይን እና የአቅራቢያ ራስ-ሰር ማጫወትን ያሰናክላል፣ የመቆለፊያ ማያ ገጽ ቅድመ እይታዎችን ይደብቃል፣ እንዲሁም በላይኛው አሞሌ ላይ ሦስት ጊዜ በመንካት የሚሠራ ድንገተኛ መደምሰስን ያዘጋጃል።"
+            "value": "ውይይቶችን በRAM ውስጥ ብቻ ያቆያል፣ የTor መስመርን ያስገድዳል፣ የንባብ ደረሰኞችን፣ የሜሽ ድልድይን እና የአቅራቢያ ራስ-ሰር ማጫወትን ያሰናክላል፣ የመቆለፊያ ማያ ገጽ ቅድመ እይታዎችን ይደብቃል።"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يبقي المحادثات في RAM فقط، ويفرض استخدام Tor، ويعطّل إيصالات القراءة وجسر Mesh والتشغيل التلقائي في بالقرب منك، ويخفي معاينات شاشة القفل، ويفعّل المسح الطارئ بالنقر الثلاثي على الشريط العلوي."
+            "value": "يبقي المحادثات في RAM فقط، ويفرض استخدام Tor، ويعطّل إيصالات القراءة وجسر Mesh والتشغيل التلقائي في بالقرب منك، ويخفي معاينات شاشة القفل."
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "Çatları yalnız RAM-da saxlayır, Tor istifadəsini məcburi edir, oxundu bildirişlərini, Mesh Körpüsünü və Yaxınlıqda avtomatik oxutmanı söndürür, kilid ekranında ilkin baxışı gizlədir və üst paneldə üç dəfə toxunmaqla təcili silməni aktivləşdirir."
+            "value": "Çatları yalnız RAM-da saxlayır, Tor istifadəsini məcburi edir, oxundu bildirişlərini, Mesh Körpüsünü və Yaxınlıqda avtomatik oxutmanı söndürür, kilid ekranında ilkin baxışı gizlədir."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Захоўвае чаты толькі ў аператыўнай памяці, прымусова ўключае Tor, адключае пацвярджэнні прачытання, Мэш-мост і аўтапрайграванне ў «Побач», хавае перадпрагляд на экране блакіроўкі і актывуе экстранае сціранне па трайным націсканні на верхнюю панэль."
+            "value": "Захоўвае чаты толькі ў аператыўнай памяці, прымусова ўключае Tor, адключае пацвярджэнні прачытання, Мэш-мост і аўтапрайграванне ў «Побач», хавае перадпрагляд на экране блакіроўкі."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Пази чатовете само в RAM, налага Tor, изключва потвържденията за прочетено, Меш моста и автовъзпроизвеждането в „Наблизо“, скрива прегледите на заключения екран и активира спешно изтриване с тройно докосване на горната лента."
+            "value": "Пази чатовете само в RAM, налага Tor, изключва потвържденията за прочетено, Меш моста и автовъзпроизвеждането в „Наблизо“, скрива прегледите на заключения екран."
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "চ্যাট কেবল RAM-এ রাখে, Tor বাধ্যতামূলক করে, রিড রিসিপ্ট, মেশ ব্রিজ ও কাছাকাছি অটো-প্লে বন্ধ করে, লক-স্ক্রিন প্রিভিউ লুকায় এবং শীর্ষ বারে ট্রিপল-ট্যাপ প্যানিক ওয়াইপ সক্রিয় করে।"
+            "value": "চ্যাট কেবল RAM-এ রাখে, Tor বাধ্যতামূলক করে, রিড রিসিপ্ট, মেশ ব্রিজ ও কাছাকাছি অটো-প্লে বন্ধ করে, লক-স্ক্রিন প্রিভিউ লুকায়।"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "چاتەکان تەنها لە ڕامدا دەهێڵێتەوە، Tor دەسەپێنێت، ئاماژەی خوێندنەوە، پردی مێش و پەخشکردنی خۆکاری دەوروبەر ناچالاک دەکات، پێشبینینی شاشەی قوفڵ دەشارێتەوە و سڕینەوەی بەپەلە بە سێجار دەستلێدانی شریتی سەرەوە ئامادە دەکات."
+            "value": "چاتەکان تەنها لە ڕامدا دەهێڵێتەوە، Tor دەسەپێنێت، ئاماژەی خوێندنەوە، پردی مێش و پەخشکردنی خۆکاری دەوروبەر ناچالاک دەکات، پێشبینینی شاشەی قوفڵ دەشارێتەوە."
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uchovává chaty jen v RAM, vynucuje Tor, vypíná potvrzení o přečtení, Mesh most a automatické přehrávání v Okolí, skrývá náhledy na zamčené obrazovce a aktivuje nouzové vymazání trojitým klepnutím na horní lištu."
+            "value": "Uchovává chaty jen v RAM, vynucuje Tor, vypíná potvrzení o přečtení, Mesh most a automatické přehrávání v Okolí, skrývá náhledy na zamčené obrazovce."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gemmer kun chats i RAM, gennemtvinger Tor, deaktiverer læsekvitteringer, Mesh-bro og autoafspilning under I nærheden, skjuler forhåndsvisninger på låseskærmen og klargør paniksletning ved tre tryk på topbjælken."
+            "value": "Gemmer kun chats i RAM, gennemtvinger Tor, deaktiverer læsekvitteringer, Mesh-bro og autoafspilning under I nærheden, skjuler forhåndsvisninger på låseskærmen."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hält Chats nur im RAM, erzwingt Tor, deaktiviert Lesebestätigungen, Mesh-Bridge und Auto-Wiedergabe in der Nähe, blendet Sperrbildschirm-Vorschauen aus und aktiviert Panik-Löschen per Dreifachtipp in der oberen Leiste."
+            "value": "Hält Chats nur im RAM, erzwingt Tor, deaktiviert Lesebestätigungen, Mesh-Bridge und Auto-Wiedergabe in der Nähe, blendet Sperrbildschirm-Vorschauen aus."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Διατηρεί τις συνομιλίες μόνο στη RAM, επιβάλλει το Tor, απενεργοποιεί τις αποδείξεις ανάγνωσης, τη Γέφυρα mesh και την αυτόματη αναπαραγωγή στο Κοντά, αποκρύπτει τις προεπισκοπήσεις στην οθόνη κλειδώματος και οπλίζει την εκκαθάριση πανικού με τριπλό πάτημα στην επάνω γραμμή."
+            "value": "Διατηρεί τις συνομιλίες μόνο στη RAM, επιβάλλει το Tor, απενεργοποιεί τις αποδείξεις ανάγνωσης, τη Γέφυρα mesh και την αυτόματη αναπαραγωγή στο Κοντά, αποκρύπτει τις προεπισκοπήσεις στην οθόνη κλειδώματος."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keeps chats in RAM only, enforces Tor, disables read receipts, Mesh Bridge, and Nearby auto-play, hides lock-screen previews, and arms triple-tap panic wipe on the top bar."
+            "value": "Keeps chats in RAM only, enforces Tor, disables read receipts, Mesh Bridge, and Nearby auto-play, and hides lock-screen previews."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mantiene los chats solo en RAM, fuerza Tor, desactiva las confirmaciones de lectura, el Puente de malla y la reproducción automática en Cerca, oculta las vistas previas en la pantalla bloqueada y activa el borrado de emergencia con triple toque en la barra superior."
+            "value": "Mantiene los chats solo en RAM, fuerza Tor, desactiva las confirmaciones de lectura, el Puente de malla y la reproducción automática en Cerca, oculta las vistas previas en la pantalla bloqueada."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mantiene los chats solo en RAM, fuerza el uso de Tor, desactiva las confirmaciones de lectura, el Puente mesh y la reproducción automática en Cerca, oculta las vistas previas en la pantalla bloqueada y activa el borrado de pánico con triple toque en la barra superior."
+            "value": "Mantiene los chats solo en RAM, fuerza el uso de Tor, desactiva las confirmaciones de lectura, el Puente mesh y la reproducción automática en Cerca, oculta las vistas previas en la pantalla bloqueada."
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "گفتگوها را فقط در RAM نگه می‌دارد، Tor را الزامی می‌کند، رسید خوانده‌شدن، پل مش و پخش خودکار نزدیک را غیرفعال می‌کند، پیش‌نمایش صفحه قفل را پنهان می‌سازد و پاک‌سازی اضطراری سه‌ضربه‌ای نوار بالا را فعال می‌کند."
+            "value": "گفتگوها را فقط در RAM نگه می‌دارد، Tor را الزامی می‌کند، رسید خوانده‌شدن، پل مش و پخش خودکار نزدیک را غیرفعال می‌کند، پیش‌نمایش صفحه قفل را پنهان می‌سازد."
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pitää keskustelut vain RAM-muistissa, pakottaa Tor-yhteyden, poistaa käytöstä lukukuittaukset, Mesh-sillan ja Lähellä-automaattitoiston, piilottaa lukitusnäytön esikatselut sekä aktivoi yläpalkin kolmoisnapautuksen hätätyhjennyksen."
+            "value": "Pitää keskustelut vain RAM-muistissa, pakottaa Tor-yhteyden, poistaa käytöstä lukukuittaukset, Mesh-sillan ja Lähellä-automaattitoiston, piilottaa lukitusnäytön esikatselut."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pinapanatili ang mga chat sa RAM lamang, pinipilit ang paggamit ng Tor, dini-disable ang mga abiso ng pagkabasa, Mesh Bridge, at auto-play sa Malapit, itinatago ang mga preview sa lock screen, at inihahanda ang tatlong-tap na agarang pagbura sa itaas na bar."
+            "value": "Pinapanatili ang mga chat sa RAM lamang, pinipilit ang paggamit ng Tor, dini-disable ang mga abiso ng pagkabasa, Mesh Bridge, at auto-play sa Malapit, itinatago ang mga preview sa lock screen."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Conserve les discussions uniquement en RAM, impose Tor, désactive les confirmations de lecture, le Pont maillé et la lecture auto dans À proximité, masque les aperçus sur l’écran verrouillé et arme l’effacement d’urgence par triple appui sur la barre supérieure."
+            "value": "Conserve les discussions uniquement en RAM, impose Tor, désactive les confirmations de lecture, le Pont maillé et la lecture auto dans À proximité, masque les aperçus sur l’écran verrouillé."
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "ચેટ્સને ફક્ત RAM માં રાખે છે, Tor ફરજિયાત કરે છે, વાંચ્યાની રસીદ, મેશ બ્રિજ અને ‘નજીકમાં’ ઑટો-પ્લે બંધ કરે છે, લૉક-સ્ક્રીન પૂર્વાવલોકન છુપાવે છે અને ઉપરના બાર પર ત્રણ વાર ટૅપ કરવાનો પેનિક વાઇપ સજ્જ રાખે છે."
+            "value": "ચેટ્સને ફક્ત RAM માં રાખે છે, Tor ફરજિયાત કરે છે, વાંચ્યાની રસીદ, મેશ બ્રિજ અને ‘નજીકમાં’ ઑટો-પ્લે બંધ કરે છે, લૉક-સ્ક્રીન પૂર્વાવલોકન છુપાવે છે."
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yana ajiye hirarraki a RAM kaɗai, yana tilasta Tor, yana kashe shaidar karatu, Gadar Mesh, da kunna sauti kai-tsaye a Kusa, yana ɓoye samfurin saƙo a allon kulle, kuma yana kunna gogewar gaggawa ta danna sandar sama sau uku."
+            "value": "Yana ajiye hirarraki a RAM kaɗai, yana tilasta Tor, yana kashe shaidar karatu, Gadar Mesh, da kunna sauti kai-tsaye a Kusa, yana ɓoye samfurin saƙo a allon kulle."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "שומר צ׳אטים ב-RAM בלבד, אוכף Tor, משבית אישורי קריאה, גשר Mesh והפעלה אוטומטית בבקרבת מקום, מסתיר תצוגה מקדימה במסך הנעילה ודורך מחיקת חירום בהקשה משולשת בסרגל העליון."
+            "value": "שומר צ׳אטים ב-RAM בלבד, אוכף Tor, משבית אישורי קריאה, גשר Mesh והפעלה אוטומטית בבקרבת מקום, מסתיר תצוגה מקדימה במסך הנעילה."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "चैट को केवल RAM में रखता है, Tor अनिवार्य करता है, रीड रिसीप्ट्स, मेश ब्रिज और आस-पास ऑटो-प्ले बंद करता है, लॉक-स्क्रीन पूर्वावलोकन छिपाता है, और शीर्ष बार पर ट्रिपल-टैप पैनिक वाइप सक्रिय करता है।"
+            "value": "चैट को केवल RAM में रखता है, Tor अनिवार्य करता है, रीड रिसीप्ट्स, मेश ब्रिज और आस-पास ऑटो-प्ले बंद करता है, लॉक-स्क्रीन पूर्वावलोकन छिपाता है।"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Čuva razgovore samo u RAM-u, obvezno koristi Tor, isključuje potvrde čitanja, Mesh most i automatsku reprodukciju u kanalu U blizini, skriva preglede na zaključanom zaslonu i aktivira hitno brisanje trostrukim dodirom gornje trake."
+            "value": "Čuva razgovore samo u RAM-u, obvezno koristi Tor, isključuje potvrde čitanja, Mesh most i automatsku reprodukciju u kanalu U blizini, skriva preglede na zaključanom zaslonu."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "A csevegéseket csak a RAM-ban tartja, kikényszeríti a Tor használatát, letiltja az olvasási visszaigazolásokat, a Mesh-hidat és a Közelben csatorna automatikus lejátszását, elrejti a zárolási képernyő előnézeteit, és élesíti a felső sáv tripla koppintásos pániktörlését."
+            "value": "A csevegéseket csak a RAM-ban tartja, kikényszeríti a Tor használatát, letiltja az olvasási visszaigazolásokat, a Mesh-hidat és a Közelben csatorna automatikus lejátszását, elrejti a zárolási képernyő előnézeteit."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hanya menyimpan obrolan di RAM, mewajibkan Tor, menonaktifkan laporan dibaca, Mesh Bridge, dan putar otomatis Sekitar, menyembunyikan pratinjau layar kunci, serta mengaktifkan hapus darurat ketuk tiga kali di bilah atas."
+            "value": "Hanya menyimpan obrolan di RAM, mewajibkan Tor, menonaktifkan laporan dibaca, Mesh Bridge, dan putar otomatis Sekitar, menyembunyikan pratinjau layar kunci."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mantiene le chat solo in RAM, impone Tor, disattiva le conferme di lettura, Mesh Bridge e la riproduzione automatica in Vicino, nasconde le anteprime sulla schermata di blocco e arma la cancellazione di emergenza con triplo tocco sulla barra superiore."
+            "value": "Mantiene le chat solo in RAM, impone Tor, disattiva le conferme di lettura, Mesh Bridge e la riproduzione automatica in Vicino, nasconde le anteprime sulla schermata di blocco."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "チャットを RAM のみに保持し、Tor を強制有効化します。既読通知、メッシュブリッジ、「近く」の自動再生、ロック画面プレビューを無効にし、上部バーのトリプルタップ緊急消去を有効にします。"
+            "value": "チャットを RAM のみに保持し、Tor を強制有効化します。既読通知、メッシュブリッジ、「近く」の自動再生、ロック画面プレビューを無効にします。"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "ინახავს ჩატებს მხოლოდ ოპერატიულ მეხსიერებაში, სავალდებულოს ხდის Tor-ს, თიშავს წაკითხვის შეტყობინებებს, მეშ-ხიდსა და „ახლომდებარეში“ ავტოდაკვრას, მალავს დაბლოკილი ეკრანის წინასწარ ნახვას და ააქტიურებს ზედა პანელზე სამჯერ შეხებით პანიკურ წაშლას."
+            "value": "ინახავს ჩატებს მხოლოდ ოპერატიულ მეხსიერებაში, სავალდებულოს ხდის Tor-ს, თიშავს წაკითხვის შეტყობინებებს, მეშ-ხიდსა და „ახლომდებარეში“ ავტოდაკვრას, მალავს დაბლოკილი ეკრანის წინასწარ ნახვას."
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Чаттарды тек жедел жадта сақтайды, Tor желісін міндеттейді, оқылу белгілерін, Меш-көпірді және «Маңай» автоойнатуын өшіреді, құлып экранындағы алдын ала көріністерді жасырады және жоғарғы жолақты үш рет түрту арқылы шұғыл тазалауды белсендіреді."
+            "value": "Чаттарды тек жедел жадта сақтайды, Tor желісін міндеттейді, оқылу белгілерін, Меш-көпірді және «Маңай» автоойнатуын өшіреді, құлып экранындағы алдын ала көріністерді жасырады."
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "រក្សាការជជែកក្នុងអង្គចងចាំ RAM ប៉ុណ្ណោះ បង្ខំឱ្យប្រើ Tor បិទសញ្ញាបញ្ជាក់ការអាន ស្ពានបណ្ដាញសំណាញ់ និងការចាក់ស្វ័យប្រវត្តិក្នុងបន្ទប់នៅក្បែរ លាក់ការមើលសារជាមុនលើអេក្រង់ចាក់សោ និងបើកការលុបទិន្នន័យបន្ទាន់ដោយចុចបីដងលើរបារខាងលើ។"
+            "value": "រក្សាការជជែកក្នុងអង្គចងចាំ RAM ប៉ុណ្ណោះ បង្ខំឱ្យប្រើ Tor បិទសញ្ញាបញ្ជាក់ការអាន ស្ពានបណ្ដាញសំណាញ់ និងការចាក់ស្វ័យប្រវត្តិក្នុងបន្ទប់នៅក្បែរ លាក់ការមើលសារជាមុនលើអេក្រង់ចាក់សោ។"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ಚಾಟ್‌ಗಳನ್ನು RAM ನಲ್ಲಿ ಮಾತ್ರ ಇರಿಸುತ್ತದೆ, Tor ಕಡ್ಡಾಯಗೊಳಿಸುತ್ತದೆ, ಓದಿದ ರಸೀದಿಗಳು, ಮೆಶ್ ಬ್ರಿಡ್ಜ್ ಮತ್ತು ಸಮೀಪದ ಸ್ವಯಂ-ಪ್ಲೇ ಅನ್ನು ನಿಷ್ಕ್ರಿಯಗೊಳಿಸುತ್ತದೆ, ಲಾಕ್-ಸ್ಕ್ರೀನ್ ಪೂರ್ವವೀಕ್ಷಣೆಗಳನ್ನು ಮರೆಮಾಡುತ್ತದೆ ಮತ್ತು ಮೇಲ್ಭಾಗದ ಪಟ್ಟಿಯಲ್ಲಿ ಮೂರು-ಟ್ಯಾಪ್ ಪ್ಯಾನಿಕ್ ವೈಪ್ ಅನ್ನು ಸಿದ್ಧಗೊಳಿಸುತ್ತದೆ."
+            "value": "ಚಾಟ್‌ಗಳನ್ನು RAM ನಲ್ಲಿ ಮಾತ್ರ ಇರಿಸುತ್ತದೆ, Tor ಕಡ್ಡಾಯಗೊಳಿಸುತ್ತದೆ, ಓದಿದ ರಸೀದಿಗಳು, ಮೆಶ್ ಬ್ರಿಡ್ಜ್ ಮತ್ತು ಸಮೀಪದ ಸ್ವಯಂ-ಪ್ಲೇ ಅನ್ನು ನಿಷ್ಕ್ರಿಯಗೊಳಿಸುತ್ತದೆ, ಲಾಕ್-ಸ್ಕ್ರೀನ್ ಪೂರ್ವವೀಕ್ಷಣೆಗಳನ್ನು ಮರೆಮಾಡುತ್ತದೆ."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "채팅을 RAM에만 보관하고 Tor를 강제 적용하며, 읽음 확인, 메시 브리지, 주변 자동 재생, 잠금 화면 미리보기를 끄고 상단 바 세 번 탭 긴급 삭제를 활성화합니다."
+            "value": "채팅을 RAM에만 보관하고 Tor를 강제 적용하며, 읽음 확인, 메시 브리지, 주변 자동 재생, 잠금 화면 미리보기를 끕니다."
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "ചാറ്റുകൾ RAM-ൽ മാത്രം സൂക്ഷിക്കുന്നു, Tor നിർബന്ധമാക്കുന്നു, റീഡ് രസീതുകൾ, മെഷ് ബ്രിഡ്ജ്, സമീപം സ്വയം പ്ലേ എന്നിവ ഓഫ് ചെയ്യുന്നു, ലോക്ക് സ്ക്രീൻ പ്രിവ്യൂകൾ മറയ്ക്കുന്നു, മുകളിലെ ബാറിൽ മൂന്ന് തവണ ടാപ്പ് ചെയ്യുന്ന പാനിക് വൈപ്പ് സജ്ജമാക്കുന്നു."
+            "value": "ചാറ്റുകൾ RAM-ൽ മാത്രം സൂക്ഷിക്കുന്നു, Tor നിർബന്ധമാക്കുന്നു, റീഡ് രസീതുകൾ, മെഷ് ബ്രിഡ്ജ്, സമീപം സ്വയം പ്ലേ എന്നിവ ഓഫ് ചെയ്യുന്നു, ലോക്ക് സ്ക്രീൻ പ്രിവ്യൂകൾ മറയ്ക്കുന്നു."
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "चॅट्स फक्त RAM मध्ये ठेवतो, Tor अनिवार्य करतो, वाचल्याच्या पावत्या, मेश ब्रिज आणि 'जवळपास' ऑटो-प्ले बंद करतो, लॉक-स्क्रीन प्रिव्ह्यू लपवतो आणि वरील बारवर ट्रिपल-टॅप पॅनिक वाइप सज्ज करतो."
+            "value": "चॅट्स फक्त RAM मध्ये ठेवतो, Tor अनिवार्य करतो, वाचल्याच्या पावत्या, मेश ब्रिज आणि 'जवळपास' ऑटो-प्ले बंद करतो, लॉक-स्क्रीन प्रिव्ह्यू लपवतो."
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menyimpan sembang dalam RAM sahaja, menguatkuasakan Tor, melumpuhkan resit bacaan, Mesh Bridge dan main automatik Berdekatan, menyembunyikan pratonton skrin kunci serta mengaktifkan pemadaman panik ketik tiga kali pada bar atas."
+            "value": "Menyimpan sembang dalam RAM sahaja, menguatkuasakan Tor, melumpuhkan resit bacaan, Mesh Bridge dan main automatik Berdekatan, menyembunyikan pratonton skrin kunci."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ချတ်များကို RAM တွင်သာ ထားရှိပြီး Tor ကို မဖြစ်မနေသုံးစေသည်၊ ဖတ်ပြီးကြောင်းအသိပေးချက်၊ မက်ရှ်ဘရစ်ချ်နှင့် အနီးအနား အလိုအလျောက်ဖွင့်ခြင်းတို့ကို ပိတ်ထားသည်၊ လော့ခ်မျက်နှာပြင် အကြိုပြသမှုကို ဖျောက်ထားပြီး အပေါ်ဘားတွင် သုံးချက်နှိပ် အရေးပေါ်ဖျက်သိမ်းခြင်းကို အသင့်ပြင်ထားသည်။"
+            "value": "ချတ်များကို RAM တွင်သာ ထားရှိပြီး Tor ကို မဖြစ်မနေသုံးစေသည်၊ ဖတ်ပြီးကြောင်းအသိပေးချက်၊ မက်ရှ်ဘရစ်ချ်နှင့် အနီးအနား အလိုအလျောက်ဖွင့်ခြင်းတို့ကို ပိတ်ထားသည်၊ လော့ခ်မျက်နှာပြင် အကြိုပြသမှုကို ဖျောက်ထားသည်။"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lagrer chatter kun i RAM, tvinger Tor, deaktiverer lesebekreftelser, Mesh-bro og autoavspilling i «I nærheten», skjuler forhåndsvisning på låseskjermen og aktiverer panikksletting med trippeltrykk på topplinjen."
+            "value": "Lagrer chatter kun i RAM, tvinger Tor, deaktiverer lesebekreftelser, Mesh-bro og autoavspilling i «I nærheten», skjuler forhåndsvisning på låseskjermen."
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "च्याटहरू केवल RAM मा राख्छ, Tor अनिवार्य गर्छ, रिड रिसिप्ट, मेश ब्रिज र नजिकै अटो-प्ले बन्द गर्छ, लक-स्क्रिन पूर्वावलोकन लुकाउँछ, र शीर्ष बारमा ट्रिपल-ट्याप प्यानिक वाइप सक्रिय गर्छ।"
+            "value": "च्याटहरू केवल RAM मा राख्छ, Tor अनिवार्य गर्छ, रिड रिसिप्ट, मेश ब्रिज र नजिकै अटो-प्ले बन्द गर्छ, लक-स्क्रिन पूर्वावलोकन लुकाउँछ।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Houdt chats alleen in RAM, dwingt Tor af, schakelt leesbewijzen, Mesh-bridge en automatisch afspelen in Dichtbij uit, verbergt voorvertoningen op het toegangsscherm en activeert paniekwissen met drie tikken op de bovenbalk."
+            "value": "Houdt chats alleen in RAM, dwingt Tor af, schakelt leesbewijzen, Mesh-bridge en automatisch afspelen in Dichtbij uit, verbergt voorvertoningen op het toegangsscherm."
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "ਚੈਟਾਂ ਨੂੰ ਸਿਰਫ਼ RAM ਵਿੱਚ ਰੱਖਦਾ ਹੈ, Tor ਲਾਜ਼ਮੀ ਕਰਦਾ ਹੈ, ਪੜ੍ਹੇ ਜਾਣ ਦੀਆਂ ਰਸੀਦਾਂ, ਮੈਸ਼ ਬ੍ਰਿਜ ਅਤੇ ਨੇੜਲੇ ਆਟੋ-ਪਲੇ ਨੂੰ ਬੰਦ ਕਰਦਾ ਹੈ, ਲੌਕ-ਸਕ੍ਰੀਨ ਝਲਕਾਂ ਲੁਕਾਉਂਦਾ ਹੈ, ਅਤੇ ਉੱਪਰਲੀ ਪੱਟੀ 'ਤੇ ਤਿੰਨ-ਵਾਰ ਟੈਪ ਪੈਨਿਕ ਵਾਈਪ ਨੂੰ ਤਿਆਰ ਕਰਦਾ ਹੈ।"
+            "value": "ਚੈਟਾਂ ਨੂੰ ਸਿਰਫ਼ RAM ਵਿੱਚ ਰੱਖਦਾ ਹੈ, Tor ਲਾਜ਼ਮੀ ਕਰਦਾ ਹੈ, ਪੜ੍ਹੇ ਜਾਣ ਦੀਆਂ ਰਸੀਦਾਂ, ਮੈਸ਼ ਬ੍ਰਿਜ ਅਤੇ ਨੇੜਲੇ ਆਟੋ-ਪਲੇ ਨੂੰ ਬੰਦ ਕਰਦਾ ਹੈ, ਲੌਕ-ਸਕ੍ਰੀਨ ਝਲਕਾਂ ਲੁਕਾਉਂਦਾ ਹੈ।"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Przechowuje czaty wyłącznie w pamięci RAM, wymusza Tor, wyłącza potwierdzenia odczytu, Mostek Mesh i autoodtwarzanie w W pobliżu, ukrywa podglądy na ekranie blokady oraz uzbraja awaryjne czyszczenie potrójnym stuknięciem górnego paska."
+            "value": "Przechowuje czaty wyłącznie w pamięci RAM, wymusza Tor, wyłącza potwierdzenia odczytu, Mostek Mesh i autoodtwarzanie w W pobliżu, ukrywa podglądy na ekranie blokady."
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "چټونه یوازې په RAM کې ساتي، Tor لازمي کوي، د لوستلو رسیدونه، د مېش پل او په نږدې کې خپلکاره غږول بندوي، د قفل سکرین مخ‌لید پټوي، او پر پورتنۍ پټې د درې ځله ټک بېړنۍ پاکونه چمتو کوي."
+            "value": "چټونه یوازې په RAM کې ساتي، Tor لازمي کوي، د لوستلو رسیدونه، د مېش پل او په نږدې کې خپلکاره غږول بندوي، د قفل سکرین مخ‌لید پټوي."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mantém as conversas apenas na RAM, exige Tor, desativa confirmações de leitura, Ponte Mesh e reprodução automática em Por perto, oculta prévias na tela bloqueada e arma o apagamento de emergência com toque triplo na barra superior."
+            "value": "Mantém as conversas apenas na RAM, exige Tor, desativa confirmações de leitura, Ponte Mesh e reprodução automática em Por perto, oculta prévias na tela bloqueada."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mantém as conversas apenas na RAM, impõe Tor, desativa recibos de leitura, Ponte Mesh e reprodução automática em Perto, oculta pré-visualizações no ecrã bloqueado e ativa o apagamento de emergência com triplo toque na barra superior."
+            "value": "Mantém as conversas apenas na RAM, impõe Tor, desativa recibos de leitura, Ponte Mesh e reprodução automática em Perto, oculta pré-visualizações no ecrã bloqueado."
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Păstrează chaturile doar în RAM, impune Tor, dezactivează confirmările de citire, Puntea Mesh și redarea automată în secțiunea În apropiere, ascunde previzualizările pe ecranul de blocare și activează ștergerea de urgență prin atingere triplă pe bara de sus."
+            "value": "Păstrează chaturile doar în RAM, impune Tor, dezactivează confirmările de citire, Puntea Mesh și redarea automată în secțiunea În apropiere, ascunde previzualizările pe ecranul de blocare."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Хранит чаты только в RAM, принудительно использует Tor, отключает уведомления о прочтении, Mesh-мост и автовоспроизведение в «Рядом», скрывает предпросмотр на экране блокировки и активирует экстренную очистку тройным нажатием на верхнюю панель."
+            "value": "Хранит чаты только в RAM, принудительно использует Tor, отключает уведомления о прочтении, Mesh-мост и автовоспроизведение в «Рядом», скрывает предпросмотр на экране блокировки."
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "කතාබස් RAM මතකයේ පමණක් තබා ගනී, Tor අනිවාර්ය කරයි, කියවීම් රිසිට්පත්, මෙෂ් සේතුව සහ අසල ස්වයංක්‍රීය ධාවනය අක්‍රිය කරයි, අගුළු තිර පෙරදසුන් සඟවයි, සහ ඉහළ තීරුවේ තෙවරක් තට්ටු කිරීමේ හදිසි මකාදැමීම සක්‍රිය කරයි."
+            "value": "කතාබස් RAM මතකයේ පමණක් තබා ගනී, Tor අනිවාර්ය කරයි, කියවීම් රිසිට්පත්, මෙෂ් සේතුව සහ අසල ස්වයංක්‍රීය ධාවනය අක්‍රිය කරයි, අගුළු තිර පෙරදසුන් සඟවයි."
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Чува ћаскања само у RAM меморији, обавезно користи Tor, искључује потврде о читању, Меш мост и аутоматско пуштање у одељку „У близини“, скрива преглед на закључаном екрану и активира хитно брисање троструким додиром горње траке."
+            "value": "Чува ћаскања само у RAM меморији, обавезно користи Tor, искључује потврде о читању, Меш мост и аутоматско пуштање у одељку „У близини“, скрива преглед на закључаном екрану."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Håller chattar enbart i RAM, tvingar Tor, inaktiverar läskvitton, Mesh-brygga och automatisk uppspelning i I närheten, döljer förhandsvisningar på låsskärmen och aktiverar snabb rensning vid trippeltryck på toppfältet."
+            "value": "Håller chattar enbart i RAM, tvingar Tor, inaktiverar läskvitton, Mesh-brygga och automatisk uppspelning i I närheten, döljer förhandsvisningar på låsskärmen."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Huhifadhi magumzo kwenye RAM pekee, hulazimisha Tor, huzima taarifa za kusomwa, Daraja la Mesh, na uchezaji kiotomatiki wa Karibu Nawe, huficha muhtasari kwenye skrini ya kufunga, na huwezesha ufutaji wa dharura kwa kugusa mara tatu upau wa juu."
+            "value": "Huhifadhi magumzo kwenye RAM pekee, hulazimisha Tor, huzima taarifa za kusomwa, Daraja la Mesh, na uchezaji kiotomatiki wa Karibu Nawe, huficha muhtasari kwenye skrini ya kufunga."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "அரட்டைகளை RAM-இல் மட்டுமே வைத்திருக்கும், Tor-ஐக் கட்டாயமாக்கும், படித்த அறிவிப்புகள், மெஷ் பாலம் மற்றும் அருகில் தானியங்கி இயக்கத்தை முடக்கும், பூட்டுத்திரை முன்னோட்டங்களை மறைக்கும், மேலும் மேல் பட்டியில் மூன்று முறை தட்டினால் அவசர அழிப்பைத் தயாராக வைத்திருக்கும்."
+            "value": "அரட்டைகளை RAM-இல் மட்டுமே வைத்திருக்கும், Tor-ஐக் கட்டாயமாக்கும், படித்த அறிவிப்புகள், மெஷ் பாலம் மற்றும் அருகில் தானியங்கி இயக்கத்தை முடக்கும், பூட்டுத்திரை முன்னோட்டங்களை மறைக்கும்."
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "చాట్‌లను RAM లో మాత్రమే ఉంచుతుంది, Tor ను తప్పనిసరి చేస్తుంది, చదివిన రసీదులు, మెష్ బ్రిడ్జ్ మరియు 'సమీపంలో' ఆటో-ప్లేను నిలిపివేస్తుంది, లాక్-స్క్రీన్ ప్రివ్యూలను దాచుతుంది మరియు ఎగువ బార్‌లో మూడుసార్లు ట్యాప్ చేసే ప్యానిక్ వైప్‌ను సిద్ధం చేస్తుంది."
+            "value": "చాట్‌లను RAM లో మాత్రమే ఉంచుతుంది, Tor ను తప్పనిసరి చేస్తుంది, చదివిన రసీదులు, మెష్ బ్రిడ్జ్ మరియు 'సమీపంలో' ఆటో-ప్లేను నిలిపివేస్తుంది, లాక్-స్క్రీన్ ప్రివ్యూలను దాచుతుంది."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เก็บแชทไว้ใน RAM เท่านั้น บังคับใช้ Tor ปิดการแจ้งเตือนการอ่าน บริดจ์เมช และการเล่นอัตโนมัติในใกล้เคียง ซ่อนตัวอย่างข้อความบนหน้าจอล็อก และเปิดพร้อมการล้างข้อมูลฉุกเฉินด้วยการแตะสามครั้งที่แถบด้านบน"
+            "value": "เก็บแชทไว้ใน RAM เท่านั้น บังคับใช้ Tor ปิดการแจ้งเตือนการอ่าน บริดจ์เมช และการเล่นอัตโนมัติในใกล้เคียง ซ่อนตัวอย่างข้อความบนหน้าจอล็อก"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sohbetleri yalnızca RAM'de tutar, Tor kullanımını zorunlu kılar, okundu bilgilerini, Mesh Köprüsü'nü ve Yakındakiler otomatik oynatmayı kapatır, kilit ekranı önizlemelerini gizler ve üst çubukta üç dokunuşla acil silmeyi etkinleştirir."
+            "value": "Sohbetleri yalnızca RAM'de tutar, Tor kullanımını zorunlu kılar, okundu bilgilerini, Mesh Köprüsü'nü ve Yakındakiler otomatik oynatmayı kapatır, kilit ekranı önizlemelerini gizler."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Зберігає чати лише в RAM, примусово вмикає Tor, вимикає звіти про прочитання, Mesh-міст і автовідтворення в «Поруч», приховує попередній перегляд на екрані блокування та активує екстрене стирання потрійним дотиком до верхньої панелі."
+            "value": "Зберігає чати лише в RAM, примусово вмикає Tor, вимикає звіти про прочитання, Mesh-міст і автовідтворення в «Поруч», приховує попередній перегляд на екрані блокування."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "چیٹس صرف RAM میں رکھتا ہے، Tor کو لازمی بناتا ہے، پڑھنے کی رسیدیں، میش برج اور قریبی آٹو پلے بند کرتا ہے، لاک اسکرین پیش نظارہ چھپاتا ہے، اور اوپر والے بار پر تین بار ٹیپ سے فوری صفایا فعال رکھتا ہے۔"
+            "value": "چیٹس صرف RAM میں رکھتا ہے، Tor کو لازمی بناتا ہے، پڑھنے کی رسیدیں، میش برج اور قریبی آٹو پلے بند کرتا ہے، لاک اسکرین پیش نظارہ چھپاتا ہے۔"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chatlarni faqat tezkor xotirada (RAM) saqlaydi, Tor yo‘naltiruvini majburiy yoqadi, o‘qilganlik tasdiqlari, Mesh ko‘prigi va «Yaqin atrof» avtoijrosini o‘chiradi, qulf ekrani tafsilotlarini yashiradi hamda yuqori panelni uch marta bosish orqali favqulodda tozalashni faollashtiradi."
+            "value": "Chatlarni faqat tezkor xotirada (RAM) saqlaydi, Tor yo‘naltiruvini majburiy yoqadi, o‘qilganlik tasdiqlari, Mesh ko‘prigi va «Yaqin atrof» avtoijrosini o‘chiradi, qulf ekrani tafsilotlarini yashiradi."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chỉ giữ trò chuyện trong RAM, bắt buộc dùng Tor, tắt xác nhận đã đọc, Cầu nối lưới và tự động phát ở Gần đây, ẩn xem trước màn hình khóa và kích hoạt xóa khẩn cấp khi chạm ba lần vào thanh trên cùng."
+            "value": "Chỉ giữ trò chuyện trong RAM, bắt buộc dùng Tor, tắt xác nhận đã đọc, Cầu nối lưới và tự động phát ở Gần đây, ẩn xem trước màn hình khóa."
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "聊天內容只保留於 RAM，強制使用 Tor，停用已讀回條、Mesh 橋接與「附近」自動播放，隱藏鎖定畫面預覽，並啟用頂部列連點三下緊急清除。"
+            "value": "聊天內容只保留於 RAM，強制使用 Tor，停用已讀回條、Mesh 橋接與「附近」自動播放，隱藏鎖定畫面預覽。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "聊天记录仅驻留 RAM，强制开启 Tor，禁用已读回执、Mesh 桥接与附近自动播放，隐藏锁屏预览，并在顶部栏启用三连击紧急清除。"
+            "value": "聊天记录仅驻留 RAM，强制开启 Tor，禁用已读回执、Mesh 桥接与附近自动播放，隐藏锁屏预览。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "聊天內容僅保留於 RAM，強制啟用 Tor，停用已讀回條、Mesh 橋接與附近自動播放，隱藏鎖定畫面預覽，並啟用頂部列三連點緊急清除。"
+            "value": "聊天內容僅保留於 RAM，強制啟用 Tor，停用已讀回條、Mesh 橋接與附近自動播放，隱藏鎖定畫面預覽。"
           }
         }
       }
@@ -105724,6 +107950,377 @@
           "stringUnit": {
             "state": "translated",
             "value": "此裝置不支持 Bluetooth。bitchat 需要 Bluetooth 才能運行。"
+          }
+        }
+      }
+    },
+    "content.alert.panic_disabled": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የሦስት ንክኪ ተግባር ጠፍቷል። ምንም አልተደመሰሰም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "النقر الثلاثي معطّل. لم يُمسح أي شيء."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üç toxunuş söndürülüb. Heç nə silinmədi."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Трайны націск адключаны. Нічога не сцёрта."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тройното докосване е изключено. Нищо не е изтрито."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "তিনবার ট্যাপ বন্ধ আছে। কিছুই মোছা হয়নি।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سێ جار دەستلێدان ناچالاکە. هیچ نەسڕایەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trojité klepnutí je vypnuté. Nic se nevymazalo."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tre tryk er slået fra. Intet blev slettet."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dreifachtipp ist deaktiviert. Es wurde nichts gelöscht."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το τριπλό πάτημα είναι ανενεργό. Δεν διαγράφηκε τίποτα."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triple-tap is off. Nothing was wiped."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El triple toque está desactivado. No se ha borrado nada."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El triple toque está desactivado. No se borró nada."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سه ضربه غیرفعال است. چیزی پاک نشد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kolmoisnapautus ei ole käytössä. Mitään ei poistettu."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Naka-off ang tatlong tap. Walang nabura."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le triple appui est désactivé. Rien n’a été effacé."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ત્રણ વાર ટૅપ બંધ છે. કંઈ ભૂંસાયું નથી."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An kashe dannawa sau uku. Ba a goge komai ba."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הקשה משולשת מושבתת. דבר לא נמחק."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीन बार टैप बंद है। कुछ नहीं मिटाया गया।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trostruki dodir je isključen. Ništa nije obrisano."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A tripla koppintás ki van kapcsolva. Semmi sem törlődött."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ketuk tiga kali nonaktif. Tidak ada yang dihapus."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triplo tocco disattivato. Non è stato cancellato nulla."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トリプルタップは無効です。何も消去されていません。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "სამჯერ შეხება გამორთულია. არაფერი წაშლილა."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Үш рет түрту сөндірулі. Ештеңе өшірілмеді."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការចុចបីដងត្រូវបានបិទ។ គ្មានអ្វីត្រូវបានលុបទេ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಮೂರು ಬಾರಿ ಟ್ಯಾಪ್ ಆಫ್ ಆಗಿದೆ. ಏನನ್ನೂ ಅಳಿಸಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세 번 탭이 꺼져 있습니다. 아무것도 삭제되지 않았습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "മൂന്ന് തവണ ടാപ്പ് ചെയ്യുന്നത് ഓഫാണ്. ഒന്നും മായ്ച്ചിട്ടില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीनदा टॅप बंद आहे. काहीही मिटवले नाही."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tiga ketikan dimatikan. Tiada apa-apa dipadamkan."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သုံးချက်နှိပ်ခြင်း ပိတ်ထားသည်။ ဘာမျှ မဖျက်ရသေးပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tre trykk er slått av. Ingenting ble slettet."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तीन पटक ट्याप बन्द छ। केही मेटिएन।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drie tikken is uitgeschakeld. Er is niets gewist."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਤਿੰਨ ਵਾਰ ਟੈਪ ਬੰਦ ਹੈ। ਕੁਝ ਵੀ ਨਹੀਂ ਮਿਟਾਇਆ ਗਿਆ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Potrójne stuknięcie jest wyłączone. Nic nie wymazano."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "درې ځله ټک بند دی. هېڅ نه دي پاک شوي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toque triplo desativado. Nada foi apagado."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toque triplo desativado. Nada foi apagado."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Atingerea triplă este dezactivată. Nu s-a șters nimic."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тройное нажатие отключено. Ничего не стёрто."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "තුන් වරක් තට්ටු කිරීම අක්‍රියයි. කිසිවක් මැකුණේ නැත."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Троструки додир је искључен. Ништа није обрисано."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tre tryck är avstängt. Inget raderades."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kugusa mara tatu kumezimwa. Hakuna kilichofutwa."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "மூன்று முறை தட்டுதல் முடக்கப்பட்டுள்ளது. எதுவும் அழிக்கப்படவில்லை."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మూడుసార్లు నొక్కడం ఆఫ్‌లో ఉంది. ఏదీ తొలగించలేదు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดการแตะสามครั้งอยู่ ไม่มีการลบข้อมูล"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üç dokunuş kapalı. Hiçbir şey silinmedi."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Потрійний дотик вимкнено. Нічого не стерто."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تین بار ٹیپ بند ہے۔ کچھ نہیں مٹایا گیا۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uch marta bosish o‘chiq. Hech narsa o‘chirilmadi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã tắt thao tác chạm ba lần. Không có gì bị xóa."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輕點三下功能已停用。未清除任何資料。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连点三次功能已停用。未清除任何数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連點三下功能已停用。未清除任何資料。"
           }
         }
       }

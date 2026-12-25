@@ -70,6 +70,7 @@ struct AppInfoView: View {
     #endif
     #endif
     @State var privacyMode = PrivacyModeSettings.mode
+    @AppStorage(PanicGestureMode.storageKey) var panicGestureMode = PanicGestureMode.confirm
     @State var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
     #if os(iOS)

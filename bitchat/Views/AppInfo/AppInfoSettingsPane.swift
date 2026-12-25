@@ -81,11 +81,18 @@ extension AppInfoView {
                     Text(
                         privacyMode == .everyday
                             ? String(localized: "app_info.settings.privacy_mode.everyday_desc", defaultValue: "Encrypted local chat history, background notifications, and customizable privacy controls.", comment: "Description of Everyday mode")
-                            : String(localized: "app_info.settings.privacy_mode.stealth_desc", defaultValue: "RAM-only chats cleared on close, enforced Tor, no push wake-ups, hidden lock-screen previews, and triple-tap panic wipe.", comment: "Description of Stealth mode")
+                            : String(localized: "app_info.settings.privacy_mode.stealth_desc", defaultValue: "Keeps chats in RAM only, enforces Tor, disables read receipts, Mesh Bridge, and Nearby auto-play, and hides lock-screen previews.", comment: "Description of Stealth mode")
                     )
                     .bitchatFont(size: 11)
                     .foregroundColor(secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
+
+                    // Surface a saved instant wipe as soon as Stealth is selected.
+                    if privacyMode == .stealth {
+                        LabeledContent(PanicGesturePicker.title, value: PanicGesturePicker.label(for: panicGestureMode))
+                            .bitchatFont(size: 12, weight: .semibold)
+                            .foregroundColor(panicGestureMode == .instant ? palette.alertRed : textColor)
+                    }
 
                     Divider().opacity(0.35)
 
@@ -784,12 +791,22 @@ extension AppInfoView {
                             onPanicWipe?()
                         }
                         Button(String(localized: "common.cancel"), role: .cancel) {}
+                    } message: {
+                        if privacyMode == .stealth {
+                            Text(PanicGestureMode.resetNote)
+                        }
                     }
 
                     Text(Strings.Settings.panicNote)
                         .bitchatFont(size: 11)
                         .foregroundColor(secondaryTextColor)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    if privacyMode == .stealth {
+                        settingsCard {
+                            PanicGesturePicker(mode: $panicGestureMode)
+                        }
+                    }
                 }
             }
         }

@@ -40,7 +40,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Opt-In Background Push Notifications**: Zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)
-- **Emergency Panic Wipe**: Available in Settings; in Stealth Mode (and 1.x upgrades until changed), triple-tapping the top header bar opens a confirmation alert before wiping all local keys, history, media, wallet data, and active state
+- **Emergency Panic Wipe** — The Settings button always asks before erasing local keys, history, media, wallet data, and active state. In Stealth Mode, choose **Ask first** (default), **Wipe without asking**, or **Off** for the top-bar triple-tap in Settings → Danger Zone. A successful Stealth wipe sets the shortcut to **Wipe without asking**.
 - **Performance Optimizations**: LZ4 message compression, adaptive battery modes, and optimized networking
 
 ## [Technical Architecture](https://deepwiki.com/permissionlesstech/bitchat)
