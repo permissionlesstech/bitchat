@@ -376,6 +376,10 @@ final class NostrInboundPipeline: @unchecked Sendable {
         else {
             return
         }
+        // The subscription asks for recent events, but a relay can ignore
+        // `since`. No real event is dated at or before 1970, and the timeline
+        // derives unsigned millisecond values from this time.
+        guard event.created_at > 0 else { return }
         context.recordProcessedEphemeralNostrEvent(event.id)
 
         // Sampled: fires for every geo event and floods dev logs in busy geohashes.
