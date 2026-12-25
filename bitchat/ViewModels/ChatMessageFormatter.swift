@@ -7,6 +7,15 @@ final class ChatMessageFormatter {
     typealias Patterns = MessageFormattingEngine.Patterns
     private static let allowedGeohashChars = Set("0123456789bcdefghjkmnpqrstuvwxyz")
 
+    private static func allowedLinkURL(for range: NSRange, in content: String) -> URL? {
+        guard let swiftRange = Range(range, in: content),
+              let url = MessageFormattingEngine.linkURL(for: String(content[swiftRange])),
+              MessageListExternalURLPolicy.isAllowed(url) else {
+            return nil
+        }
+        return url
+    }
+
     private weak var viewModel: ChatViewModel?
     private let meshPalette = MinimalDistancePalette(config: .mesh)
     private let nostrPalette = MinimalDistancePalette(config: .nostr)
@@ -213,27 +222,33 @@ final class ChatMessageFormatter {
                         return content[previous].isWhitespace || content[previous].isNewline
                     }
 
-                    var allMatches: [(range: NSRange, type: String)] = []
+                    var allMatches: [(range: NSRange, type: String, url: URL?)] = []
                     for match in hashtagMatches
                     where !overlapsMention(match.range(at: 0))
                         && !attachedToMention(match.range(at: 0))
                         && isStandaloneHashtag(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "hashtag"))
+                        allMatches.append((match.range(at: 0), "hashtag", nil))
                     }
                     for match in mentionMatches {
-                        allMatches.append((match.range(at: 0), "mention"))
-                    }
-                    for match in urlMatches where !overlapsMention(match.range) {
-                        allMatches.append((match.range, "url"))
+                        allMatches.append((match.range(at: 0), "mention", nil))
                     }
                     for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "cashu"))
+                        allMatches.append((match.range(at: 0), "cashu", nil))
                     }
                     for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "lightning"))
+                        allMatches.append((match.range(at: 0), "lightning", nil))
+                    }
+                    var allowedURLRanges: [NSRange] = []
+                    for match in urlMatches where !overlapsMention(match.range) {
+                        if let url = Self.allowedLinkURL(for: match.range, in: content) {
+                            allowedURLRanges.append(match.range)
+                            allMatches.append((match.range, "url", url))
+                        }
                     }
 
-                    let occupied = urlMatches.map(\.range) + lightningMatches.map { $0.range(at: 0) }
+                    let occupied = allowedURLRanges
+                        + cashuMatches.map { $0.range(at: 0) }
+                        + lightningMatches.map { $0.range(at: 0) }
                     func overlapsOccupied(_ range: NSRange) -> Bool {
                         for occupiedRange in occupied where NSIntersectionRange(range, occupiedRange).length > 0 {
                             return true
@@ -243,18 +258,19 @@ final class ChatMessageFormatter {
 
                     for match in bolt11Matches
                     where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "bolt11"))
+                        allMatches.append((match.range(at: 0), "bolt11", nil))
                     }
                     for match in lnurlMatches
                     where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "lnurl"))
+                        allMatches.append((match.range(at: 0), "lnurl", nil))
                     }
                     allMatches.sort { $0.range.location < $1.range.location }
 
                     var lastEnd = content.startIndex
 
-                    for (range, type) in allMatches {
-                        guard let swiftRange = Range(range, in: content) else { continue }
+                    for (range, type, resolvedURL) in allMatches {
+                        guard let swiftRange = Range(range, in: content),
+                              lastEnd <= swiftRange.lowerBound else { continue }
 
                         if lastEnd < swiftRange.lowerBound {
                             let beforeText = String(content[lastEnd..<swiftRange.lowerBound])
@@ -341,7 +357,7 @@ final class ChatMessageFormatter {
                                     weight: isSelf ? .bold : .semibold,
                                     design: design
                                 ),
-                                link: isURL ? MessageFormattingEngine.linkURL(for: matchText) : nil,
+                                link: resolvedURL,
                                 underlineStyle: isURL ? .single : nil
                             )
                             result.append(AttributedString(matchText).mergingAttributes(matchStyle))
@@ -542,26 +558,32 @@ final class ChatMessageFormatter {
                     return content[previous].isWhitespace || content[previous].isNewline
                 }
 
-                var allMatches: [(range: NSRange, type: String)] = []
+                var allMatches: [(range: NSRange, type: String, url: URL?)] = []
                 for match in hashtagMatches
                 where !overlapsMention(match.range(at: 0))
                     && !attachedToMention(match.range(at: 0))
                     && isStandaloneHashtag(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "hashtag"))
+                    allMatches.append((match.range(at: 0), "hashtag", nil))
                 }
                 for match in mentionMatches {
-                    allMatches.append((match.range(at: 0), "mention"))
-                }
-                for match in urlMatches where !overlapsMention(match.range) {
-                    allMatches.append((match.range, "url"))
+                    allMatches.append((match.range(at: 0), "mention", nil))
                 }
                 for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "cashu"))
+                    allMatches.append((match.range(at: 0), "cashu", nil))
                 }
                 for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "lightning"))
+                    allMatches.append((match.range(at: 0), "lightning", nil))
                 }
-                let occupied = urlMatches.map(\.range) + lightningMatches.map { $0.range(at: 0) }
+                var allowedURLRanges: [NSRange] = []
+                for match in urlMatches where !overlapsMention(match.range) {
+                    if let url = Self.allowedLinkURL(for: match.range, in: content) {
+                        allowedURLRanges.append(match.range)
+                        allMatches.append((match.range, "url", url))
+                    }
+                }
+                let occupied = allowedURLRanges
+                    + cashuMatches.map { $0.range(at: 0) }
+                    + lightningMatches.map { $0.range(at: 0) }
                 func overlapsOccupied(_ range: NSRange) -> Bool {
                     for occupiedRange in occupied where NSIntersectionRange(range, occupiedRange).length > 0 {
                         return true
@@ -569,16 +591,17 @@ final class ChatMessageFormatter {
                     return false
                 }
                 for match in bolt11Matches where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "bolt11"))
+                    allMatches.append((match.range(at: 0), "bolt11", nil))
                 }
                 for match in lnurlMatches where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "lnurl"))
+                    allMatches.append((match.range(at: 0), "lnurl", nil))
                 }
                 allMatches.sort { $0.range.location < $1.range.location }
 
                 var lastEnd = content.startIndex
-                for (range, type) in allMatches {
-                    guard let swiftRange = Range(range, in: content) else { continue }
+                for (range, type, resolvedURL) in allMatches {
+                    guard let swiftRange = Range(range, in: content),
+                          lastEnd <= swiftRange.lowerBound else { continue }
                     if lastEnd < swiftRange.lowerBound {
                         let beforeText = String(content[lastEnd..<swiftRange.lowerBound])
                         if !beforeText.isEmpty {
@@ -643,7 +666,7 @@ final class ChatMessageFormatter {
                         let matchStyle = AttributeContainer.chatStyle(
                             foregroundColor: isURL ? linkColor : bodyColor,
                             font: .bitchatSystem(size: 15, weight: .medium, design: design),
-                            link: isURL ? MessageFormattingEngine.linkURL(for: matchText) : nil,
+                            link: resolvedURL,
                             underlineStyle: isURL ? .single : nil
                         )
                         result.append(AttributedString(matchText).mergingAttributes(matchStyle))

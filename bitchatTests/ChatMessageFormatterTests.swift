@@ -195,7 +195,7 @@ struct ChatMessageFormatterTests {
     }
 
     /// The message list drops a tap on a link with no scheme, so a link typed
-    /// as `www.example.com` must carry `https://` to open.
+    /// as `www.example.com` (with or without a port) must carry `https://` to open.
     @Test func linksWithoutSchemeOpenOverHTTPSInBothFormats() async {
         let viewModel = makeViewModel()
         await TestHelpers.waitForMainQueueTurn()
@@ -203,7 +203,7 @@ struct ChatMessageFormatterTests {
         let message = BitchatMessage(
             id: "fmt-link-scheme-1",
             sender: "alice",
-            content: "see www.example.com and http://example.org",
+            content: "see www.example.com, www.example.com:8443/path, and http://example.org",
             timestamp: Date(),
             isRelay: false,
             senderPeerID: PeerID(str: "0123456789abcdef")
@@ -216,9 +216,91 @@ struct ChatMessageFormatterTests {
             let links = formatted.runs
                 .compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
                 .filter { $0.scheme != "bitchat" }
-            #expect(links.map(\.absoluteString) == ["https://www.example.com", "http://example.org"])
+            #expect(links.map(\.absoluteString) == [
+                "https://www.example.com",
+                "https://www.example.com:8443/path",
+                "http://example.org"
+            ])
             #expect(links.allSatisfy(MessageListExternalURLPolicy.isAllowed))
         }
+    }
+
+    @Test func disallowedDetectorURLsStayPlainTextWithoutUnderlineInBothFormats() async {
+        let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-disallowed-url-1",
+            sender: "alice",
+            content: "see https://example.com and ftp://example.org and tel:+15551234567 and file:///tmp/note.txt",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        for formatted in [body, text] {
+            let externalLinkRuns = formatted.runs.filter { run in
+                guard let url = run[AttributeScopes.FoundationAttributes.LinkAttribute.self] else {
+                    return false
+                }
+                return url.scheme != "bitchat"
+            }
+            #expect(externalLinkRuns.map { String(formatted[$0.range].characters) } == ["https://example.com"])
+
+            let underlinedNonInternalRuns = formatted.runs.filter { run in
+                guard run[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] != nil else {
+                    return false
+                }
+                return run[AttributeScopes.FoundationAttributes.LinkAttribute.self]?.scheme != "bitchat"
+            }
+            #expect(underlinedNonInternalRuns.map { String(formatted[$0.range].characters) } == ["https://example.com"])
+        }
+    }
+
+    @Test func paymentTokensOverlappingURLsLeaveNoTokenOrDuplicateURLTextInBothFormats() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let dotCashu = "cashuB" + String(repeating: "x", count: 40) + ".com"
+        let message = BitchatMessage(
+            id: "fmt-payment-overlap-1",
+            sender: "alice",
+            content: "pay lightning:https://example.com/pay?LIGHTNING=AbC and \(dotCashu) after https://example.org",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+
+        #expect(message.contentScan.lightningLinks == ["lightning:https://example.com/pay?LIGHTNING=AbC"])
+        #expect(message.contentScan.cashuLinks == [dotCashu])
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        #expect(String(body.characters) == "pay   and   after https://example.org")
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        #expect(String(text.characters).contains("pay   and   after https://example.org"))
+
+        for formatted in [body, text] {
+            let links = formatted.runs
+                .compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                .filter { $0.scheme != "bitchat" }
+            #expect(links.map(\.absoluteString) == ["https://example.org"])
+        }
+
+        let plainCashu = "cashuA" + String(repeating: "y", count: 46)
+        let redeemURL = "https://redeem.cashu.me?token=\(plainCashu)"
+        let redeemMessage = BitchatMessage(
+            id: "fmt-payment-overlap-2",
+            sender: "alice",
+            content: "redeem \(redeemURL) now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+        let redeemBody = formatter.formatMessageBody(redeemMessage, colorScheme: .dark)
+        #expect(String(redeemBody.characters) == "redeem \(redeemURL) now")
+        let redeemText = formatter.formatMessageAsText(redeemMessage, colorScheme: .dark)
+        #expect(String(redeemText.characters).contains("redeem \(redeemURL) now"))
     }
 
     @Test func formatMessageBodyLinkifiesCapitalizedWwwURLs() throws {
