@@ -399,10 +399,15 @@ struct NoiseSessionConcurrencyTests {
             responder: alice, responderPeerID: alicePeerID
         )
         let originalGeneration = try #require(bob.sessionGeneration(for: alicePeerID))
-        let spoofedMsg1 = try makeManager().manager.initiateHandshake(with: bobPeerID)
-        _ = try #require(try bob.handleIncomingHandshake(from: alicePeerID, message: spoofedMsg1))
-        #expect(throws: (any Error).self) {
-            try bob.handleIncomingHandshake(from: alicePeerID, message: Data(repeating: 0xAB, count: 64))
+        let spoofer = makeManager().manager
+        let spoofedMsg1 = try spoofer.initiateHandshake(with: bobPeerID)
+        let spoofedMsg2 = try #require(try bob.handleIncomingHandshake(from: alicePeerID, message: spoofedMsg1))
+        // Bytes the waiting responder cannot read end nothing and report nothing.
+        #expect(try bob.handleIncomingHandshake(from: alicePeerID, message: Data(repeating: 0xAB, count: 64)) == nil)
+        // A completed handshake that cannot prove Alice's key rolls back terminally.
+        let spoofedMsg3 = try #require(try spoofer.handleIncomingHandshake(from: bobPeerID, message: spoofedMsg2))
+        #expect(throws: NoiseSessionError.peerIdentityMismatch) {
+            try bob.handleIncomingHandshake(from: alicePeerID, message: spoofedMsg3)
         }
         _ = try #require(try bob.handleIncomingHandshake(from: alicePeerID, message: spoofedMsg1))
         #expect(bob._test_fireOrdinaryResponderTimeout(for: alicePeerID))
