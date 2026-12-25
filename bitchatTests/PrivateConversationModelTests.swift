@@ -2099,12 +2099,13 @@ struct PrivateConversationModelTests {
             #expect(ble.myPeerID == initialPeerID)
             #expect(ble.noiseStaticPublicKeyData() == initialNoisePub)
 
-            // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload.
+            // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload asynchronously.
             keychain.simulatedReadError = nil
             NotificationCenter.default.post(
                 name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
                 object: nil
             )
+            ble._test_fenceEngine()
             #expect(!ble.hasEphemeralStaticIdentityKey)
             #expect(!ble.hasEphemeralSigningKey)
             #expect(ble.noiseStaticPublicKeyData() == noiseB.publicKey.rawRepresentation)
@@ -2125,6 +2126,7 @@ struct PrivateConversationModelTests {
 
             keychain.simulatedReadError = nil
             ble.appDidBecomeActive()
+            ble._test_fenceEngine()
             #expect(ble.noiseStaticPublicKeyData() == noiseC.publicKey.rawRepresentation)
             #expect(ble.noiseSigningPublicKeyData() == signingC.publicKey.rawRepresentation)
             #expect(ble.myPeerID != peerIDB)
@@ -2580,7 +2582,7 @@ struct PrivateConversationModelTests {
             nostrKeyMapping: { [remoteDMNoisePeer: remotePeerNostr.publicKeyHex] }
         )
 
-        let identityManager = (resolvedTransport as? BLEService)?.identityManager ?? MockIdentityManager(keychain)
+        let identityManager = (resolvedTransport as? BLEService)?.engine.identityManager ?? MockIdentityManager(keychain)
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
@@ -3218,6 +3220,7 @@ struct PrivateConversationModelTests {
     }
 }
 
+@MainActor
 private struct RestoreCrossPersonaHarness {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
