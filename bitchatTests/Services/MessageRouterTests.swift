@@ -1973,6 +1973,13 @@ struct MessageRouterTests {
         from event: NostrEvent,
         recipient: NostrIdentity
     ) throws -> String {
+        try decodeFavoriteNotification(from: event, recipient: recipient).content
+    }
+
+    private static func decodeFavoriteNotification(
+        from event: NostrEvent,
+        recipient: NostrIdentity
+    ) throws -> PrivateMessagePacket {
         let (content, _, _) = try NostrProtocol.decryptPrivateMessage(
             giftWrap: event,
             recipientIdentity: recipient
@@ -1983,8 +1990,7 @@ struct MessageRouterTests {
         let packet = try #require(BitchatPacket.from(packetData))
         let payload = try #require(NoisePayload.decode(packet.payload))
         #expect(payload.type == .privateMessage)
-        let privateMessage = try #require(PrivateMessagePacket.decode(from: payload.data))
-        return privateMessage.content
+        return try #require(PrivateMessagePacket.decode(from: payload.data))
     }
 
     @Test @MainActor
@@ -2510,6 +2516,165 @@ struct MessageRouterTests {
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(sentEvents.isEmpty)
         withExtendedLifetime((router, nostr)) {}
+    }
+
+    /// A router whose only route to `peerID` is Nostr, with relay answers held
+    /// back until the test gives them.
+    @MainActor
+    private final class HeldRelayFavorites {
+        let sender: NostrIdentity
+        let recipient: NostrIdentity
+        let peerID: PeerID
+        let ble = MockTransport()
+        let nostr: NostrTransport
+        let router: MessageRouter
+        private let relay: HeldRelay
+
+        @MainActor
+        private final class HeldRelay {
+            var events: [NostrEvent] = []
+            var answers: [@MainActor (Bool) -> Void] = []
+        }
+
+        init(noiseByte: UInt8) throws {
+            let sender = try NostrIdentity.generate()
+            let recipient = try NostrIdentity.generate()
+            let relay = HeldRelay()
+            self.sender = sender
+            self.recipient = recipient
+            self.relay = relay
+            peerID = PeerID(hexData: Data(repeating: noiseByte, count: 32))
+            nostr = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [:] },
+                    favoriteStatusForNoiseKey: { _ in nil },
+                    favoriteStatusForPeerID: { _ in nil },
+                    currentIdentity: { sender },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in },
+                    sendEventImmediately: { event, completion in
+                        relay.events.append(event)
+                        relay.answers.append(completion)
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() }
+                )
+            )
+            nostr.updateAdditionalNostrRoutes([peerID: recipient.publicKeyHex])
+            router = MessageRouter(transports: [ble, nostr])
+        }
+
+        var publishCount: Int { relay.events.count }
+
+        func waitForPublish(_ count: Int) async -> Bool {
+            await TestHelpers.waitUntil({ self.publishCount == count }, timeout: TestConstants.settleTimeout)
+        }
+
+        func answer(_ index: Int, accepted: Bool) {
+            relay.answers[index](accepted)
+        }
+
+        func message(_ index: Int) throws -> PrivateMessagePacket {
+            try MessageRouterTests.decodeFavoriteNotification(from: relay.events[index], recipient: recipient)
+        }
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_relayRejectionKeepsEntryAndRetriesWithSameMessageID() async throws {
+        let setup = try HeldRelayFavorites(noiseByte: 0xD1)
+        setup.router.sendFavoriteNotification(to: setup.peerID, isFavorite: false)
+        // The contact and its route go away right after the toggle.
+        setup.nostr.updateAdditionalNostrRoutes([:])
+        try #require(await setup.waitForPublish(1))
+
+        // Nothing sends a second copy while the relay has not answered.
+        setup.router.flushAllOutbox()
+        setup.router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(setup.publishCount == 1)
+
+        setup.answer(0, accepted: false)
+        setup.router.retryUnconfirmedNostrMessages()
+        try #require(await setup.waitForPublish(2))
+        let first = try setup.message(0)
+        let second = try setup.message(1)
+        #expect(first.content == "[UNFAVORITED]:\(setup.sender.npub)")
+        #expect(second.content == first.content)
+        #expect(second.messageID == first.messageID)
+
+        setup.answer(1, accepted: true)
+        setup.router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(setup.publishCount == 2)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func sendFavoriteNotification_newToggleWaitsForTheRelayAnswerOfTheOldOne(firstAccepted: Bool) async throws {
+        let setup = try HeldRelayFavorites(noiseByte: 0xD2)
+        setup.router.sendFavoriteNotification(to: setup.peerID, isFavorite: true)
+        try #require(await setup.waitForPublish(1))
+        setup.router.sendFavoriteNotification(to: setup.peerID.toShort(), isFavorite: false)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(setup.publishCount == 1)
+
+        setup.answer(0, accepted: firstAccepted)
+        try #require(await setup.waitForPublish(2))
+        #expect(try setup.message(0).content == "[FAVORITED]:\(setup.sender.npub)")
+        #expect(try setup.message(1).content == "[UNFAVORITED]:\(setup.sender.npub)")
+
+        setup.answer(1, accepted: true)
+        setup.router.flushAllOutbox()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(setup.publishCount == 2)
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_reportsPendingUntilRelayOKWithoutAGap() async throws {
+        let setup = try HeldRelayFavorites(noiseByte: 0xD4)
+        var reports: [Bool] = []
+        setup.router.onPendingNostrFavoriteChange = { reports.append($0) }
+        setup.router.sendFavoriteNotification(to: setup.peerID, isFavorite: false)
+        setup.router.sendFavoriteNotification(to: setup.peerID, isFavorite: true)
+        try #require(await setup.waitForPublish(1))
+        setup.answer(0, accepted: true)
+        try #require(await setup.waitForPublish(2))
+        #expect(!reports.isEmpty)
+        #expect(!reports.contains(false))
+        setup.answer(1, accepted: true)
+        #expect(reports.last == false)
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_dropsEntryAfterEightRejections() async throws {
+        let setup = try HeldRelayFavorites(noiseByte: 0xD5)
+        var isPending = false
+        setup.router.onPendingNostrFavoriteChange = { isPending = $0 }
+        setup.router.sendFavoriteNotification(to: setup.peerID, isFavorite: false)
+        for attempt in 1...8 {
+            try #require(await setup.waitForPublish(attempt))
+            #expect(isPending)
+            setup.answer(attempt - 1, accepted: false)
+            setup.router.retryUnconfirmedNostrMessages()
+        }
+        #expect(!isPending)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(setup.publishCount == 8)
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_wipeWhileRelayAnswerIsPendingStopsRetries() async throws {
+        let setup = try HeldRelayFavorites(noiseByte: 0xD3)
+        setup.router.sendFavoriteNotification(to: setup.peerID, isFavorite: false)
+        try #require(await setup.waitForPublish(1))
+        setup.router.wipeOutbox()
+        setup.answer(0, accepted: false)
+        setup.router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(setup.publishCount == 1)
     }
 
     @Test @MainActor

@@ -939,13 +939,16 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// `recipientNpubOverride` when a queued offline toggle flushes after the
     /// peer's favorite or route entry was removed from persistence. When
     /// `expectedSenderPubkeyHex` is provided, the send is dropped if the active
-    /// Nostr identity changed before signing.
+    /// Nostr identity changed before signing. With a `completion`, the send is
+    /// confirmed: it reports whether a relay accepted the event.
     func sendFavoriteNotification(
         to peerID: PeerID,
         isFavorite: Bool,
         recipientNpubOverride: String?,
         expectedSenderPubkeyHex: String? = nil,
-        customFavoritePayload: String? = nil
+        customFavoritePayload: String? = nil,
+        messageID: String = UUID().uuidString,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         let generation = dependencies.ackPacer.fastGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
@@ -956,6 +959,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         if let recipientNpubOverride {
             guard let normalized = FavoritesPersistenceService.normalizeNostrNpub(recipientNpubOverride) else {
                 SecureLogger.error("NostrTransport: invalid favorite notification npub override", category: .nostr)
+                Task { @MainActor in completion?(false) }
                 return
             }
             overrideNpub = normalized
@@ -964,14 +968,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
         let expectedSenderHex = expectedSenderPubkeyHex?.lowercased()
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard dependencies.ackPacer.fastGeneration() == generation else { return }
-            guard let recipientNpub = overrideNpub ?? cachedNpub ?? resolveRecipientNpub(for: peerID),
+            guard let self,
+                  dependencies.ackPacer.fastGeneration() == generation,
+                  let recipientNpub = overrideNpub ?? cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
-                  let senderIdentity = try? dependencies.currentIdentity() else { return }
+                  let senderIdentity = try? dependencies.currentIdentity() else {
+                completion?(false)
+                return
+            }
             if let expectedSenderHex,
                senderIdentity.publicKeyHex.lowercased() != expectedSenderHex {
                 SecureLogger.warning("NostrTransport: dropping favorite notification after identity change", category: .nostr)
+                completion?(false)
                 return
             }
             let content: String
@@ -981,11 +989,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
             }
             SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
-            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
+            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: messageID, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
                 SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .nostr)
+                completion?(false)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
+            sendWrappedMessage(
+                content: embedded,
+                recipientHex: recipientHex,
+                senderIdentity: senderIdentity,
+                expectedGeneration: generation,
+                confirmedCompletion: completion
+            )
         }
     }
 
