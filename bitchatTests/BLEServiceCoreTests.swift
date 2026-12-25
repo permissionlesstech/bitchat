@@ -686,7 +686,7 @@ struct BLEServiceCoreTests {
         #expect(!ble.canDeliverSecurely(to: victimPeerID))
 
         let outbound = OutboundPacketTap()
-        ble._test_onOutboundPacket = { outbound.record($0) }
+        ble._test_onOutboundPacket = outbound.record
         let envelope = CourierEnvelope(
             recipientTag: CourierEnvelope.recipientTag(
                 noiseStaticKey: announcement.noisePublicKey,
@@ -1323,11 +1323,11 @@ struct BLEServiceCoreTests {
         )
 
         ble.suspendForPanicReset()
-        ble.sendPacket(packet)
+        ble.engine.sendPacket(packet)
         #expect(outbound.count(ofType: .message) == 0)
 
         ble.completePanicReset(restartServices: false)
-        ble.sendPacket(packet)
+        ble.engine.sendPacket(packet)
         #expect(outbound.count(ofType: .message) == 1)
     }
 
@@ -1522,14 +1522,14 @@ struct BLEServiceCoreTests {
     func restoredPeripheralService_reusesExactBitChatServiceAndCharacteristic() {
         let characteristic = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
         let service = CBMutableService(type: BLEService.serviceUUID, primary: true)
         service.characteristics = [characteristic]
 
-        let restored = BLEService.restoredBitChatCharacteristic(from: [service])
+        let restored = BLELinkLayer.restoredBitChatCharacteristic(from: [service])
         #expect(restored === characteristic)
     }
 
@@ -1537,37 +1537,37 @@ struct BLEServiceCoreTests {
     func restoredPeripheralService_rejectsMismatchedSecondaryOrExtraServices() {
         let validCharacteristic = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
 
         // Secondary service instead of primary
         let secondaryService = CBMutableService(type: BLEService.serviceUUID, primary: false)
         secondaryService.characteristics = [validCharacteristic]
-        #expect(BLEService.restoredBitChatCharacteristic(from: [secondaryService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [secondaryService]) == nil)
 
         // Missing required characteristic properties
         let notifyOnly = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
             properties: [.notify],
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
         let partialPropsService = CBMutableService(type: BLEService.serviceUUID, primary: true)
         partialPropsService.characteristics = [notifyOnly]
-        #expect(BLEService.restoredBitChatCharacteristic(from: [partialPropsService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [partialPropsService]) == nil)
 
         // Missing writeable permission
         let readOnly = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
             permissions: [.readable]
         )
         let readOnlyService = CBMutableService(type: BLEService.serviceUUID, primary: true)
         readOnlyService.characteristics = [readOnly]
-        #expect(BLEService.restoredBitChatCharacteristic(from: [readOnlyService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [readOnlyService]) == nil)
 
         // Extra stale service alongside the BitChat service
         let validService = CBMutableService(type: BLEService.serviceUUID, primary: true)
@@ -1576,18 +1576,18 @@ struct BLEServiceCoreTests {
             type: CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB"),
             primary: true
         )
-        #expect(BLEService.restoredBitChatCharacteristic(from: [validService, extraService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [validService, extraService]) == nil)
     }
 
     @Test
     func peripheralPoweredOnAction_reusesRestoredServiceOrRebuildsWhenMissing() {
-        #expect(BLEService.peripheralPoweredOnAction(
+        #expect(BLELinkLayer.peripheralPoweredOnAction(
             hasPublishedCharacteristic: false,
             isAdvertising: false,
             subscribedCentralCount: 0
         ) == .rebuildAndAddService)
 
-        #expect(BLEService.peripheralPoweredOnAction(
+        #expect(BLELinkLayer.peripheralPoweredOnAction(
             hasPublishedCharacteristic: true,
             isAdvertising: true,
             subscribedCentralCount: 0
@@ -1596,7 +1596,7 @@ struct BLEServiceCoreTests {
             shouldAnnounceToSubscribedCentrals: false
         ))
 
-        #expect(BLEService.peripheralPoweredOnAction(
+        #expect(BLELinkLayer.peripheralPoweredOnAction(
             hasPublishedCharacteristic: true,
             isAdvertising: false,
             subscribedCentralCount: 2
@@ -1611,36 +1611,36 @@ struct BLEServiceCoreTests {
         let uuidString = BLEService.serviceUUID.uuidString
         let foundationUUID = try #require(UUID(uuidString: uuidString))
 
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [uuidString]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [uuidString.lowercased()]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [foundationUUID]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID.data]
         ]))
 
         // Privacy rule: restored adverts carrying a Local Name must be restarted.
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID],
             CBAdvertisementDataLocalNameKey: "leaked-name"
         ]))
         // Empty, malformed, or foreign UUIDs must trigger a restart.
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([:]))
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([:]))
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: []
         ]))
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: ["not-a-valid-uuid"]
         ]))
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [
                 BLEService.serviceUUID,
                 CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB")
@@ -1724,7 +1724,7 @@ struct BLEServiceCoreTests {
         // Even after the short 3s ingress dedup window expires, a late direct
         // duplicate of the exact completing handshake packet still promotes a
         // bound direct link before `messageDeduplicator` drops it.
-        ble.onEngine { ble.ingressLinks.removeAll() }
+        ble.onEngine { ble.engine.ingressLinks.removeAll() }
         ble._test_ingestFrame(directMsg2, link: .central(lateDirectLink))
         ble._test_fenceEngine()
         #expect(ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
@@ -1935,7 +1935,7 @@ struct BLEServiceCoreTests {
         #expect(alice.noiseSessionPublicKeyData(for: bobFull64Hex) == bob.noiseStaticPublicKeyData())
 
         alice.triggerHandshake(with: bobFull64Hex)
-        alice.initiateNoiseHandshake(with: bobFull64Hex)
+        alice.engine.initiateNoiseHandshake(with: bobFull64Hex)
         await alice._test_drainAllPipelines()
 
         // Must NOT fire a duplicate Message 1 or disturb the established session.
