@@ -234,6 +234,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     /// Defers `cancelPeripheralConnection` onto the next `bleQueue` turn so
     /// CoreBluetooth delegate callbacks (`_handleMsg:`) finish unwinding before
     /// issuing a synchronous XPC barrier (`-[CBXpcConnection _sendBarrier]`).
+    /// The barrier can still block `bleQueue` in that turn, and then each caller
+    /// that waits for the queue waits too. `readLinkState` does not wait.
     func scheduleCancelPeripheralConnectionIfPoweredOn(_ peripheral: CBPeripheral, expected: Bool = false) {
         bleQueue.async { [weak self] in
             self?.cancelPeripheralConnectionIfPoweredOn(peripheral, expected: expected)
@@ -421,6 +423,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         if isOnBLEQueue {
             return accept()
         }
+        // queue-contract-ok: courier mail keeps its stored copy until a link
+        // accepts the packet, so the engine needs the answer now.
         return bleQueue.sync(execute: accept)
     }
 
@@ -745,6 +749,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         backgroundWakeCoordinator.endWakeWindow()
         // Tear the radio down on bleQueue so shutdown cannot race delegate
         // callbacks or in-flight scan-resume work.
+        // queue-contract-ok: the panic wipe and the app exit go on only when the
+        // radio is off and the earlier callbacks are done.
         bleQueue.sync {
             postSubscribeAnnouncePendingPeripherals.removeAll()
             pendingNotifications.removeAll()
@@ -767,6 +773,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     func clearPendingBuffersAndRadioForPanic() {
+        // queue-contract-ok: the panic wipe must not go on while packets of
+        // the old identity are still in these buffers.
         bleQueue.sync {
             pendingPeripheralWrites.removeAll()
             pendingNotifications.removeAll()
@@ -776,6 +784,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     func clearEmergencyPhysicalState() {
+        // queue-contract-ok: no old link may be left when the emergency
+        // disconnect returns.
         bleQueue.sync {
             linkStateStore.clearAll()
             radio.reset()
@@ -802,6 +812,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     /// preserves state restoration and relaunches the app when peers appear.
     func prepareForSystemTerminationPreservingRestoration() {
         backgroundWakeCoordinator.endWakeWindow()
+        // queue-contract-ok: iOS can end the process as soon as this returns.
         bleQueue.sync {
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
