@@ -344816,6 +344816,378 @@
         }
       }
     },
+    "identity.replace.blocks_message": {
+      "comment": "Last paragraph of the alerts shown before a backup restore or a device link replaces the local identity",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ይህ የተለየ ማንነት ከሆነ፣ ያገዷቸው ሰዎች ሁሉ እገዳቸው ይነሳል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إذا كانت هذه هوية مختلفة، فسيُلغى حظر كل من حظرتهم."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu, fərqli kimlikdirsə, blokladığınız hər kəs blokdan çıxarılacaq."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Калі гэта іншая ідэнтычнасць, усе заблакіраваныя вамі карыстальнікі будуць разблакіраваны."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ако това е различна самоличност, всички, които сте блокирали, ще бъдат отблокирани."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "এটি ভিন্ন পরিচয় হলে, আপনি যাদের ব্লক করেছেন তারা সবাই আনব্লক হয়ে যাবে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئەگەر ئەمە ناسنامەیەکی جیاواز بێت، بلۆکی هەموو ئەو کەسانەی بلۆکت کردوون لادەبرێت."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pokud jde o jinou identitu, všichni, které jste zablokovali, budou odblokováni."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hvis dette er en anden identitet, fjernes blokeringen af alle, du har blokeret."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wenn dies eine andere Identität ist, werden alle von Ihnen blockierten Personen entsperrt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αν πρόκειται για διαφορετική ταυτότητα, θα αρθεί ο αποκλεισμός όλων όσων έχετε αποκλείσει."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If this is a different identity, everyone you blocked will be unblocked."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Si es una identidad diferente, se desbloqueará a todas las personas que hayas bloqueado."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Si es una identidad diferente, se desbloqueará a todas las personas que hayas bloqueado."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اگر این هویت متفاوتی باشد، همه کسانی که مسدود کرده‌اید از مسدودیت خارج می‌شوند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jos tämä on eri identiteetti, kaikkien estämiesi henkilöiden esto poistetaan."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kung ibang pagkakakilanlan ito, maa-unblock ang lahat ng na-block mo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "S’il s’agit d’une identité différente, toutes les personnes que vous avez bloquées seront débloquées."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "જો આ અલગ ઓળખ હોય, તો તમે બ્લૉક કરેલા બધા લોકો અનબ્લૉક થઈ જશે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idan wannan asali ne daban, za a cire toshewar duk wanda ka toshe."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "אם זו זהות אחרת, תבוטל החסימה של כל מי שחסמת."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "अगर यह अलग पहचान है, तो आपके ब्लॉक किए गए सभी लोग अनब्लॉक हो जाएँगे।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ako je ovo drugi identitet, svi koje ste blokirali bit će odblokirani."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ha ez egy másik identitás, minden letiltott személy tiltása feloldódik."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jika ini identitas yang berbeda, semua orang yang Anda blokir akan dibuka blokirnya."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se si tratta di un’identità diversa, tutte le persone che hai bloccato verranno sbloccate."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のIDの場合、ブロックした相手は全員ブロックが解除されます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "თუ ეს სხვა იდენტობაა, ყველა, ვინც დაბლოკეთ, განიბლოკება."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бұл басқа сәйкестік болса, сіз бұғаттаған адамдардың барлығы бұғаттан шығарылады."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ប្រសិនបើនេះជាអត្តសញ្ញាណផ្សេង មនុស្សទាំងអស់ដែលអ្នកបានទប់ស្កាត់នឹងត្រូវដកការទប់ស្កាត់។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಇದು ಬೇರೆ ಗುರುತಾಗಿದ್ದರೆ, ನೀವು ನಿರ್ಬಂಧಿಸಿದ ಎಲ್ಲರ ನಿರ್ಬಂಧವನ್ನು ತೆಗೆಯಲಾಗುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 신원인 경우 차단한 모든 사람의 차단이 해제됩니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഇത് മറ്റൊരു ഐഡന്റിറ്റിയാണെങ്കിൽ, നിങ്ങൾ ബ്ലോക്ക് ചെയ്ത എല്ലാവരും അൺബ്ലോക്ക് ചെയ്യപ്പെടും."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ही वेगळी ओळख असल्यास, तुम्ही ब्लॉक केलेले सर्वजण अनब्लॉक होतील."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jika ini identiti yang berbeza, semua orang yang anda sekat akan dinyahsekat."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဤသည်မှာ အခြားအထောက်အထားဖြစ်ပါက သင်ပိတ်ဆို့ထားသူအားလုံး၏ ပိတ်ဆို့မှုကို ဖယ်ရှားမည်ဖြစ်သည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hvis dette er en annen identitet, fjernes blokkeringen av alle du har blokkert."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यो फरक पहिचान हो भने, तपाईंले ब्लक गर्नुभएका सबै जना अनब्लक हुनेछन्।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Als dit een andere identiteit is, wordt iedereen die je hebt geblokkeerd gedeblokkeerd."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਜੇ ਇਹ ਵੱਖਰੀ ਪਛਾਣ ਹੈ, ਤਾਂ ਤੁਹਾਡੇ ਵੱਲੋਂ ਬਲੌਕ ਕੀਤੇ ਸਾਰੇ ਲੋਕ ਅਨਬਲੌਕ ਹੋ ਜਾਣਗੇ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jeśli to inna tożsamość, wszystkie zablokowane przez Ciebie osoby zostaną odblokowane."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "که دا بل هویت وي، ټول هغه کسان چې تاسو بلاک کړي له بلاک به ووځي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se esta for uma identidade diferente, todas as pessoas que você bloqueou serão desbloqueadas."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se esta for uma identidade diferente, todas as pessoas que bloqueou serão desbloqueadas."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dacă aceasta este o identitate diferită, toate persoanele pe care le-ați blocat vor fi deblocate."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Если это другая личность, все заблокированные вами пользователи будут разблокированы."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "මෙය වෙනත් අනන්‍යතාවයක් නම්, ඔබ අවහිර කළ සියලු දෙනාගේ අවහිරය ඉවත් වේ."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ако је ово други идентитет, сви које сте блокирали биће одблокирани."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Om detta är en annan identitet avblockeras alla som du har blockerat."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ikiwa huu ni utambulisho tofauti, kila mtu uliyemzuia ataondolewa kizuizi."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இது வேறு அடையாளமாக இருந்தால், நீங்கள் தடுத்த அனைவரின் தடையும் நீக்கப்படும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఇది వేరే గుర్తింపు అయితే, మీరు బ్లాక్ చేసిన వారందరూ అన్‌బ్లాక్ అవుతారు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หากนี่เป็นตัวตนอื่น ทุกคนที่คุณบล็อกไว้จะถูกเลิกบล็อก"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu farklı bir kimlikse engellediğiniz herkesin engeli kaldırılacaktır."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Якщо це інша ідентичність, усіх заблокованих вами користувачів буде розблоковано."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اگر یہ مختلف شناخت ہے تو آپ کے بلاک کیے ہوئے تمام افراد ان بلاک ہو جائیں گے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agar bu boshqa shaxsiyat bo‘lsa, siz bloklagan barcha odamlar blokdan chiqariladi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nếu đây là danh tính khác, tất cả những người bạn đã chặn sẽ được bỏ chặn."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果這是不同的身分，你已封鎖的所有人都會被解除封鎖。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果这是不同的身份，你已屏蔽的所有人都将被取消屏蔽。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果這是不同的身分，您已封鎖的所有人都會被解除封鎖。"
+          }
+        }
+      }
+    },
     "identity.unlink.message": {
       "extractionState": "manual",
       "localizations": {
