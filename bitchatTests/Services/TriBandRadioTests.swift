@@ -2852,6 +2852,29 @@ struct TriBandRadioCoordinatorTests {
         #expect(lora.pendingOutboundCount == 0)
     }
 
+    @Test func resetForIdentityChangeClearsSamplesInTheInjectedRadarStore() {
+        let defaults = makeIsolatedDefaults()
+        let radarStore = CrewRadarStore()
+        let coordinator = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults),
+            wifiBulkService: WiFiBulkTransferService(backend: LoopbackWiFiBulkBackend(), userDefaults: defaults),
+            loraBridgeService: LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: defaults),
+            crewRadarStore: radarStore
+        )
+        let sample = UWBRangingSample(
+            peerID: PeerID(str: "cccccccccccccccc"),
+            distanceMeters: 2.4,
+            direction: nil,
+            timestamp: Date()
+        )
+        radarStore.recordUWBSample(sample, forFingerprint: String(repeating: "c", count: 64))
+        #expect(!radarStore.uwbSamplesByFingerprint.isEmpty)
+
+        coordinator.resetForIdentityChange()
+
+        #expect(radarStore.uwbSamplesByFingerprint.isEmpty)
+    }
+
     @Test func reloadIdentityAfterRestoreTearsDownActiveTriBandSessionsWhilePreservingPreferences() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             let defaults = makeIsolatedDefaults()
