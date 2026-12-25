@@ -74,6 +74,15 @@ final class BLERadioController: @unchecked Sendable {
     // CoreBluetooth still delivers `didFailToConnect` ("Device is invalid") for
     // each one, so track them briefly to avoid false failure penalties/error logs.
     private var expectedCancelledConnects: [String: Date] = [:]
+    // Retain CBPeripheral instances while an async `cancelPeripheralConnection`
+    // is in flight so CoreBluetooth finishes cancelling with bluetoothd before
+    // the handle deallocates (released in didDisconnect / didFailToConnect or
+    // after a short safety TTL).
+    private var cancellingPeripherals: [String: (peripheral: CBPeripheral, cancelledAt: Date)] = [:]
+    private static let cancellingPeripheralRetentionSeconds: TimeInterval = 15.0
+    private static let maxRetainedCancellingPeripherals = 128
+    private var lastContinuousFilterRefreshAt: Date?
+    private static let continuousScanFilterRefreshInterval: TimeInterval = 30.0
 
     init(
         queue: DispatchQueue,
@@ -102,15 +111,31 @@ final class BLERadioController: @unchecked Sendable {
 
     // MARK: - Scanning
 
+    /// Allow duplicate discovery callbacks only while foregrounded, not in Low
+    /// Power Mode, and solo (`connectedOrConnectingCount == 0`). Once at least
+    /// one peer is connecting or connected, CoreBluetooth hardware-coalesces
+    /// beacons from already-seen peers (`AllowDuplicates: false`), avoiding
+    /// 30-60 Hz bluetoothd XPC / RunningBoard assertion wakeups while still
+    /// delivering new passersby immediately and resetting the filter on
+    /// disconnects, duty-cycle ON windows, and periodic continuous refreshes.
+    static func shouldAllowDuplicateDiscoveries(
+        appIsActive: Bool,
+        lowPowerMode: Bool,
+        connectedOrConnectingCount: Int
+    ) -> Bool {
+        appIsActive && !lowPowerMode && connectedOrConnectingCount == 0
+    }
+
     private var desiredAllowDuplicates: Bool {
-        // Allow duplicates while active and below the central link budget for
-        // fast discovery. Under Low Power Mode, in background, or once all
-        // central link slots are saturated, coalesced CoreBluetooth discoveries
-        // avoid waking the CPU on every nearby BLE advertising beacon.
-        let isSaturated = linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks
-        return (delegate?.radioIsAppActive() ?? true)
-            && !ProcessInfo.processInfo.isLowPowerModeEnabled
-            && !isSaturated
+        Self.shouldAllowDuplicateDiscoveries(
+            appIsActive: delegate?.radioIsAppActive() ?? true,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            connectedOrConnectingCount: linkStateStore.connectedOrConnectingPeripheralCount
+        )
+    }
+
+    func updateScanOptionsIfNeeded() {
+        ensureScanningWithCurrentOptions()
     }
 
     func startScanning() {
@@ -234,7 +259,7 @@ final class BLERadioController: @unchecked Sendable {
                 t.setEventHandler { [weak self] in
                     guard let self, let c = self.central else { return }
                     if self.dutyActive {
-                        if c.isScanning {
+                        if c.state == .poweredOn && c.isScanning {
                             c.stopScan()
                             self.lastScanAllowDuplicates = nil
                         }
@@ -266,7 +291,25 @@ final class BLERadioController: @unchecked Sendable {
         case .continuous:
             // Cancel duty cycle and ensure scanning is ON with current options.
             stopDutyCycle()
-            ensureScanningWithCurrentOptions()
+            let now = Date()
+            if central.isScanning,
+               lastScanAllowDuplicates == false,
+               desiredAllowDuplicates == false,
+               !fragmentScanPauses.isPaused,
+               delegate?.radioIsPanicSuspended() == false,
+               linkStateStore.connectedOrConnectingPeripheralCount < TransportConfig.bleMaxCentralLinks {
+                if let lastRefresh = lastContinuousFilterRefreshAt {
+                    if now.timeIntervalSince(lastRefresh) >= Self.continuousScanFilterRefreshInterval {
+                        lastContinuousFilterRefreshAt = now
+                        restartScanning()
+                    }
+                } else {
+                    lastContinuousFilterRefreshAt = now
+                }
+            } else {
+                lastContinuousFilterRefreshAt = nil
+                ensureScanningWithCurrentOptions()
+            }
         }
     }
 
@@ -288,22 +331,22 @@ final class BLERadioController: @unchecked Sendable {
 
     // MARK: - Discovery & connection budget
 
+    @discardableResult
     func handleDiscovery(
         _ peripheral: CBPeripheral,
-        advertisementData: [String: Any],
-        rssi: NSNumber
-    ) {
-        guard delegate?.radioIsPanicSuspended() == false, let central else { return }
+        advertisedName: String,
+        isConnectable: Bool,
+        rssi: Int
+    ) -> Bool {
+        guard delegate?.radioIsPanicSuspended() == false, let central else { return false }
         let now = Date()
         let peripheralID = peripheral.identifier.uuidString
-        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? (peripheralID.prefix(6) + "…")
-        let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? true
         let isBackground = (delegate?.radioIsAppActive() ?? true) == false
 
         // Skip peripherals recently confirmed to be non-BitChat overflow-area
         // hash collisions so they can't churn connects or consume slots.
         if isKnownNonBitChatPeripheral(peripheralID, now: now) {
-            return
+            return false
         }
 
         // If this peripheral was already confirmed as BitChat, refresh its
@@ -327,14 +370,14 @@ final class BLERadioController: @unchecked Sendable {
         // directly instead of cancelling a working link.
         if existingState == nil && peripheral.state == .connected {
             delegate?.radioAdoptConnectedPeripheral(peripheral)
-            return
+            return true
         }
 
         let candidate = BLEConnectionCandidate(
             peripheral: peripheral,
             peripheralID: peripheralID,
-            rssi: rssi.intValue,
-            name: String(advertisedName),
+            rssi: rssi,
+            name: advertisedName,
             isConnectable: isConnectable,
             discoveredAt: now
         )
@@ -373,16 +416,15 @@ final class BLERadioController: @unchecked Sendable {
             isBackground: isBackground
         ) {
         case .ignore:
-            return
+            return false
         case .queued:
             delegate?.radioDidQueueConnectionCandidate()
-            return
+            return true
         case .scheduleRetry(let delay):
             scheduleQueueConnectRetry(after: delay)
-            return
+            return true
         case .cancelStaleConnection:
-            expectedCancelledConnects[peripheralID] = now
-            central.cancelPeripheralConnection(peripheral)
+            _ = cancelPeripheralConnection(peripheral, using: central, expected: true, now: now)
             if isBackground {
                 // In background, CoreBluetooth won't re-deliver `didDiscover`
                 // for this RPA. Queue a quick reconnect after cancelling the
@@ -391,9 +433,10 @@ final class BLERadioController: @unchecked Sendable {
                 scheduler.enqueue(candidate)
                 scheduleQueueConnectRetry(after: 0.2)
             }
-            return
+            return true
         case .connectNow:
             beginCentralConnection(candidate, using: central, logPrefix: "📱 Connect")
+            return true
         }
     }
 
@@ -560,19 +603,20 @@ final class BLERadioController: @unchecked Sendable {
                           current.isConnecting && !current.isConnected,
                           peripheral.state != .connected else { return }
                     SecureLogger.debug("🌙 Background unverified connect timed out, freeing slot: \(candidate.name)", category: .ble)
-                    self.expectedCancelledConnects[peripheralID] = Date()
-                    central.cancelPeripheralConnection(peripheral)
+                    let now = Date()
+                    _ = self.cancelPeripheralConnection(peripheral, using: central, expected: true, now: now)
                     self.delegate?.radioTearDownPeripheralLink(peripheralID)
-                    self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: Date())
+                    self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: now)
                     self.tryConnectFromQueue()
                 }
                 return
             }
 
             SecureLogger.debug("⏱️ Timeout: \(candidate.name)", category: .ble)
-            central.cancelPeripheralConnection(peripheral)
+            let now = Date()
+            _ = self.cancelPeripheralConnection(peripheral, using: central, expected: false, now: now)
             self.delegate?.radioTearDownPeripheralLink(peripheralID)
-            self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: Date())
+            self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: now)
             self.tryConnectFromQueue()
         }
     }
@@ -643,12 +687,50 @@ final class BLERadioController: @unchecked Sendable {
         }
     }
 
+    /// Issues `cancelPeripheralConnection` only when `central` is `.poweredOn`,
+    /// retaining the `CBPeripheral` handle until CoreBluetooth delivers
+    /// `didDisconnectPeripheral` / `didFailToConnect` (or a brief safety TTL)
+    /// so `bluetoothd` completes the async cancel before the handle deallocates.
+    @discardableResult
+    func cancelPeripheralConnection(
+        _ peripheral: CBPeripheral,
+        using central: CBCentralManager,
+        expected: Bool,
+        now: Date = Date()
+    ) -> Bool {
+        guard central.state == .poweredOn else { return false }
+        let peripheralID = peripheral.identifier.uuidString
+        pruneCancellingPeripherals(now: now)
+        if cancellingPeripherals.count >= Self.maxRetainedCancellingPeripherals,
+           cancellingPeripherals[peripheralID] == nil,
+           let oldest = cancellingPeripherals.min(by: { $0.value.cancelledAt < $1.value.cancelledAt })?.key {
+            cancellingPeripherals.removeValue(forKey: oldest)
+        }
+        cancellingPeripherals[peripheralID] = (peripheral, now)
+        if expected {
+            expectedCancelledConnects[peripheralID] = now
+        }
+        central.cancelPeripheralConnection(peripheral)
+        return true
+    }
+
+    func notePeripheralConnectionEnded(peripheralID: String) {
+        cancellingPeripherals.removeValue(forKey: peripheralID)
+    }
+
+    private func pruneCancellingPeripherals(now: Date) {
+        guard !cancellingPeripherals.isEmpty else { return }
+        cancellingPeripherals = cancellingPeripherals.filter {
+            now.timeIntervalSince($0.value.cancelledAt) < Self.cancellingPeripheralRetentionSeconds
+        }
+    }
+
     /// Cancels background pending connects older than the BLE RPA rotation
     /// window so dead rotated-away addresses cannot saturate central slots
     /// while the device sits at rest. Must run on `bleQueue`.
     @discardableResult
     func pruneExpiredPendingConnects(now: Date = Date()) -> Int {
-        guard let central else { return 0 }
+        guard let central, central.state == .poweredOn else { return 0 }
         var pruned = 0
         for state in linkStateStore.peripheralStates where state.isConnecting && !state.isConnected {
             let peripheralID = state.peripheral.identifier.uuidString
@@ -668,8 +750,7 @@ final class BLERadioController: @unchecked Sendable {
                 isExpired = false
             }
             guard isExpired else { continue }
-            expectedCancelledConnects[peripheralID] = now
-            central.cancelPeripheralConnection(state.peripheral)
+            _ = cancelPeripheralConnection(state.peripheral, using: central, expected: true, now: now)
             delegate?.radioTearDownPeripheralLink(peripheralID)
             pruned += 1
         }
@@ -687,12 +768,12 @@ final class BLERadioController: @unchecked Sendable {
         now: Date = Date()
     ) -> Bool {
         guard let central,
+              central.state == .poweredOn,
               let victim = linkStateStore.oldestEvictablePendingConnect(excluding: peripheralID) else {
             return false
         }
         let victimID = victim.peripheral.identifier.uuidString
-        expectedCancelledConnects[victimID] = now
-        central.cancelPeripheralConnection(victim.peripheral)
+        _ = cancelPeripheralConnection(victim.peripheral, using: central, expected: true, now: now)
         delegate?.radioTearDownPeripheralLink(victimID)
         SecureLogger.info("⚡ Preempted stale pending connect \(victimID.prefix(8))… for live discovery \(peripheralID.prefix(8))…", category: .ble)
         return true
@@ -719,8 +800,7 @@ final class BLERadioController: @unchecked Sendable {
         var cancelled = 0
         for victim in pending.prefix(excess) {
             let victimID = victim.peripheral.identifier.uuidString
-            expectedCancelledConnects[victimID] = now
-            central.cancelPeripheralConnection(victim.peripheral)
+            _ = cancelPeripheralConnection(victim.peripheral, using: central, expected: true, now: now)
             delegate?.radioTearDownPeripheralLink(victimID)
             cancelled += 1
         }
@@ -740,6 +820,8 @@ final class BLERadioController: @unchecked Sendable {
         nonBitChatPeripheralIDs.removeAll()
         recentPeripheralCache.removeAll()
         expectedCancelledConnects.removeAll()
+        cancellingPeripherals.removeAll()
+        lastContinuousFilterRefreshAt = nil
     }
 
     func consumeExpectedCancelledConnect(peripheralID: String, now: Date = Date()) -> Bool {
@@ -778,8 +860,7 @@ final class BLERadioController: @unchecked Sendable {
         if linkStateStore.connectedOrConnectingPeripheralCount >= maxAllowedForPending {
             if let victim = linkStateStore.oldestEvictablePendingConnect(excluding: peripheralID) {
                 let victimID = victim.peripheral.identifier.uuidString
-                expectedCancelledConnects[victimID] = now
-                central.cancelPeripheralConnection(victim.peripheral)
+                _ = cancelPeripheralConnection(victim.peripheral, using: central, expected: true, now: now)
                 delegate?.radioTearDownPeripheralLink(victimID)
             } else {
                 // All non-reserve slots are held by live connected peers; keep
@@ -842,32 +923,39 @@ final class BLERadioController: @unchecked Sendable {
     /// older than the connect timeout (including ones rebuilt by state
     /// restoration after a relaunch) are cancelled so live scanning and the
     /// scheduler take over. Anything still nearby is rediscovered within
-    /// seconds by the allow-duplicates foreground scan.
+    /// seconds by foreground scanning.
     func cancelStalePendingConnects() {
         queue.async { [weak self] in
-            guard let self, let central = self.central else { return }
-            let now = Date()
-            var cancelled = 0
-            for state in self.linkStateStore.peripheralStates where state.isConnecting && !state.isConnected {
-                let isStale: Bool
-                if state.isBackgroundPendingConnect {
-                    isStale = true
-                } else {
-                    let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
-                    isStale = age > TransportConfig.bleConnectTimeoutSeconds
-                }
-                guard isStale else { continue }
-                let peripheralID = state.peripheral.identifier.uuidString
-                self.expectedCancelledConnects[peripheralID] = now
-                central.cancelPeripheralConnection(state.peripheral)
-                self.delegate?.radioTearDownPeripheralLink(peripheralID)
-                cancelled += 1
-            }
-            if cancelled > 0 {
-                SecureLogger.info("🌅 Cancelled \(cancelled) stale pending connect(s) on foreground", category: .ble)
-                self.tryConnectFromQueue()
-            }
+            self?.cancelStalePendingConnectsSynchronously()
         }
+    }
+
+    /// Must run on `bleQueue`. Safely no-ops until `central.state == .poweredOn`
+    /// so restored pending connects are never discarded without bluetoothd
+    /// receiving the cancel command.
+    @discardableResult
+    func cancelStalePendingConnectsSynchronously(now: Date = Date()) -> Int {
+        guard let central = self.central, central.state == .poweredOn else { return 0 }
+        var cancelled = 0
+        for state in self.linkStateStore.peripheralStates where state.isConnecting && !state.isConnected {
+            let isStale: Bool
+            if state.isBackgroundPendingConnect {
+                isStale = true
+            } else {
+                let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
+                isStale = age > TransportConfig.bleConnectTimeoutSeconds
+            }
+            guard isStale else { continue }
+            let peripheralID = state.peripheral.identifier.uuidString
+            _ = self.cancelPeripheralConnection(state.peripheral, using: central, expected: true, now: now)
+            self.delegate?.radioTearDownPeripheralLink(peripheralID)
+            cancelled += 1
+        }
+        if cancelled > 0 {
+            SecureLogger.info("🌅 Cancelled \(cancelled) stale pending connect(s) on foreground", category: .ble)
+            self.tryConnectFromQueue()
+        }
+        return cancelled
     }
     #endif
 }

@@ -1013,6 +1013,7 @@ struct PushGatewayTests {
         )
         let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         #expect(lines.contains(#"INTERNAL_PORT = "8788""#))
+        #expect(lines.contains(#"REQUIRE_EXPLICIT_CLUSTER_SECRET = "1""#))
     }
 
     @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
@@ -5758,6 +5759,39 @@ struct PushGatewayTests {
             #expect(pTags == [pk2])
         }
         incWatcher.stop()
+    }
+
+    @Test("Default relay list covers every app built-in DM relay plus transition clearnet relays")
+    func defaultRelaysCoverAppBuiltInAndTransitionRelays() throws {
+        let appRelayManagerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // PushGatewayTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // push-gateway
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("bitchat/Nostr/NostrRelayManager.swift")
+        let source = try String(contentsOf: appRelayManagerURL, encoding: .utf8)
+        let marker = "static let builtInRelays = ["
+        let markerRange = try #require(source.range(of: marker))
+        let tail = source[markerRange.upperBound...]
+        let closeIndex = try #require(tail.firstIndex(of: "]"))
+        let body = String(tail[..<closeIndex])
+        let appBuiltInRelays: [String] = body
+            .components(separatedBy: .newlines)
+            .compactMap { line -> String? in
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("\"wss://") else { return nil }
+                return trimmed
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\","))
+            }
+
+        #expect(appBuiltInRelays.count == 4)
+        let gatewaySet = Set(RelayWatcher.defaultRelays)
+        for relay in appBuiltInRelays {
+            #expect(gatewaySet.contains(relay), "RelayWatcher.defaultRelays missing app built-in relay \(relay)")
+        }
+        // Keep legacy clearnet relays active for v2.2.3 iOS and Android clients during rollout.
+        #expect(gatewaySet.contains("wss://nos.lol"))
+        #expect(gatewaySet.contains("wss://offchain.pub"))
     }
 }
 

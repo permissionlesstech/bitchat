@@ -1,3 +1,4 @@
+import BitNostrCore
 import BitFoundation
 import Foundation
 import Testing
