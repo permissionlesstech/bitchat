@@ -290,9 +290,9 @@ extension View {
 
     /// Floating surface for transient status pills (e.g. Tor startup):
     /// real Liquid Glass on iOS 26+, frosted material fallback on earlier OSes,
-    /// or a bordered card under Matrix. One line of text looks like a capsule.
-    /// The radius is fixed, because the corners of a tall capsule cut text that
-    /// wraps at large text sizes.
+    /// or a bordered card under Matrix. With one line of text it looks like a
+    /// capsule. The radius is fixed, because the corners of a tall capsule cut
+    /// text that wraps at large text sizes.
     func themedStatusPill() -> some View {
         modifier(ThemedCardSurfaceModifier(shape: RoundedRectangle(cornerRadius: 22, style: .continuous)))
     }
