@@ -234,6 +234,7 @@ struct ConnectivityStatusBanner: View {
         return HStack(alignment: .center, spacing: 8) {
             if let iconName {
                 Image(systemName: iconName)
+                    .foregroundColor(palette.alertRed)
                     .bitchatFont(size: 13, weight: .semibold)
             }
             Text(message)
@@ -260,7 +261,9 @@ struct ConnectivityStatusBanner: View {
                 .fixedSize()
             }
         }
-        .foregroundColor(palette.alertRed)
+        // Red text on the red glass is hard to read. Matrix keeps red text,
+        // because its primary color is green.
+        .foregroundColor(theme.usesGlassChrome ? palette.primary : palette.alertRed)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
