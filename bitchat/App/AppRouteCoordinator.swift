@@ -128,14 +128,14 @@ final class AppRouteCoordinator {
         }
         if url.scheme?.lowercased() == "bitchat",
            url.host?.lowercased() == "geohash" {
-            let geohash = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-            if Geohash.isValidGeohash(geohash) {
+            let geohash = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let channel = models.locationChannelsModel.teleport(to: geohash) {
                 models.appChromeModel.dismissWalkieTalkie()
                 chatViewModel.endPrivateChat()
-                models.appChromeModel.requestPlaceChatMode()
-                models.locationChannelsModel.teleport(to: geohash)
+                models.appChromeModel.clearFingerprint()
+                models.appChromeModel.requestPlaceChatMode(for: channel)
                 models.publicChatModel.requestLanding()
-                dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: geohash)])
+                dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: channel.geohash)])
             }
         }
     }

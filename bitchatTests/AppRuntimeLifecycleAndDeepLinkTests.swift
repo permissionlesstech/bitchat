@@ -112,15 +112,23 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(teleported)
         #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u4pru")]))
 
-        // 1-character geohash deep links (precision-1 globe cells) also teleport cleanly.
+        // 1-character geohash deep links (precision-1 globe cells) also teleport cleanly,
+        // and re-opening the already-selected geohash still queues room presentation.
         runtime.handleOpenURL(URL(string: "bitchat://geohash/U")!)
-        let expectedSingleCharChannel = ChannelID.location(GeohashChannel(level: .region, geohash: "u"))
+        let expectedSingleChar = GeohashChannel(level: .region, geohash: "u")
+        let expectedSingleCharChannel = ChannelID.location(expectedSingleChar)
+        #expect(runtime.appChromeModel.consumeRequestedPlaceChannel() == expectedSingleChar)
         let teleportedSingleChar = await TestHelpers.waitUntil(
             { locationManager.selectedChannel == expectedSingleCharChannel },
             timeout: TestConstants.longTimeout
         )
         #expect(teleportedSingleChar)
         #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u")]))
+
+        let tokenBeforeRepeat = runtime.appChromeModel.requestPlaceChatModeToken
+        runtime.handleOpenURL(URL(string: "bitchat://geohash/u")!)
+        #expect(runtime.appChromeModel.requestPlaceChatModeToken == tokenBeforeRepeat + 1)
+        #expect(runtime.appChromeModel.consumeRequestedPlaceChannel() == expectedSingleChar)
 
         // Invalid geohash link is ignored.
         let countBefore = clearedThreads.withLock { $0.count }

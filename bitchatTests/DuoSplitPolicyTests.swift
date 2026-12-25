@@ -42,6 +42,30 @@ final class DuoSplitPolicyTests: XCTestCase {
                 selectedPrivatePeerID: peer
             )
         )
+
+        // When a DM opened via People or a sender profile (`showSidebar == true`)
+        // navigates to a Place room, dismissing Place-blocking sheet state alongside
+        // clearing `selectedPrivatePeerID` dismisses the People sheet completely.
+        var sheets = ContentSheetState(showSidebar: true, showPlacePeople: true)
+        XCTAssertTrue(
+            PeopleSheetPresentationPolicy.shouldPresentPeopleSheet(
+                isSplitLayout: false,
+                showWalkieTalkieSheet: false,
+                showSidebar: sheets.showSidebar,
+                selectedPrivatePeerID: nil
+            )
+        )
+        sheets.dismissForPlaceRoomNavigation()
+        XCTAssertFalse(sheets.showSidebar)
+        XCTAssertFalse(sheets.showPlacePeople)
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldPresentPeopleSheet(
+                isSplitLayout: false,
+                showWalkieTalkieSheet: false,
+                showSidebar: sheets.showSidebar,
+                selectedPrivatePeerID: nil
+            )
+        )
     }
 
     func test_layoutDrivenDismissalDoesNotEndConversation() {

@@ -23,6 +23,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
     @Binding var isImagePreviewPresented: Bool
     let activePlaceChannel: GeohashChannel?
     @Binding var activePlaceMode: PlaceRoomMode
+    let onOpenRequestedPlaceChannel: (GeohashChannel) -> Void
     let onSyncViewingState: () -> Void
 
     func body(content: Content) -> some View {
@@ -39,9 +40,12 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
                     isImagePreviewPresented = false
                 }
             }
-            .onChange(of: appChromeModel.requestPlaceChatModeToken) { _, _ in
+            .onChange(of: appChromeModel.requestPlaceChatModeToken, initial: true) { _, _ in
                 if activePlaceMode != .chat {
                     activePlaceMode = .chat
+                }
+                if let channel = appChromeModel.consumeRequestedPlaceChannel() {
+                    onOpenRequestedPlaceChannel(channel)
                 }
             }
             .onChange(of: activePlaceMode) { _, _ in
@@ -240,16 +244,7 @@ struct ContentView: View {
                         activePlaceTitle = nil
                     }
                 case .location(let channel):
-                    if activePlaceChannel?.geohash != channel.geohash {
-                        activePlaceTitle = nil
-                        if !locationChannelsModel.availableChannels.contains(where: { $0.geohash == channel.geohash }) {
-                            locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
-                        }
-                    }
-                    activePlaceChannel = channel
-                    if selectedTab != .places {
-                        selectedTab = .places
-                    }
+                    presentPlaceChannel(channel)
                 }
                 // Private drafts are keyed by peer; only public channel switches
                 // need a draft swap while no DM is open.
@@ -306,6 +301,7 @@ struct ContentView: View {
                 isImagePreviewPresented: $sheets.isImagePreviewPresented,
                 activePlaceChannel: activePlaceChannel,
                 activePlaceMode: $activePlaceMode,
+                onOpenRequestedPlaceChannel: openRequestedPlaceChannel,
                 onSyncViewingState: syncNearbyViewingState
             ))
             .onChange(of: scenePhase) { _, phase in
@@ -376,6 +372,27 @@ struct ContentView: View {
                 accessibilityID: "bitchat.nav.tab.settings"
             )
         ]
+    }
+
+    private func openRequestedPlaceChannel(_ channel: GeohashChannel) {
+        sheets.dismissForPlaceRoomNavigation()
+        if selectedPrivatePeerID == nil {
+            appChromeModel.clearFingerprint()
+        }
+        presentPlaceChannel(channel)
+    }
+
+    private func presentPlaceChannel(_ channel: GeohashChannel) {
+        if activePlaceChannel?.geohash != channel.geohash {
+            activePlaceTitle = nil
+            if !locationChannelsModel.availableChannels.contains(where: { $0.geohash == channel.geohash }) {
+                locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
+            }
+        }
+        activePlaceChannel = channel
+        if selectedTab != .places {
+            selectedTab = .places
+        }
     }
 
     private func selectRootTab(_ tab: AppRootTab) {

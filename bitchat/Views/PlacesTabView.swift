@@ -222,11 +222,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     topContentInset: usesVerticalChromeRail ? 0 : floatingTopInset,
                     usesOverlayChrome: !usesVerticalChromeRail && theme.usesGlassChrome,
                     onSelectPlace: { gh, title in
-                        let level = GeohashCoverage.level(forLength: gh.count)
-                        let channel = GeohashChannel(level: level, geohash: gh)
+                        guard let channel = locationChannelsModel.openLocationChannel(for: gh) else { return }
                         activeLocationTitle = title
                         activeLocationChannel = channel
-                        locationChannelsModel.selectPlaceChannel(channel)
                     },
                     onExplorePlaces: {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -518,7 +516,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             ThemedCard(padding: 0, spacing: 0) {
                 ForEach(Array(bookmarks.enumerated()), id: \.element) { index, gh in
                     let level = GeohashCoverage.level(forLength: gh.count)
-                    let channel = GeohashChannel(level: level, geohash: gh)
                     let resolvedName = locationChannelsModel.bookmarkNames[gh]
                     let title = (resolvedName?.isEmpty == false ? resolvedName! : "#\(gh)")
                     let coverage = GeohashCoverage.string(forPrecision: gh.count)
@@ -529,9 +526,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         count: count,
                         geohash: gh
                     ) {
+                        guard let channel = locationChannelsModel.openLocationChannel(for: gh) else { return }
                         activeLocationTitle = resolvedName
                         activeLocationChannel = channel
-                        locationChannelsModel.selectPlaceChannel(channel)
                     }
                     .onAppear { locationChannelsModel.resolveBookmarkNameIfNeeded(for: gh) }
 
