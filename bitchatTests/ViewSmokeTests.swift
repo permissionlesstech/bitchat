@@ -243,6 +243,57 @@ private func makeTemporaryImageURL() throws -> URL {
     return url
 }
 
+/// Hosts a view in a real window, on both platforms.
+@MainActor
+private final class HostedTestWindow {
+    #if os(iOS)
+    private let window: UIWindow
+    private let root: UIView
+    #else
+    private let window: NSWindow
+    private let root: NSView
+    #endif
+
+    init(_ view: some View, size: CGSize) {
+        let frame = CGRect(origin: .zero, size: size)
+        #if os(iOS)
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: frame)
+        window.frame = frame
+        window.rootViewController = host
+        window.isHidden = false
+        root = host.view
+        root.frame = frame
+        #else
+        window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        root = NSHostingView(rootView: view)
+        window.contentView = root
+        window.orderFrontRegardless()
+        #endif
+        layout()
+    }
+
+    func close() {
+        #if os(iOS)
+        window.isHidden = true
+        #else
+        window.close()
+        #endif
+    }
+
+    func layout() {
+        #if os(iOS)
+        root.setNeedsLayout()
+        root.layoutIfNeeded()
+        #else
+        root.layoutSubtreeIfNeeded()
+        #endif
+    }
+}
+
 @Suite("View Smoke Tests", .serialized)
 @MainActor
 struct ViewSmokeTests {
@@ -1361,6 +1412,93 @@ struct ViewSmokeTests {
         window.isHidden = true
     }
     #endif
+
+    /// `.id(contextKey)` shows the next chat's list before the previous list's
+    /// `onDisappear` runs, and both share one state. The late cleanup must not
+    /// cancel the tasks that the new list has started. The read receipt retry
+    /// stands for all of them, because it needs no scrolling and no display.
+    @Test("Switching from one DM to another keeps the new list's tasks alive")
+    func messageList_chatSwitchKeepsNewListTasks() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let store = viewModel.conversations
+        let alice = PeerID(str: "0123456789abcdef")
+        let bob = PeerID(str: "fedcba9876543210")
+        for peer in [alice, bob] {
+            store.append(
+                BitchatMessage(
+                    id: "from-\(peer)",
+                    sender: "peer",
+                    content: "hello",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            store.markUnread(.directPeer(peer))
+        }
+        store.setSelectedPrivatePeer(alice)
+
+        struct Host: View {
+            let models: SmokeFeatureModels
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: models.privateConversationModel.selectedPeerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        let window = HostedTestWindow(Host(models: models), size: CGSize(width: 390, height: 600))
+        defer { window.close() }
+
+        // A list marks its chat as read when it appears, then again at 0.1 s
+        // and 0.5 s. So this waits for both appearances.
+        for peer in [alice, bob] {
+            store.setSelectedPrivatePeer(peer)
+            #expect(await TestHelpers.waitUntil {
+                window.layout()
+                return !store.unreadConversations.contains(.directPeer(peer))
+            })
+        }
+
+        // Now only the retry of the new list can mark the chat as read.
+        store.markUnread(.directPeer(bob))
+        #expect(await TestHelpers.waitUntil { !store.unreadConversations.contains(.directPeer(bob)) })
+    }
+
+    /// Hand-made `ScrollGeometry` values cannot tell `visibleRect` from
+    /// `containerSize`, so this reads the values that SwiftUI reports for a
+    /// list with chrome insets.
+    @Test("Scroll metrics count the chrome insets once", arguments: [
+        (contentHeight: CGFloat(440), isAtBottom: true, hasOverflow: false),
+        (contentHeight: CGFloat(520), isAtBottom: false, hasOverflow: true)
+    ])
+    func scrollViewportMetrics_matchHostedList(contentHeight: CGFloat, isAtBottom: Bool, hasOverflow: Bool) async {
+        // 600pt high, minus the insets: 472pt are visible.
+        let monitor = ScrollViewportMonitor()
+        let window = HostedTestWindow(
+            ScrollView { Color.clear.frame(height: contentHeight) }
+                .modifier(ScrollViewportMonitorModifier(monitor: monitor))
+                .modifier(ScrollChromeInsetsModifier(top: 56, bottom: 72)),
+            size: CGSize(width: 390, height: 600)
+        )
+        defer { window.close() }
+
+        #expect(await TestHelpers.waitUntil { monitor.metrics != nil })
+        #expect(monitor.metrics == ScrollViewportMetrics(isAtBottom: isAtBottom, hasScrollableOverflow: hasOverflow))
+    }
 
     @Test("Message list external URL allowlist permits only safe schemes")
     func messageListExternalURLAllowlist() throws {

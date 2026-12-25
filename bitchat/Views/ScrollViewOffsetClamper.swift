@@ -71,10 +71,6 @@ final class ScrollViewportMonitor {
         self.metrics = metrics
     }
 
-    func reset() {
-        metrics = nil
-    }
-
     func handleScrollPhaseChange(_ phase: ScrollPhase) {
         if phase == .tracking || phase == .interacting {
             onUserInteraction?()

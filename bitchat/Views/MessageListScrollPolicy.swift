@@ -151,11 +151,11 @@ enum MessageListScrollPolicy {
         return newestRowID != bottomRowID
     }
 
-    /// Whether a bottom landing retry still needs to scroll. When real
-    /// `UIScrollView` geometry (`isViewportAtBottom`) is available on iOS,
-    /// trust it directly so `LazyVStack` prefetch callbacks never suppress a
-    /// needed scroll AND already-at-bottom viewports never queue a no-op
-    /// `scrollTo`. Falls back to sentinel + row confirmation on macOS.
+    /// Whether a bottom landing retry still needs to scroll. When scroll
+    /// geometry (`isViewportAtBottom`) is available, trust it directly so
+    /// `LazyVStack` prefetch callbacks never suppress a needed scroll AND
+    /// already-at-bottom viewports never queue a no-op `scrollTo`. Falls back
+    /// to sentinel + row confirmation before the first geometry report.
     static func needsBottomLanding(
         newestRowID: String?,
         bottomRowID: String?,

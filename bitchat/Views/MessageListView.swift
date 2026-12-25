@@ -683,6 +683,9 @@ struct MessageListContentView: View {
 
     private func handleListDisappear() {
         reportChildModalPresentation(id: senderProfileModalID, isPresented: false)
+        // On a chat switch this runs after the next list has appeared and
+        // landed. The state below then belongs to that list.
+        guard timelineMark?.contextKey == contextKey else { return }
         cancelLanding()
         cancelFollowScroll()
         quoteHighlightTask?.cancel()
@@ -690,7 +693,6 @@ struct MessageListContentView: View {
         readReceiptRetryTask?.cancel()
         readReceiptRetryTask = nil
         viewportMonitor.onUserInteraction = nil
-        viewportMonitor.reset()
     }
 
     private func handleScenePhaseChange(_ newPhase: ScenePhase, proxy: ScrollViewProxy) {
