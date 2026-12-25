@@ -18,7 +18,6 @@ struct ContentHeaderView: View {
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appViewServices) private var viewServices
-    @Environment(\.appTheme) private var theme
     @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ThemedPalette private var palette
 
@@ -67,17 +66,6 @@ struct ContentHeaderView: View {
                     subtitle: "#mesh",
                     titleSize: 20
                 )
-                .background {
-                    if theme.usesGlassChrome {
-                        LinearGradient(
-                            colors: [palette.background.opacity(0.92), palette.background.opacity(0.65), palette.background.opacity(0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    } else {
-                        palette.background.opacity(0.95)
-                    }
-                }
             } else {
                 AppTopBar {
                     if let onBack {
