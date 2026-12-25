@@ -1058,6 +1058,32 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded.contains("torEnsureRunningOnForeground"))
     }
 
+    /// The push extension groups a favorite's alerts under the full Noise key.
+    @Test("Opening a favorite's chat by its short peer ID clears the alerts under the full Noise key")
+    func openingFavoriteChatClearsAlertsUnderFullNoiseKey() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let clearedThreads = Box<[Set<String>]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), clearedThreads: clearedThreads),
+                transport: MockTransport()
+            )
+            let favorites = FavoritesPersistenceService.shared
+            let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            favorites.addFavorite(peerNoisePublicKey: noiseKey, peerNostrPublicKey: nil, peerNickname: "Bob")
+            defer { favorites.removeFavorite(peerNoisePublicKey: noiseKey) }
+
+            runtime.handleNotificationResponse(
+                identifier: "private-short-id",
+                userInfo: ["peerID": PeerID(publicKey: noiseKey).id]
+            )
+
+            let extensionThread = NotificationService.directThreadID(for: PeerID(hexData: noiseKey).id)
+            #expect(clearedThreads.withLock { $0 }.contains { $0.contains(extensionThread) })
+        }
+    }
+
     @Test("Notification responses bump landing tokens and snapshot unread anchors even when the conversation is already open")
     func notificationResponsesTriggerLandingAndUnreadAnchors() async {
         let locationManager = makeLocationManager()

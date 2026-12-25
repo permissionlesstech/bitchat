@@ -378,6 +378,7 @@ extension ChatViewModel {
         let removedMessages = privateMessages(for: peerID)
         conversations.removeConversation(.directPeer(peerID))
         cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
+        removeDeliveredNotifications(forConversations: [peerID])
     }
 
     /// Deletes cached decrypted remote-media files for `removedMessages` whose

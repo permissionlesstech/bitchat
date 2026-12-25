@@ -1,0 +1,411 @@
+//
+// DeliveredAlertRemovalTests.swift
+// bitchatTests
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import Combine
+import Foundation
+import Testing
+import UserNotifications
+@testable import bitchat
+
+@Suite("Delivered alerts follow the privacy switches")
+@MainActor
+struct DeliveredAlertRemovalTests {
+    /// Records what the app asks the system notification center to remove.
+    private final class Removals {
+        var allDelivered = 0
+        var allPending = 0
+        var threads: [Set<String>] = []
+        var pastTimers: [[NotificationService.DeliveredAlertExpiry]] = []
+
+        var removedThreads: Set<String> {
+            threads.reduce(into: Set<String>()) { $0.formUnion($1) }
+        }
+
+        /// The cutoffs last given for the threads of `peer`.
+        func latestCutoffs(for peer: PeerID) -> [Date] {
+            let thread = NotificationService.directThreadID(for: peer.id)
+            return (pastTimers.last ?? [])
+                .filter { $0.threadIdentifiers.contains(thread) }
+                .map(\.deliveredBefore)
+        }
+
+        func makeService(postGeneration: NotificationPostGeneration = NotificationPostGeneration()) -> NotificationService {
+            var dependencies = NotificationService.Dependencies.noop
+            dependencies.removeAllDelivered = { self.allDelivered += 1 }
+            dependencies.removeAllPending = { self.allPending += 1 }
+            dependencies.removeDeliveredForThreads = { self.threads.append($0) }
+            dependencies.removeDeliveredPastTimers = { self.pastTimers.append($0) }
+            return NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: dependencies,
+                postGeneration: postGeneration
+            )
+        }
+    }
+
+    private struct Harness {
+        let viewModel: ChatViewModel
+        let removals: Removals
+        let cleanUp: () -> Void
+    }
+
+    /// - Parameter seedHistory: Writes the history file of an earlier session
+    ///   before the view model launches over it.
+    private func makeHarness(seedHistory: (EncryptedHistoryStore) -> Void = { _ in }) -> Harness {
+        let removals = Removals()
+        let keychain = MockKeychain()
+        let suiteName = "delivered-alerts-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let historyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("delivered-alerts-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        seedHistory(EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: historyURL,
+            persistenceEnabledProvider: { true }
+        ))
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: EncryptedHistoryStore(
+                keychain: keychain,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            ),
+            notificationService: removals.makeService()
+        )
+        return Harness(viewModel: viewModel, removals: removals) {
+            try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+    }
+
+    private func message(_ id: String, from peer: PeerID, at timestamp: Date) -> BitchatMessage {
+        BitchatMessage(
+            id: id,
+            sender: "Alice",
+            content: "text",
+            timestamp: timestamp,
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peer
+        )
+    }
+
+    @Test("Switching to Stealth Mode removes every delivered and pending alert")
+    func stealthSwitchRemovesEveryDeliveredAndPendingAlert() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "delivered-alerts-stealth-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let removals = Removals()
+            let notifications = removals.makeService()
+            let activation = makeIsolatedNetworkActivation(storage: defaults)
+
+            PrivacyModeSettings.applyMode(
+                .everyday,
+                in: defaults,
+                networkActivation: activation,
+                notificationService: notifications
+            )
+            #expect(removals.allDelivered == 0)
+            #expect(removals.allPending == 0)
+
+            PrivacyModeSettings.applyMode(
+                .stealth,
+                in: defaults,
+                networkActivation: activation,
+                notificationService: notifications
+            )
+            #expect(removals.allDelivered == 1)
+            #expect(removals.allPending == 1)
+        }
+    }
+
+    @Test("Deleting a conversation removes its delivered alerts")
+    func deletingConversationRemovesItsDeliveredAlerts() {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let peer = PeerID(str: "aabbccddeeff0011")
+        _ = viewModel.conversations.append(message("m1", from: peer, at: Date()), to: .directPeer(peer))
+
+        viewModel.deleteInboxConversation(peerID: peer, pinKey: peer.id, isGroup: false)
+
+        #expect(viewModel.conversations.conversationsByID[.directPeer(peer)] == nil)
+        #expect(harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
+        #expect(harness.removals.removedThreads.contains(NotificationService.verificationThreadID(for: peer)))
+    }
+
+    @Test("Removing a group chat removes its delivered alerts")
+    func removingGroupChatRemovesItsDeliveredAlerts() {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let group = PeerID(str: "group_11223344556677889900aabbccddeeff")
+        _ = viewModel.conversations.append(message("m1", from: group, at: Date()), to: .directPeer(group))
+
+        viewModel.removePrivateChat(group)
+
+        #expect(viewModel.conversations.conversationsByID[.directPeer(group)] == nil)
+        #expect(harness.removals.removedThreads.contains(NotificationService.groupThreadID(for: group)))
+    }
+
+    @Test("Switching a conversation to RAM-only removes its delivered alerts")
+    func switchingConversationToRAMOnlyRemovesItsDeliveredAlerts() {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let peer = PeerID(str: "aabbccddeeff0022")
+        let other = PeerID(str: "aabbccddeeff0033")
+        _ = viewModel.conversations.append(message("m1", from: peer, at: Date()), to: .directPeer(peer))
+
+        viewModel.setDisappearingTimer(.hours24, for: other)
+        #expect(harness.removals.threads.isEmpty)
+
+        viewModel.setDisappearingTimer(.ephemeral, for: peer)
+
+        #expect(harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
+        #expect(!harness.removals.removedThreads.contains(NotificationService.directThreadID(for: other.id)))
+    }
+
+    /// The push extension groups a favorite's alerts under the full Noise key,
+    /// while a mesh chat with the same person has the short peer ID.
+    @Test("The alerts of a favorite are also removed under the full Noise key")
+    func favoriteAlertsAreRemovedUnderFullNoiseKey() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeHarness()
+            defer { harness.cleanUp() }
+            let viewModel = harness.viewModel
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peer = PeerID(publicKey: noiseKey)
+            let extensionThread = NotificationService.directThreadID(for: PeerID(hexData: noiseKey).id)
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: TestHelpers.generateRandomData(length: 32).hexEncodedString(),
+                peerNickname: "Alice"
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+
+            viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+            viewModel.pruneAllExpiredPrivateMessages()
+            #expect(harness.removals.pastTimers.last?.contains { $0.threadIdentifiers.contains(extensionThread) } == true)
+
+            viewModel.setDisappearingTimer(.ephemeral, for: peer)
+            #expect(harness.removals.removedThreads.contains(extensionThread))
+        }
+    }
+
+    @Test("A timer that expires the last message of a conversation removes its delivered alerts")
+    func timerThatEmptiesConversationRemovesItsDeliveredAlerts() {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let peer = PeerID(str: "aabbccddeeff0044")
+        let now = Date()
+        _ = viewModel.conversations.append(
+            message("old", from: peer, at: now.addingTimeInterval(-25 * 3_600)),
+            to: .directPeer(peer)
+        )
+        viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+
+        viewModel.pruneAllExpiredPrivateMessages(now: now)
+
+        #expect(viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.isEmpty ?? true)
+        #expect(harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
+    }
+
+    @Test("Hiding message previews removes every delivered and pending alert")
+    func hidingPreviewsRemovesEveryDeliveredAndPendingAlert() {
+        let suiteName = "delivered-alerts-previews-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let removals = Removals()
+        let notifications = removals.makeService()
+
+        NotificationPrivacySettings.setHideMessagePreviews(false, in: defaults, notificationService: notifications)
+        #expect(removals.allDelivered == 0)
+        #expect(removals.allPending == 0)
+
+        NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults, notificationService: notifications)
+        #expect(NotificationPrivacySettings.hideMessagePreviews(in: defaults))
+        #expect(removals.allDelivered == 1)
+        #expect(removals.allPending == 1)
+    }
+
+    @Test("Turning local history off removes every delivered and pending alert")
+    func turningHistoryOffRemovesEveryDeliveredAndPendingAlert() {
+        let suiteName = "delivered-alerts-history-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let removals = Removals()
+        let notifications = removals.makeService()
+
+        PrivacyModeSettings.setPersistPrivateHistory(
+            true,
+            in: defaults,
+            notificationCenter: NotificationCenter(),
+            notificationService: notifications
+        )
+        #expect(removals.allDelivered == 0)
+        #expect(removals.allPending == 0)
+
+        PrivacyModeSettings.setPersistPrivateHistory(
+            false,
+            in: defaults,
+            notificationCenter: NotificationCenter(),
+            notificationService: notifications
+        )
+        #expect(removals.allDelivered == 1)
+        #expect(removals.allPending == 1)
+    }
+
+    @Test("A privacy clear takes back a post that was still on its way")
+    func privacyClearInvalidatesPostsInFlight() {
+        let generation = NotificationPostGeneration()
+        let postedIn = generation.current
+        let removals = Removals()
+
+        removals.makeService(postGeneration: generation).clearAllNotificationsForPrivacyChange()
+
+        #expect(!generation.isCurrent(postedIn))
+        #expect(removals.allDelivered == 1)
+        #expect(removals.allPending == 1)
+    }
+
+    @Test("An expiry pass removes the alerts of a timer chat that were delivered before its cutoff")
+    func expiryPassRemovesAlertsDeliveredBeforeCutoff() {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let peer = PeerID(str: "aabbccddeeff0055")
+        let untimed = PeerID(str: "aabbccddeeff0066")
+        let now = Date()
+        _ = viewModel.conversations.append(
+            message("old", from: peer, at: now.addingTimeInterval(-25 * 3_600)),
+            to: .directPeer(peer)
+        )
+        _ = viewModel.conversations.append(
+            message("fresh", from: peer, at: now.addingTimeInterval(-60)),
+            to: .directPeer(peer)
+        )
+        _ = viewModel.conversations.append(message("m1", from: untimed, at: now), to: .directPeer(untimed))
+        viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+
+        viewModel.pruneAllExpiredPrivateMessages(now: now)
+
+        #expect(viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.map(\.id) == ["fresh"])
+        #expect(harness.removals.latestCutoffs(for: peer) == [now.addingTimeInterval(-24 * 3_600)])
+        #expect(harness.removals.latestCutoffs(for: untimed).isEmpty)
+        // The chat still has a message, so its newer alerts stay.
+        #expect(!harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
+
+        // A later pass that expires no message still removes alerts that have
+        // meanwhile been on screen for the length of the timer.
+        let later = now.addingTimeInterval(3_600)
+        viewModel.pruneAllExpiredPrivateMessages(now: later)
+        #expect(harness.removals.latestCutoffs(for: peer) == [later.addingTimeInterval(-24 * 3_600)])
+    }
+
+    @Test("A launch removes the alerts of a timer chat that expired while the app was closed")
+    func launchRemovesAlertsThatExpiredWhileClosed() async {
+        let peer = PeerID(str: "aabbccddeeff0077")
+        let beforeLaunch = Date()
+        let harness = makeHarness { earlierSession in
+            let conversations = ConversationStore()
+            _ = conversations.append(
+                message("fresh", from: peer, at: beforeLaunch.addingTimeInterval(-60)),
+                to: .directPeer(peer)
+            )
+            earlierSession.setTimer(.hours24, for: peer)
+            earlierSession.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+        }
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+
+        let restored = await TestHelpers.waitUntil(
+            {
+                !viewModel.encryptedHistoryStore.isLoadInFlight
+                    && viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.map(\.id) == ["fresh"]
+            },
+            timeout: TestConstants.settleTimeout
+        )
+
+        #expect(restored)
+        let cutoff = harness.removals.latestCutoffs(for: peer).first
+        #expect(cutoff.map { $0 >= beforeLaunch.addingTimeInterval(-24 * 3_600) && $0 <= Date().addingTimeInterval(-24 * 3_600) } == true)
+    }
+
+    @Test("An alert is past its timer only in the chat's own threads and only before the cutoff")
+    func alertIsPastTimerOnlyInOwnThreadsBeforeCutoff() {
+        let peer = PeerID(str: "aabbccddeeff0088")
+        let cutoff = Date()
+        let expiries = [NotificationService.DeliveredAlertExpiry(
+            threadIdentifiers: [NotificationService.directThreadID(for: peer.id)],
+            deliveredBefore: cutoff
+        )]
+        let own = UNMutableNotificationContent()
+        own.threadIdentifier = NotificationService.directThreadID(for: peer.id)
+        let redacted = UNMutableNotificationContent()
+        redacted.threadIdentifier = NotificationService.redactedPrivateThreadID
+        redacted.userInfo = ["peerID": peer.id]
+        let other = UNMutableNotificationContent()
+        other.threadIdentifier = NotificationService.directThreadID(for: "aabbccddeeff0099")
+
+        let before = cutoff.addingTimeInterval(-1)
+        let after = cutoff.addingTimeInterval(1)
+        #expect(NotificationService.isPastTimer(content: own, deliveredAt: before, expiries: expiries))
+        #expect(NotificationService.isPastTimer(content: redacted, deliveredAt: before, expiries: expiries))
+        #expect(!NotificationService.isPastTimer(content: own, deliveredAt: after, expiries: expiries))
+        #expect(!NotificationService.isPastTimer(content: other, deliveredAt: before, expiries: expiries))
+    }
+
+    private func makeIsolatedNetworkActivation(storage: UserDefaults) -> NetworkActivationService {
+        final class NoopReachability: NetworkReachabilityMonitoring {
+            var isReachable: Bool { true }
+            var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
+            var pathDidChangePublisher: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+            func start() {}
+            func stop() {}
+        }
+        final class NoopTor: NetworkActivationTorControlling {
+            func setAutoStartAllowed(_ allowed: Bool) {}
+            func startIfNeeded() {}
+            func shutdownCompletely() {}
+        }
+        final class NoopRelays: NetworkActivationRelayControlling {
+            func connect() {}
+            func disconnect() {}
+            func resetForPanicWipe() {}
+            func resetForNetworkRecovery() {}
+            func recoverFailedRelays() {}
+        }
+        final class NoopProxy: NetworkActivationProxyControlling {
+            func setProxyMode(useTor: Bool) {}
+            func rebuild() {}
+        }
+        return NetworkActivationService(
+            storage: storage,
+            locationPermissionPublisher: Empty().eraseToAnyPublisher(),
+            mutualFavoritesPublisher: Empty().eraseToAnyPublisher(),
+            permissionProvider: { .authorized },
+            mutualFavoritesProvider: { [] },
+            reachabilityMonitor: NoopReachability(),
+            torController: NoopTor(),
+            relayController: NoopRelays(),
+            proxyController: NoopProxy(),
+            notificationCenter: NotificationCenter()
+        )
+    }
+}

@@ -140,6 +140,7 @@ extension ChatViewModel {
         if timer == .ephemeral {
             let existing = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
             cleanupLocalBLEMedia(in: existing, forceUnlinkEvenIfInMemory: true)
+            removeDeliveredNotifications(forConversations: [peerID])
         }
         messageRouter.refreshOutboxPersistence()
         PushWakeupService.shared.syncExtensionBridgeIfAvailable()
@@ -334,12 +335,76 @@ extension ChatViewModel {
         )
     }
 
+    /// The notification threads that can hold delivered alerts of these
+    /// conversations. A redacted alert is matched through its routing peer ID.
+    func notificationThreadIdentifiers(
+        forConversations peerIDs: some Sequence<PeerID>,
+        includingVerification: Bool = true
+    ) -> Set<String> {
+        var threads = Set<String>()
+        for peerID in peerIDs {
+            threads.insert(NotificationService.directThreadID(for: peerID.id))
+            if includingVerification {
+                threads.insert(NotificationService.verificationThreadID(for: peerID))
+            }
+            if peerID.isGroup {
+                threads.insert(NotificationService.groupThreadID(for: peerID))
+            } else {
+                threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: peerID)))
+                // The push extension groups a favorite's alerts under the full Noise key.
+                if let favorite = favoriteRelationship(forPeerID: peerID) {
+                    let fullPeerID = PeerID(hexData: favorite.peerNoisePublicKey)
+                    threads.insert(NotificationService.directThreadID(for: fullPeerID.id))
+                }
+            }
+        }
+        return threads
+    }
+
+    /// Removes the delivered alerts of conversations that were deleted or set
+    /// to RAM-only, so their names and message text leave the lock screen too.
+    func removeDeliveredNotifications(forConversations peerIDs: some Sequence<PeerID>) {
+        notificationService.removeDeliveredNotifications(
+            forThreadIdentifiers: notificationThreadIdentifiers(forConversations: peerIDs)
+        )
+    }
+
+    /// Keeps delivered alerts within the disappearing timers. An alert does
+    /// not name the message it shows, so the two cannot be removed together.
+    /// Instead each pass removes the alerts of every timer chat that have been
+    /// on screen for the length of its timer, and every alert of a chat that
+    /// the pass emptied.
+    func removeDeliveredNotificationsPastTimers(now: Date, emptied: Set<PeerID> = []) {
+        // A timer covers messages; a verification alert is not one and stays.
+        if !emptied.isEmpty {
+            notificationService.removeDeliveredNotifications(
+                forThreadIdentifiers: notificationThreadIdentifiers(
+                    forConversations: emptied,
+                    includingVerification: false
+                )
+            )
+        }
+        var expiries: [NotificationService.DeliveredAlertExpiry] = []
+        for (peerID, timer) in encryptedHistoryStore.timers {
+            guard let duration = timer.duration, duration > 0 else { continue }
+            expiries.append(NotificationService.DeliveredAlertExpiry(
+                threadIdentifiers: notificationThreadIdentifiers(
+                    forConversations: [peerID],
+                    includingVerification: false
+                ),
+                deliveredBefore: now.addingTimeInterval(-duration)
+            ))
+        }
+        notificationService.removeDeliveredNotifications(pastTimers: expiries)
+    }
+
     func pruneAllExpiredPrivateMessages(now: Date = Date()) {
         guard encryptedHistoryStore.activePositiveTimerCount > 0 else {
             scheduleNextExpirationSweep(now: now)
             return
         }
         var allExpired: [BitchatMessage] = []
+        var emptied: Set<PeerID> = []
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
@@ -349,6 +414,9 @@ extension ChatViewModel {
             guard let oldest = conversation.messages.first, oldest.timestamp < cutoff else { continue }
             let expired = conversation.messages.filter { $0.timestamp < cutoff }
             if !expired.isEmpty {
+                if expired.count == conversation.messages.count {
+                    emptied.insert(peerID)
+                }
                 conversations.removeMessages(from: id) { $0.timestamp < cutoff }
                 allExpired.append(contentsOf: expired)
             }
@@ -358,6 +426,7 @@ extension ChatViewModel {
             cleanupLocalBLEMedia(in: allExpired)
             schedulePersistPrivateHistory()
         }
+        removeDeliveredNotificationsPastTimers(now: now, emptied: emptied)
         scheduleNextExpirationSweep(now: now)
     }
 
@@ -376,6 +445,7 @@ extension ChatViewModel {
         conversations.removeMessages(from: .directPeer(peerID)) { $0.timestamp < cutoff }
         invalidateEncryptedRemoteMedia(in: expired)
         cleanupLocalBLEMedia(in: expired)
+        removeDeliveredNotificationsPastTimers(now: now, emptied: expired.count == existing.count ? [peerID] : [])
     }
 
     func pruneExpiredIfIncomingDirectChange(_ change: ConversationChange, now: Date = Date()) {
@@ -398,9 +468,11 @@ extension ChatViewModel {
         }
         let expired = conversation.messages.filter { $0.timestamp < cutoff }
         guard !expired.isEmpty else { return }
+        let emptied: Set<PeerID> = expired.count == conversation.messages.count ? [peerID] : []
         conversations.removeMessages(from: targetID) { $0.timestamp < cutoff }
         invalidateEncryptedRemoteMedia(in: expired)
         cleanupLocalBLEMedia(in: expired)
+        removeDeliveredNotificationsPastTimers(now: now, emptied: emptied)
     }
 
     func scheduleNextExpirationSweep(now: Date = Date()) {
