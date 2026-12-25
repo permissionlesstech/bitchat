@@ -525,8 +525,13 @@ final class GeohashSubscriptionManager {
         reconcileGeohashSampling()
     }
 
+    /// A refreshed directory can supply relays for a subscription that had none.
+    /// In the background that waits: relays reconnect on return to the
+    /// foreground, which subscribes the current channel again.
     @MainActor
-    func retryPendingSamplingSubscriptions() {
+    func handleRelayDirectoryRefresh() {
+        guard dependencies.isForeground() else { return }
+        ensureCurrentGeohashSubscribed()
         reconcileGeohashSamplingIfNeeded()
     }
 
