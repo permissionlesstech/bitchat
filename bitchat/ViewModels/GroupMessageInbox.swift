@@ -127,6 +127,12 @@ final class GroupMessageInbox {
             SecureLogger.debug("Dropping group message from blocked member", category: .security)
             return true
         }
+        // A private-media ID is derived by each device from the file it
+        // received. A group member cannot choose one for a group message.
+        guard !PrivateMediaMessageIdentity.isStableID(plaintext.messageID) else {
+            SecureLogger.warning("Dropping group message with a private-media message ID", category: .security)
+            return true
+        }
 
         // Learn the sender's cryptographically bound Nostr pubkey from inside
         // the encrypted group envelope (`SignedNostrBinding`) so BLE-formed

@@ -521,6 +521,33 @@ struct ChatGroupCoordinatorContextTests {
     }
 
     @Test
+    func groupMessageCannotCarryAReceivedMediaID() throws {
+        let (context, coordinator, joined) = try makeJoinedGroup()
+        // Each device derives this ID itself from a file it received.
+        let receivedMediaID = "media-\(String(repeating: "c", count: 32))"
+        let ordinaryID = UUID().uuidString
+
+        for messageID in [receivedMediaID, ordinaryID] {
+            let payload = try GroupCrypto.sealMessage(
+                content: "hi there",
+                messageID: messageID,
+                senderNickname: member.nickname,
+                senderSigningKey: member.member.signingKey,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: joined.groupID,
+                epoch: joined.epoch,
+                key: groupKey,
+                sign: member.sign
+            )
+            // Consumed either way, so a dropped message is not buffered.
+            #expect(coordinator.handleGroupMessagePayload(payload, timestamp: Date()))
+        }
+
+        // Only the same member's ordinary message is shown.
+        #expect(context.appendedMessages.map(\.message.id) == [ordinaryID])
+    }
+
+    @Test
     func delayedGroupMessage_notifiesAsCatchUpAndReactionToggleOffSuppressesNotification() throws {
         let (context, coordinator, joined) = try makeJoinedGroup()
         context.selectedPrivateChatPeer = nil

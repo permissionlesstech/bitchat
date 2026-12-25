@@ -459,6 +459,9 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     ] = []
     @ObservationIgnored @MainActor var privateChatClearInFlight = false
     @ObservationIgnored @MainActor var privateChatClearGeneration: UInt64 = 0
+    /// Received-media message IDs whose deletion a cleanup could not commit.
+    /// The next cleanup sends them again. In memory only.
+    @ObservationIgnored @MainActor var uncommittedPrivateMediaDeletionIDs: Set<String> = []
     @ObservationIgnored @MainActor var cachedMyFriendInvite: (
         nickname: String,
         noisePublicKey: Data,
