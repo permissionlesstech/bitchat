@@ -1878,6 +1878,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         let url = try coordinator.applicationFilesDirectory()
             .appendingPathComponent("voicenotes/outgoing", isDirectory: true)
             .appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: url)
         let loaded = await withCheckedContinuation { continuation in
             cache.waveformAndDuration(for: url, bins: 16) { samples, _ in
