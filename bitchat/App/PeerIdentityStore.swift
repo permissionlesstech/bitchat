@@ -17,6 +17,8 @@ final class PeerIdentityStore {
     @ObservationIgnored private var stablePeerIDsByShortID: [PeerID: PeerID] = [:]
     @ObservationIgnored private var shortPeerIDsByStableID: [PeerID: PeerID] = [:]
     @ObservationIgnored private(set) var stablePeerMappingRevision: UInt64 = 0
+    /// Keyed by short ID. An offline contact is read under its 64-hex ID, but a
+    /// cleared session is reported under the 16-hex ID.
     @ObservationIgnored private var encryptionStatusCache: [PeerID: EncryptionStatus] = [:]
 
     func stablePeerID(forShortID peerID: PeerID) -> PeerID? {
@@ -65,16 +67,16 @@ final class PeerIdentityStore {
     }
 
     func cachedEncryptionStatus(for peerID: PeerID) -> EncryptionStatus? {
-        encryptionStatusCache[peerID]
+        encryptionStatusCache[peerID.toShort()]
     }
 
     func setCachedEncryptionStatus(_ status: EncryptionStatus, for peerID: PeerID) {
-        encryptionStatusCache[peerID] = status
+        encryptionStatusCache[peerID.toShort()] = status
     }
 
     func invalidateEncryptionCache(for peerID: PeerID? = nil) {
         if let peerID {
-            encryptionStatusCache.removeValue(forKey: peerID)
+            encryptionStatusCache.removeValue(forKey: peerID.toShort())
         } else {
             encryptionStatusCache.removeAll()
         }
