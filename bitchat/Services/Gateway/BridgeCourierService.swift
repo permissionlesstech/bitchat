@@ -228,12 +228,14 @@ final class BridgeCourierService {
             capacity: Limits.maxTrackedIDs,
             lifetime: CourierEnvelope.maxLifetimeSeconds,
             entries: snapshot.publishedDropKeys,
+            orderedKeys: snapshot.publishedDropOrder,
             now: date
         )
         self.seenDropEventIDs = ExpiringIDSet(
             capacity: Limits.maxTrackedIDs,
             lifetime: CourierEnvelope.maxLifetimeSeconds,
             entries: snapshot.seenDropEventIDs,
+            orderedKeys: snapshot.seenDropOrder,
             now: date
         )
         // A coalesced dedup write scheduled just before a background kill
@@ -290,7 +292,9 @@ final class BridgeCourierService {
         }
         guard persistenceEnabled != lastPersistenceEnabled else { return }
         lastPersistenceEnabled = true
-        if !publishedDropKeys.entries.isEmpty || !seenDropEventIDs.entries.isEmpty {
+        let currentDate = now()
+        if !publishedDropKeys.liveSnapshot(now: currentDate).entries.isEmpty
+            || !seenDropEventIDs.liveSnapshot(now: currentDate).entries.isEmpty {
             persistDedup()
         }
     }
@@ -323,10 +327,15 @@ final class BridgeCourierService {
             dedupStore.scrub()
             return
         }
+        let currentDate = now()
+        let published = publishedDropKeys.liveSnapshot(now: currentDate)
+        let seen = seenDropEventIDs.liveSnapshot(now: currentDate)
         dedupStore.save(
             BridgeDropDedupStore.Snapshot(
-                publishedDropKeys: publishedDropKeys.entries,
-                seenDropEventIDs: seenDropEventIDs.entries
+                publishedDropKeys: published.entries,
+                seenDropEventIDs: seen.entries,
+                publishedDropOrder: published.orderedKeys,
+                seenDropOrder: seen.orderedKeys
             ),
             synchronous: synchronous
         )
