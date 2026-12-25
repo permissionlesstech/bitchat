@@ -2466,6 +2466,161 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("reloadIdentityAfterRestore reconciles pending favorite notifications on same-identity restore and wipes on identity replacement")
+    func reloadIdentityAfterRestoreReconcilesPendingFavoriteNotifications() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousPolicies = UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey)
+            defer {
+                if let previousPolicies {
+                    UserDefaults.standard.set(previousPolicies, forKey: PTTSettings.chatAutoListenPoliciesKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: PTTSettings.chatAutoListenPoliciesKey)
+                }
+            }
+            let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let identityA = try NostrIdentity.generate()
+        let identityB = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(identityA)
+
+        let favoritesService = FavoritesPersistenceService(keychain: MockKeychain())
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+        var sentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { favoritesService.favorites },
+                favoriteStatusForNoiseKey: { favoritesService.getFavoriteStatus(for: $0) },
+                favoriteStatusForPeerID: { favoritesService.getFavoriteStatus(forPeerID: $0) },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { sentEvents.append($0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+
+        let suite = "priv-conv-fav-reconcile-\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suite))
+        storage.removePersistentDomain(forName: suite)
+        defer { storage.removePersistentDomain(forName: suite) }
+
+        let ble = MockTransport()
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: ble,
+            conversations: ConversationStore(),
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            nostrTransport: nostr,
+            nostrActivationAllowed: { true },
+            panicMediaWipe: {}
+        )
+        let model = PrivateConversationModel(
+            chatViewModel: vm,
+            conversations: vm.conversations,
+            favoritesService: favoritesService,
+            nostrIdentityBridge: idBridge,
+            hasLinkedDevicesProvider: { false }
+        )
+
+        let recipientKeptFav = try NostrIdentity.generate()
+        let recipientKeptUnfav = try NostrIdentity.generate()
+        let recipientRestoredBack = try NostrIdentity.generate()
+        let recipientRemovedByBackup = try NostrIdentity.generate()
+
+        let keyKeptFav = Data(repeating: 0x11, count: 32)
+        let keyKeptUnfav = Data(repeating: 0x22, count: 32)
+        let keyRestoredBack = Data(repeating: 0x33, count: 32)
+        let keyRemovedByBackup = Data(repeating: 0x44, count: 32)
+
+        // Seed pre-restore state while offline:
+        // 1) keyKeptFav: favorited offline -> stays favorited in backup (keep [FAVORITED]).
+        #expect(favoritesService.addFavorite(
+            peerNoisePublicKey: keyKeptFav,
+            peerNostrPublicKey: recipientKeptFav.npub,
+            peerNickname: "KeptFav"
+        ))
+        vm.messageRouter.sendFavoriteNotification(to: PeerID(hexData: keyKeptFav), isFavorite: true)
+
+        // 2) keyKeptUnfav: unfavorited & removed offline -> still absent in backup (keep [UNFAVORITED]).
+        #expect(favoritesService.addFavorite(
+            peerNoisePublicKey: keyKeptUnfav,
+            peerNostrPublicKey: recipientKeptUnfav.npub,
+            peerNickname: "KeptUnfav"
+        ))
+        vm.messageRouter.sendFavoriteNotification(to: PeerID(hexData: keyKeptUnfav), isFavorite: false)
+        favoritesService.removeFavorite(peerNoisePublicKey: keyKeptUnfav)
+
+        // 3) keyRestoredBack: unfavorited & removed offline -> backup re-adds as favorite (cancel contradicted [UNFAVORITED]).
+        #expect(favoritesService.addFavorite(
+            peerNoisePublicKey: keyRestoredBack,
+            peerNostrPublicKey: recipientRestoredBack.npub,
+            peerNickname: "RestoredBack"
+        ))
+        vm.messageRouter.sendFavoriteNotification(to: PeerID(hexData: keyRestoredBack), isFavorite: false)
+        favoritesService.removeFavorite(peerNoisePublicKey: keyRestoredBack)
+
+        // 4) keyRemovedByBackup: favorited offline via short ID -> older backup omits it (cancel contradicted [FAVORITED]).
+        #expect(favoritesService.addFavorite(
+            peerNoisePublicKey: keyRemovedByBackup,
+            peerNostrPublicKey: recipientRemovedByBackup.npub,
+            peerNickname: "RemovedByBackup"
+        ))
+        vm.messageRouter.sendFavoriteNotification(to: PeerID(publicKey: keyRemovedByBackup), isFavorite: true)
+
+        // Apply simulated same-identity backup payload to favoritesService, then reload.
+        #expect(favoritesService.addFavorite(
+            peerNoisePublicKey: keyRestoredBack,
+            peerNostrPublicKey: recipientRestoredBack.npub,
+            peerNickname: "RestoredBack"
+        ))
+        favoritesService.removeFavorite(peerNoisePublicKey: keyRemovedByBackup)
+
+        model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+        // Connect DM relays: only the two uncontradicted notifications should flush.
+        relaySubject.send(true)
+        let connected = await TestHelpers.waitUntil(
+            { nostr.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(connected)
+        vm.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        let flushed = await TestHelpers.waitUntil(
+            { sentEvents.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(flushed)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sentEvents.count == 2)
+
+        let recipientTags = Set(sentEvents.flatMap { event in
+            event.tags.compactMap { $0.count >= 2 && $0[0] == "p" ? $0[1] : nil }
+        })
+        #expect(recipientTags == [recipientKeptFav.publicKeyHex, recipientKeptUnfav.publicKeyHex])
+
+        // Different-identity restore wipes queued notifications even if the contact key exists.
+        relaySubject.send(false)
+        _ = await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout)
+        sentEvents.removeAll()
+
+        vm.messageRouter.sendFavoriteNotification(to: PeerID(hexData: keyKeptFav), isFavorite: true)
+        _ = try idBridge.importNostrIdentity(identityB)
+        model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+        relaySubject.send(true)
+        _ = await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout)
+        vm.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sentEvents.isEmpty)
+        }
+    }
+
     private func withIsolatedRestoreStandardPrefs(
         _ body: () async throws -> Void
     ) async throws {
