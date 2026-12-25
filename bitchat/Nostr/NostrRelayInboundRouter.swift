@@ -768,6 +768,8 @@ enum ParsedInbound {
     case event(subId: String, event: NostrEvent)
     case ok(eventId: String, success: Bool, reason: String)
     case eose(subscriptionId: String)
+    case auth(challenge: String)
+    case closed(subscriptionId: String, message: String)
 
     init?(_ message: URLSessionWebSocketTask.Message) {
         guard let data = message.dataWithinInboundLimit,
@@ -794,11 +796,34 @@ enum ParsedInbound {
             }
             return nil
         case "OK":
+            // NIP-42: strictly require a JSON boolean. A JSON string, number,
+            // or null must never be accepted as a successful response.
+            // JSONSerialization maps a real JSON boolean to the shared
+            // CFBoolean instance; a JSON number is a plain CFNumber, and a
+            // string or null fails the NSNumber cast.
             if array.count >= 3,
                let eventId = array[1] as? String,
-               let success = array[2] as? Bool {
+               let successNumber = array[2] as? NSNumber,
+               CFGetTypeID(successNumber as CFTypeRef) == CFBooleanGetTypeID() {
                 let reason = array.count >= 4 ? (array[3] as? String ?? "no reason given") : "no reason given"
-                self = .ok(eventId: eventId, success: success, reason: reason)
+                self = .ok(eventId: eventId, success: successNumber.boolValue, reason: reason)
+                return
+            }
+            return nil
+        case "AUTH":
+            // NIP-42 relay->client challenge: ["AUTH", <challenge string>].
+            if array.count == 2, let challenge = array[1] as? String {
+                self = .auth(challenge: challenge)
+                return
+            }
+            return nil
+        case "CLOSED":
+            // NIP-01 relay->client subscription close with a message:
+            // ["CLOSED", <subscription id>, <message>].
+            if array.count == 3,
+               let subscriptionId = array[1] as? String,
+               let message = array[2] as? String {
+                self = .closed(subscriptionId: subscriptionId, message: message)
                 return
             }
             return nil

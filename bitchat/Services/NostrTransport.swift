@@ -21,6 +21,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
         let sendEventImmediately: @MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void
         private let customSendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)?
         private let customSendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)?
+        /// Sends the built gift wrap with its Tor isolation context and
+        /// originating NIP-42 signer (account identity for direct DMs,
+        /// favorites, groups, and acks; per-geohash identity for geohash
+        /// paths) — never the gift wrap's ephemeral outer key.
+        private let customSendEventAuthenticated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, (() -> NostrIdentity?)?) -> Void)?
+        private let customSendEventImmediatelyAuthenticated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, (() -> NostrIdentity?)?, @escaping @MainActor (Bool) -> Void) -> Void)?
         let geohashForIdentity: @MainActor (NostrIdentity) -> String?
         /// Emits whether a relay that carries private messages is up
         /// (fail-closed behind Tor). A connected geohash/custom relay alone
@@ -54,7 +60,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil,
-            readReceiptsAllowed: (@MainActor () -> Bool)? = nil
+            readReceiptsAllowed: (@MainActor () -> Bool)? = nil,
+            sendEventAuthenticated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, (() -> NostrIdentity?)?) -> Void)? = nil,
+            sendEventImmediatelyAuthenticated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, (() -> NostrIdentity?)?, @escaping @MainActor (Bool) -> Void) -> Void)? = nil
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -69,6 +77,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
             self.customSendEventIsolated = sendEventIsolated
             self.customSendEventImmediatelyIsolated = sendEventImmediatelyIsolated
+            self.customSendEventAuthenticated = sendEventAuthenticated
+            self.customSendEventImmediatelyAuthenticated = sendEventImmediatelyAuthenticated
             self.geohashForIdentity = geohashForIdentity ?? { _ in nil }
             self.relayConnectivity = relayConnectivity
             // Default pacer drives its throttle through the same injected
@@ -80,8 +90,14 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         @MainActor
-        func dispatchEvent(_ event: NostrEvent, isolationContext: TorURLSession.IsolationContext) {
-            if let customSendEventIsolated {
+        func dispatchEvent(
+            _ event: NostrEvent,
+            isolationContext: TorURLSession.IsolationContext,
+            authenticationIdentity: (() -> NostrIdentity?)? = nil
+        ) {
+            if let customSendEventAuthenticated {
+                customSendEventAuthenticated(event, isolationContext, authenticationIdentity)
+            } else if let customSendEventIsolated {
                 customSendEventIsolated(event, isolationContext)
             } else {
                 sendEvent(event)
@@ -92,10 +108,16 @@ final class NostrTransport: Transport, @unchecked Sendable {
         func dispatchEventImmediately(
             _ event: NostrEvent,
             isolationContext: TorURLSession.IsolationContext,
+            authenticationIdentity: (() -> NostrIdentity?)? = nil,
             completion: @escaping @MainActor (Bool) -> Void
         ) {
-            if let customSendEventImmediatelyIsolated {
+            if let customSendEventImmediatelyAuthenticated {
+                customSendEventImmediatelyAuthenticated(event, isolationContext, authenticationIdentity, completion)
+            } else if let customSendEventImmediatelyIsolated {
                 customSendEventImmediatelyIsolated(event, isolationContext, completion)
+            } else if let customSendEventAuthenticated {
+                customSendEventAuthenticated(event, isolationContext, authenticationIdentity)
+                completion(true)
             } else if let customSendEventIsolated {
                 customSendEventIsolated(event, isolationContext)
                 completion(true)
@@ -123,12 +145,6 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 relayConnectivity: { ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected } },
                 ackPacer: NostrTransport.sharedAckPacer,
                 peerInteropStore: .shared,
-                sendEventIsolated: { event, context in
-                    NostrRelayManager.shared.sendEvent(event, isolationContext: context)
-                },
-                sendEventImmediatelyIsolated: { event, context, completion in
-                    NostrRelayManager.shared.sendEventImmediately(event, isolationContext: context, completion: completion)
-                },
                 geohashForIdentity: { identity in
                     let pubHex = identity.publicKeyHex.lowercased()
                     if let cached = NostrRelayManager.shared.geohash(forDerivedPubkeyHex: pubHex) {
@@ -147,7 +163,22 @@ final class NostrTransport: Transport, @unchecked Sendable {
                     }
                     return nil
                 },
-                readReceiptsAllowed: { PrivacyModeSettings.sendReadReceipts }
+                readReceiptsAllowed: { PrivacyModeSettings.sendReadReceipts },
+                sendEventAuthenticated: { event, context, authenticationIdentity in
+                    NostrRelayManager.shared.sendEvent(
+                        event,
+                        isolationContext: context,
+                        authenticationIdentity: authenticationIdentity
+                    )
+                },
+                sendEventImmediatelyAuthenticated: { event, context, authenticationIdentity, completion in
+                    NostrRelayManager.shared.sendEventImmediately(
+                        event,
+                        isolationContext: context,
+                        authenticationIdentity: authenticationIdentity,
+                        completion: completion
+                    )
+                }
             )
         }
     }
@@ -1347,10 +1378,23 @@ extension NostrTransport {
                 if registerPending {
                     dependencies.registerPendingGiftWrap(event.id)
                 }
+                // Gift wraps authenticate with their originating signer — the
+                // account identity for direct DMs/favorites/groups/acks, the
+                // per-geohash channel identity for geohash paths: the ephemeral
+                // outer wrap key proves nothing (NIP-42).
                 if let confirmedCompletion {
-                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext, completion: confirmedCompletion)
+                    dependencies.dispatchEventImmediately(
+                        event,
+                        isolationContext: isolationContext,
+                        authenticationIdentity: { senderIdentity },
+                        completion: confirmedCompletion
+                    )
                 } else {
-                    dependencies.dispatchEvent(event, isolationContext: isolationContext)
+                    dependencies.dispatchEvent(
+                        event,
+                        isolationContext: isolationContext,
+                        authenticationIdentity: { senderIdentity }
+                    )
                 }
             }
         }
@@ -1393,7 +1437,11 @@ extension NostrTransport {
                     return
                 }
                 dependencies.registerPendingGiftWrap(event.id)
-                dependencies.dispatchEventImmediately(event, isolationContext: .nostrDM) { [weak self] accepted in
+                dependencies.dispatchEventImmediately(
+                    event,
+                    isolationContext: .nostrDM,
+                    authenticationIdentity: { senderIdentity }
+                ) { [weak self] accepted in
                     if accepted {
                         self?.clearNIP17RumorCreatedAt(for: rumorKey)
                     }
@@ -1446,7 +1494,11 @@ extension NostrTransport {
                       dependencies.ackPacer.fastGeneration() == expectedGeneration,
                       self.shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
                 dependencies.registerPendingGiftWrap(selfCopy.id)
-                dependencies.dispatchEvent(selfCopy, isolationContext: .nostrDM)
+                dependencies.dispatchEvent(
+                    selfCopy,
+                    isolationContext: .nostrDM,
+                    authenticationIdentity: { senderIdentity }
+                )
             }
         }
     }

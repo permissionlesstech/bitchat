@@ -85,14 +85,44 @@ struct LocationNotesDependencies: @unchecked Sendable {
                 relayUrls: relays,
                 allowsEOSEGrace: true,
                 handler: handler,
-                onEOSE: onEOSE
+                onEOSE: onEOSE,
+                // Location notes authenticate with the channel's derived
+                // identity, resolved from the filter's `g` tag.
+                authenticationIdentity: { [geohash = filter.getGeohash()] in
+                    guard let geohash else { return nil }
+                    return try? idBridge.deriveIdentity(forGeohash: geohash)
+                }
             )
         },
         unsubscribe: { id in
             NostrRelayManager.shared.unsubscribe(id: id)
         },
         sendEvent: { event, relays in
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                to: relays,
+                // Authenticate with the originating identity for the event's
+                // `g` tag (per-place persona by default, or the opt-in public
+                // handle only when the event itself is signed by that key).
+                // Tag-less events resolve to nil and stay fail-closed.
+                authenticationIdentity: {
+                    guard let geohash = event.tags.first(where: { $0.count >= 2 && $0[0] == "g" })?
+                        .dropFirst().first else {
+                        return nil
+                    }
+                    if let channelIdentity = try? idBridge.deriveIdentity(forGeohash: geohash) {
+                        if channelIdentity.publicKeyHex.lowercased() == event.pubkey.lowercased() {
+                            return channelIdentity
+                        }
+                        if let accountIdentity = try? idBridge.getCurrentNostrIdentity(),
+                           accountIdentity.publicKeyHex.lowercased() == event.pubkey.lowercased() {
+                            return accountIdentity
+                        }
+                        return channelIdentity
+                    }
+                    return nil
+                }
+            )
         },
         deriveIdentity: { geohash in
             try idBridge.deriveIdentity(forGeohash: geohash)
@@ -118,7 +148,19 @@ struct LocationNotesDependencies: @unchecked Sendable {
             try idBridge.getCurrentNostrIdentity()
         },
         sendToDefaultRelays: { event in
-            NostrRelayManager.shared.sendEvent(event, isolationContext: .nostrDM)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                isolationContext: .nostrDM,
+                // Only authenticate with the persistent account identity when
+                // the mirrored public-handle event was signed by that key.
+                authenticationIdentity: {
+                    guard let identity = try? idBridge.getCurrentNostrIdentity(),
+                          identity.publicKeyHex.lowercased() == event.pubkey.lowercased() else {
+                        return nil
+                    }
+                    return identity
+                }
+            )
         },
         uplinkViaMesh: { event, geohash, mirrorToDefaultRelays in
             GatewayService.shared.uplinkViaMesh(

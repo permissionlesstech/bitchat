@@ -126,6 +126,8 @@ extension NostrRelayManager {
         let task = session.webSocketTask(with: url)
 
         storeConnection(task, for: poolKey)
+        // Fresh socket, fresh NIP-42 state: nothing survives replacement.
+        authentication[poolKey] = RelayAuthenticationState(connection: task)
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
 
@@ -496,12 +498,19 @@ extension NostrRelayManager {
         error: Error,
         connection: NostrRelayConnectionProtocol? = nil
     ) {
+        // Discard authentication bound to this exact socket before the stale
+        // connection guard so a released or already-removed socket can never
+        // retain an authentication session.
+        if let connection, authentication[poolKey]?.connection === connection {
+            authentication.removeValue(forKey: poolKey)
+        }
         if let connection, connections[poolKey] !== connection { return }
         let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
         if let removedConnection {
             requeueInFlightFireAndForgetWrites(for: poolKey, connectionID: ObjectIdentifier(removedConnection))
         }
+        requeueAwaitingAuthOKDeliveries(for: poolKey)
         if invalidSignatureStrikes[poolKey] != nil {
             maybeResetInvalidSignatureEscalationForHealthyConnection(for: poolKey, now: dependencies.now())
         }
@@ -720,6 +729,7 @@ extension NostrRelayManager {
 
             if let connection = removeConnection(for: poolKey) {
                 requeueInFlightFireAndForgetWrites(for: poolKey, connectionID: ObjectIdentifier(connection))
+                requeueAwaitingAuthOKDeliveries(for: poolKey)
                 connection.cancel(with: .goingAway, reason: nil)
                 teardownRelayInboundPipeline(for: poolKey)
             }
@@ -749,6 +759,10 @@ extension NostrRelayManager {
 
     var debugInFlightFireAndForgetWriteCount: Int {
         inFlightFireAndForgetWrites.count
+    }
+
+    var debugAuthenticationSessionCount: Int {
+        authentication.count
     }
 
     func debugInvalidSignatureStrikeCount(for relayUrl: String) -> Int {

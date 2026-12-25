@@ -223,7 +223,18 @@ final class BoardManager {
                 expiresAt: Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000),
                 urgent: urgent
             )
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            NostrRelayManager.shared.sendEvent(
+                event,
+                to: relays,
+                // Board posts are location notes on the wire: authenticate
+                // with the identity lazily derived from the event's own `g`
+                // tag (Android: LocationNotesInitializer).
+                authenticationIdentity: {
+                    event.tags.first(where: { $0.count >= 2 && $0[0] == "g" })?
+                        .dropFirst().first
+                        .flatMap { try? NostrIdentityBridge.shared.deriveIdentity(forGeohash: $0) }
+                }
+            )
             return event.id
         } catch {
             SecureLogger.error("Board: failed to bridge post to Nostr: \(error)", category: .session)
@@ -244,7 +255,17 @@ final class BoardManager {
                 senderIdentity: identity,
                 geohash: geohash
             )
-            NostrRelayManager.shared.sendEvent(deletion, to: relays)
+            NostrRelayManager.shared.sendEvent(
+                deletion,
+                to: relays,
+                // Same `g`-tag rule as the post; a tag-less deletion resolves
+                // to nil and stays fail-closed rather than using the account key.
+                authenticationIdentity: {
+                    deletion.tags.first(where: { $0.count >= 2 && $0[0] == "g" })?
+                        .dropFirst().first
+                        .flatMap { try? NostrIdentityBridge.shared.deriveIdentity(forGeohash: $0) }
+                }
+            )
         } catch {
             SecureLogger.error("Board: failed to delete bridged Nostr note: \(error)", category: .session)
         }

@@ -51,6 +51,9 @@ struct HomeFeedDependencies {
         releasePlaceManager: { LocationNotesPool.shared.release($0) },
         subscribeDefaultRelays: { filter, id, handler, onEOSE in
             // EOSE only ends the loading state and the subscription stays open.
+            // Public follow reads run on `.nostrFeed` and stay unauthenticated
+            // (authenticationIdentity == nil) so the follow list is never linked
+            // to the persistent account key.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,
@@ -61,7 +64,21 @@ struct HomeFeedDependencies {
             )
         },
         unsubscribe: { NostrRelayManager.shared.unsubscribe(id: $0) },
-        sendDefaultRelays: { NostrRelayManager.shared.sendEvent($0, isolationContext: .nostrDM) },
+        sendDefaultRelays: { event in
+            NostrRelayManager.shared.sendEvent(
+                event,
+                isolationContext: .nostrDM,
+                // Global Home Feed posts/deletions are explicitly signed with
+                // the opt-in public handle; authenticate only with that matching key.
+                authenticationIdentity: {
+                    guard let identity = try? NostrIdentityBridge.shared.getCurrentNostrIdentity(),
+                          identity.publicKeyHex.lowercased() == event.pubkey.lowercased() else {
+                        return nil
+                    }
+                    return identity
+                }
+            )
+        },
         publicIdentity: { try NostrIdentityBridge.shared.getCurrentNostrIdentity() },
         ensureProfiles: { NostrProfileStore.shared.ensureProfiles(for: $0) },
         isNetworkActivationAllowed: { NetworkActivationService.shared.activationAllowed },
@@ -71,6 +88,8 @@ struct HomeFeedDependencies {
             GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
         },
         subscribeGeoRelays: { filter, id, relays, isolationContext, handler, onEOSE in
+            // Public author follow reads stay unauthenticated so follow targets
+            // are never linked to a local identity via NIP-42.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,

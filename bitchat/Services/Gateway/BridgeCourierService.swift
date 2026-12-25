@@ -79,6 +79,9 @@ final class BridgeCourierService {
                 completion(false)
                 return
             }
+            // Courier drops deliberately omit `authenticationIdentity` (nil ->
+            // NIP-42 disabled, fail closed): drops use throwaway keys and
+            // rotating recipient tags that must never be linked by a stable key.
             relayManager.sendEventImmediately(
                 event,
                 isolationContext: Self.isolationContext,
@@ -88,6 +91,7 @@ final class BridgeCourierService {
         openSubscription = { [weak self, weak relayManager] tagsHex in
             guard let relayManager else { return }
             relayManager.unsubscribe(id: subscriptionID)
+            // Deliberately unauthenticated (`authenticationIdentity == nil`).
             relayManager.subscribe(
                 filter: .courierDrops(
                     recipientTagsHex: tagsHex,

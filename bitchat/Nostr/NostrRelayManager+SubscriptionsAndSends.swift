@@ -14,12 +14,19 @@ import Tor
 
 extension NostrRelayManager {
     /// Send an event to specified relays (or default relays if none specified).
+    ///
+    /// `authenticationIdentity` is the originating NIP-42 signer for this
+    /// delivery (channel identity for geohash paths, account identity for
+    /// account paths). Passing `nil` disables NIP-42 authentication for this
+    /// publication; a non-nil closure returning `nil` fails closed. A
+    /// gift-wrap event's ephemeral outer key must never be used here.
     func sendEvent(
         _ event: NostrEvent,
         to relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
         queueIfDisconnected: Bool = true,
-        requiresLocationAuthorization: Bool = false
+        requiresLocationAuthorization: Bool = false,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil
     ) {
         guard dependencies.activationAllowed() else { return }
         if requiresLocationAuthorization,
@@ -27,6 +34,7 @@ extension NostrRelayManager {
             return
         }
         let context = resolveIsolationContext(explicit: isolationContext, forEvent: event)
+        let queueID = nextPendingSendQueueID()
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
             let targetRelays = allowedRelayList(from: relayUrls ?? defaultRelays)
             guard !targetRelays.isEmpty else { return }
@@ -35,7 +43,9 @@ extension NostrRelayManager {
                 enqueuePendingSend(
                     event,
                     pendingPools: targetPools,
-                    requiresLocationAuthorization: requiresLocationAuthorization
+                    requiresLocationAuthorization: requiresLocationAuthorization,
+                    queueID: queueID,
+                    authenticationIdentity: authenticationIdentity
                 )
             }
             ensureConnections(to: targetRelays, isolationContext: context)
@@ -62,15 +72,29 @@ extension NostrRelayManager {
                 }
                 if queueIfDisconnected {
                     sendFireAndForgetToRelay(
+                        queueID: queueID,
                         event: event,
                         encodedMessage: message,
                         connection: connection,
                         poolKey: poolKey,
                         requiresLocationAuthorization: requiresLocationAuthorization,
                         enqueuedAt: now,
-                        retryCount: 0
+                        retryCount: 0,
+                        authenticationIdentity: authenticationIdentity
                     )
                 } else {
+                    if let authenticationIdentity {
+                        recordAwaitingAuthOK(
+                            queueID: queueID,
+                            event: event,
+                            encodedMessage: message,
+                            poolKey: poolKey,
+                            authenticationIdentity: authenticationIdentity,
+                            requiresLocationAuthorization: requiresLocationAuthorization,
+                            queueIfDisconnected: false,
+                            enqueuedAt: now
+                        )
+                    }
                     sendEncodedToRelay(
                         event: event,
                         encodedMessage: message,
@@ -88,17 +112,22 @@ extension NostrRelayManager {
                 pendingPools: stillPending,
                 encodedMessage: encodedMessage,
                 requiresLocationAuthorization: requiresLocationAuthorization,
-                enqueuedAt: now
+                enqueuedAt: now,
+                queueID: queueID,
+                authenticationIdentity: authenticationIdentity
             )
         }
     }
 
     /// Attempts an event on target relays in the isolated pool and reports
     /// whether at least one relay explicitly accepted it via NIP-01 `OK`.
+    /// Passing a `nil` `authenticationIdentity` disables NIP-42 authentication
+    /// for this send (required for anonymous throwaway courier drops).
     func sendEventImmediately(
         _ event: NostrEvent,
         to relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil,
         completion: @escaping (Bool) -> Void
     ) {
         guard dependencies.activationAllowed() else {
@@ -174,9 +203,16 @@ extension NostrRelayManager {
             return
         }
 
+        let queueID = nextPendingSendQueueID()
         let token = UUID()
         let eventID = event.id
         let replaced = confirmedSends.removeValue(forKey: eventID)
+        if let replaced {
+            let replacedKey = String(replaced.queueID)
+            for state in authentication.values {
+                state.session.forgetEvent(replacedKey)
+            }
+        }
         replaced?.completion?(false)
 
         var pendingOKCountByPool: [RelayPoolKey: Int] = [:]
@@ -189,8 +225,10 @@ extension NostrRelayManager {
         }
 
         confirmedSends[eventID] = ConfirmedSendState(
+            queueID: queueID,
             token: token,
             event: event,
+            authenticationIdentity: authenticationIdentity,
             awaitingPools: connectedPoolSet,
             awaitingConnectPools: awaitingConnectPools,
             pendingOKCountByPool: pendingOKCountByPool,
@@ -269,7 +307,7 @@ extension NostrRelayManager {
         }
     }
 
-    private func finishConfirmedWrite(eventID: String, poolKey: RelayPoolKey, token: UUID, succeeded: Bool) {
+    func finishConfirmedWrite(eventID: String, poolKey: RelayPoolKey, token: UUID, succeeded: Bool) {
         guard var state = confirmedSends[eventID],
               state.pendingWriteTokensByPool[poolKey]?.remove(token) != nil else { return }
         if state.pendingWriteTokensByPool[poolKey]?.isEmpty == true {
@@ -290,11 +328,16 @@ extension NostrRelayManager {
         guard isAwaiting || isConnecting else { return }
 
         if accepted {
+            let queueKey = String(state.queueID)
+            for authState in authentication.values {
+                authState.session.forgetEvent(queueKey)
+            }
             let completion = state.completion
             state.completion = nil
             state.pendingOKCountByPool.removeAll()
             state.pendingWriteTokensByPool.removeAll()
             state.awaitingPools.removeAll()
+            state.authRetryingPools.removeAll()
             state.awaitingConnectPools.remove(poolKey)
             if state.awaitingConnectPools.isEmpty {
                 confirmedSends.removeValue(forKey: eventID)
@@ -317,9 +360,11 @@ extension NostrRelayManager {
             return
         }
 
+        authentication[poolKey]?.session.forgetEvent(String(state.queueID))
         state.pendingOKCountByPool.removeValue(forKey: poolKey)
         state.pendingWriteTokensByPool.removeValue(forKey: poolKey)
         state.awaitingPools.remove(poolKey)
+        state.authRetryingPools.remove(poolKey)
         state.awaitingConnectPools.remove(poolKey)
         if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
             confirmedSends.removeValue(forKey: eventID)
@@ -332,6 +377,10 @@ extension NostrRelayManager {
     func timeoutConfirmedSend(eventID: String, token: UUID) {
         guard let state = confirmedSends[eventID], state.token == token else { return }
         confirmedSends.removeValue(forKey: eventID)
+        let queueKey = String(state.queueID)
+        for authState in authentication.values {
+            authState.session.forgetEvent(queueKey)
+        }
         for poolKey in state.awaitingPools {
             probeKeepaliveNowIfIdle(for: poolKey)
         }
@@ -343,17 +392,20 @@ extension NostrRelayManager {
     }
 
     func sendFireAndForgetToRelay(
+        queueID: UInt64,
         event: NostrEvent,
         encodedMessage: String,
         connection: NostrRelayConnectionProtocol,
         poolKey: RelayPoolKey,
         requiresLocationAuthorization: Bool,
         enqueuedAt: Date,
-        retryCount: Int
+        retryCount: Int,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil
     ) {
         let writeKey = FireAndForgetWriteKey(eventID: event.id, poolKey: poolKey)
         let token = UUID()
         inFlightFireAndForgetWrites[writeKey] = InFlightFireAndForgetWrite(
+            queueID: queueID,
             token: token,
             connectionID: ObjectIdentifier(connection),
             event: event,
@@ -361,8 +413,21 @@ extension NostrRelayManager {
             poolKey: poolKey,
             requiresLocationAuthorization: requiresLocationAuthorization,
             enqueuedAt: enqueuedAt,
-            retryCount: retryCount
+            retryCount: retryCount,
+            authenticationIdentity: authenticationIdentity
         )
+        if let authenticationIdentity {
+            recordAwaitingAuthOK(
+                queueID: queueID,
+                event: event,
+                encodedMessage: encodedMessage,
+                poolKey: poolKey,
+                authenticationIdentity: authenticationIdentity,
+                requiresLocationAuthorization: requiresLocationAuthorization,
+                queueIfDisconnected: true,
+                enqueuedAt: enqueuedAt
+            )
+        }
         sendEncodedToRelay(
             event: event,
             encodedMessage: encodedMessage,
@@ -382,6 +447,7 @@ extension NostrRelayManager {
               entry.token == token else { return }
         inFlightFireAndForgetWrites.removeValue(forKey: key)
         guard !succeeded else { return }
+        removeAwaitingAuthOK(queueID: entry.queueID, poolKey: entry.poolKey)
         requeueFailedFireAndForgetWrite(entry)
         probeKeepaliveNowIfIdle(for: key.poolKey)
     }
@@ -399,6 +465,7 @@ extension NostrRelayManager {
             .compactMap { inFlightFireAndForgetWrites.removeValue(forKey: $0) }
             .sorted { $0.enqueuedAt < $1.enqueuedAt }
         for entry in entries {
+            removeAwaitingAuthOK(queueID: entry.queueID, poolKey: entry.poolKey)
             requeueFailedFireAndForgetWrite(entry)
         }
     }
@@ -420,12 +487,15 @@ extension NostrRelayManager {
         }
         let now = dependencies.now()
         guard !isPendingSendExpired(enqueuedAt: entry.enqueuedAt, now: now) else { return }
-        if let existingIndex = messageQueue.firstIndex(where: { $0.event.id == entry.event.id }) {
+        if let existingIndex = messageQueue.firstIndex(where: { $0.queueID == entry.queueID }) {
             messageQueue[existingIndex].pendingPools.insert(entry.poolKey)
             let priorRetries = messageQueue[existingIndex].retryCountByPool[entry.poolKey] ?? 0
             messageQueue[existingIndex].retryCountByPool[entry.poolKey] = max(priorRetries, nextRetry)
             if messageQueue[existingIndex].encodedMessage == nil {
                 messageQueue[existingIndex].encodedMessage = entry.encodedMessage
+            }
+            if messageQueue[existingIndex].authenticationIdentity == nil {
+                messageQueue[existingIndex].authenticationIdentity = entry.authenticationIdentity
             }
             return
         }
@@ -435,7 +505,9 @@ extension NostrRelayManager {
             encodedMessage: entry.encodedMessage,
             requiresLocationAuthorization: entry.requiresLocationAuthorization,
             enqueuedAt: entry.enqueuedAt,
-            retryCountByPool: [entry.poolKey: nextRetry]
+            retryCountByPool: [entry.poolKey: nextRetry],
+            queueID: entry.queueID,
+            authenticationIdentity: entry.authenticationIdentity
         )
     }
 
@@ -459,7 +531,9 @@ extension NostrRelayManager {
         encodedMessage: String? = nil,
         requiresLocationAuthorization: Bool,
         enqueuedAt: Date? = nil,
-        retryCountByPool: [RelayPoolKey: Int] = [:]
+        retryCountByPool: [RelayPoolKey: Int] = [:],
+        queueID: UInt64? = nil,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil
     ) {
         let now = dependencies.now()
         let timestamp = enqueuedAt ?? now
@@ -467,12 +541,14 @@ extension NostrRelayManager {
         messageQueue.removeAll { isPendingSendExpired(enqueuedAt: $0.enqueuedAt, now: now) }
         messageQueue.append(
             PendingSend(
+                queueID: queueID ?? nextPendingSendQueueID(),
                 event: event,
                 pendingPools: pendingPools,
                 encodedMessage: encodedMessage,
                 requiresLocationAuthorization: requiresLocationAuthorization,
                 enqueuedAt: timestamp,
-                retryCountByPool: retryCountByPool
+                retryCountByPool: retryCountByPool,
+                authenticationIdentity: authenticationIdentity
             )
         )
         let overflow = messageQueue.count - TransportConfig.nostrPendingSendQueueCap
@@ -514,13 +590,15 @@ extension NostrRelayManager {
                     }
                     if let message = item.encodedMessage {
                         sendFireAndForgetToRelay(
+                            queueID: item.queueID,
                             event: item.event,
                             encodedMessage: message,
                             connection: conn,
                             poolKey: target,
                             requiresLocationAuthorization: item.requiresLocationAuthorization,
                             enqueuedAt: item.enqueuedAt,
-                            retryCount: retryCount
+                            retryCount: retryCount,
+                            authenticationIdentity: item.authenticationIdentity
                         )
                     }
                 }
@@ -545,13 +623,15 @@ extension NostrRelayManager {
                     let retryCount = item.retryCountByPool.removeValue(forKey: poolKey) ?? 0
                     item.pendingPools.remove(poolKey)
                     sendFireAndForgetToRelay(
+                        queueID: item.queueID,
                         event: item.event,
                         encodedMessage: message,
                         connection: conn,
                         poolKey: poolKey,
                         requiresLocationAuthorization: item.requiresLocationAuthorization,
                         enqueuedAt: item.enqueuedAt,
-                        retryCount: retryCount
+                        retryCount: retryCount,
+                        authenticationIdentity: item.authenticationIdentity
                     )
                 }
                 if !item.pendingPools.isEmpty {
@@ -574,6 +654,9 @@ extension NostrRelayManager {
     /// Subscribe to events matching a filter. If `relayUrls` provided, targets only those relays.
     /// `allowsEOSEGrace` fires `onEOSE` 2 s after the first EOSE instead of waiting for every
     /// relay: opt in only when EOSE just ends a spinner and the subscription stays open.
+    /// `authenticationIdentity` is the originating NIP-42 signer for this
+    /// subscription. Passing `nil` disables NIP-42 authentication for this
+    /// subscription (anonymous reads never prove the persistent account key).
     func subscribe(
         filter: NostrFilter,
         id: String = UUID().uuidString,
@@ -581,7 +664,8 @@ extension NostrRelayManager {
         isolationContext: TorURLSession.IsolationContext? = nil,
         allowsEOSEGrace: Bool = false,
         handler: @escaping (NostrEvent) -> Void,
-        onEOSE: (() -> Void)? = nil
+        onEOSE: (() -> Void)? = nil,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil
     ) {
         guard dependencies.activationAllowed() else {
             onEOSE?()
@@ -619,9 +703,13 @@ extension NostrRelayManager {
             )
 
             let isIdenticalRequest = subscriptionRequestState[id] == requestState
+                && (subscriptionAuthentication[id] == nil) == (authenticationIdentity == nil)
             let withinCoalesceWindow = subscribeCoalesce[id].map { now.timeIntervalSince($0) < subscribeCoalesceInterval } ?? false
             if isIdenticalRequest && (withinCoalesceWindow || subscriptionStateExists(id: id, requestState: requestState)) {
                 messageHandlers[id] = handler
+                if let authenticationIdentity {
+                    subscriptionAuthentication[id] = authenticationIdentity
+                }
                 if let onEOSE {
                     if var tracker = eoseTrackers[id] {
                         let existing = tracker.callback
@@ -680,6 +768,11 @@ extension NostrRelayManager {
             }
             if desiredSet.isEmpty {
                 subscriptionRequestState.removeValue(forKey: id)
+                subscriptionAuthentication.removeValue(forKey: id)
+                subscriptionGeneration.removeValue(forKey: id)
+                for state in authentication.values {
+                    state.session.forgetSubscription(id)
+                }
                 inboundRouter.unregisterSubscriptionScope(subscriptionID: id)
                 messageHandlers.removeValue(forKey: id)
                 subscribeCoalesce.removeValue(forKey: id)
@@ -691,6 +784,18 @@ extension NostrRelayManager {
             // so `resetForNetworkRecovery()` and `recoverFailedRelays()` restore
             // the subscription once connectivity returns.
             subscriptionRequestState[id] = requestState
+            // A (re)subscribe with this id supersedes any pending relay
+            // authentication started for the previous subscription.
+            for state in authentication.values {
+                state.session.forgetSubscription(id)
+            }
+            nextSubscriptionGeneration &+= 1
+            subscriptionGeneration[id] = nextSubscriptionGeneration
+            if let authenticationIdentity {
+                subscriptionAuthentication[id] = authenticationIdentity
+            } else {
+                subscriptionAuthentication.removeValue(forKey: id)
+            }
             inboundRouter.registerSubscriptionScope(
                 subscriptionID: id,
                 contextKey: requestState.isolationContext.rawValue,
@@ -809,6 +914,7 @@ extension NostrRelayManager {
         for key in droppedInFlightKeys {
             inFlightFireAndForgetWrites.removeValue(forKey: key)
         }
+        dropAwaitingAuthOKDeliveries(for: poolKeys)
         let unblockedParkedEOSE: [() -> Void]
         if pruneSubscriptionIntent {
             let urlsByContext = Dictionary(grouping: poolKeys, by: \.context)
@@ -915,6 +1021,11 @@ extension NostrRelayManager {
         inboundRouter.removeRecentInboundEvents(forSubscriptionID: id)
         subscribeCoalesce.removeValue(forKey: id)
         subscriptionRequestState.removeValue(forKey: id)
+        subscriptionAuthentication.removeValue(forKey: id)
+        subscriptionGeneration.removeValue(forKey: id)
+        for state in authentication.values {
+            state.session.forgetSubscription(id)
+        }
         var unblockedCallbacks: [() -> Void] = []
         if let parked = pendingEOSECallbacks.removeValue(forKey: id) {
             unblockedCallbacks.append(parked.callback)
