@@ -100,7 +100,7 @@ extension ChatLiveVoiceContext {
 
 extension ChatViewModel: ChatLiveVoiceContext {
     var isViewingPublicMeshTimeline: Bool {
-        selectedPrivateChatPeer == nil && activeChannel == .mesh
+        isViewingNearbyMesh && selectedPrivateChatPeer == nil && activeChannel == .mesh
     }
 
     func appendPublicMeshMessage(_ message: BitchatMessage) {

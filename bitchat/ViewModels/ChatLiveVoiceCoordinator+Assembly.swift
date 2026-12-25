@@ -110,10 +110,11 @@ extension ChatLiveVoiceCoordinator {
                 chatKey: nil,
                 isChatMuted: false,
                 liveEnabled: liveVoiceEnabled(),
+                publicAutoPlay: publicAutoPlayEnabled(),
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         }
-        if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
+        if policyAllowsAutoPlay, isAppActiveForAutoPlay(), isViewing {
             assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()
