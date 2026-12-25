@@ -174,17 +174,23 @@ final class ChatMessageFormatter {
                     let cashuMatches = hints.hasCashu
                         ? Patterns.cashu.matches(in: content, options: [], range: fullRange)
                         : []
-                    let lightningMatches = hints.hasLightning
-                        ? Patterns.lightningScheme.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let bolt11Matches = hints.hasLightning
-                        ? Patterns.bolt11.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let lnurlMatches = hints.hasLightning
-                        ? Patterns.lnurl.matches(in: content, options: [], range: fullRange)
-                        : []
+                    let lightningSpans: [LightningLinkExtractor.MatchedSpan] = {
+                        guard hints.hasLightning else { return [] }
+                        let allowed = Set(message.contentScan.lightningLinks)
+                        return LightningLinkExtractor.extractDisplayedSpans(in: content, allowedLinks: allowed)
+                    }()
+                    let schemeLightningRanges = lightningSpans.filter(\.isSchemeURI).map(\.range)
+                    func isEmbeddedInSchemeLightning(_ range: NSRange) -> Bool {
+                        for schemeRange in schemeLightningRanges
+                        where range.location >= schemeRange.location && NSIntersectionRange(range, schemeRange).length > 0 {
+                            return true
+                        }
+                        return false
+                    }
 
-                    let mentionRanges = mentionMatches.map { $0.range(at: 0) }
+                    let mentionRanges = mentionMatches
+                        .map { $0.range(at: 0) }
+                        .filter { !isEmbeddedInSchemeLightning($0) }
                     func overlapsMention(_ range: NSRange) -> Bool {
                         for mentionRange in mentionRanges where NSIntersectionRange(range, mentionRange).length > 0 {
                             return true
@@ -220,34 +226,29 @@ final class ChatMessageFormatter {
                         && isStandaloneHashtag(match.range(at: 0)) {
                         allMatches.append((match.range(at: 0), "hashtag"))
                     }
-                    for match in mentionMatches {
-                        allMatches.append((match.range(at: 0), "mention"))
+                    for mentionRange in mentionRanges {
+                        allMatches.append((mentionRange, "mention"))
                     }
-                    for match in urlMatches where !overlapsMention(match.range) {
+
+                    var keptURLRanges: [NSRange] = []
+                    for match in urlMatches where !overlapsMention(match.range) && !isEmbeddedInSchemeLightning(match.range) {
                         allMatches.append((match.range, "url"))
+                        keptURLRanges.append(match.range)
                     }
                     for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
                         allMatches.append((match.range(at: 0), "cashu"))
                     }
-                    for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "lightning"))
-                    }
 
-                    let occupied = urlMatches.map(\.range) + lightningMatches.map { $0.range(at: 0) }
-                    func overlapsOccupied(_ range: NSRange) -> Bool {
-                        for occupiedRange in occupied where NSIntersectionRange(range, occupiedRange).length > 0 {
+                    func overlapsKeptURL(_ range: NSRange) -> Bool {
+                        for urlRange in keptURLRanges where NSIntersectionRange(range, urlRange).length > 0 {
                             return true
                         }
                         return false
                     }
 
-                    for match in bolt11Matches
-                    where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "bolt11"))
-                    }
-                    for match in lnurlMatches
-                    where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "lnurl"))
+                    for span in lightningSpans
+                    where !overlapsMention(span.range) && !overlapsKeptURL(span.range) {
+                        allMatches.append((span.range, "lightning"))
                     }
                     allMatches.sort { $0.range.location < $1.range.location }
 
@@ -324,7 +325,7 @@ final class ChatMessageFormatter {
                                 underlineStyle: geohashURL != nil ? .single : nil
                             )
                             result.append(AttributedString(matchText).mergingAttributes(tagStyle))
-                        } else if type == "cashu" || type == "lightning" || type == "bolt11" || type == "lnurl" {
+                        } else if type == "cashu" || type == "lightning" {
                             let spacer = AttributeContainer.chatStyle(
                                 foregroundColor: baseColor,
                                 font: isSelf
@@ -505,17 +506,23 @@ final class ChatMessageFormatter {
                 let cashuMatches = hints.hasCashu
                     ? Patterns.cashu.matches(in: content, options: [], range: fullRange)
                     : []
-                let lightningMatches = hints.hasLightning
-                    ? Patterns.lightningScheme.matches(in: content, options: [], range: fullRange)
-                    : []
-                let bolt11Matches = hints.hasLightning
-                    ? Patterns.bolt11.matches(in: content, options: [], range: fullRange)
-                    : []
-                let lnurlMatches = hints.hasLightning
-                    ? Patterns.lnurl.matches(in: content, options: [], range: fullRange)
-                    : []
+                let lightningSpans: [LightningLinkExtractor.MatchedSpan] = {
+                    guard hints.hasLightning else { return [] }
+                    let allowed = Set(message.contentScan.lightningLinks)
+                    return LightningLinkExtractor.extractDisplayedSpans(in: content, allowedLinks: allowed)
+                }()
+                let schemeLightningRanges = lightningSpans.filter(\.isSchemeURI).map(\.range)
+                func isEmbeddedInSchemeLightning(_ range: NSRange) -> Bool {
+                    for schemeRange in schemeLightningRanges
+                    where range.location >= schemeRange.location && NSIntersectionRange(range, schemeRange).length > 0 {
+                        return true
+                    }
+                    return false
+                }
 
-                let mentionRanges = mentionMatches.map { $0.range(at: 0) }
+                let mentionRanges = mentionMatches
+                    .map { $0.range(at: 0) }
+                    .filter { !isEmbeddedInSchemeLightning($0) }
                 func overlapsMention(_ range: NSRange) -> Bool {
                     for mentionRange in mentionRanges where NSIntersectionRange(range, mentionRange).length > 0 {
                         return true
@@ -549,30 +556,27 @@ final class ChatMessageFormatter {
                     && isStandaloneHashtag(match.range(at: 0)) {
                     allMatches.append((match.range(at: 0), "hashtag"))
                 }
-                for match in mentionMatches {
-                    allMatches.append((match.range(at: 0), "mention"))
+                for mentionRange in mentionRanges {
+                    allMatches.append((mentionRange, "mention"))
                 }
-                for match in urlMatches where !overlapsMention(match.range) {
+
+                var keptURLRanges: [NSRange] = []
+                for match in urlMatches where !overlapsMention(match.range) && !isEmbeddedInSchemeLightning(match.range) {
                     allMatches.append((match.range, "url"))
+                    keptURLRanges.append(match.range)
                 }
                 for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
                     allMatches.append((match.range(at: 0), "cashu"))
                 }
-                for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "lightning"))
-                }
-                let occupied = urlMatches.map(\.range) + lightningMatches.map { $0.range(at: 0) }
-                func overlapsOccupied(_ range: NSRange) -> Bool {
-                    for occupiedRange in occupied where NSIntersectionRange(range, occupiedRange).length > 0 {
+                func overlapsKeptURL(_ range: NSRange) -> Bool {
+                    for urlRange in keptURLRanges where NSIntersectionRange(range, urlRange).length > 0 {
                         return true
                     }
                     return false
                 }
-                for match in bolt11Matches where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "bolt11"))
-                }
-                for match in lnurlMatches where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "lnurl"))
+                for span in lightningSpans
+                where !overlapsMention(span.range) && !overlapsKeptURL(span.range) {
+                    allMatches.append((span.range, "lightning"))
                 }
                 allMatches.sort { $0.range.location < $1.range.location }
 
@@ -632,7 +636,7 @@ final class ChatMessageFormatter {
                             underlineStyle: geohashURL != nil ? .single : nil
                         )
                         result.append(AttributedString(matchText).mergingAttributes(tagStyle))
-                    } else if type == "cashu" || type == "lightning" || type == "bolt11" || type == "lnurl" {
+                    } else if type == "cashu" || type == "lightning" {
                         let spacer = AttributeContainer.chatStyle(
                             foregroundColor: bodyColor,
                             font: .bitchatSystem(size: 15, design: design)
