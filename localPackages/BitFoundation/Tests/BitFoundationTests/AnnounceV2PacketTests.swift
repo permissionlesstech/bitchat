@@ -22,6 +22,8 @@ struct AnnounceV2PacketTests {
         #expect(MessageType.announceV2.rawValue == 0x2C)
         #expect(MessageType(rawValue: 0x2C) == .announceV2)
         #expect(MessageType.announceV2.description == "announceV2")
+        // LIVE_VIDEO_V1 owns 0x2D; it must stay unassigned here.
+        #expect(MessageType(rawValue: 0x2D) == nil)
     }
 
     @Test func tagBlockIsSixtyFourBytes() {

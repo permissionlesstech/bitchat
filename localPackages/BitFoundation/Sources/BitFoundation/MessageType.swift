@@ -51,7 +51,9 @@ public enum MessageType: UInt8 {
     /// `fragmentStart` until #446), and a very old peer that still maps it to a
     /// fragment header would misparse presence as a partial message. Values
     /// after `voiceFrame` have only ever been allocated forward. `0x2A`/`0x2B`
-    /// are spoken for by the courier spray-ack work, hence `0x2C`.
+    /// are spoken for by the courier spray-ack work, hence `0x2C`. `0x2D` is
+    /// reserved for LIVE_VIDEO_V1 (`VIDEO_FRAME`); allocate the next new type
+    /// after that.
     ///
     /// Not emitted or consumed by the shipping mesh yet; see
     /// `docs/PEER-ID-ROTATION.md`.
