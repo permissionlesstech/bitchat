@@ -3,8 +3,9 @@
 // bitchat
 //
 // Persistence for private groups: symmetric keys in the keychain, metadata
-// (roster, name, epoch, and verified Nostr bindings) sealed at rest with
-// ChaCha20-Poly1305 in Application Support (RAM-only in Stealth Mode).
+// (roster, name, epoch, verified Nostr bindings, and who signed the recent
+// states) sealed at rest with ChaCha20-Poly1305 in Application Support
+// (RAM-only in Stealth Mode).
 // Both are dropped by the panic wipe.
 //
 // This is free and unencumbered software released into the public domain.
@@ -26,6 +27,95 @@ import AppKit
 @Observable
 @MainActor
 final class GroupStore {
+    /// Who signed the states this device applied for a group. The creator's
+    /// word on who is an admin is final, so a state the creator signs can
+    /// replace later states whose signers do not trace back to the admins it
+    /// names. The states themselves do not say who they build on, so this
+    /// record keeps it.
+    struct StateLineage: Codable, Equatable, Sendable {
+        /// A state that an admin other than the creator signed.
+        struct Step: Codable, Equatable, Sendable {
+            let epoch: UInt32
+            /// Fingerprint of the admin who signed the state, or nil when
+            /// this device made the change.
+            let signer: String?
+            /// The admins the state names.
+            let admins: [String]
+        }
+
+        static let maxSteps = 32
+
+        /// No state from the creator at or below this epoch replaces the
+        /// stored one. It is the epoch this device joined at or first kept
+        /// this record at, then the epoch of the last state from the creator,
+        /// or the epoch before it when the stored state stood against it.
+        var floorEpoch: UInt32
+        /// The states applied above `floorEpoch` that the creator did not
+        /// sign, oldest first, with one state for each epoch.
+        var steps: [Step] = []
+
+        /// The epoch of the stored state this record describes.
+        var currentEpoch: UInt32 { steps.last?.epoch ?? floorEpoch }
+
+        mutating func record(_ step: Step) {
+            // Two admins can sign the same epoch. The state that wins the key
+            // order replaces the other one, so only its step counts.
+            steps.removeAll { $0.epoch == step.epoch }
+            steps.append(step)
+            if steps.count > Self.maxSteps {
+                dropOneStep()
+            }
+        }
+
+        /// Notes that the stored state stands against a state from the
+        /// creator at `epoch`. The creator's older states no longer count. A
+        /// repeat of this one is still checked, because a state from an admin
+        /// that it does not name can replace the stored one before then.
+        mutating func raiseFloor(below epoch: UInt32) {
+            guard epoch > floorEpoch, epoch <= currentEpoch else { return }
+            floorEpoch = epoch - 1
+            steps.removeAll { $0.epoch < epoch }
+        }
+
+        /// Makes room in a full record. A step is not needed when it names
+        /// its own signer and the same admin signed the next step: `stands`
+        /// gives the same answer without it. The step before the last always
+        /// stays, because another state can still replace the last one. When
+        /// every step is needed, the oldest one goes.
+        private mutating func dropOneStep() {
+            let unneeded = steps.indices.dropLast(2).first { index in
+                let step = steps[index]
+                guard step.signer == steps[index + 1].signer else { return false }
+                return step.signer.map { step.admins.contains($0) } ?? true
+            }
+            steps.remove(at: unneeded ?? 0)
+        }
+
+        /// Whether the stored state stands once the creator has signed a state
+        /// at `epoch` that names `admins`. It stands when the creator would
+        /// accept it too: the first signer above `epoch` is one of `admins`,
+        /// and each later signer is an admin named by the step before it. A
+        /// step at `epoch` itself was made without the creator's state, so it
+        /// gives no one the role. As the stored state it stands only when the
+        /// creator's state names its signer, and the key order then decides.
+        func stands(
+            againstCreatorStateAt epoch: UInt32,
+            naming admins: [String],
+            localSigner: String
+        ) -> Bool {
+            guard epoch > floorEpoch, epoch <= currentEpoch else { return true }
+            var authorized = Set(admins)
+            if epoch == currentEpoch, let stored = steps.last {
+                return authorized.contains(stored.signer ?? localSigner)
+            }
+            for step in steps where step.epoch > epoch {
+                guard authorized.contains(step.signer ?? localSigner) else { return false }
+                authorized = Set(step.admins)
+            }
+            return true
+        }
+    }
+
     struct VerifiedMemberNostrBinding: Codable, Equatable, Sendable {
         let signingKey: Data
         let nostrPubkeyHex: String
@@ -54,6 +144,7 @@ final class GroupStore {
         let removedMemberships: [RemovedMembership]
         let groups: [BitchatGroup]
         let verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]]
+        let stateLineagesByGroupHex: [String: StateLineage]
         let locallyParticipatedGroupHexes: [String]
         let pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]]
 
@@ -62,6 +153,7 @@ final class GroupStore {
             case removedMemberships
             case groups
             case verifiedMemberBindingsByGroupHex
+            case stateLineagesByGroupHex
             case locallyParticipatedGroupHexes
             case pendingKeyDeliveriesByGroupHex
         }
@@ -71,6 +163,7 @@ final class GroupStore {
             removedMemberships: [RemovedMembership] = [],
             groups: [BitchatGroup],
             verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]],
+            stateLineagesByGroupHex: [String: StateLineage] = [:],
             locallyParticipatedGroupHexes: [String],
             pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:]
         ) {
@@ -78,6 +171,7 @@ final class GroupStore {
             self.removedMemberships = removedMemberships
             self.groups = groups
             self.verifiedMemberBindingsByGroupHex = verifiedMemberBindingsByGroupHex
+            self.stateLineagesByGroupHex = stateLineagesByGroupHex
             self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
             self.pendingKeyDeliveriesByGroupHex = pendingKeyDeliveriesByGroupHex
         }
@@ -90,6 +184,10 @@ final class GroupStore {
             self.verifiedMemberBindingsByGroupHex = try container.decodeIfPresent(
                 [String: [String: VerifiedMemberNostrBinding]].self,
                 forKey: .verifiedMemberBindingsByGroupHex
+            ) ?? [:]
+            self.stateLineagesByGroupHex = try container.decodeIfPresent(
+                [String: StateLineage].self,
+                forKey: .stateLineagesByGroupHex
             ) ?? [:]
             self.locallyParticipatedGroupHexes = try container.decodeIfPresent(
                 [String].self,
@@ -145,6 +243,7 @@ final class GroupStore {
     /// lazily on read whenever `groups` or `verifiedMemberBindingsByGroupID` mutates.
     @ObservationIgnored private var verifiedMemberIndexDirty = true
     @ObservationIgnored private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
+    @ObservationIgnored private var stateLineagesByGroupID: [Data: StateLineage] = [:]
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
     @ObservationIgnored private let writeGate = GenerationFence()
@@ -309,6 +408,48 @@ final class GroupStore {
         }
         keyCache[groupID] = fetched
         return fetched
+    }
+
+    /// Who signed the stored state of a group. A group whose state was stored
+    /// without this record starts at its stored epoch, so no earlier state
+    /// from the creator can replace it.
+    func stateLineage(forGroupID groupID: Data) -> StateLineage? {
+        guard let group = group(withID: groupID) else { return nil }
+        return lineage(forGroupID: groupID, atEpoch: group.epoch)
+    }
+
+    private func lineage(forGroupID groupID: Data, atEpoch epoch: UInt32) -> StateLineage {
+        if let stored = stateLineagesByGroupID[groupID], stored.currentEpoch == epoch {
+            return stored
+        }
+        return StateLineage(floorEpoch: epoch)
+    }
+
+    /// Records who signed the state just stored for `group`: an admin's
+    /// fingerprint, or nil when this device made the change. `previousEpoch`
+    /// is the epoch of the state it replaced, or nil for a new group.
+    func noteAppliedState(of group: BitchatGroup, signedBy signer: String?, replacingEpoch previousEpoch: UInt32?) {
+        guard groups.contains(where: { $0.groupID == group.groupID }) else { return }
+        var updated = lineage(forGroupID: group.groupID, atEpoch: previousEpoch ?? group.epoch)
+        if signer == group.creatorFingerprint {
+            updated = StateLineage(floorEpoch: group.epoch)
+        } else {
+            updated.record(StateLineage.Step(epoch: group.epoch, signer: signer, admins: group.adminFingerprints))
+        }
+        guard stateLineagesByGroupID[group.groupID] != updated else { return }
+        stateLineagesByGroupID[group.groupID] = updated
+        persist()
+    }
+
+    /// Records that the stored state of a group stands against a state that
+    /// the creator signed at `epoch`.
+    func noteCreatorState(forGroupID groupID: Data, atEpoch epoch: UInt32) {
+        guard let current = stateLineage(forGroupID: groupID) else { return }
+        var updated = current
+        updated.raiseFloor(below: epoch)
+        guard updated != current else { return }
+        stateLineagesByGroupID[groupID] = updated
+        persist()
     }
 
     /// Returns a member's x-only Nostr pubkey (64-hex) ONLY when that exact member
@@ -736,6 +877,7 @@ final class GroupStore {
             rotated.crewModeEnabled = crewModeEnabled
         }
         guard upsert(rotated, key: newKey) else { return nil }
+        noteAppliedState(of: rotated, signedBy: nil, replacingEpoch: existing.epoch)
         return (rotated, newKey)
     }
 
@@ -750,6 +892,7 @@ final class GroupStore {
             rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch))
         }
         groups.removeAll { $0.groupID == groupID }
+        stateLineagesByGroupID.removeValue(forKey: groupID)
         keyCache.removeValue(forKey: groupID)
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
         locallyParticipatedGroupIDs.remove(groupID)
@@ -776,6 +919,7 @@ final class GroupStore {
         }
         cachedEncryptionKey = nil
         groups.removeAll()
+        stateLineagesByGroupID.removeAll()
         keyCache.removeAll()
         removedMemberships.removeAll()
         verifiedMemberBindingsByGroupID.removeAll()
@@ -938,6 +1082,10 @@ final class GroupStore {
 
     private func makePersistedEnvelope() -> PersistedEnvelope {
         let validGroupIDs = Set(groups.map(\.groupID))
+        var encodedLineages: [String: StateLineage] = [:]
+        for (groupID, stored) in stateLineagesByGroupID where validGroupIDs.contains(groupID) {
+            encodedLineages[groupID.hexEncodedString()] = stored
+        }
         var encodedBindings: [String: [String: VerifiedMemberNostrBinding]] = [:]
         for (groupID, map) in verifiedMemberBindingsByGroupID where validGroupIDs.contains(groupID) && !map.isEmpty {
             encodedBindings[groupID.hexEncodedString()] = map
@@ -955,6 +1103,7 @@ final class GroupStore {
             removedMemberships: removedMemberships,
             groups: groups,
             verifiedMemberBindingsByGroupHex: encodedBindings,
+            stateLineagesByGroupHex: encodedLineages,
             locallyParticipatedGroupHexes: participatedHexes,
             pendingKeyDeliveriesByGroupHex: encodedPendingDeliveries
         )
@@ -1113,6 +1262,7 @@ final class GroupStore {
                     pairs: [(BitchatGroup, Data)],
                     removedMemberships: [RemovedMembership],
                     verifiedBindings: [Data: [String: VerifiedMemberNostrBinding]],
+                    lineages: [String: StateLineage],
                     participatedIDs: Set<Data>,
                     pendingDeliveries: [Data: [String: PendingKeyDelivery]],
                     encryptionKey: SymmetricKey?,
@@ -1200,6 +1350,7 @@ final class GroupStore {
                         pairs: pairs,
                         removedMemberships: envelope.removedMemberships,
                         verifiedBindings: decodedBindings,
+                        lineages: envelope.stateLineagesByGroupHex,
                         participatedIDs: decodedParticipated,
                         pendingDeliveries: decodedPending,
                         encryptionKey: loadedSymKey,
@@ -1216,7 +1367,7 @@ final class GroupStore {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let removals, let bindings, let lineages, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
                     }
@@ -1228,6 +1379,7 @@ final class GroupStore {
                     for (var group, keyData) in pairs {
                         guard !self.removedGroupIDsWhileUnavailable.contains(group.groupID),
                               seenGroupIDs.insert(group.groupID).inserted else { continue }
+                        self.stateLineagesByGroupID[group.groupID] = lineages[group.groupID.hexEncodedString()]
                         if let groupBindings = bindings[group.groupID] {
                             self.verifiedMemberBindingsByGroupID[group.groupID] = groupBindings
                             self.reconcileVerifiedBindings(for: &group)
@@ -1312,6 +1464,7 @@ final class GroupStore {
                   seenGroupIDs.insert(group.groupID).inserted else { continue }
             switch keychain.getIdentityKeyWithResult(forKey: Self.keychainKey(for: group.groupID)) {
             case .success(let keyData):
+                stateLineagesByGroupID[group.groupID] = envelope.stateLineagesByGroupHex[group.groupID.hexEncodedString()]
                 if let groupBindings = decodedBindings[group.groupID] {
                     verifiedMemberBindingsByGroupID[group.groupID] = groupBindings
                     reconcileVerifiedBindings(for: &group)

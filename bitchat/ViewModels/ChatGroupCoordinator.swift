@@ -591,6 +591,15 @@ private extension ChatGroupCoordinator {
             }
             if let existing,
                let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased() {
+                // A signer names its own Nostr key in the state it signs, and
+                // the signature check below ties that entry to the signing key
+                // stored for the signer. The stored roster cannot do that: any
+                // admin writes it, also the entries of the creator and of the
+                // other admins. So when the state names a Nostr key for its
+                // signer, only that key may have sent it.
+                if let named = state.members.first(where: { $0.fingerprint == state.signerFingerprint })?.nostrPubkeyHex {
+                    return named.lowercased() == senderNostrHex ? state.signerFingerprint : nil
+                }
                 if let matchedAdmin = existing.members.first(where: {
                     existing.isAdmin(fingerprint: $0.fingerprint)
                         && $0.nostrPubkeyHex?.lowercased() == senderNostrHex
@@ -642,6 +651,7 @@ private extension ChatGroupCoordinator {
         }
 
         let myFingerprint = context.myNoiseFingerprint()
+        var replacesFormerAdminState = false
 
         if let existing {
             // A group keeps the creator it was created with. The checks above
@@ -657,13 +667,33 @@ private extension ChatGroupCoordinator {
                 )
                 return
             }
+            // The creator's word on who is an admin is final. A state the
+            // creator signs replaces the stored one, also from a lower epoch
+            // or against a smaller key, when the stored one comes from a
+            // signer that the creator's state does not name as an admin. An
+            // admin the creator removed or demoted can therefore not keep
+            // members on a state of its own by signing far ahead or by
+            // choosing its key. Every other state keeps the order below,
+            // which deployed versions share.
+            replacesFormerAdminState = state.signerFingerprint == existing.creatorFingerprint
+                && context.groupStore.stateLineage(forGroupID: existing.groupID)?.stands(
+                    againstCreatorStateAt: state.epoch,
+                    naming: state.adminFingerprints,
+                    localSigner: myFingerprint
+                ) == false
+            // The stored state can also stand against the creator's state.
+            // Note that, so that an older state from the creator, which
+            // arrives late, does not replace it.
+            if state.signerFingerprint == existing.creatorFingerprint, !replacesFormerAdminState {
+                context.groupStore.noteCreatorState(forGroupID: existing.groupID, atEpoch: state.epoch)
+            }
             // Never regress the epoch: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
             // later re-invite.
-            guard state.epoch >= existing.epoch,
+            guard replacesFormerAdminState || state.epoch >= existing.epoch,
                   state.epoch <= BitchatGroup.maxEpoch,
-                  state.epoch - existing.epoch <= BitchatGroup.maxEpochStep else {
+                  replacesFormerAdminState || state.epoch - existing.epoch <= BitchatGroup.maxEpochStep else {
                 SecureLogger.warning("Dropping out-of-range group state (epoch \(state.epoch), current \(existing.epoch))", category: .security)
                 return
             }
@@ -672,6 +702,7 @@ private extension ChatGroupCoordinator {
             // smaller key so every admin and member converges to the exact same
             // key and roster regardless of message arrival order.
             if state.epoch == existing.epoch,
+               !replacesFormerAdminState,
                let existingKey = context.groupStore.key(forGroupID: existing.groupID),
                state.key != existingKey,
                !state.key.lexicographicallyPrecedes(existingKey) {
@@ -697,8 +728,13 @@ private extension ChatGroupCoordinator {
         }
 
         let isNewMembership = existing == nil
-        let replacedConcurrentKey = existing?.epoch == state.epoch
-            && context.groupStore.key(forGroupID: state.groupID).map { $0 != state.key } == true
+        let storedKey = context.groupStore.key(forGroupID: state.groupID)
+        let replacedConcurrentKey = (replacesFormerAdminState || existing?.epoch == state.epoch)
+            && storedKey.map { $0 != state.key } == true
+        // An admin sends the stored state again on every new session. Such a
+        // repeat says nothing new about where the state comes from, unless
+        // the creator signs it.
+        let repeatsStoredState = existing?.epoch == state.epoch && storedKey == state.key
         var sanitizedGroup = state.asGroup
         sanitizedGroup.name = trimmedName
         sanitizedGroup.members = enrichedRoutingMembers(
@@ -715,12 +751,27 @@ private extension ChatGroupCoordinator {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
         }
+        if !repeatsStoredState || state.signerFingerprint == state.creatorFingerprint {
+            context.groupStore.noteAppliedState(
+                of: sanitizedGroup,
+                signedBy: state.signerFingerprint,
+                replacingEpoch: existing?.epoch
+            )
+        }
+        if replacesFormerAdminState, let existing {
+            SecureLogger.warning(
+                "Group '\(trimmedName)' returned to the creator's state at epoch \(state.epoch): the state at epoch \(existing.epoch) came from an admin the creator no longer names",
+                category: .security
+            )
+        }
 
         if replacedConcurrentKey {
             messages.discardSupersededMessages(forGroupID: state.groupID)
         }
 
-        if !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
+        // Key deliveries owed for the replaced state are for a key that the
+        // group no longer uses.
+        if replacesFormerAdminState || !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
             context.groupStore.clearAllPendingKeyDeliveries(forGroupID: state.groupID)
         } else {
             keyDelivery.clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)
