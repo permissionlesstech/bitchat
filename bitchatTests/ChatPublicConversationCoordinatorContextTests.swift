@@ -416,9 +416,10 @@ struct ChatPublicConversationCoordinatorContextTests {
         context.activeChannel = .mesh
         // Clearing the mesh timeline writes MeshEchoSettings.clearedThrough to
         // UserDefaults.standard; don't leak that into other tests or the host app.
-        defer { MeshEchoSettings.reset() }
-
-        coordinator.clearCurrentPublicTimeline()
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            defer { MeshEchoSettings.reset() }
+            coordinator.clearCurrentPublicTimeline()
+        }
 
         #expect(context.clearedConversations == [.mesh])
         #expect(context.archivePurgeCount == 1)
