@@ -1276,6 +1276,80 @@ struct ChatViewModelDeliveryStatusTests {
         ))
         #expect(vm.hasPendingPushHandoffAck("courier-offline-2"))
     }
+
+    @Test("A mesh DM from a live multi-hop peer is acknowledged over the mesh while Nostr is live")
+    @MainActor
+    func multiHopMeshMessageIsAcknowledgedOverMesh() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let myIdentity = try NostrIdentity.generate()
+        let peerIdentity = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(myIdentity)
+
+        let peerKey = Data(repeating: 0x6E, count: 32)
+        let stablePeerID = PeerID(hexData: peerKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+        var nostrAckCount = 0
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { myIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    nostrAckCount += 1
+                    completion(true)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let mesh = MockTransport()
+        let peerIDs: Set<PeerID> = [stablePeerID, stablePeerID.toShort()]
+        mesh.reachablePeers = peerIDs
+        mesh.securePeers = peerIDs
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: mesh,
+            nostrTransport: nostr
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerKey,
+            nostrPubkey: peerIdentity.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        func receive(_ messageID: String) throws {
+            let payload = try #require(PrivateMessagePacket(messageID: messageID, content: "hi over mesh").encode())
+            vm.didReceiveTransportEvent(.noisePayloadReceived(
+                peerID: stablePeerID,
+                type: .privateMessage,
+                payload: payload,
+                timestamp: Date()
+            ))
+        }
+
+        try receive("multi-hop-1")
+        #expect(mesh.sentDeliveryAcks.map(\.messageID) == ["multi-hop-1"])
+
+        // The peer walks away and the mesh only retains them: Nostr takes over.
+        // The one relay event below also proves that the first ACK made none.
+        mesh.retainedPeers = peerIDs
+        try receive("walked-away-2")
+        #expect(await TestHelpers.waitUntil({ nostrAckCount > 0 }, timeout: TestConstants.settleTimeout))
+        #expect(nostrAckCount == 1)
+        #expect(mesh.sentDeliveryAcks.map(\.messageID) == ["multi-hop-1"])
+    }
 }
 
 // MARK: - Mock Delivery Context

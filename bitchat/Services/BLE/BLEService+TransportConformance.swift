@@ -66,6 +66,10 @@ extension BLEService: Transport {
         engine.isPeerReachable(peerID)
     }
 
+    func hasLiveRoute(to peerID: PeerID) -> Bool {
+        engine.hasLiveRoute(to: peerID)
+    }
+
     func canDeliverSecurely(to peerID: PeerID) -> Bool {
         engine.canDeliverSecurely(to: peerID)
     }

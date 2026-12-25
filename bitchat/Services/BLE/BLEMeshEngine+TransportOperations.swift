@@ -134,6 +134,10 @@ extension BLEMeshEngine {
         peerRegistry.isReachable(peerID, now: Date())
     }
 
+    func hasLiveRoute(to peerID: PeerID) -> Bool {
+        peerRegistry.hasLiveRoute(to: peerID, now: Date())
+    }
+
     func canDeliverSecurely(to peerID: PeerID) -> Bool {
         noiseService.hasEstablishedSession(with: peerID.toShort())
     }
