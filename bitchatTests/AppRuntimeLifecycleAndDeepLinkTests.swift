@@ -1395,6 +1395,20 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             defer { runtime.chatViewModel.groupStore.wipe() }
             runtime.chatViewModel.geohashNostrTransportStorage = geoNostrTransport
 
+            // Group delivery reads the relay state of this manager. The shared
+            // manager's state can change while other tests run.
+            var relayDependencies = NostrRelayManagerDependencies.live()
+            relayDependencies.activationAllowed = { false }
+            relayDependencies.mutualFavoritesPublisher = Empty().eraseToAnyPublisher()
+            relayDependencies.locationPermissionPublisher = Empty().eraseToAnyPublisher()
+            relayDependencies.selectedChannelPublisher = Empty().eraseToAnyPublisher()
+            relayDependencies.hasNostrGroupsPublisher = Empty().eraseToAnyPublisher()
+            relayDependencies.hasFollowedAuthorsPublisher = Empty().eraseToAnyPublisher()
+            relayDependencies.notificationCenter = NotificationCenter()
+            let relayManager = NostrRelayManager(dependencies: relayDependencies)
+            relayManager.isDMRelayConnected = true
+            runtime.chatViewModel.nostrRelayManager = relayManager
+
             // Drain the initial NostrTransport relayConnectivity startup hop before seeding pending work.
             await Task.yield()
 

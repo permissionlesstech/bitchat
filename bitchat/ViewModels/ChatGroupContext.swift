@@ -279,10 +279,13 @@ extension ChatViewModel: ChatGroupContext {
         fullNostrHex(forSenderPeerID: peerID)
     }
 
+    /// Reads the relay manager, not `NostrTransport.hasConnectedDMRelay`: that
+    /// cache updates in its own main-queue turn, so an observer of
+    /// `isDMRelayConnected` can run first and read the old value.
     func isNostrDMRelayConnected() -> Bool {
         networkActivationAllowed
             && isNostrActivationAllowed()
-            && (messageRouter.nostrTransport?.hasConnectedDMRelay ?? NostrRelayManager.shared.isDMRelayConnected)
+            && (nostrRelayManager ?? .shared).isDMRelayConnected
     }
 
     func isFingerprintBlocked(_ fingerprint: String) -> Bool {
