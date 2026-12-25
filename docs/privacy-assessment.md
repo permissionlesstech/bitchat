@@ -51,6 +51,16 @@ Ingress validates announce structure, sender binding, signatures, payload sizes,
 
 Residual risk: private-message metadata such as timing, radio adjacency, ciphertext size, rotating recipient tags, and relay connections remains observable. A compromised recipient device can disclose plaintext.
 
+## Verification and Vouching
+
+A device vouches for the contacts its user verified (`ChatVouchCoordinator`): it tells each verified contact which other identities the user verified, so that contact can mark them as vouched. The verification itself (QR scan, UWB Point-to-Verify, or marking a fingerprint as verified) is recorded in the local identity cache.
+
+- **What is sent, to whom, and when.** To a peer whose fingerprint the user verified, inside the established Noise session (`NoisePayloadType.vouch`, `0x12`): up to 16 attestations, one for each of the user's other most recently verified contacts. Each holds that contact's fingerprint and Ed25519 signing key and a send-time timestamp, under a signature from the sender's long-term Ed25519 signing key (`VouchAttestation`). A batch goes out when the session with the peer comes up, when the peer's announce is processed, or when the user verifies someone while the peer is connected, at most once per peer per 24 hours. The time of the last batch to each peer is kept in the identity cache.
+- **When nothing is sent.** In Stealth Mode; while **Vouch for Verified Contacts** is off (`VouchSettings`: on by default in Everyday Mode, and a stored "off" survives a panic wipe); to a peer the user blocked or no longer has verified; and about a contact the user blocked or no longer has verified. Blocking leaves a contact verified, so every batch checks both.
+- **What the receiver keeps.** A vouch is accepted only from a peer the receiver verified. The receiver stores voucher-to-vouchee pairs with their timestamps in its keychain identity cache, at most 8 vouchers per vouchee, and counts one for 30 days and only while the voucher is still verified. Receiving does not depend on the receiver's setting or privacy mode.
+
+Residual risk: every recipient learns which other identities the sender verified, and can recognise them on the mesh from their announces. The attestations name the vouched contact and are signed with the sender's long-term key, so a recipient who turns hostile, is compromised, or has their device seized holds evidence that the sender verified those identities, and anyone who knows the sender's public signing key can check it. A vouch cannot be withdrawn: blocking or unverifying a contact, entering Stealth Mode, or turning the setting off stops further batches, and what was sent is left to expire. Leaving Stealth Mode with the setting on resumes vouching for every verified contact, including those verified while in Stealth Mode. Authenticating vouches with the Noise session alone would make them deniable, but it changes the wire format between deployed peers and is not done.
+
 ## Public Gossip, Boards, and Media
 
 - Recent signed public mesh messages are archived in Application Support for up to 6 hours so gossip sync survives a relaunch and can cross mesh partitions.

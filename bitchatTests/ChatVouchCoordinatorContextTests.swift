@@ -4,7 +4,8 @@
 //
 // Exercises `ChatVouchCoordinator` against a mock `ChatVouchContext` —
 // proving the exchange policy (verified + capable peers only, batch cap,
-// 24h rate limit) and the accept policy (verified senders only, real
+// 24h rate limit, nothing while vouching is off, nothing to or about a
+// blocked peer) and the accept policy (verified senders only, real
 // Ed25519 signature verification, expiry) without a `ChatViewModel`.
 // Storage-level gates (self-vouch, already-verified vouchee, per-vouchee
 // cap) are covered by `SecureIdentityStateManagerVouchTests`.
@@ -53,6 +54,12 @@ private final class MockChatVouchContext: ChatVouchContext {
         markedBatchSent.append((fingerprint, date))
         lastBatchSentAt[fingerprint] = date
     }
+
+    // Sending policy
+    var isVouchingEnabled = true
+    var blockedFingerprints: Set<String> = []
+
+    func isFingerprintBlocked(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
 
     // Transport
     var capabilitiesByPeerID: [PeerID: PeerCapabilities] = [:]
@@ -247,6 +254,78 @@ struct ChatVouchCoordinatorContextTests {
         context.verifiedFingerprints.insert(freshFingerprint)
         context.capabilitiesByPeerID[freshPeer] = [.vouch]
         context.recentVerified = [withoutKey]
+        coordinator.peerAuthenticated(freshPeer, fingerprint: freshFingerprint)
+        #expect(context.sentVouchPayloads.count == 1)
+        #expect(!context.markedBatchSent.contains { $0.fingerprint == freshFingerprint })
+    }
+
+    // MARK: What the user allows
+
+    /// Every trigger, in the order a contact coming into range fires them.
+    @MainActor
+    private func fireEveryTrigger(_ coordinator: ChatVouchCoordinator) {
+        coordinator.peerAuthenticated(peerID, fingerprint: peerFingerprint)
+        coordinator.peersUpdated([peerID])
+        coordinator.vouchToConnectedVerifiedPeers()
+    }
+
+    @Test @MainActor
+    func noTriggerSendsWhileVouchingIsOff() {
+        let (context, coordinator) = makeVerifiedCapablePeer()
+        context.connectedPeerIDList = [peerID]
+        context.recentVerified = [String(repeating: "01", count: 32)]
+        context.signingKeysByFingerprint[context.recentVerified[0]] = Data(repeating: 0x33, count: 32)
+        context.isVouchingEnabled = false
+
+        fireEveryTrigger(coordinator)
+
+        #expect(context.sentVouchPayloads.isEmpty)
+        // A batch that was never sent does not use up the daily limit.
+        #expect(context.markedBatchSent.isEmpty)
+
+        // Turned back on, the next trigger sends it.
+        context.isVouchingEnabled = true
+        coordinator.peersUpdated([peerID])
+        #expect(context.sentVouchPayloads.count == 1)
+    }
+
+    @Test @MainActor
+    func noTriggerSendsToBlockedPeer() {
+        let (context, coordinator) = makeVerifiedCapablePeer()
+        context.connectedPeerIDList = [peerID]
+        context.recentVerified = [String(repeating: "01", count: 32)]
+        context.signingKeysByFingerprint[context.recentVerified[0]] = Data(repeating: 0x33, count: 32)
+        // Blocking does not remove verification, so the peer is still verified.
+        context.blockedFingerprints.insert(peerFingerprint)
+
+        fireEveryTrigger(coordinator)
+
+        #expect(context.sentVouchPayloads.isEmpty)
+        #expect(context.markedBatchSent.isEmpty)
+    }
+
+    @Test @MainActor
+    func batchLeavesOutBlockedContacts() throws {
+        let (context, coordinator) = makeVerifiedCapablePeer()
+        let kept = String(repeating: "01", count: 32)
+        let blocked = String(repeating: "02", count: 32)
+        context.recentVerified = [blocked, kept]
+        context.signingKeysByFingerprint[kept] = Data(repeating: 0x33, count: 32)
+        context.signingKeysByFingerprint[blocked] = Data(repeating: 0x44, count: 32)
+        context.blockedFingerprints.insert(blocked)
+
+        coordinator.peerAuthenticated(peerID, fingerprint: peerFingerprint)
+
+        let sent = try #require(context.sentVouchPayloads.first)
+        #expect(VouchAttestation.decodeList(from: sent.payload).map(\.voucheeFingerprintHex) == [kept])
+
+        // Only blocked contacts left to vouch for: nothing is sent or rate-stamped.
+        let freshPeer = PeerID(str: "aabbccddeeff0011")
+        let freshFingerprint = String(repeating: "0e", count: 32)
+        context.fingerprintsByPeerID[freshPeer] = freshFingerprint
+        context.verifiedFingerprints.insert(freshFingerprint)
+        context.capabilitiesByPeerID[freshPeer] = [.vouch]
+        context.recentVerified = [blocked]
         coordinator.peerAuthenticated(freshPeer, fingerprint: freshFingerprint)
         #expect(context.sentVouchPayloads.count == 1)
         #expect(!context.markedBatchSent.contains { $0.fingerprint == freshFingerprint })

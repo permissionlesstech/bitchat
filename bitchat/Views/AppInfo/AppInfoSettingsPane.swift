@@ -127,6 +127,27 @@ extension AppInfoView {
 
                     Divider().opacity(0.35)
 
+                    settingToggle(
+                        title: Text(String(localized: "app_info.settings.vouching.title", defaultValue: "Vouch for Verified Contacts", comment: "Title of the setting that controls whether the app tells each verified contact which other contacts the user verified")),
+                        subtitle: Text(String(localized: "app_info.settings.vouching.subtitle", defaultValue: "Tells each contact you verified who else you verified.", comment: "Subtitle explaining what the vouching toggle shares, and with whom")),
+                        isOn: Binding(
+                            get: { vouchForVerifiedContacts && privacyMode == .everyday },
+                            set: { newValue in
+                                vouchForVerifiedContacts = newValue
+                                VouchSettings.setEnabled(newValue)
+                            }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.vouching")
+                    if privacyMode == .stealth {
+                        Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
+
+                    Divider().opacity(0.35)
+
                     let previewsForcedOn = privacyMode == .stealth || !persistPrivateHistory
                     settingToggle(
                         title: Text(verbatim: Strings.Settings.hidePreviewsTitle),

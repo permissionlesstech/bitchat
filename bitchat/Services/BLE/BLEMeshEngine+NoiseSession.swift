@@ -524,9 +524,29 @@ extension BLEMeshEngine {
         onEngine { pendingNoiseSessionQueues.discardNostrRouteExchanges() }
     }
 
-    func canSendTypedNoisePayload(_ payload: Data) -> Bool {
-        payload.first != NoisePayloadType.nostrRouteExchange.rawValue
-            || PrivacyModeSettings.currentMode() != .stealth
+    func canSendTypedNoisePayload(_ payload: Data, to peerID: PeerID) -> Bool {
+        switch payload.first {
+        case NoisePayloadType.nostrRouteExchange.rawValue:
+            return PrivacyModeSettings.currentMode() != .stealth
+        case NoisePayloadType.vouch.rawValue:
+            return VouchSettings.isEnabled() && isVouchAllowed(payload, to: peerID)
+        default:
+            return true
+        }
+    }
+
+    /// False when the user has blocked, or no longer verifies, the recipient
+    /// or a contact in the list. A list can wait long for its handshake.
+    private func isVouchAllowed(_ payload: Data, to peerID: PeerID) -> Bool {
+        guard !isMeshPeerBlocked(peerID) else { return false }
+        if let recipientKey = noiseService.getPeerPublicKeyData(peerID.toShort()),
+           !identityManager.isVerified(fingerprint: recipientKey.sha256Fingerprint()) {
+            return false
+        }
+        return VouchAttestation.decodeList(from: Data(payload.dropFirst())).allSatisfy {
+            identityManager.isVerified(fingerprint: $0.voucheeFingerprintHex)
+                && !identityManager.isBlocked(fingerprint: $0.voucheeFingerprintHex)
+        }
     }
 
     func sendOrQueueNoisePayload(
@@ -549,7 +569,7 @@ extension BLEMeshEngine {
             return
         }
         // Check the live mode on the engine, after the caller's async hop.
-        guard canSendTypedNoisePayload(typedPayload) else { return }
+        guard canSendTypedNoisePayload(typedPayload, to: peerID) else { return }
         // Sessions and pending Noise queues are keyed by the short 16-hex
         // routing ID; callers (e.g. couriered DMs, offline-favorite threads)
         // may pass the full 64-hex noise key.
