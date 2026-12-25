@@ -2315,6 +2315,286 @@ struct NotificationServiceProcessorTests {
         #expect(consumedGroup.decryptedContent == nil)
     }
 
+    // MARK: - Group push dedup and silencing
+
+    /// Delivers group pushes to one device. Each call builds a new gift wrap,
+    /// as the sender's retries do.
+    private final class GroupPushHarness {
+        let suiteName = "nse-group-push-\(UUID().uuidString)"
+        let defaults: UserDefaults
+        let sender: NostrIdentity
+        let recipient: NostrIdentity
+        let signingKey = Curve25519.Signing.PrivateKey()
+        private var now = Date()
+
+        init() throws {
+            defaults = try #require(UserDefaults(suiteName: suiteName))
+            sender = try NostrIdentity.generate()
+            recipient = try NostrIdentity.generate()
+        }
+
+        deinit { defaults.removePersistentDomain(forName: suiteName) }
+
+        func sync(muted: [Data] = [], left: [Data: UInt32]? = [:], persistPrivateHistory: Bool = true) {
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: true,
+                persistPrivateHistory: persistPrivateHistory,
+                blockedPubkeys: [],
+                mutedGroupIDs: muted.map { $0.hexEncodedString() },
+                leftGroupEpochs: left.map { groups in
+                    Dictionary(uniqueKeysWithValues: groups.map { ($0.key.hexEncodedString(), $0.value) })
+                },
+                in: defaults
+            )
+        }
+
+        var syncedMetadata: NotificationServiceProcessor.SealedExtensionMetadata {
+            NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: recipient.privateKey)
+        }
+
+        var deliveredIDs: Set<String> {
+            Set(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) ?? [])
+        }
+
+        /// A `compressible` ciphertext makes the packet go out deflated.
+        func message(
+            groupID: Data,
+            epoch: UInt32 = 1,
+            compressible: Bool = false,
+            isSilentTelemetry: Bool = false
+        ) throws -> Data {
+            try GroupMessageEnvelope(
+                groupID: groupID,
+                epoch: epoch,
+                nonce: Data((0..<12).map { _ in UInt8.random(in: 0...255) }),
+                ciphertext: compressible
+                    ? Data(repeating: 0x5A, count: 400)
+                    : Data((0..<80).map { _ in UInt8.random(in: 0...255) }),
+                isSilentTelemetry: isSilentTelemetry
+            ).encode()
+        }
+
+        /// Signed anew on each call, so two invites for one epoch differ in bytes.
+        func invite(groupID: Data, epoch: UInt32, key: Data = Data(repeating: 0x42, count: 32)) throws -> Data {
+            let creator = GroupMember(
+                fingerprint: String(repeating: "c1", count: 32),
+                signingKey: signingKey.publicKey.rawRepresentation,
+                nickname: "creator"
+            )
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "trail crew",
+                epoch: epoch,
+                members: [creator],
+                creatorFingerprint: creator.fingerprint
+            )
+            let state = try #require(GroupStatePayload.makeSigned(
+                group: group,
+                key: key,
+                sign: { try? self.signingKey.signature(for: $0) }
+            ))
+            return try #require(state.encode())
+        }
+
+        func embeddedMessage(_ payload: Data) throws -> String {
+            try #require(NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+                payload: payload,
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201")
+            ))
+        }
+
+        func alertsForMessage(_ payload: Data) throws -> Bool {
+            try alerts(embeddedMessage(payload))
+        }
+
+        func alertsForInvite(_ payload: Data) throws -> Bool {
+            try alerts(NostrEmbeddedBitChat.encodeGroupStateForNostr(
+                type: .groupInvite,
+                payload: payload,
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201")
+            ))
+        }
+
+        private func alerts(_ embedded: String?) throws -> Bool {
+            now.addTimeInterval(25)
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: #require(embedded),
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: now
+            )
+            let content = UNMutableNotificationContent()
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            _ = try #require(NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            ))
+            return !NotificationServiceProcessor.shouldSuppressNotification(content)
+        }
+    }
+
+    @Test func resentGroupMessageAlertsOnce() throws {
+        let device = try GroupPushHarness()
+        let groupID = Data(repeating: 0x11, count: 16)
+        let message = try device.message(groupID: groupID)
+        #expect(try device.alertsForMessage(message))
+        for _ in 0..<3 {
+            #expect(try !device.alertsForMessage(message))
+        }
+        #expect(try device.alertsForMessage(device.message(groupID: groupID)))
+    }
+
+    @Test func resentGroupInviteAlertsOncePerEpochAndKey() throws {
+        let device = try GroupPushHarness()
+        let groupID = Data(repeating: 0x11, count: 16)
+        let first = try device.invite(groupID: groupID, epoch: 2)
+        let resigned = try device.invite(groupID: groupID, epoch: 2)
+        #expect(first != resigned)
+        #expect(try device.alertsForInvite(first))
+        #expect(try !device.alertsForInvite(resigned))
+        #expect(try device.alertsForInvite(device.invite(groupID: groupID, epoch: 3)))
+        // A forged invite with another key cannot use up the real invite's ID.
+        let otherKey = try device.invite(groupID: groupID, epoch: 2, key: Data(repeating: 0x43, count: 32))
+        #expect(try device.alertsForInvite(otherKey))
+    }
+
+    /// The delivered list is not sealed. A shared ID would link two members'
+    /// phones to one group, and a phone to a recorded packet.
+    @Test func groupDeliveryIDsDifferOnEachDevice() throws {
+        let first = try GroupPushHarness()
+        let second = try GroupPushHarness()
+        let groupID = Data(repeating: 0x11, count: 16)
+        let message = try first.message(groupID: groupID)
+        let invite = try first.invite(groupID: groupID, epoch: 2)
+        for device in [first, second] {
+            #expect(try device.alertsForMessage(message))
+            #expect(try device.alertsForInvite(invite))
+        }
+        // Per push: the gift wrap ID, the rumor ID and the group delivery ID.
+        #expect(first.deliveredIDs.count == 6)
+        #expect(first.deliveredIDs.isDisjoint(with: second.deliveredIDs))
+        #expect(first.deliveredIDs.allSatisfy { $0.count == 64 && $0.allSatisfy(\.isHexDigit) })
+    }
+
+    @Test func mutedGroupMessagesDoNotAlert() throws {
+        let device = try GroupPushHarness()
+        let muted = Data(repeating: 0x11, count: 16)
+        let other = Data(repeating: 0x22, count: 16)
+        device.sync(muted: [muted])
+        #expect(try !device.alertsForMessage(device.message(groupID: muted)))
+        #expect(try !device.alertsForMessage(device.message(groupID: muted, epoch: 9)))
+        #expect(try device.alertsForMessage(device.message(groupID: other)))
+
+        device.sync(muted: [])
+        #expect(try device.alertsForMessage(device.message(groupID: muted)))
+    }
+
+    @Test func leftGroupMessagesDoNotAlertUntilANewInvite() throws {
+        let device = try GroupPushHarness()
+        let left = Data(repeating: 0x11, count: 16)
+        device.sync(left: [left: 4])
+        #expect(try !device.alertsForMessage(device.message(groupID: left, epoch: 3)))
+        #expect(try !device.alertsForMessage(device.message(groupID: left, epoch: 4)))
+        // A new invite has a later epoch. It and its messages alert while the
+        // app is closed, as `GroupStore.isRemoved` lets them through.
+        #expect(try device.alertsForInvite(device.invite(groupID: left, epoch: 5)))
+        #expect(try device.alertsForMessage(device.message(groupID: left, epoch: 5)))
+
+        // A sync before the group roster loads keeps the earlier list.
+        device.sync(left: nil)
+        #expect(try !device.alertsForMessage(device.message(groupID: left, epoch: 4)))
+
+        device.sync(left: [:])
+        #expect(try device.alertsForMessage(device.message(groupID: left, epoch: 4)))
+    }
+
+    /// With local history off, group state stays in RAM. The left groups are
+    /// not written, and a list from before the switch is cleared.
+    @Test func leftGroupsAreNotStoredWhileLocalHistoryIsOff() throws {
+        let device = try GroupPushHarness()
+        let left = Data(repeating: 0x11, count: 16)
+        let muted = Data(repeating: 0x22, count: 16)
+        device.sync(muted: [muted], left: [left: 4])
+        #expect(device.syncedMetadata.leftGroupEpochs == [left.hexEncodedString(): 4])
+
+        device.sync(muted: [muted], left: nil, persistPrivateHistory: false)
+        #expect(device.syncedMetadata.leftGroupEpochs.isEmpty)
+
+        device.sync(muted: [muted], left: [left: 4], persistPrivateHistory: false)
+        #expect(device.syncedMetadata.leftGroupEpochs.isEmpty)
+        #expect(device.syncedMetadata.mutedGroupIDs == [muted.hexEncodedString()])
+        #expect(try device.alertsForMessage(device.message(groupID: left, epoch: 4)))
+        #expect(try !device.alertsForMessage(device.message(groupID: muted)))
+    }
+
+    @Test func compressedGroupMessagesAreReadLikePlainOnes() throws {
+        let device = try GroupPushHarness()
+        let left = Data(repeating: 0x11, count: 16)
+        let joined = Data(repeating: 0x22, count: 16)
+        device.sync(left: [left: 1])
+
+        let compressed = try device.message(groupID: left, compressible: true)
+        let packet = try #require(Base64URLCoding.decode(String(device.embeddedMessage(compressed).dropFirst("bitchat1:".count))))
+        #expect(packet[11] & 0x04 != 0, "the packet must go out compressed for this test to mean anything")
+        #expect(try !device.alertsForMessage(compressed))
+        #expect(try device.alertsForMessage(device.message(groupID: joined, compressible: true)))
+    }
+
+    /// Crew location pins are silent telemetry. They must not alert.
+    @Test func silentGroupTelemetryDoesNotAlert() throws {
+        let device = try GroupPushHarness()
+        let groupID = Data(repeating: 0x11, count: 16)
+        #expect(try !device.alertsForMessage(device.message(groupID: groupID, isSilentTelemetry: true)))
+        #expect(try !device.alertsForMessage(device.message(groupID: groupID, compressible: true, isSilentTelemetry: true)))
+        #expect(try device.alertsForMessage(device.message(groupID: groupID)))
+    }
+
+    /// The app's decoder keeps the last valid group ID field. A decoy field in
+    /// front must not make the extension alert for a muted group.
+    @Test func decoyGroupIDFieldDoesNotBypassMute() throws {
+        let device = try GroupPushHarness()
+        let muted = Data(repeating: 0x11, count: 16)
+        let decoy = Data(repeating: 0x33, count: 16)
+        device.sync(muted: [muted])
+
+        let crafted = Data([0x01, 0x00, 0x10]) + decoy + (try device.message(groupID: muted))
+        #expect(GroupMessageEnvelope.decode(crafted)?.groupID == muted)
+        #expect(try !device.alertsForMessage(crafted))
+    }
+
+    @Test func metadataSealedBeforeGroupFieldsStillOpens() throws {
+        let key = Data(repeating: 0x07, count: 32)
+        let blocked = String(repeating: "b", count: 64)
+        let sealed = try #require(NotificationServiceProcessor.sealMetadata(.init(blockedPubkeys: [blocked]), nostrPrivateKey: key))
+        let sealingKey = NotificationServiceProcessor.metadataSealingKey(nostrPrivateKey: key)
+        // The earlier format ends before the two 4-byte counts of the empty
+        // muted-group list and left-group map.
+        let earlier = try SealedEnvelopeCodec.open(sealed, using: sealingKey).dropLast(8)
+        let resealed = try SealedEnvelopeCodec.seal(Data(earlier), using: sealingKey)
+        let opened = try #require(NotificationServiceProcessor.openMetadata(resealed, nostrPrivateKey: key))
+        #expect(opened.blockedPubkeys == [blocked])
+        #expect(opened.mutedGroupIDs.isEmpty)
+        #expect(opened.leftGroupEpochs.isEmpty)
+    }
+
+    @Test func groupFieldsSurviveSealing() throws {
+        let key = Data(repeating: 0x07, count: 32)
+        let groupID = String(repeating: "1", count: 32)
+        let sealed = try #require(NotificationServiceProcessor.sealMetadata(
+            .init(mutedGroupIDs: [groupID], leftGroupEpochs: [groupID: 7]),
+            nostrPrivateKey: key
+        ))
+        let opened = try #require(NotificationServiceProcessor.openMetadata(sealed, nostrPrivateKey: key))
+        #expect(opened.mutedGroupIDs == [groupID])
+        #expect(opened.leftGroupEpochs == [groupID: 7])
+    }
+
     private func makeCustomNIP17GiftWrap(
         rumorDict: [String: Any],
         sender: NostrIdentity,

@@ -340,9 +340,14 @@ enum PushNotificationExtensionBridge {
         blockedPubkeys: [String]? = nil,
         mutedPubkeys: [String]? = nil,
         ephemeralPubkeys: [String]? = nil,
+        mutedGroupIDs: [String]? = nil,
+        leftGroupEpochs: [String: UInt32]? = nil,
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
+        // Group state stays in RAM while local history is off, so the left
+        // groups are not written then, and an earlier list is cleared.
+        let leftGroupEpochs = persistPrivateHistory ? leftGroupEpochs : [:]
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
             pendingSeenState.withLock { state in
@@ -381,7 +386,7 @@ enum PushNotificationExtensionBridge {
                     || store.object(forKey: peerIDsKey) != nil
                     || store.object(forKey: blockedPubkeysKey) != nil
                     || store.object(forKey: mutedPubkeysKey) != nil
-                if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || ephemeralPubkeys != nil || hasLegacyPlaintext {
+                if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || ephemeralPubkeys != nil || mutedGroupIDs != nil || leftGroupEpochs != nil || hasLegacyPlaintext {
                     var metadata = NotificationServiceProcessor.loadMetadata(
                         from: store,
                         nostrPrivateKey: nostrPrivateKey
@@ -400,6 +405,12 @@ enum PushNotificationExtensionBridge {
                     }
                     if let ephemeralPubkeys {
                         metadata.ephemeralPubkeys = ephemeralPubkeys
+                    }
+                    if let mutedGroupIDs {
+                        metadata.mutedGroupIDs = mutedGroupIDs
+                    }
+                    if let leftGroupEpochs {
+                        metadata.leftGroupEpochs = leftGroupEpochs
                     }
                     if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
                         store.set(sealed, forKey: sealedMetadataKey)

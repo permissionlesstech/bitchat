@@ -48,23 +48,32 @@ enum NotificationServiceProcessor {
         var blockedPubkeys: [String]
         var mutedPubkeys: [String]
         var ephemeralPubkeys: [String]
+        /// Hex IDs of muted groups.
+        var mutedGroupIDs: [String]
+        /// Groups this device left or was removed from, by hex ID, with the
+        /// key epoch through which their messages are dropped.
+        var leftGroupEpochs: [String: UInt32]
 
         init(
             peerNames: [String: String] = [:],
             peerIDs: [String: String] = [:],
             blockedPubkeys: [String] = [],
             mutedPubkeys: [String] = [],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            mutedGroupIDs: [String] = [],
+            leftGroupEpochs: [String: UInt32] = [:]
         ) {
             self.peerNames = peerNames
             self.peerIDs = peerIDs
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.mutedGroupIDs = mutedGroupIDs
+            self.leftGroupEpochs = leftGroupEpochs
         }
 
         enum CodingKeys: String, CodingKey {
-            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys
+            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys, mutedGroupIDs, leftGroupEpochs
         }
 
         init(from decoder: Decoder) throws {
@@ -74,6 +83,8 @@ enum NotificationServiceProcessor {
             blockedPubkeys = try c.decodeIfPresent([String].self, forKey: .blockedPubkeys) ?? []
             mutedPubkeys = try c.decodeIfPresent([String].self, forKey: .mutedPubkeys) ?? []
             ephemeralPubkeys = try c.decodeIfPresent([String].self, forKey: .ephemeralPubkeys) ?? []
+            mutedGroupIDs = try c.decodeIfPresent([String].self, forKey: .mutedGroupIDs) ?? []
+            leftGroupEpochs = try c.decodeIfPresent([String: UInt32].self, forKey: .leftGroupEpochs) ?? [:]
         }
     }
 
@@ -143,6 +154,13 @@ enum NotificationServiceProcessor {
         }
     }
 
+    /// The unencrypted group ID (hex) and key epoch of a group chat message.
+    /// The epoch is nil when the app's decoder would reject it.
+    struct GroupMessageRef: Equatable {
+        let groupID: String
+        let epoch: UInt32?
+    }
+
     struct DecryptedPushDM: Equatable {
         let recipientPubkeyHex: String
         let senderPubkeyHex: String
@@ -155,6 +173,9 @@ enum NotificationServiceProcessor {
         let isBitChatEmbedded: Bool
         let isLegacyV2: Bool
         let isGroupMessage: Bool
+        /// Set for a group chat message. Nil for invites, which must still
+        /// alert after the user left the group.
+        let groupMessage: GroupMessageRef?
 
         init(
             recipientPubkeyHex: String,
@@ -167,7 +188,8 @@ enum NotificationServiceProcessor {
             isSilentControl: Bool,
             isBitChatEmbedded: Bool = false,
             isLegacyV2: Bool = false,
-            isGroupMessage: Bool = false
+            isGroupMessage: Bool = false,
+            groupMessage: GroupMessageRef? = nil
         ) {
             self.recipientPubkeyHex = recipientPubkeyHex
             self.senderPubkeyHex = senderPubkeyHex
@@ -180,6 +202,7 @@ enum NotificationServiceProcessor {
             self.isBitChatEmbedded = isBitChatEmbedded
             self.isLegacyV2 = isLegacyV2
             self.isGroupMessage = isGroupMessage
+            self.groupMessage = groupMessage
         }
     }
 
@@ -324,6 +347,7 @@ enum NotificationServiceProcessor {
 
     private static func shouldSuppressDelivery(
         senderHex: String,
+        groupMessage: GroupMessageRef?,
         candidateIDs: [String],
         metadata: SealedExtensionMetadata,
         deliveredSet: Set<String>,
@@ -333,6 +357,17 @@ enum NotificationServiceProcessor {
         let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
         if blockedPubkeys.contains(senderHex) || mutedPubkeys.contains(senderHex) {
             return true
+        }
+        if let groupMessage {
+            if metadata.mutedGroupIDs.contains(groupMessage.groupID) {
+                return true
+            }
+            // Mirrors `GroupStore.isRemoved`: a later epoch can belong to a
+            // new invite, so it alerts.
+            if let leftEpoch = metadata.leftGroupEpochs[groupMessage.groupID],
+               groupMessage.epoch.map({ $0 <= leftEpoch }) ?? true {
+                return true
+            }
         }
         return candidateIDs.contains { deliveredSet.contains($0) || seenSet.contains($0) }
     }
@@ -474,6 +509,7 @@ enum NotificationServiceProcessor {
             .filter { !$0.isEmpty }
         if decrypted.isSilentControl || shouldSuppressDelivery(
             senderHex: senderHex,
+            groupMessage: decrypted.groupMessage,
             candidateIDs: candidateIDs,
             metadata: initialMetadata,
             deliveredSet: initialDeliveredSet,
@@ -526,6 +562,7 @@ enum NotificationServiceProcessor {
 
                 if shouldSuppressDelivery(
                     senderHex: senderHex,
+                    groupMessage: decrypted.groupMessage,
                     candidateIDs: candidateIDs,
                     metadata: liveMetadata,
                     deliveredSet: Set(delivered),

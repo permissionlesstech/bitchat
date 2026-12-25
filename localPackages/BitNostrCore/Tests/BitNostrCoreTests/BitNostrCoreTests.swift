@@ -134,6 +134,29 @@ struct BitNostrCoreTests {
         #expect(inflated == raw)
     }
 
+    @Test("EmbeddedBitChatCodec.groupField keeps the last matching field, as the group decoders do")
+    func groupFieldKeepsLastMatchingField() {
+        func field(_ type: UInt8, _ value: [UInt8]) -> Data {
+            Data([type, UInt8(value.count >> 8), UInt8(value.count & 0xFF)] + value)
+        }
+        let data = field(0x01, [0xAA, 0xAA]) + field(0x02, [0x07]) + field(0x01, [0xBB, 0xBB]) + field(0x01, [0xCC])
+
+        #expect(EmbeddedBitChatCodec.groupField(0x01, in: data) == Data([0xCC]))
+        #expect(EmbeddedBitChatCodec.groupField(0x01, length: 2, in: data) == Data([0xBB, 0xBB]))
+        #expect(EmbeddedBitChatCodec.groupField(0x02, in: data) == Data([0x07]))
+        #expect(EmbeddedBitChatCodec.groupField(0x09, in: data) == nil)
+        #expect(EmbeddedBitChatCodec.groupField(0x01, length: 3, in: data) == nil)
+        #expect(EmbeddedBitChatCodec.groupField(0x01, in: Data()) == nil)
+
+        // Malformed framing anywhere rejects the whole payload, as the app does.
+        #expect(EmbeddedBitChatCodec.groupField(0x01, in: data + Data([0x05, 0x00])) == nil)
+        #expect(EmbeddedBitChatCodec.groupField(0x01, in: data + Data([0x05, 0x00, 0x04, 0x01])) == nil)
+
+        // The search must work on a slice that does not start at index 0.
+        let padded = Data([0xFF, 0xFF]) + data
+        #expect(EmbeddedBitChatCodec.groupField(0x01, length: 2, in: padded.dropFirst(2)) == Data([0xBB, 0xBB]))
+    }
+
     @Test("SealedEnvelopeCodec roundtrips raw, magic+AAD, and legacy empty-AAD fallback")
     func sealedEnvelopeCodecRoundtrip() throws {
         struct Record: Codable, Equatable {

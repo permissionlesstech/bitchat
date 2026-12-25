@@ -55,6 +55,9 @@ final class PushWakeupService {
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
         let ephemeralPubkeys: [String]
+        let mutedGroupIDs: [String]
+        /// Nil until the group roster has loaded, which keeps the synced list.
+        let leftGroupEpochs: [String: UInt32]?
 
         init(
             nostrPrivateKey: Data,
@@ -64,7 +67,9 @@ final class PushWakeupService {
             peerIDs: [String: String],
             blockedPubkeys: [String],
             mutedPubkeys: [String],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            mutedGroupIDs: [String] = [],
+            leftGroupEpochs: [String: UInt32]? = nil
         ) {
             self.nostrPrivateKey = nostrPrivateKey
             self.hideMessagePreviews = hideMessagePreviews
@@ -74,6 +79,8 @@ final class PushWakeupService {
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.mutedGroupIDs = mutedGroupIDs
+            self.leftGroupEpochs = leftGroupEpochs
         }
     }
 
@@ -121,7 +128,9 @@ final class PushWakeupService {
                     peerIDs: payload.peerIDs,
                     blockedPubkeys: payload.blockedPubkeys,
                     mutedPubkeys: payload.mutedPubkeys,
-                    ephemeralPubkeys: payload.ephemeralPubkeys
+                    ephemeralPubkeys: payload.ephemeralPubkeys,
+                    mutedGroupIDs: payload.mutedGroupIDs,
+                    leftGroupEpochs: payload.leftGroupEpochs
                 )
             },
             now: @escaping @Sendable () -> Date
@@ -286,6 +295,7 @@ final class PushWakeupService {
     @ObservationIgnored private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
     @ObservationIgnored private var isPeerEphemeralProvider: (@MainActor (PeerID) -> Bool)?
     @ObservationIgnored private var ephemeralPeerIDsProvider: (@MainActor () -> Set<PeerID>)?
+    @ObservationIgnored private weak var groupStore: GroupStore?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -676,6 +686,15 @@ final class PushWakeupService {
         self.ephemeralPeerIDsProvider = provider
     }
 
+    /// Keeps the extension's list of left groups current as the user leaves or
+    /// rejoins groups.
+    func observeRemovedGroups(in groupStore: GroupStore) {
+        self.groupStore = groupStore
+        groupStore.onRemovedGroupsChanged = { [weak self] in
+            self?.syncExtensionBridgeIfAvailable()
+        }
+    }
+
     /// Mirrors the current Nostr private key, display-name map, blocklist, and
     /// conversation mute settings to the shared Keychain / App Group so
     /// `bitchatNotificationServiceExtension` can decrypt and filter push alerts on-device.
@@ -792,6 +811,9 @@ final class PushWakeupService {
                 }
             }
         }
+        let leftGroupEpochs = groupStore?.removedGroupEpochs.map { removed in
+            Dictionary(uniqueKeysWithValues: removed.map { ($0.key.hexEncodedString(), $0.value) })
+        }
         dependencies.syncExtensionBridge(
             ExtensionBridgeSyncPayload(
                 nostrPrivateKey: identity.privateKey,
@@ -801,7 +823,9 @@ final class PushWakeupService {
                 peerIDs: peerIDs,
                 blockedPubkeys: Array(blockedPubkeys),
                 mutedPubkeys: Array(mutedPubkeys),
-                ephemeralPubkeys: Array(ephemeralPubkeys)
+                ephemeralPubkeys: Array(ephemeralPubkeys),
+                mutedGroupIDs: mutedKeys.compactMap { PeerID(str: $0).groupIDData?.hexEncodedString() },
+                leftGroupEpochs: leftGroupEpochs
             )
         )
     }

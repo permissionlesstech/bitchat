@@ -72,6 +72,9 @@ struct AppRuntimeDependencies {
     var configurePushEphemeralPeerIDsProvider: ((@escaping @MainActor () -> Set<PeerID>) -> Void)? = { provider in
         PushWakeupService.shared.configureEphemeralPeerIDsProvider(provider)
     }
+    var observePushRemovedGroups: ((GroupStore) -> Void)? = { groupStore in
+        PushWakeupService.shared.observeRemovedGroups(in: groupStore)
+    }
     var refreshPushRegistrationIfNeeded: () async -> Void = {
         await PushWakeupService.shared.refreshRegistrationIfNeeded()
     }
@@ -203,6 +206,7 @@ struct AppRuntimeDependencies {
             rebuildTorURLSession: {},
             configurePushExtensionSyncProviders: { _, _, _, _ in },
             configurePushEphemeralPeerIDsProvider: nil,
+            observePushRemovedGroups: nil,
             refreshPushRegistrationIfNeeded: {},
             addCrewInviteFavorite: { _, _, _ in },
             hasLinkedDevices: { false },
