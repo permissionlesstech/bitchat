@@ -675,6 +675,9 @@ extension BLEMeshEngine {
                 // The first copy may have hit the rebind cooldown, which left
                 // the peer registered without a link.
                 if linkBindings.boundPeer(for: link) == claimedSenderID {
+                    // Before promotion, so no one sends under a cached session
+                    // this link has not proven.
+                    refreshNoiseSessionForVerifiedDirectLink(link: link, peerID: claimedSenderID)
                     promoteReboundPeerToConnected(claimedSenderID)
                 }
             }
