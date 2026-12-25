@@ -176,7 +176,7 @@ extension BLEMeshEngine {
         }
         let now = Date()
         guard linkAuth.permitRebind(
-            linkUUID: linkUUID,
+            link: link,
             now: now,
             cooldown: TransportConfig.bleLinkRebindCooldownSeconds
         ) else {
@@ -219,7 +219,8 @@ extension BLEMeshEngine {
         // connections outlived the relaunch that rotated the ID): cancel
         // them now instead of leaving ghost links that spray duplicate
         // traffic until the inactivity timeout.
-        cancelBoundPeripheralLinks(to: previousPeerID, keeping: linkUUID)
+        // No survivor to name: this link, if peripheral, is already rebound.
+        cancelBoundPeripheralLinks(to: previousPeerID, keeping: nil)
         // Links we cannot cancel (the remote owns its central connections)
         // must still stop claiming the dead identity, or it lingers as a
         // ghost peer that the NEW identity's own traffic keeps refreshing
