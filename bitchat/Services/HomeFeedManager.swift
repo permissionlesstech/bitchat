@@ -738,7 +738,7 @@ final class HomeFeedManager {
             createdAt: ts,
             nickname: nick,
             geohash: geohash,
-            expiresAt: expiresAt,
+            expiresAt: LocationNotesManager.Note.expiryWithinHorizon(expiresAt, now: now),
             isUrgent: false,
             rootEventID: threadRef?.rootEventID,
             replyToEventID: threadRef?.replyEventID,
