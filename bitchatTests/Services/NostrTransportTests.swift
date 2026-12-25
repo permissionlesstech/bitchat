@@ -1930,7 +1930,7 @@ struct NostrTransportTests {
                 registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
                 sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
                 scheduleAfter: { _, action in action() },
-                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                relayConnectivity: { ObservationToken.publisher { relayManager.isDMRelayConnected } },
                 peerInteropStore: NostrPeerInteropStore(),
                 sendEventIsolated: { event, ctx in
                     relayManager.sendEvent(event, isolationContext: ctx)

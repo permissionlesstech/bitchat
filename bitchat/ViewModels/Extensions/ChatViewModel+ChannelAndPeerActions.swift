@@ -308,12 +308,13 @@ extension ChatViewModel {
     }
 
     @MainActor
-    @objc func handlePeerStatusUpdate(_: Notification) {
+    func handlePeerStatusUpdate() {
         peerIdentityCoordinator.handlePeerStatusUpdate()
     }
 
-    @objc func handleFavoriteStatusChanged(_ notification: Notification) {
-        peerIdentityCoordinator.handleFavoriteStatusChanged(notification)
+    @MainActor
+    func handleFavoriteStatusChanged() {
+        peerIdentityCoordinator.handleFavoriteStatusChanged()
         groupCoordinator.refreshMemberNostrRoutingFromFavorites()
         syncDirectNostrRoutes()
     }
