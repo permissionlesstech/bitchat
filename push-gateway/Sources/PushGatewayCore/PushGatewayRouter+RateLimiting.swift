@@ -8,6 +8,11 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 extension PushGatewayRouter {
@@ -19,6 +24,38 @@ extension PushGatewayRouter {
             trimmed = String(trimmed.dropFirst("::ffff:".count))
         }
         return trimmed
+    }
+
+    /// The name the rate limiters count a client under. An IPv6 client is counted by its
+    /// /64: one subscriber usually holds a whole /64 and could otherwise use a new address
+    /// for every request. An IPv4 address is counted as itself, also when it arrives in an
+    /// IPv4-mapped IPv6 form.
+    internal static func rateLimitKey(forClientIP clientIP: String) -> String {
+        guard clientIP.contains(":") else { return clientIP }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, clientIP, &address) == 1 else { return clientIP }
+        let bytes = withUnsafeBytes(of: address) { Array($0) }
+        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+            return bytes[12...].map { String($0) }.joined(separator: ".")
+        }
+        return bytes[0..<8].map { String(format: "%02x", $0) }.joined() + "/64"
+    }
+
+    /// Refills `bucket` for the time since its last use and takes one token if it holds one.
+    private static func takeToken(
+        from bucket: inout TokenBucket?,
+        capacity: Double,
+        windowSeconds: Double = 60.0,
+        now: Date
+    ) -> Bool {
+        var refilled = bucket ?? TokenBucket(tokens: capacity, lastRefill: now)
+        let elapsed = max(0, now.timeIntervalSince(refilled.lastRefill))
+        refilled.tokens = min(capacity, refilled.tokens + elapsed * (capacity / windowSeconds))
+        refilled.lastRefill = now
+        defer { bucket = refilled }
+        guard refilled.tokens >= 1.0 else { return false }
+        refilled.tokens -= 1.0
+        return true
     }
 
     public func resolvedClientIP(for request: HTTPRequest) -> String {
@@ -34,17 +71,18 @@ extension PushGatewayRouter {
         return Self.normalizeClientIP(remoteAddress)
     }
 
+    /// `globalCapacity: nil` charges the client's own bucket only.
     private func consumeTokenBucket(
         clientIP: String,
         perIPCapacity: Double,
-        globalCapacity: Double,
+        globalCapacity: Double?,
         windowSeconds: Double = 60.0,
         ipBuckets: inout [String: TokenBucket],
         globalBucketStorage: inout TokenBucket?,
         now: Date
     ) -> Bool {
+        let clientIP = Self.rateLimitKey(forClientIP: clientIP)
         let perIPRefillPerSec = perIPCapacity / windowSeconds
-        let globalRefillPerSec = globalCapacity / windowSeconds
 
         var ipBucket = ipBuckets[clientIP] ?? TokenBucket(tokens: perIPCapacity, lastRefill: now)
         let ipElapsed = max(0, now.timeIntervalSince(ipBucket.lastRefill))
@@ -57,19 +95,18 @@ extension PushGatewayRouter {
             return false
         }
 
-        var globalBucket = globalBucketStorage ?? TokenBucket(tokens: globalCapacity, lastRefill: now)
-        let globalElapsed = max(0, now.timeIntervalSince(globalBucket.lastRefill))
-        globalBucket.tokens = min(globalCapacity, globalBucket.tokens + globalElapsed * globalRefillPerSec)
-        globalBucket.lastRefill = now
-
-        guard globalBucket.tokens >= 1.0 else {
-            globalBucketStorage = globalBucket
-            return false
+        if let globalCapacity {
+            guard Self.takeToken(
+                from: &globalBucketStorage,
+                capacity: globalCapacity,
+                windowSeconds: windowSeconds,
+                now: now
+            ) else {
+                return false
+            }
         }
 
         ipBucket.tokens -= 1.0
-        globalBucket.tokens -= 1.0
-        globalBucketStorage = globalBucket
 
         if ipBuckets[clientIP] == nil && ipBuckets.count >= Self.maxPreAuthIPBuckets {
             let staleCutoff = now.addingTimeInterval(-120)
@@ -94,19 +131,51 @@ extension PushGatewayRouter {
         return true
     }
 
-    /// Enforces pre-auth per-IP and global token-bucket rate limits BEFORE any NIP-98
-    /// Base64/JSON/SHA-256/Schnorr verification so attackers cannot burn CPU or Sybil-fill `maxPubkeys`.
+    /// Enforces the per-IP token bucket BEFORE any NIP-98 Base64/JSON/SHA-256/Schnorr
+    /// verification, so one client can force only a bounded amount of that work. Nothing
+    /// shared is charged here: a request that has not proved a key must not be able to
+    /// use up what signed requests need.
     internal func allowPreAuthRequest(_ request: HTTPRequest, now: Date) -> Bool {
         let clientIP = resolvedClientIP(for: request)
         return guardLock.withLock {
-            consumeTokenBucket(
+            var noSharedBucket: TokenBucket?
+            return consumeTokenBucket(
                 clientIP: clientIP,
                 perIPCapacity: preAuthPerIPCapacity,
-                globalCapacity: preAuthGlobalCapacity,
+                globalCapacity: nil,
                 ipBuckets: &preAuthIPBuckets,
-                globalBucketStorage: &preAuthGlobalBucket,
+                globalBucketStorage: &noSharedBucket,
                 now: now
             )
+        }
+    }
+
+    /// Decides in one step if a request with a valid signature may go on. Returns the
+    /// answer for a request that may not. `keyLimit: nil` checks only for a replay.
+    ///
+    /// All signed `/v1/*` requests share `signedGlobalBucket`. It bounds store writes,
+    /// fan-out to the other machines and test pushes. A replay and a key over its own
+    /// limit do not use it up. The key and the event ID take a place in their tables only
+    /// after all limits passed. Otherwise refused requests could fill the table of keys,
+    /// or push event IDs that are still valid out of the replay cache.
+    internal func refusalOfSignedRequest(
+        eventID: String,
+        keyLimit: (bucketKey: String, perMinute: Int)?,
+        now: Date
+    ) -> HTTPResponse? {
+        guardLock.withLock {
+            guard !hasSeenNIP98EventLocked(eventID, now: now) else {
+                return HTTPResponse(statusCode: 401, json: ["error": "Replayed NIP-98 authorization event."])
+            }
+            if let keyLimit {
+                guard isWithinRateLimitLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now),
+                      Self.takeToken(from: &signedGlobalBucket, capacity: signedGlobalCapacity, now: now),
+                      allowRateLimitedLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now) else {
+                    return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+                }
+            }
+            recordNIP98EventLocked(eventID, now: now)
+            return nil
         }
     }
 
@@ -212,74 +281,79 @@ extension PushGatewayRouter {
         }
     }
 
-    internal func recordNIP98EventIfFresh(_ eventID: String, now: Date) -> Bool {
-        guardLock.withLock {
-            let cutoff = now.addingTimeInterval(-Self.nip98ReplayTTLSeconds)
-            if let seenAt = seenNIP98EventIDs[eventID], seenAt >= cutoff {
-                return false
-            }
-            if seenNIP98EventIDs.count > Self.maxSeenNIP98Events / 2 {
-                let pruneDue = lastNIP98PruneAt.map { abs(now.timeIntervalSince($0)) >= Self.nip98PruneMinIntervalSeconds } ?? true
-                if pruneDue {
-                    pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
-                }
-            }
-            if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
-                pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
-                if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
-                    let oldest = seenNIP98EventIDs.sorted { $0.value < $1.value }.prefix(Self.maxSeenNIP98Events / 4)
-                    for (id, _) in oldest { seenNIP98EventIDs.removeValue(forKey: id) }
-                }
-            }
-            seenNIP98EventIDs[eventID] = now
-            return true
-        }
+    private func hasSeenNIP98EventLocked(_ eventID: String, now: Date) -> Bool {
+        guard let seenAt = seenNIP98EventIDs[eventID] else { return false }
+        return seenAt >= now.addingTimeInterval(-Self.nip98ReplayTTLSeconds)
     }
 
-    func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
-        guardLock.withLock {
-            let cutoff = now.addingTimeInterval(-60)
-            let existing = rateBuckets[bucketKey]
-            var timestamps = (existing?.timestamps ?? []).filter { $0 > cutoff }
-            guard timestamps.count < limitPerMinute else {
-                rateBuckets[bucketKey] = RateBucket(
-                    timestamps: timestamps,
-                    limitPerMinute: limitPerMinute,
-                    lastSeen: now
-                )
-                return false
+    private func recordNIP98EventLocked(_ eventID: String, now: Date) {
+        let cutoff = now.addingTimeInterval(-Self.nip98ReplayTTLSeconds)
+        if seenNIP98EventIDs.count > Self.maxSeenNIP98Events / 2 {
+            let pruneDue = lastNIP98PruneAt.map { abs(now.timeIntervalSince($0)) >= Self.nip98PruneMinIntervalSeconds } ?? true
+            if pruneDue {
+                pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
             }
-            timestamps.append(now)
-            if existing == nil && rateBuckets.count >= maxRateBuckets {
-                rateBuckets = rateBuckets.compactMapValues { bucket in
-                    let active = bucket.timestamps.filter { $0 > cutoff }
-                    guard !active.isEmpty else { return nil }
-                    return RateBucket(
-                        timestamps: active,
-                        limitPerMinute: bucket.limitPerMinute,
-                        lastSeen: bucket.lastSeen
-                    )
-                }
-                if rateBuckets.count >= maxRateBuckets {
-                    // Never reset an active quota just to admit a new key.
-                    let evictCount = max(1, rateBuckets.count / 4)
-                    let victims = rateBuckets
-                        .filter { !$0.value.isSaturated }
-                        .sorted { $0.value.lastSeen < $1.value.lastSeen }
-                        .prefix(evictCount)
-                    guard !victims.isEmpty else { return false }
-                    for (key, _) in victims {
-                        rateBuckets.removeValue(forKey: key)
-                    }
-                }
+        }
+        if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
+            pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
+            if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
+                let oldest = seenNIP98EventIDs.sorted { $0.value < $1.value }.prefix(Self.maxSeenNIP98Events / 4)
+                for (id, _) in oldest { seenNIP98EventIDs.removeValue(forKey: id) }
             }
+        }
+        seenNIP98EventIDs[eventID] = now
+    }
+
+    /// Reads the key's own limit without charging it.
+    private func isWithinRateLimitLocked(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
+        let cutoff = now.addingTimeInterval(-60)
+        let recentCount = rateBuckets[bucketKey]?.timestamps.filter { $0 > cutoff }.count ?? 0
+        return recentCount < limitPerMinute
+    }
+
+    /// Call it only with `guardLock` held.
+    internal func allowRateLimitedLocked(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
+        let cutoff = now.addingTimeInterval(-60)
+        let existing = rateBuckets[bucketKey]
+        var timestamps = (existing?.timestamps ?? []).filter { $0 > cutoff }
+        guard timestamps.count < limitPerMinute else {
             rateBuckets[bucketKey] = RateBucket(
                 timestamps: timestamps,
                 limitPerMinute: limitPerMinute,
                 lastSeen: now
             )
-            return true
+            return false
         }
+        timestamps.append(now)
+        if existing == nil && rateBuckets.count >= maxRateBuckets {
+            rateBuckets = rateBuckets.compactMapValues { bucket in
+                let active = bucket.timestamps.filter { $0 > cutoff }
+                guard !active.isEmpty else { return nil }
+                return RateBucket(
+                    timestamps: active,
+                    limitPerMinute: bucket.limitPerMinute,
+                    lastSeen: bucket.lastSeen
+                )
+            }
+            if rateBuckets.count >= maxRateBuckets {
+                // Never reset an active quota just to admit a new key.
+                let evictCount = max(1, rateBuckets.count / 4)
+                let victims = rateBuckets
+                    .filter { !$0.value.isSaturated }
+                    .sorted { $0.value.lastSeen < $1.value.lastSeen }
+                    .prefix(evictCount)
+                guard !victims.isEmpty else { return false }
+                for (key, _) in victims {
+                    rateBuckets.removeValue(forKey: key)
+                }
+            }
+        }
+        rateBuckets[bucketKey] = RateBucket(
+            timestamps: timestamps,
+            limitPerMinute: limitPerMinute,
+            lastSeen: now
+        )
+        return true
     }
 
 }
