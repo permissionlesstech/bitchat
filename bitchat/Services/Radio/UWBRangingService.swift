@@ -958,7 +958,10 @@ final class UWBRangingService {
         postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
-            if let oldest = sessions.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
+            // A verification the user is standing next to outranks passive radar.
+            let radarSessions = sessions.filter { $0.value.purpose != .proximityVerify }
+            let evictable = radarSessions.isEmpty ? sessions : radarSessions
+            if let oldest = evictable.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
                 stopSession(for: oldest, notifyPeer: true)
             }
         }

@@ -815,6 +815,31 @@ struct UWBRangingServiceTests {
         #expect(sasAlice == sasBob)
     }
 
+    @Test func sessionCapEvictsOldestRadarSessionBeforeProximityVerification() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+        let service = UWBRangingService(backend: MockUWBBackend(), now: { currentTime }, userDefaults: defaults)
+        service.setEnabled(true)
+        service.localFingerprintProvider = { String(repeating: "1", count: 64) }
+        service.peerFingerprintProvider = { _ in String(repeating: "a", count: 64) }
+
+        let verifying = PeerID(str: "00000000000000ff")
+        #expect(service.startProximityVerification(with: verifying))
+
+        let groupID = Data(repeating: 1, count: 16)
+        let crew = (1...UWBRangingService.maxActiveSessions).map { PeerID(str: "000000000000000\($0)") }
+        for peer in crew {
+            currentTime = currentTime.addingTimeInterval(1)
+            #expect(service.startCrewRanging(with: peer, groupID: groupID))
+        }
+
+        #expect(service.activeSessionPeers.count == UWBRangingService.maxActiveSessions)
+        #expect(service.activeSessionPeers.contains(verifying))
+        #expect(service.verificationState == .awaitingToken(peerID: verifying))
+        #expect(!service.activeSessionPeers.contains(crew[0]))
+    }
+
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
         let defaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaults)
