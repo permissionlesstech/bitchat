@@ -323,6 +323,8 @@ struct ObservableStoresAndViewDITests {
         transport.peerNicknames[peerID] = "alice"
         transport.connectedPeers.insert(relayPeerID)
         transport.reachablePeers.insert(peerID)
+        // On a mesh link, the header shows "verified" only for a live Noise session.
+        transport.peerNoiseStates[peerID] = .established
         transport.updatePeerSnapshots([
             TransportPeerSnapshot(
                 peerID: relayPeerID,
@@ -366,6 +368,7 @@ struct ObservableStoresAndViewDITests {
         #expect(privateConversationModel.selectedHeaderState?.isVerified == false)
 
         peerIdentityStore.setVerified(fingerprint, verified: true)
+        viewModel.invalidateEncryptionCache(for: peerID)
         await drainMainQueue()
 
         #expect(peerListModel.meshRows.first(where: { $0.peerID == peerID })?.showsVerifiedBadgeWhenOffline == true)
