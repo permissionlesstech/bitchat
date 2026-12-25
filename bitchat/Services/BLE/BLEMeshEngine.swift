@@ -493,7 +493,7 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     // MARK: - Panic Reset & Keychain Identity Reload
 
-    /// Close radio admission before application state starts disappearing.
+    /// Close radio admission before the panic wipe clears the app's stores.
     /// CoreBluetooth callbacks consult the same gate and cannot restart scan
     /// or advertising while the full panic transaction is incomplete.
     func suspendForPanicReset() {

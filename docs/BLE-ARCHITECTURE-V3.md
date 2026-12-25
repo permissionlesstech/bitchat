@@ -32,8 +32,9 @@ Each piece of state belongs to one of three groups.
 - **bleQueue-confined** — link-layer state next to CoreBluetooth objects
   (link store, radio scheduler, write and notification buffers).
 - **Lock-backed store** — state with legitimate cross-domain readers
-  (peer registry, local identity and capabilities, traffic monitor).
-  Each store serializes updates under its own lock.
+  (peer registry, local identity and capabilities, traffic monitor, and the
+  read copy of the link store). Each store serializes updates under its own
+  lock.
 
 Synchronous calls follow the order documented in `onEngine`.
 
@@ -50,6 +51,10 @@ The transport also dispatches to the main queue asynchronously.
   the other.
 - Pass engine-derived values into bleQueue operations such as physical
   writes. A call to `onEngine` from bleQueue triggers a debug precondition.
+- CoreBluetooth can block bleQueue for seconds. Read link state through
+  `readLinkState`. It reads the copy that bleQueue updates, so it does not
+  wait for bleQueue. Only the accepted sends and the shutdown and panic
+  calls of `BLELinkLayer` still wait.
 
 ## Where to make changes
 
@@ -96,8 +101,8 @@ through `BLELinkLayerDelegate` into [BLEMeshEngine.emitLinkEvent](../bitchat/Ser
 - **Disconnects.** `BLELinkLayer` retires the physical link first and emits
   a lifecycle `BLELinkEvent`. `BLEMeshEngine.handleLinkEvent(_:)` retires its
   identity on the engine and checks for surviving links. A binding can briefly
-  outlive its physical link. Code that needs a live link reads the physical
-  store via `readLinkState`.
+  outlive its physical link. Code that needs a live link reads the link
+  snapshot via `readLinkState`.
 
 The feature handlers live in `BLEMeshEngine` extensions including
 `+Courier`, `+NoiseSession`, `+AnnounceAndRebind`, and `+Fragmentation`,

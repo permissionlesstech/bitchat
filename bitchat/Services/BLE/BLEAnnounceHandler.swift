@@ -4,9 +4,9 @@ import Foundation
 
 /// Narrow environment for `BLEAnnounceHandler`.
 ///
-/// All queue hops (collections barrier, BLE-queue link-state reads, main-actor
-/// UI notification, delayed re-announce) live inside the closures supplied by
-/// `BLEMeshEngine`, keeping the handler queue-agnostic and synchronously testable.
+/// All queue hops (collections barrier, main-actor UI notification, delayed
+/// re-announce) live inside the closures supplied by `BLEMeshEngine`, keeping
+/// the handler queue-agnostic and synchronously testable.
 struct BLEAnnounceHandlerEnvironment {
     /// Local peer identity at the time the announce is handled.
     let localPeerID: () -> PeerID
@@ -27,10 +27,10 @@ struct BLEAnnounceHandlerEnvironment {
     let authenticatedSigningPublicKey: (_ noisePublicKey: Data) -> Data?
     /// Verifies the packet signature against the announced signing key.
     let verifySignature: (_ packet: BitchatPacket, _ signingPublicKey: Data) -> Bool
-    /// Direct link state for the peer (BLE-queue read).
+    /// Direct link state for the peer (link bindings + link snapshot).
     let linkState: (PeerID) -> BLEDirectLinkState
     /// Whether the link this packet arrived on is already bound to a
-    /// different peer ID (ingress-registry + BLE-queue read). Directness
+    /// different peer ID (ingress registry + link bindings). Directness
     /// rides on the unsigned TTL, so a replayed announce can look "direct"
     /// on the replayer's link; that link must not shortcut an absent peer
     /// into "connected".

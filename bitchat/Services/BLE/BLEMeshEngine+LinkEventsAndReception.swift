@@ -291,7 +291,8 @@ extension BLEMeshEngine {
     ) {
         // Hop like sendMessage: the Transport-facing wrappers call this from
         // the main actor (router sends, favorite notifications), and the send
-        // path sync-waits on bleQueue for link state.
+        // path can sync-wait on bleQueue to learn whether a link accepted the
+        // packet.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
             messageQueue.async { [weak self] in
                 self?.sendPrivateMessage(content, to: recipientID, messageID: messageID, expiresAt: expiresAt)

@@ -468,8 +468,8 @@ extension BLEMeshEngine {
 
     func triggerHandshake(with peerID: PeerID) {
         let normalizedPeerID = peerID.toShort()
-        // Callers are on the main actor; the handshake broadcast sync-waits
-        // on bleQueue for link state, so hop off main first.
+        // Callers are on the main actor; hop off main first so that they never
+        // wait for the handshake crypto or for queued engine work.
         messageQueue.async { [weak self] in
             self?.initiateNoiseHandshake(with: normalizedPeerID)
         }
