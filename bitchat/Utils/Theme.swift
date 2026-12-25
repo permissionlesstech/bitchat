@@ -285,14 +285,16 @@ extension View {
     /// real Liquid Glass capsule on iOS 26+ matching Apple's native vertical
     /// bars, or a crisp bordered capsule under Matrix.
     func themedVerticalRailCapsule() -> some View {
-        modifier(ThemedCapsuleSurfaceModifier())
+        modifier(ThemedCardSurfaceModifier(shape: Capsule()))
     }
 
-    /// Floating capsule surface for transient status pills (e.g. Tor startup):
+    /// Floating surface for transient status pills (e.g. Tor startup):
     /// real Liquid Glass on iOS 26+, frosted material fallback on earlier OSes,
-    /// or a bordered card capsule under Matrix.
+    /// or a bordered card under Matrix. With one line of text it looks like a
+    /// capsule. The radius is fixed, because the corners of a tall capsule cut
+    /// text that wraps at large text sizes.
     func themedStatusPill() -> some View {
-        modifier(ThemedCapsuleSurfaceModifier())
+        modifier(ThemedCardSurfaceModifier(shape: RoundedRectangle(cornerRadius: 22, style: .continuous)))
     }
 
     /// Root background for sheets — same backdrop as the main window so every
@@ -347,19 +349,20 @@ private struct ThemedOverlayPanelModifier: ViewModifier {
     }
 }
 
-private struct ThemedCapsuleSurfaceModifier: ViewModifier {
+private struct ThemedCardSurfaceModifier<S: Shape>: ViewModifier {
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
+    let shape: S
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if theme.usesGlassChrome {
-            content.modifier(GlassPanel(shape: Capsule()))
+            content.modifier(GlassPanel(shape: shape))
         } else {
             content
-                .background(Capsule().fill(palette.cardBackground))
-                .overlay(Capsule().stroke(palette.cardBorder, lineWidth: 1))
-                .clipShape(Capsule())
+                .background(shape.fill(palette.cardBackground))
+                .overlay(shape.stroke(palette.cardBorder, lineWidth: 1))
+                .clipShape(shape)
         }
     }
 }
