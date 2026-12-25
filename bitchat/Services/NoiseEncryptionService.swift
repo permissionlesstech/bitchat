@@ -631,9 +631,22 @@ final class NoiseEncryptionService: @unchecked Sendable {
         }
     }
 
-    private func authorizeHandshake(for peerID: PeerID) throws {
-        guard rateLimiter.allowHandshake(from: peerID) else {
+    /// Admits a handshake this device starts with `peerID`.
+    private func authorizeLocalHandshake(with peerID: PeerID) throws {
+        guard rateLimiter.allowLocalHandshake(with: peerID) else {
             SecureLogger.warning(.authenticationFailed(peerID: "Rate limited: \(peerID)"))
+            throw NoiseSecurityError.rateLimitExceeded
+        }
+    }
+
+    /// Admits a handshake that a packet arriving at `ingress` starts. The
+    /// sender the packet claims is logged and never charged.
+    private func authorizeInboundHandshake(
+        via ingress: NoiseHandshakeIngress,
+        claimedPeerID: PeerID
+    ) throws {
+        guard rateLimiter.allowInboundHandshake(via: ingress) else {
+            SecureLogger.warning(.authenticationFailed(peerID: "Rate limited: \(claimedPeerID)"))
             throw NoiseSecurityError.rateLimitExceeded
         }
     }
@@ -642,16 +655,23 @@ final class NoiseEncryptionService: @unchecked Sendable {
     func initiateHandshake(with peerID: PeerID) throws -> Data {
         try validatePeerID(peerID)
         let normalizedPeerID = peerID.toShort()
-        try authorizeHandshake(for: normalizedPeerID)
+        try authorizeLocalHandshake(with: normalizedPeerID)
         SecureLogger.info(.handshakeStarted(peerID: normalizedPeerID.id))
         return try sessionManager.initiateHandshake(with: normalizedPeerID)
     }
 
     /// Atomically admits and prepares one initial ordinary handshake. Returns
     /// nil when another discovery callback already created a session.
+    ///
+    /// Pass `inReactionTo` when an unauthenticated inbound packet is the
+    /// reason for the handshake (ciphertext with no session to read it, or a
+    /// handshake packet that failed). The attempt is then charged to where
+    /// that packet arrived, so such packets cannot spend the budget for
+    /// handshakes this device starts on its own.
     func initiateHandshakeIfNeeded(
         with peerID: PeerID,
-        retryOnTimeout: Bool = false
+        retryOnTimeout: Bool = false,
+        inReactionTo ingress: NoiseHandshakeIngress? = nil
     ) throws -> NoiseHandshakeInitiation? {
         try validatePeerID(peerID)
         let normalizedPeerID = peerID.toShort()
@@ -659,7 +679,16 @@ final class NoiseEncryptionService: @unchecked Sendable {
         guard let initiation = try sessionManager.initiateHandshakeIfAbsent(
             with: normalizedPeerID,
             notifyOnTimeout: retryOnTimeout,
-            authorize: { [self] in try authorizeHandshake(for: normalizedPeerID) }
+            authorize: { [self] in
+                if let ingress {
+                    try authorizeInboundHandshake(
+                        via: ingress,
+                        claimedPeerID: normalizedPeerID
+                    )
+                } else {
+                    try authorizeLocalHandshake(with: normalizedPeerID)
+                }
+            }
         ) else {
             return nil
         }
@@ -680,7 +709,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
         return try sessionManager.initiateReconnectHandshake(
             with: normalizedPeerID,
             notifyOnTimeout: retryOnTimeout,
-            authorize: { [self] in try authorizeHandshake(for: normalizedPeerID) }
+            authorize: { [self] in try authorizeLocalHandshake(with: normalizedPeerID) }
         )
     }
 
@@ -690,7 +719,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
         let normalizedPeerID = request.peerID.toShort()
         return try sessionManager.prepareHandshakeRecovery(
             request,
-            authorizeAttempt: { [self] in try authorizeHandshake(for: normalizedPeerID) }
+            authorizeAttempt: { [rateLimiter] in
+                guard rateLimiter.allowRecoveryHandshake(with: normalizedPeerID) else {
+                    SecureLogger.warning(.authenticationFailed(peerID: "Rate limited: \(normalizedPeerID)"))
+                    throw NoiseSecurityError.rateLimitExceeded
+                }
+            }
         )
     }
 
@@ -706,18 +740,32 @@ final class NoiseEncryptionService: @unchecked Sendable {
     }
     
     /// Process an incoming handshake message
-    func processHandshakeMessage(from peerID: PeerID, message: Data) throws -> Data? {
+    func processHandshakeMessage(
+        from peerID: PeerID,
+        message: Data,
+        ingress: NoiseHandshakeIngress = .unattributed
+    ) throws -> Data? {
         try processHandshakeMessageWithResult(
             from: peerID,
-            message: message
+            message: message,
+            ingress: ingress
         ).response
     }
 
     /// Process an incoming handshake message and report whether the exact
     /// session that consumed it completed authenticated establishment.
+    ///
+    /// `ingress` says where the transport received the packet. A packet that
+    /// makes this device answer as a responder, or plan a handshake of its
+    /// own, is charged there. A packet that is ignored, or that continues a
+    /// handshake already in flight, is not charged at all: it creates no
+    /// state and no reply unless it authenticates, and a count on it would be
+    /// a budget that the next forged packet could use up before the genuine
+    /// one arrives.
     func processHandshakeMessageWithResult(
         from peerID: PeerID,
-        message: Data
+        message: Data,
+        ingress: NoiseHandshakeIngress = .unattributed
     ) throws -> NoiseHandshakeProcessingResult {
         try validatePeerID(peerID)
         
@@ -726,11 +774,15 @@ final class NoiseEncryptionService: @unchecked Sendable {
             throw NoiseSecurityError.messageTooLarge
         }
         
-        try authorizeHandshake(for: peerID.toShort())
-        
         return try sessionManager.handleIncomingHandshakeWithResult(
             from: peerID,
-            message: message
+            message: message,
+            authorizeResponder: { [self] in
+                try authorizeInboundHandshake(
+                    via: ingress,
+                    claimedPeerID: peerID.toShort()
+                )
+            }
         )
     }
     

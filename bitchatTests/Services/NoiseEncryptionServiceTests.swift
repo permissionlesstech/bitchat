@@ -1353,8 +1353,9 @@ struct NoiseEncryptionServiceTests {
         let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
 
         try establishSessions(alice: alice, bob: bob)
-        // The initiator exchange consumed two authorizations for this peer.
-        for _ in 2..<NoiseSecurityConstants.maxHandshakesPerMinute {
+        // Starting the exchange consumed one local authorization for this
+        // peer. Reading its answer is not charged to that budget.
+        for _ in 1..<NoiseSecurityConstants.maxHandshakesPerMinute {
             do {
                 _ = try alice.initiateHandshake(with: bobPeerID)
                 Issue.record("Expected the established-session guard")

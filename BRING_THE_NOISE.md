@@ -182,7 +182,12 @@ Higher-level session lifecycle and policy checks additionally surface `NoiseSess
 
 - **Low-contention locking**: `NoiseSession` uses `OSAllocatedUnfairLock`, and `NoiseSessionManager` serializes per-peer slot state on a dedicated serial `DispatchQueue(label: "chat.bitchat.noise.manager")` while dispatching lifecycle callbacks on a separate serial `callbackQueue` (`"chat.bitchat.noise.callbacks"`).
 - **Lazy handshake initiation & collision recovery**: Sessions are created on demand, simultaneous handshakes resolve deterministically without losing an already-established session (via receive-only `QuarantinedTransport` rollback), and bounded recovery retries prevent handshake storms.
-- **DoS & rate limiting**: `NoiseRateLimiter` enforces per-peer and global handshake/message caps (`NoiseSecurityConstants`: 10 handshakes/min per peer, 30/min global; 100 messages/sec per peer, 500/sec global) alongside strict handshake (2 KiB) and message/private-file size ceilings.
+- **DoS & rate limiting**: `NoiseRateLimiter` enforces handshake and message caps (`NoiseSecurityConstants`) alongside strict handshake (2 KiB) and message/private-file size ceilings. Handshake packets name their sender in an unauthenticated field, so handshakes are counted in separate budgets that such a packet cannot choose:
+  - Handshakes this device starts: 10/min per target peer, 30/min in total. No inbound packet is charged here.
+  - Handshakes an inbound packet starts (answering as a responder, planning a handshake for an initiation that it defers, or initiating because the packet could not be read): 10/min per `NoiseHandshakeIngress`, which is the physical link the packet arrived on, counted separately for the peer that link is bound to and for every other sender the link carries. The radio names the link, no packet carries it, and a relay re-sends over its own connection, so a sender several hops away is only ever charged to the relayed budget of the links its packets come in on. There is no shared inbound total for one link to exhaust; the number of links the radio keeps bounds the sum.
+  - The single retry the session manager owns after a timeout or rollback: 10/min per peer.
+  - Packets that are ignored, or that continue a handshake already in flight, are not counted: they create no state and no reply unless they authenticate.
+  - Messages: 100/sec per peer, 500/sec global.
 
 ## Protocol Versioning & Capability Negotiation
 

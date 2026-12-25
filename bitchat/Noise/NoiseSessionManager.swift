@@ -627,9 +627,15 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// session may already be established while a replacement is only on
     /// message one, so callers must not infer candidate completion from the
     /// peer-level session table.
+    ///
+    /// `authorizeResponder` runs once, before any session state changes, and
+    /// only when the message makes this manager answer as a responder or plan
+    /// a handshake of its own. A message that is ignored or that continues a
+    /// handshake in flight never reaches it.
     func handleIncomingHandshakeWithResult(
         from peerID: PeerID,
-        message: Data
+        message: Data,
+        authorizeResponder: () throws -> Void = {}
     ) throws -> NoiseHandshakeProcessingResult {
         let claimedPeerID = peerID
         let peerID = slotKey(for: claimedPeerID)
@@ -683,6 +689,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                        localPeerID < peerID.toShort(),
                        let established = slots[peerID]?.session,
                        established.isEstablished() {
+                        // The deferred initiation plans a handshake of this
+                        // device, so it is admitted like an answered one.
+                        try authorizeResponder()
                         mutateSlot(for: peerID) { $0.recentOrdinaryInitiatorCompletion = nil }
                         scheduleSuppressedInitiationRecoveryLocked(
                             established,
@@ -708,6 +717,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                         )
                         return (nil, nil)
                     }
+                    // Yielding gives up a local attempt, so admit the
+                    // responder that replaces it first.
+                    try authorizeResponder()
                     yieldedInitiatorShouldRetry =
                         slots[peerID]?.ordinaryInitiatorRetryNotification ?? false
                     didYieldLocalInitiator = true
@@ -719,6 +731,8 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.cancelOrdinaryResponderTimeout()
                     }
                     ordinaryInitiator.reset()
+                } else {
+                    try authorizeResponder()
                 }
             }
 
