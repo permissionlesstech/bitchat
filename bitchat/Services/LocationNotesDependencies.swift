@@ -8,6 +8,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
     typealias Subscribe = @MainActor (_ filter: NostrFilter, _ id: String, _ relays: [String], _ handler: @escaping (NostrEvent) -> Void, _ onEOSE: (() -> Void)?) -> Void
     typealias Unsubscribe = @MainActor (_ id: String) -> Void
     typealias SendEvent = @MainActor (_ event: NostrEvent, _ relayUrls: [String]) -> Void
+    typealias SendGeoEvent = @MainActor (_ event: NostrEvent, _ relayUrls: [String], _ geohash: String) -> Void
 
     var relayLookup: RelayLookup
     var subscribe: Subscribe
@@ -42,6 +43,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
     /// Rebroadcasts an inbound relay kind-1/kind-7 event onto the local BLE mesh
     /// when this device has Gateway Mode enabled.
     var rebroadcastToMesh: @MainActor (_ event: NostrEvent, _ geohash: String) -> Void = { _, _ in }
+    var sendGeoEvent: SendGeoEvent? = nil
 
     private static let idBridge = NostrIdentityBridge.shared
 
@@ -74,7 +76,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
 
     static let live = LocationNotesDependencies(
         relayLookup: { geohash, count in
-            GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
+            GeoRelayDirectory.shared.routingRelays(toGeohash: geohash, count: count)
         },
         subscribe: { filter, id, relays, handler, onEOSE in
             // EOSE only ends the loading state and the subscription stays
@@ -132,6 +134,14 @@ struct LocationNotesDependencies: @unchecked Sendable {
                 event,
                 geohash: geohash,
                 signatureAlreadyVerified: true
+            )
+        },
+        sendGeoEvent: { event, relays, geohash in
+            NostrRelayManager.shared.sendEvent(
+                event,
+                to: relays,
+                isolationContext: .nostrGeo(geohash),
+                routingGeohash: geohash
             )
         }
     )

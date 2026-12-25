@@ -104,7 +104,7 @@ extension LocationNotesManager {
         attachments: [NostrProtocol.MediaAttachment] = []
     ) {
         if !relays.isEmpty {
-            dependencies.sendEvent(event, relays)
+            publish(event, to: relays, geohash: geohash)
         }
         let normalizedID = event.id.lowercased()
         let powDifficulty = NostrProtocol.validatedPoWDifficulty(idHex: event.id, tags: event.tags)
@@ -187,7 +187,7 @@ extension LocationNotesManager {
                         senderIdentity: existing.signer,
                         geohash: geohash
                     )
-                    dependencies.sendEvent(deletion, relays)
+                    publish(deletion, to: relays, geohash: geohash)
                 }
                 return true
             } else {
@@ -209,7 +209,7 @@ extension LocationNotesManager {
                     return false
                 }
                 if canSendToRelays {
-                    dependencies.sendEvent(reactionEvent, relays)
+                    publish(reactionEvent, to: relays, geohash: geohash)
                 }
                 let reactionID = reactionEvent.id.lowercased()
                 recordReactionEventID(reactionID)
@@ -232,6 +232,14 @@ extension LocationNotesManager {
     /// identity or its persistent public handle (and can be deleted with NIP-09).
     func isOwnNote(_ note: Note) -> Bool {
         isOwnPubkey(note.pubkey)
+    }
+
+    private func publish(_ event: NostrEvent, to relays: [String], geohash targetGeohash: String) {
+        if let sendGeoEvent = dependencies.sendGeoEvent {
+            sendGeoEvent(event, relays, targetGeohash)
+        } else {
+            dependencies.sendEvent(event, relays)
+        }
     }
 
     /// Requests NIP-09 deletion of one of our own notes (top-level or reply) and removes it locally.
@@ -258,7 +266,7 @@ extension LocationNotesManager {
                 senderIdentity: identity,
                 geohash: targetGeohash
             )
-            dependencies.sendEvent(deletion, relays)
+            publish(deletion, to: relays, geohash: targetGeohash)
             if usedPublicHandle {
                 dependencies.sendToDefaultRelays(deletion)
             }

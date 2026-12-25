@@ -14,7 +14,7 @@ extension ChatViewModelBootstrapper {
         bridge: BridgeService = .shared,
         gateway: GatewayService = .shared,
         relayManager: NostrRelayManager = .shared,
-        closestRelays: @escaping @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        closestRelays: @escaping @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.routingRelays(toGeohash: $0, count: $1) },
         notificationCenter: NotificationCenter = .default,
         activationAllowedPublisher: AnyPublisher<Bool, Never>? = nil
     ) {
@@ -467,7 +467,7 @@ extension ChatViewModelBootstrapper {
 extension ChatViewModelBootstrapper {
     static func subscribeBridgeRendezvous(
         cells: [String],
-        closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.routingRelays(toGeohash: $0, count: $1) },
         relayManager: NostrRelayManager = .shared,
         onEvent: @escaping (NostrEvent) -> Void
     ) {

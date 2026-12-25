@@ -19,32 +19,70 @@ extension NostrRelayManager {
         to relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
         queueIfDisconnected: Bool = true,
-        requiresLocationAuthorization: Bool = false
+        requiresLocationAuthorization: Bool = false,
+        routingGeohash: String? = nil
     ) {
         guard dependencies.activationAllowed() else { return }
         if requiresLocationAuthorization,
            !(hasLocationPermission && dependencies.hasLocationPermission()) {
             return
         }
-        let context = resolveIsolationContext(explicit: isolationContext, forEvent: event)
+        let validExplicitGeohash = routingGeohash?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .nilIfInvalidGeohash
+        // Only infer a geographic route from event tags when the caller did not
+        // provide explicit relays and did not explicitly pin a non-geo context
+        // (such as `.nostrDM` when mirroring a public-handle place post).
+        let inferredGeohash: String? = (
+            relayUrls == nil
+            && validExplicitGeohash == nil
+            && (isolationContext == nil || isolationContext?.isDynamicGeohash == true)
+        ) ? event.routingGeohash : nil
+        let resolvedGeohash = validExplicitGeohash ?? inferredGeohash
+        let context = resolveIsolationContext(
+            explicit: isolationContext,
+            forEvent: event,
+            routingGeohash: resolvedGeohash
+        )
+
+        let requestedRelays: [String]
+        if let resolvedGeohash {
+            if let relayUrls, !relayUrls.isEmpty {
+                requestedRelays = relayUrls
+            } else {
+                // Never fall back to default DM relays for a geographic route.
+                requestedRelays = geoRelays(for: resolvedGeohash) ?? []
+            }
+        } else {
+            requestedRelays = relayUrls ?? defaultRelays
+        }
+        let targetRelays = allowedRelayList(from: requestedRelays)
+        // Retain geo intent when the directory is empty so a later refresh delivers it.
+        let canQueueForEmptyGeoDirectory = queueIfDisconnected
+            && resolvedGeohash != nil
+            && dependencies.geoRelayLookup != nil
+        guard !targetRelays.isEmpty || canQueueForEmptyGeoDirectory else { return }
+
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
-            let targetRelays = allowedRelayList(from: relayUrls ?? defaultRelays)
-            guard !targetRelays.isEmpty else { return }
             let targetPools = Set(targetRelays.map { RelayPoolKey(url: $0, context: context) })
             if queueIfDisconnected {
                 enqueuePendingSend(
                     event,
                     pendingPools: targetPools,
-                    requiresLocationAuthorization: requiresLocationAuthorization
+                    isolationContext: context,
+                    requiresLocationAuthorization: requiresLocationAuthorization,
+                    routingGeohash: resolvedGeohash
                 )
             }
-            ensureConnections(to: targetRelays, isolationContext: context)
+            if !targetRelays.isEmpty {
+                ensureManagedConnections(to: targetRelays, isolationContext: context)
+            }
             return
         }
-        let requestedRelays = relayUrls ?? defaultRelays
-        let targetRelays = allowedRelayList(from: requestedRelays)
-        guard !targetRelays.isEmpty else { return }
-        ensureConnections(to: targetRelays, isolationContext: context)
+        if !targetRelays.isEmpty {
+            ensureManagedConnections(to: targetRelays, isolationContext: context)
+        }
 
         let now = dependencies.now()
         var stillPending = Set<RelayPoolKey>()
@@ -68,7 +106,9 @@ extension NostrRelayManager {
                         poolKey: poolKey,
                         requiresLocationAuthorization: requiresLocationAuthorization,
                         enqueuedAt: now,
-                        retryCount: 0
+                        retryCount: 0,
+                        routingGeohash: resolvedGeohash,
+                        deliveredPools: []
                     )
                 } else {
                     sendEncodedToRelay(
@@ -82,13 +122,15 @@ extension NostrRelayManager {
                 stillPending.insert(poolKey)
             }
         }
-        if !stillPending.isEmpty && queueIfDisconnected {
+        if (!stillPending.isEmpty || (targetRelays.isEmpty && canQueueForEmptyGeoDirectory)) && queueIfDisconnected {
             enqueuePendingSend(
                 event,
                 pendingPools: stillPending,
+                isolationContext: context,
                 encodedMessage: encodedMessage,
                 requiresLocationAuthorization: requiresLocationAuthorization,
-                enqueuedAt: now
+                enqueuedAt: now,
+                routingGeohash: resolvedGeohash
             )
         }
     }
@@ -114,7 +156,7 @@ extension NostrRelayManager {
             // user sending while queued always wakes the Tor/relay pipeline.
             if context == .nostrDM, !targetRelays.isEmpty {
                 dependencies.ensureTorRunning?()
-                ensureConnections(to: targetRelays, isolationContext: context)
+                ensureManagedConnections(to: targetRelays, isolationContext: context)
             }
             completion(false)
             return
@@ -154,7 +196,7 @@ extension NostrRelayManager {
                         // DM pools only: a DM send must not reset geohash or
                         // courier backoff or time their reconnects to itself.
                         recoverFailedRelays(in: .nostrDM)
-                        ensureConnections(to: targetRelays, isolationContext: .nostrDM)
+                        ensureManagedConnections(to: targetRelays, isolationContext: .nostrDM)
                     }
                 }
                 completion(false)
@@ -204,7 +246,7 @@ extension NostrRelayManager {
         }
 
         if !awaitingConnectPools.isEmpty {
-            ensureConnections(to: awaitingConnectPools.map(\.url), isolationContext: context)
+            ensureManagedConnections(to: awaitingConnectPools.map(\.url), isolationContext: context)
         }
 
         for (poolKey, connection) in connectedTargets {
@@ -349,7 +391,9 @@ extension NostrRelayManager {
         poolKey: RelayPoolKey,
         requiresLocationAuthorization: Bool,
         enqueuedAt: Date,
-        retryCount: Int
+        retryCount: Int,
+        routingGeohash: String? = nil,
+        deliveredPools: Set<RelayPoolKey> = []
     ) {
         let writeKey = FireAndForgetWriteKey(eventID: event.id, poolKey: poolKey)
         let token = UUID()
@@ -361,7 +405,9 @@ extension NostrRelayManager {
             poolKey: poolKey,
             requiresLocationAuthorization: requiresLocationAuthorization,
             enqueuedAt: enqueuedAt,
-            retryCount: retryCount
+            retryCount: retryCount,
+            routingGeohash: routingGeohash,
+            deliveredPools: deliveredPools
         )
         sendEncodedToRelay(
             event: event,
@@ -381,9 +427,23 @@ extension NostrRelayManager {
         guard let entry = inFlightFireAndForgetWrites[key],
               entry.token == token else { return }
         inFlightFireAndForgetWrites.removeValue(forKey: key)
-        guard !succeeded else { return }
+        if succeeded {
+            recordDeliveredPool(key.poolKey, forEventID: entry.event.id)
+            return
+        }
         requeueFailedFireAndForgetWrite(entry)
         probeKeepaliveNowIfIdle(for: key.poolKey)
+    }
+
+    private func recordDeliveredPool(_ poolKey: RelayPoolKey, forEventID eventID: String) {
+        for index in messageQueue.indices
+        where messageQueue[index].event.id == eventID && messageQueue[index].isolationContext == poolKey.context {
+            messageQueue[index].deliveredPools.insert(poolKey)
+        }
+        for siblingKey in Array(inFlightFireAndForgetWrites.keys)
+        where siblingKey.eventID == eventID && siblingKey.poolKey.context == poolKey.context {
+            inFlightFireAndForgetWrites[siblingKey]?.deliveredPools.insert(poolKey)
+        }
     }
 
     func requeueInFlightFireAndForgetWrites(
@@ -420,29 +480,40 @@ extension NostrRelayManager {
         }
         let now = dependencies.now()
         guard !isPendingSendExpired(enqueuedAt: entry.enqueuedAt, now: now) else { return }
-        if let existingIndex = messageQueue.firstIndex(where: { $0.event.id == entry.event.id }) {
+        if let existingIndex = messageQueue.firstIndex(where: {
+            $0.event.id == entry.event.id && $0.isolationContext == entry.poolKey.context
+        }) {
             messageQueue[existingIndex].pendingPools.insert(entry.poolKey)
             let priorRetries = messageQueue[existingIndex].retryCountByPool[entry.poolKey] ?? 0
             messageQueue[existingIndex].retryCountByPool[entry.poolKey] = max(priorRetries, nextRetry)
             if messageQueue[existingIndex].encodedMessage == nil {
                 messageQueue[existingIndex].encodedMessage = entry.encodedMessage
             }
+            if messageQueue[existingIndex].routingGeohash == nil {
+                messageQueue[existingIndex].routingGeohash = entry.routingGeohash
+            }
+            messageQueue[existingIndex].deliveredPools.formUnion(entry.deliveredPools)
             return
         }
         enqueuePendingSend(
             entry.event,
             pendingPools: [entry.poolKey],
+            isolationContext: entry.poolKey.context,
             encodedMessage: entry.encodedMessage,
             requiresLocationAuthorization: entry.requiresLocationAuthorization,
             enqueuedAt: entry.enqueuedAt,
-            retryCountByPool: [entry.poolKey: nextRetry]
+            retryCountByPool: [entry.poolKey: nextRetry],
+            routingGeohash: entry.routingGeohash,
+            deliveredPools: entry.deliveredPools
         )
     }
 
     func resolveFireAndForgetOK(eventID: String, poolKey: RelayPoolKey, accepted: Bool) {
         let writeKey = FireAndForgetWriteKey(eventID: eventID, poolKey: poolKey)
         inFlightFireAndForgetWrites.removeValue(forKey: writeKey)
-        guard accepted, !messageQueue.isEmpty else { return }
+        guard accepted else { return }
+        recordDeliveredPool(poolKey, forEventID: eventID)
+        guard !messageQueue.isEmpty else { return }
         for index in (0..<messageQueue.count).reversed() {
             guard messageQueue[index].event.id == eventID,
                   messageQueue[index].pendingPools.remove(poolKey) != nil else { continue }
@@ -456,10 +527,13 @@ extension NostrRelayManager {
     func enqueuePendingSend(
         _ event: NostrEvent,
         pendingPools: Set<RelayPoolKey>,
+        isolationContext: TorURLSession.IsolationContext,
         encodedMessage: String? = nil,
         requiresLocationAuthorization: Bool,
         enqueuedAt: Date? = nil,
-        retryCountByPool: [RelayPoolKey: Int] = [:]
+        retryCountByPool: [RelayPoolKey: Int] = [:],
+        routingGeohash: String? = nil,
+        deliveredPools: Set<RelayPoolKey> = []
     ) {
         let now = dependencies.now()
         let timestamp = enqueuedAt ?? now
@@ -469,10 +543,13 @@ extension NostrRelayManager {
             PendingSend(
                 event: event,
                 pendingPools: pendingPools,
+                isolationContext: isolationContext,
                 encodedMessage: encodedMessage,
                 requiresLocationAuthorization: requiresLocationAuthorization,
                 enqueuedAt: timestamp,
-                retryCountByPool: retryCountByPool
+                retryCountByPool: retryCountByPool,
+                routingGeohash: routingGeohash,
+                deliveredPools: deliveredPools
             )
         )
         let overflow = messageQueue.count - TransportConfig.nostrPendingSendQueueCap
@@ -506,6 +583,7 @@ extension NostrRelayManager {
                 if isPendingSendExpired(enqueuedAt: item.enqueuedAt, now: now) {
                     continue
                 }
+                let hadPendingPools = !item.pendingPools.isEmpty
                 if item.pendingPools.contains(target) {
                     let retryCount = item.retryCountByPool.removeValue(forKey: target) ?? 0
                     item.pendingPools.remove(target)
@@ -520,11 +598,13 @@ extension NostrRelayManager {
                             poolKey: target,
                             requiresLocationAuthorization: item.requiresLocationAuthorization,
                             enqueuedAt: item.enqueuedAt,
-                            retryCount: retryCount
+                            retryCount: retryCount,
+                            routingGeohash: item.routingGeohash,
+                            deliveredPools: item.deliveredPools
                         )
                     }
                 }
-                if !item.pendingPools.isEmpty {
+                if !item.pendingPools.isEmpty || (!hadPendingPools && item.routingGeohash != nil) {
                     remaining.append(item)
                 }
             }
@@ -536,6 +616,7 @@ extension NostrRelayManager {
                 if isPendingSendExpired(enqueuedAt: item.enqueuedAt, now: now) {
                     continue
                 }
+                let hadPendingPools = !item.pendingPools.isEmpty
                 for poolKey in item.pendingPools {
                     guard let conn = connectedConnection(for: poolKey) else { continue }
                     if item.encodedMessage == nil {
@@ -551,15 +632,207 @@ extension NostrRelayManager {
                         poolKey: poolKey,
                         requiresLocationAuthorization: item.requiresLocationAuthorization,
                         enqueuedAt: item.enqueuedAt,
-                        retryCount: retryCount
+                        retryCount: retryCount,
+                        routingGeohash: item.routingGeohash,
+                        deliveredPools: item.deliveredPools
                     )
                 }
-                if !item.pendingPools.isEmpty {
+                if !item.pendingPools.isEmpty || (!hadPendingPools && item.routingGeohash != nil) {
                     remaining.append(item)
                 }
             }
         }
         messageQueue = remaining
+    }
+
+    func geoRelays(for geohash: String?) -> [String]? {
+        guard let geohash, let lookup = dependencies.geoRelayLookup else { return nil }
+        return lookup(geohash)
+    }
+
+    func retainedPoolKeys() -> Set<RelayPoolKey> {
+        var retained = explicitConnectionPools
+        if allowDefaultRelays {
+            for url in defaultRelaySet {
+                retained.insert(RelayPoolKey(url: url, context: .nostrDM))
+            }
+        }
+        for state in subscriptionRequestState.values {
+            for url in state.relayURLs {
+                retained.insert(RelayPoolKey(url: url, context: state.isolationContext))
+            }
+        }
+        for state in confirmedSends.values {
+            retained.formUnion(state.awaitingPools)
+            retained.formUnion(state.awaitingConnectPools)
+        }
+        for item in messageQueue {
+            retained.formUnion(item.pendingPools)
+        }
+        for key in inFlightFireAndForgetWrites.keys {
+            retained.insert(key.poolKey)
+        }
+        return retained
+    }
+
+    func pruneUnusedGeoRelayPools(disconnectedOnly: Bool = false) {
+        let retained = retainedPoolKeys()
+        var obsolete = Set<RelayPoolKey>()
+        // Start from tracked rows so targets whose writes already succeeded
+        // (and therefore no longer appear in pendingPools) are also retired.
+        for relay in relayStates where relay.isolationContext.isDynamicGeohash {
+            let key = RelayPoolKey(url: relay.url, context: relay.isolationContext)
+            if retained.contains(key) { continue }
+            if disconnectedOnly && (relay.isConnected || connections[key] != nil) { continue }
+            obsolete.insert(key)
+        }
+        for key in pendingTorConnectionKeys where key.context.isDynamicGeohash && !retained.contains(key) {
+            obsolete.insert(key)
+        }
+        guard !obsolete.isEmpty else { return }
+        let affectedContexts = Set(obsolete.map(\.context))
+        dropRelayPools(obsolete, pruneSubscriptionIntent: false)
+        for context in affectedContexts {
+            if !relayStates.contains(where: { $0.isolationContext == context }) {
+                dependencies.evictSessionForContext?(context)
+            }
+        }
+    }
+
+    /// Keep durable geographic REQs and queued publications aligned to the
+    /// latest directory snapshot without changing IDs, filters, handlers,
+    /// isolation contexts, or signing identities.
+    func reconcileGeoRelayDirectory() {
+        guard dependencies.geoRelayLookup != nil else { return }
+        let now = dependencies.now()
+        let locationAuthorized = hasLocationPermission && dependencies.hasLocationPermission()
+        var newPools = Set<RelayPoolKey>()
+        var affectedContexts = Set<TorURLSession.IsolationContext>()
+        var completedEOSECallbacks: [() -> Void] = []
+
+        for id in subscriptionRequestState.keys.sorted() {
+            guard let state = subscriptionRequestState[id],
+                  let routingGeohash = state.routingGeohash,
+                  let urls = geoRelays(for: routingGeohash) else { continue }
+            let targets = Set(allowedRelayList(from: urls))
+            guard targets != state.relayURLs else { continue }
+            let context = state.isolationContext
+            affectedContexts.insert(context)
+
+            let added = targets.subtracting(state.relayURLs)
+            let removed = state.relayURLs.subtracting(targets)
+            newPools.formUnion(targets.map { RelayPoolKey(url: $0, context: context) })
+
+            subscriptionRequestState[id] = SubscriptionRequestState(
+                messageString: state.messageString,
+                relayURLs: targets,
+                usesDefaultRelays: false,
+                isolationContext: context,
+                routingGeohash: routingGeohash
+            )
+            inboundRouter.registerSubscriptionScope(
+                subscriptionID: id,
+                contextKey: context.rawValue,
+                relayURLs: targets
+            )
+
+            if var tracker = eoseTrackers[id] {
+                let activeAdded = added.filter {
+                    !isPermanentlyFailed(RelayPoolKey(url: $0, context: context))
+                }
+                tracker.awaitingSend.formUnion(activeAdded)
+                tracker.awaitingSend.subtract(removed)
+                tracker.awaitingEOSE.subtract(removed)
+                if tracker.isComplete {
+                    eoseTrackers.removeValue(forKey: id)
+                    completedEOSECallbacks.append(tracker.callback)
+                } else {
+                    eoseTrackers[id] = tracker
+                }
+            }
+
+            let closeMessage: String? = (try? encoder.encode(NostrRequest.close(id: id)))
+                .flatMap { String(data: $0, encoding: .utf8) }
+            for url in removed {
+                let removedPool = RelayPoolKey(url: url, context: context)
+                pendingSubscriptions[removedPool]?.removeValue(forKey: id)
+                subscriptions[removedPool]?.remove(id)
+                if let closeMessage {
+                    // CLOSE also follows any REQ whose send completion is still
+                    // pending, so a late completion cannot leave a ghost REQ.
+                    connections[removedPool]?.send(.string(closeMessage)) { _ in }
+                }
+            }
+            for url in added {
+                let poolKey = RelayPoolKey(url: url, context: context)
+                if !isPermanentlyFailed(poolKey) {
+                    queuePendingSubscription(id: id, messageString: state.messageString, for: poolKey)
+                }
+            }
+        }
+
+        messageQueue.removeAll { item in
+            (item.requiresLocationAuthorization && !locationAuthorized)
+                || isPendingSendExpired(enqueuedAt: item.enqueuedAt, now: now)
+        }
+        var remainingQueue: [PendingSend] = []
+        remainingQueue.reserveCapacity(messageQueue.count)
+        for var item in messageQueue {
+            guard let routingGeohash = item.routingGeohash,
+                  let urls = geoRelays(for: routingGeohash) else {
+                remainingQueue.append(item)
+                continue
+            }
+            let context = item.isolationContext
+            affectedContexts.insert(context)
+            let targets = Set(allowedRelayList(from: urls).map { RelayPoolKey(url: $0, context: context) })
+            let inFlightPools = Set(
+                inFlightFireAndForgetWrites.keys
+                    .filter { $0.eventID == item.event.id && $0.poolKey.context == context }
+                    .map(\.poolKey)
+            )
+            let newPending = targets
+                .subtracting(item.deliveredPools)
+                .subtracting(inFlightPools)
+            item.pendingPools = newPending
+            item.retryCountByPool = item.retryCountByPool.filter { newPending.contains($0.key) }
+            newPools.formUnion(newPending)
+            // A temporarily empty directory must retain geo intent for the next refresh.
+            if !item.pendingPools.isEmpty || targets.isEmpty {
+                remainingQueue.append(item)
+            }
+        }
+        messageQueue = remainingQueue
+
+        // Track targets even while the network gate is closed so foreground /
+        // network restoration connects the refreshed set, not the old one.
+        for poolKey in newPools {
+            idleTeardownTokens.removeValue(forKey: poolKey)
+            appendRelayIfMissing(poolKey)
+        }
+        pruneUnusedGeoRelayPools(disconnectedOnly: false)
+
+        if dependencies.activationAllowed() {
+            let newPoolsByContext = Dictionary(grouping: newPools, by: \.context)
+            for (context, pools) in newPoolsByContext {
+                ensureManagedConnections(to: pools.map(\.url), isolationContext: context)
+            }
+            if !shouldWaitForTorBeforeConnecting {
+                for poolKey in newPools where connectedConnection(for: poolKey) != nil {
+                    flushPendingSubscriptions(for: poolKey)
+                }
+                flushMessageQueue()
+            }
+        }
+
+        for context in affectedContexts where context.isDynamicGeohash {
+            if !relayStates.contains(where: { $0.isolationContext == context }) {
+                dependencies.evictSessionForContext?(context)
+            }
+        }
+        for callback in completedEOSECallbacks {
+            callback()
+        }
     }
 
     func connectedConnection(for poolKey: RelayPoolKey) -> NostrRelayConnectionProtocol? {
@@ -603,8 +876,22 @@ extension NostrRelayManager {
                 forFilter: filter,
                 encodedRequestData: message
             )
-            let usesDefaultRelays = (relayUrls == nil)
-            let baseUrls = relayUrls ?? defaultRelays
+            let validRoutingGeohash = filter.routingGeohash?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .nilIfInvalidGeohash
+            let usesDefaultRelays = (relayUrls == nil && validRoutingGeohash == nil)
+            let baseUrls: [String]
+            if let validRoutingGeohash {
+                if let relayUrls, !relayUrls.isEmpty {
+                    baseUrls = relayUrls
+                } else {
+                    // Never fall back to default DM relays for a geographic subscription.
+                    baseUrls = geoRelays(for: validRoutingGeohash) ?? []
+                }
+            } else {
+                baseUrls = relayUrls ?? defaultRelays
+            }
             let desiredUrls = allowedRelayList(from: baseUrls)
             let desiredSet = Set(desiredUrls)
             let activeUrls = desiredUrls.filter {
@@ -615,7 +902,8 @@ extension NostrRelayManager {
                 messageString: messageString,
                 relayURLs: desiredSet,
                 usesDefaultRelays: usesDefaultRelays,
-                isolationContext: resolvedContext
+                isolationContext: resolvedContext,
+                routingGeohash: validRoutingGeohash
             )
 
             let isIdenticalRequest = subscriptionRequestState[id] == requestState
@@ -679,10 +967,21 @@ extension NostrRelayManager {
                 }
             }
             if desiredSet.isEmpty {
-                subscriptionRequestState.removeValue(forKey: id)
-                inboundRouter.unregisterSubscriptionScope(subscriptionID: id)
-                messageHandlers.removeValue(forKey: id)
-                subscribeCoalesce.removeValue(forKey: id)
+                if validRoutingGeohash != nil && dependencies.geoRelayLookup != nil {
+                    // Retain geographic subscription intent while the directory is
+                    // empty so a directory refresh attaches relays automatically.
+                    subscriptionRequestState[id] = requestState
+                    inboundRouter.registerSubscriptionScope(
+                        subscriptionID: id,
+                        contextKey: requestState.isolationContext.rawValue,
+                        relayURLs: []
+                    )
+                } else {
+                    subscriptionRequestState.removeValue(forKey: id)
+                    inboundRouter.unregisterSubscriptionScope(subscriptionID: id)
+                    messageHandlers.removeValue(forKey: id)
+                    subscribeCoalesce.removeValue(forKey: id)
+                }
                 displacedEOSECallbacks.forEach { $0() }
                 onEOSE?()
                 return
@@ -728,7 +1027,7 @@ extension NostrRelayManager {
                 return
             }
             SecureLogger.debug("📋 Queued subscription id=\(id) context=\(resolvedContext.rawValue) for \(activeUrls.count) relay(s)", category: .nostr)
-            ensureConnections(to: activeUrls, isolationContext: resolvedContext)
+            ensureManagedConnections(to: activeUrls, isolationContext: resolvedContext)
             for url in activeUrls {
                 let poolKey = RelayPoolKey(url: url, context: resolvedContext)
                 if let index = relayIndexByKey[poolKey], relayStates[index].isConnected {
@@ -756,7 +1055,7 @@ extension NostrRelayManager {
             }
             attachAddedDefaultRelaysToSubscriptions(defaultRelaySet)
             if dependencies.activationAllowed() {
-                ensureConnections(to: defaultRelays, isolationContext: .nostrDM)
+                ensureManagedConnections(to: defaultRelays, isolationContext: .nostrDM)
             }
         } else {
             dropRelays(defaultRelaySet, pruneSubscriptionIntent: false)
@@ -786,6 +1085,7 @@ extension NostrRelayManager {
     /// Closes and forgets specific `(relayURL, isolationContext)` pool entries.
     func dropRelayPools(_ poolKeys: Set<RelayPoolKey>, pruneSubscriptionIntent: Bool = true) {
         guard !poolKeys.isEmpty else { return }
+        explicitConnectionPools.subtract(poolKeys)
         for poolKey in poolKeys {
             idleTeardownTokens.removeValue(forKey: poolKey)
             cancelConnectTimeoutTask(for: poolKey)
@@ -823,7 +1123,10 @@ extension NostrRelayManager {
             for poolKey in poolKeys {
                 item.retryCountByPool.removeValue(forKey: poolKey)
             }
-            if item.pendingPools.isEmpty {
+            let keepEmptyGeoIntent = item.routingGeohash != nil
+                && dependencies.geoRelayLookup != nil
+                && geoRelays(for: item.routingGeohash)?.isEmpty == true
+            if item.pendingPools.isEmpty && !keepEmptyGeoIntent {
                 messageQueue.remove(at: index)
             } else {
                 messageQueue[index] = item
@@ -881,7 +1184,7 @@ extension NostrRelayManager {
                 queuePendingSubscription(id: id, messageString: state.messageString, for: poolKey)
             }
             if dependencies.activationAllowed() && allowDefaultRelays {
-                ensureConnections(to: Array(added), isolationContext: state.isolationContext)
+                ensureManagedConnections(to: Array(added), isolationContext: state.isolationContext)
             }
         }
     }
@@ -914,7 +1217,7 @@ extension NostrRelayManager {
         messageHandlers.removeValue(forKey: id)
         inboundRouter.removeRecentInboundEvents(forSubscriptionID: id)
         subscribeCoalesce.removeValue(forKey: id)
-        subscriptionRequestState.removeValue(forKey: id)
+        let previousState = subscriptionRequestState.removeValue(forKey: id)
         var unblockedCallbacks: [() -> Void] = []
         if let parked = pendingEOSECallbacks.removeValue(forKey: id) {
             unblockedCallbacks.append(parked.callback)
@@ -933,24 +1236,29 @@ extension NostrRelayManager {
                 affectedPools.insert(poolKey)
             }
         }
+        if let previousState {
+            for url in previousState.relayURLs {
+                affectedPools.insert(RelayPoolKey(url: url, context: previousState.isolationContext))
+            }
+        }
 
-        let req = NostrRequest.close(id: id)
-        let message = try? encoder.encode(req)
-
-        guard let messageData = message,
-              let messageString = String(data: messageData, encoding: .utf8) else { return }
-
-        for (poolKey, connection) in connections {
-            if subscriptions[poolKey]?.contains(id) == true {
-                subscriptions[poolKey]?.remove(id)
-                affectedPools.insert(poolKey)
-                connection.send(.string(messageString)) { _ in }
+        if let messageData = try? encoder.encode(NostrRequest.close(id: id)),
+           let messageString = String(data: messageData, encoding: .utf8) {
+            for (poolKey, connection) in connections {
+                if subscriptions[poolKey]?.contains(id) == true {
+                    subscriptions[poolKey]?.remove(id)
+                    affectedPools.insert(poolKey)
+                    connection.send(.string(messageString)) { _ in }
+                }
             }
         }
 
         for poolKey in affectedPools {
             scheduleIdleTeardownIfUnused(for: poolKey)
         }
+        // Immediately retire disconnected or Tor-pending geographic pools that no
+        // longer have any owner, while keeping live sockets on the idle grace timer.
+        pruneUnusedGeoRelayPools(disconnectedOnly: true)
     }
 
     func hasPendingMessages(for poolKey: RelayPoolKey) -> Bool {
@@ -1248,4 +1556,28 @@ extension NostrRelayManager {
         eoseTrackers[id] = tracker
     }
 
+}
+
+private extension NostrEvent {
+    var routingGeohash: String? {
+        guard [
+            NostrProtocol.EventKind.textNote.rawValue,
+            NostrProtocol.EventKind.deletion.rawValue,
+            NostrProtocol.EventKind.reaction.rawValue,
+            NostrProtocol.EventKind.ephemeralEvent.rawValue,
+            NostrProtocol.EventKind.geohashPresence.rawValue
+        ].contains(kind) else { return nil }
+        return tags.first(where: {
+            $0.count >= 2 && ($0[0].lowercased() == "g" || $0[0].lowercased() == "r")
+        })?[1]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .nilIfInvalidGeohash
+    }
+}
+
+private extension String {
+    var nilIfInvalidGeohash: String? {
+        Geohash.isValidGeohash(self) ? self : nil
+    }
 }

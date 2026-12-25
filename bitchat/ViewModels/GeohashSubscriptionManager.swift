@@ -129,7 +129,7 @@ struct GeohashSubscriptionDependencies: Sendable {
     static let live = GeohashSubscriptionDependencies(
         defaultRelayManager: { NostrRelayManager.shared },
         closestRelays: { geohash, count in
-            GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
+            GeoRelayDirectory.shared.routingRelays(toGeohash: geohash, count: count)
         },
         isTorReady: { TorManager.shared.isReady },
         isForeground: { TorManager.shared.isForeground() },
@@ -461,14 +461,16 @@ final class GeohashSubscriptionManager {
         let relayManager = relayManager(for: context)
         relayManager.recordDerivedGeohashIdentity(pubkeyHex: identity.publicKeyHex, geohash: canonicalGeohash)
         if targetRelays.isEmpty {
-            SecureLogger.warning("Geo: no geohash relays available for \(canonicalGeohash); not sending", category: .nostr)
-        } else {
-            relayManager.sendEvent(
-                event,
-                to: targetRelays,
-                isolationContext: .nostrGeo(canonicalGeohash)
-            )
+            SecureLogger.warning("Geo: no geohash relays available for \(canonicalGeohash); queueing until directory refresh", category: .nostr)
         }
+        // The manager retains geographic intent while the directory is empty
+        // and retargets queued writes when directory entries arrive.
+        relayManager.sendEvent(
+            event,
+            to: targetRelays,
+            isolationContext: .nostrGeo(canonicalGeohash),
+            routingGeohash: canonicalGeohash
+        )
 
         // Mesh gateway uplink: with no working relay connection, hand the
         // locally signed event to a mesh peer advertising the gateway

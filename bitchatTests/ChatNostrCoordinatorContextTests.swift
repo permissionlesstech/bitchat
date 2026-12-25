@@ -23,7 +23,7 @@ import Tor
 /// inheritance, the component contexts) proving that the Nostr stack is
 /// testable without a `ChatViewModel`.
 @MainActor
-private final class MockChatNostrContext: ChatNostrContext {
+final class MockChatNostrContext: ChatNostrContext {
     // Channel & subscription state
     var activeChannel: ChannelID = .mesh
     var currentGeohash: String?
