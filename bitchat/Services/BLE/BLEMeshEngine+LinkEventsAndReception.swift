@@ -191,19 +191,19 @@ extension BLEMeshEngine {
     }
 
     // MARK: Link capability snapshots
-    // Physical link state is bleQueue-owned; the engine (and main) may
-    // sync-read it here. The bindings half of a combined view comes from
-    // the engine-owned identity domain directly.
+    // Physical link metadata is mirrored under a leaf Mutex in BLELinkStateStore
+    // so engine and gossip readers never block on `bleQueue.sync`. The bindings
+    // half of a combined view comes from the engine-owned identity domain directly.
 
-    func readLinkState<T>(_ body: (BLELinkStateStore) -> T) -> T {
+    func readLinkState<T>(_ body: (BLELinkStateSnapshot) -> T) -> T {
         linkLayer.readLinkState(body)
     }
 
-    /// Snapshots both physical link tables and the peripheral characteristic in
-    /// a single `bleQueue.sync` hop alongside the engine's central-UUID bindings.
-    /// Engine-confined.
+    /// Snapshots both physical link tables and the peripheral characteristic
+    /// atomically from the lock-backed link-state snapshot alongside the
+    /// engine's central-UUID bindings. Engine-confined.
     func snapshotAllLinks() -> (
-        peripheralStates: [BLEPeripheralLinkState],
+        peripheralStates: [BLEPeripheralLinkSnapshot],
         centralSnapshot: BLESubscribedCentralSnapshot,
         characteristic: CBMutableCharacteristic?
     ) {
@@ -219,10 +219,10 @@ extension BLEMeshEngine {
     }
 
     /// Snapshots a single peer's preferred peripheral, subscribed central, and
-    /// published peripheral characteristic in a single `bleQueue.sync` hop.
-    /// Engine-confined.
+    /// published peripheral characteristic atomically from the lock-backed
+    /// link-state snapshot. Engine-confined.
     func snapshotDirectLinks(for peerID: PeerID) -> (
-        peripheralState: BLEPeripheralLinkState?,
+        peripheralState: BLEPeripheralLinkSnapshot?,
         central: CBCentral?,
         characteristic: CBMutableCharacteristic?
     ) {
