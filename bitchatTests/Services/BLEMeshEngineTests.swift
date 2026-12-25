@@ -11,7 +11,10 @@
 //
 
 import BitFoundation
+@preconcurrency import CoreBluetooth
+import CryptoKit
 import Foundation
+import Synchronization
 import Testing
 @testable import bitchat
 
@@ -144,5 +147,196 @@ struct BLEMeshEngineTests {
         // Batch execution on BLELinkLayer completes cleanly without crashing.
         service.linkLayer.apply(effects)
         service.bleQueue.sync {}
+    }
+
+    /// Runs `work` on a dedicated OS thread rather than `DispatchQueue.global()`
+    /// so heavy parallel Swift Testing load on libdispatch's worker pool cannot
+    /// starve the non-blocking assertion.
+    private func runOffDispatchPool(
+        timeout: TimeInterval = TestConstants.settleTimeout,
+        _ work: @escaping @Sendable () -> Void
+    ) -> DispatchTimeoutResult {
+        let completed = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            work()
+            completed.signal()
+        }
+        thread.start()
+        return completed.wait(timeout: .now() + timeout)
+    }
+
+    @Test("readLinkState, snapshots, gossip hasSyncTargets, and connectivity checks never block when bleQueue is stalled")
+    func readLinkStateAndSnapshotsNeverBlockOnStalledBLEQueue() {
+        let service = makeService()
+        let publishedChar = CBMutableCharacteristic(
+            type: BLEService.characteristicUUID,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
+            value: nil,
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
+        )
+        service.bleQueue.sync {
+            service.linkLayer.characteristic = publishedChar
+        }
+
+        let enteredBLEQueue = DispatchSemaphore(value: 0)
+        let releaseBLEQueue = DispatchSemaphore(value: 0)
+        service.bleQueue.async {
+            enteredBLEQueue.signal()
+            _ = releaseBLEQueue.wait(timeout: .now() + 20.0)
+        }
+        #expect(enteredBLEQueue.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        defer { releaseBLEQueue.signal() }
+
+        let results = Mutex((snapshotHadChar: false, hasSyncTargets: true))
+        let status = runOffDispatchPool {
+            let allLinks = service.linkLayer.snapshotAllLinks()
+            let hadChar = allLinks.characteristic === publishedChar
+            _ = service.linkLayer.snapshotDirectLinks(preferredPeripheralUUID: "missing-uuid")
+            let hasTargets = service.engine.hasSyncTargets()
+            service.engine.onEngine {
+                service.engine.checkPeerConnectivityOnEngine()
+                _ = service.engine.snapshotAllLinks()
+                _ = service.engine.snapshotDirectLinks(for: PeerID(str: "0102030405060708"))
+            }
+            results.withLock {
+                $0 = (snapshotHadChar: hadChar, hasSyncTargets: hasTargets)
+            }
+        }
+
+        #expect(status == .success)
+        let snapshot = results.withLock { $0 }
+        #expect(snapshot.snapshotHadChar)
+        #expect(!snapshot.hasSyncTargets)
+    }
+
+    @Test("startMaintenanceTimer and startServices never block when bleQueue is stalled")
+    func startMaintenanceTimerAndStartServicesNeverBlockOnStalledBLEQueue() {
+        let service = makeService()
+        let enteredBLEQueue = DispatchSemaphore(value: 0)
+        let releaseBLEQueue = DispatchSemaphore(value: 0)
+        service.bleQueue.async {
+            enteredBLEQueue.signal()
+            _ = releaseBLEQueue.wait(timeout: .now() + 20.0)
+        }
+        #expect(enteredBLEQueue.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        defer { releaseBLEQueue.signal() }
+
+        let status = runOffDispatchPool {
+            service.linkLayer.startMaintenanceTimer()
+            service.startServices()
+        }
+
+        #expect(status == .success)
+    }
+
+    @Test("retryPendingIdentityReloadIfNeeded and appDidBecomeActive never block caller when messageQueue and bleQueue are stalled")
+    func retryPendingIdentityReloadNeverBlocksCallerWhenQueuesAreStalled() {
+        let keychain = MockKeychain()
+        let identityManager = MockIdentityManager(keychain)
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let service = BLEService(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+        service.courierStore = CourierStore(persistsToDisk: false)
+        service.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+        defer {
+            keychain.simulatedReadError = nil
+        }
+
+        // 1. Normal path (no pending reload): must short-circuit without touching messageQueue or bleQueue.
+        do {
+            let bleEntered = DispatchSemaphore(value: 0)
+            let bleRelease = DispatchSemaphore(value: 0)
+            let msgEntered = DispatchSemaphore(value: 0)
+            let msgRelease = DispatchSemaphore(value: 0)
+            service.bleQueue.async {
+                bleEntered.signal()
+                _ = bleRelease.wait(timeout: .now() + 20.0)
+            }
+            service.messageQueue.async {
+                msgEntered.signal()
+                _ = msgRelease.wait(timeout: .now() + 20.0)
+            }
+            #expect(bleEntered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+            #expect(msgEntered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+            defer {
+                bleRelease.signal()
+                msgRelease.signal()
+            }
+
+            let fastPathStatus = runOffDispatchPool {
+                service.engine.retryPendingIdentityReloadIfNeeded()
+            }
+            #expect(fastPathStatus == .success)
+
+            // Main-thread foreground lifecycle hook must also return without blocking on messageQueue or bleQueue.
+            let activeDone = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                service.appDidBecomeActive()
+                activeDone.signal()
+            }
+            #expect(activeDone.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        }
+
+        // 2. Deferred-reload path (pendingIdentityReload == true): must enqueue async without blocking caller,
+        //    then complete the Keychain reload once messageQueue drains.
+        let newNoise = Curve25519.KeyAgreement.PrivateKey()
+        let newSigning = Curve25519.Signing.PrivateKey()
+        #expect(keychain.saveIdentityKey(newNoise.rawRepresentation, forKey: "noiseStaticKey"))
+        #expect(keychain.saveIdentityKey(newSigning.rawRepresentation, forKey: "ed25519SigningKey"))
+
+        keychain.simulatedReadError = .deviceLocked
+        service.reloadIdentityFromKeychain()
+        #expect(service.noiseStaticPublicKeyData() != newNoise.publicKey.rawRepresentation)
+
+        keychain.simulatedReadError = nil
+        do {
+            let msgEntered = DispatchSemaphore(value: 0)
+            let msgRelease = DispatchSemaphore(value: 0)
+            service.messageQueue.async {
+                msgEntered.signal()
+                _ = msgRelease.wait(timeout: .now() + 20.0)
+            }
+            #expect(msgEntered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+            defer { msgRelease.signal() }
+
+            let asyncRetryStatus = runOffDispatchPool {
+                service.engine.retryPendingIdentityReloadIfNeeded()
+            }
+            #expect(asyncRetryStatus == .success)
+        }
+
+        service._test_fenceEngine()
+        #expect(service.noiseStaticPublicKeyData() == newNoise.publicKey.rawRepresentation)
+        #expect(service.noiseSigningPublicKeyData() == newSigning.publicKey.rawRepresentation)
+    }
+
+    @Test("BLELinkStateStore lock-backed snapshot tracks publishedCharacteristic updates cleanly")
+    func linkStateStoreSnapshotTracksPublishedCharacteristic() {
+        let store = BLELinkStateStore()
+        let queue = DispatchQueue(label: "test.ble.snapshot")
+        store.assumeOwnership(of: queue)
+
+        #expect(store.readSnapshot(\.publishedCharacteristic) == nil)
+        #expect(!store.readSnapshot(\.hasActiveLinks))
+
+        let char = CBMutableCharacteristic(
+            type: BLEService.characteristicUUID,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
+            value: nil,
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
+        )
+        queue.sync {
+            store.setPublishedCharacteristic(char)
+        }
+        #expect(store.readSnapshot(\.publishedCharacteristic) === char)
+
+        queue.sync {
+            store.setPublishedCharacteristic(nil)
+        }
+        #expect(store.readSnapshot(\.publishedCharacteristic) == nil)
     }
 }

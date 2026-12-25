@@ -16,6 +16,7 @@ import BitFoundation
 import BitLogger
 @preconcurrency import CoreBluetooth
 import Foundation
+import Synchronization
 
 /// Serial mesh protocol engine owned by `BLEService`.
 ///
@@ -236,10 +237,18 @@ final class BLEMeshEngine: @unchecked Sendable {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
     let localIdentityState = BLELocalIdentityStateStore()
-    /// Engine-confined latch set when `reloadIdentityFromKeychain()` is deferred
-    /// by a transient Keychain error so protected-data unlock or app activation
-    /// retries the reload once Keychain access recovers.
-    private var pendingIdentityReload = false
+    /// Lock-backed latch set when `reloadIdentityFromKeychain()` is deferred
+    /// by a transient Keychain error so unlock/activation observers can
+    /// short-circuit on the main thread without blocking on `messageQueue`.
+    private let pendingIdentityReloadState = Mutex(false)
+
+    private var hasPendingIdentityReload: Bool {
+        pendingIdentityReloadState.withLock { $0 }
+    }
+
+    private func setPendingIdentityReload(_ pending: Bool) {
+        pendingIdentityReloadState.withLock { $0 = pending }
+    }
 
     // MARK: - Serial Engine Queue & Scheduler
 
@@ -504,7 +513,7 @@ final class BLEMeshEngine: @unchecked Sendable {
         // Clear the old identity's bounded early-ciphertext queue again after
         // those callbacks drain so none can repopulate it after the first wipe.
         onEngine {
-            pendingIdentityReload = false
+            setPendingIdentityReload(false)
             noisePacketHandler.resetForPanic()
         }
         clearEmergencySessionState()
@@ -538,14 +547,14 @@ final class BLEMeshEngine: @unchecked Sendable {
         let didReload: Bool = onEngine {
             guard !isPanicSuspended else { return false }
             if onlyIfPending {
-                guard pendingIdentityReload else { return false }
+                guard hasPendingIdentityReload else { return false }
             }
             for account in ["noiseStaticKey", "ed25519SigningKey"] {
                 switch keychain.getIdentityKeyWithResult(forKey: account) {
                 case .success, .itemNotFound:
                     continue
                 case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                    pendingIdentityReload = true
+                    setPendingIdentityReload(true)
                     SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
                     return false
                 }
@@ -569,7 +578,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
-            pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
+            setPendingIdentityReload(reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey)
             return true
         }
         guard didReload, !isPanicSuspended else { return }
@@ -588,7 +597,12 @@ final class BLEMeshEngine: @unchecked Sendable {
     }
 
     func retryPendingIdentityReloadIfNeeded() {
-        reloadIdentityFromKeychain(onlyIfPending: true)
+        // Called from main-thread unlock/foreground notifications: never block
+        // on `messageQueue` (fast-return when idle; run actual retries async).
+        guard hasPendingIdentityReload, !isPanicSuspended else { return }
+        messageQueue.async { [weak self] in
+            self?.reloadIdentityFromKeychain(onlyIfPending: true)
+        }
     }
 
     func resetIdentityForPanic(
@@ -653,7 +667,7 @@ final class BLEMeshEngine: @unchecked Sendable {
         // (it would sign with the new identity while carrying the old sender).
         // refreshPeerIdentity() executes inline here via its re-entrancy check.
         onEngine {
-            pendingIdentityReload = false
+            setPendingIdentityReload(false)
             noiseService.clearEphemeralStateForPanic()
             noiseService.clearPersistentIdentity()
 
