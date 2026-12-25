@@ -45,7 +45,8 @@ struct BLEAnnounceHandlerEnvironment {
         _ peerID: PeerID,
         _ announcement: AnnouncementPacket,
         _ isConnected: Bool,
-        _ now: Date
+        _ now: Date,
+        _ announceTimestamp: UInt64
     ) -> BLEPeerAnnounceUpdate?
     /// Debounced reconnect-log decision.
     /// Must only be called from inside `withRegistryBarrier`.
@@ -174,6 +175,7 @@ final class BLEAnnounceHandler {
         var isNewPeer = false
         var isReconnectedPeer = false
         var didChangeObservableState = false
+        var isOutdated = false
         let directLinkState = env.linkState(peerID)
         let isDirectAnnounce = packet.ttl == env.messageTTL
         // A "direct" announce arriving on a link that another peer already
@@ -215,7 +217,8 @@ final class BLEAnnounceHandler {
                 peerID,
                 announcement,
                 hasPeripheralConnection || hasCentralSubscription || (isDirectAnnounce && !linkBoundToOtherPeer),
-                now
+                now,
+                packet.timestamp
             ) else {
                 SecureLogger.warning("🚨 Registry refused announce for \(peerID.id.prefix(8))… — signing key differs from pinned key", category: .security)
                 verifiedAnnounce = false
@@ -226,6 +229,7 @@ final class BLEAnnounceHandler {
             isNewPeer = update.isNewPeer
             isReconnectedPeer = update.wasDisconnected
             didChangeObservableState = update.didChangeObservableState
+            isOutdated = update.isOutdated
 
             // Log connection status only for direct connectivity changes; debounce to reduce spam
             if isDirectAnnounce || hasPeripheralConnection || hasCentralSubscription {
@@ -236,7 +240,7 @@ final class BLEAnnounceHandler {
                     if env.shouldEmitReconnectLog(peerID, now) {
                         SecureLogger.info("🔄 Peer reconnected peer=\(peerID.id.prefix(8))… nick=\(announcement.nickname)", category: .ble)
                     }
-                } else if let previousNickname = update.previousNickname, previousNickname != announcement.nickname {
+                } else if !update.isOutdated, let previousNickname = update.previousNickname, previousNickname != announcement.nickname {
                     SecureLogger.debug("🔄 Peer \(peerID.id.prefix(8))… changed nickname: \(previousNickname) -> \(announcement.nickname)", category: .ble)
                 }
             }
@@ -254,16 +258,21 @@ final class BLEAnnounceHandler {
             )
         }
 
-        // Update topology with verified neighbor claims (only for authenticated announces)
-        if let neighbors = announcement.directNeighbors {
-            env.updateTopology(peerID, neighbors)
-        }
+        // An outdated announce must not bring back old neighbors or the old
+        // saved nickname. The rest of the handling still runs: the peer may
+        // have just reconnected.
+        if !isOutdated {
+            // Update topology with verified neighbor claims (only for authenticated announces)
+            if let neighbors = announcement.directNeighbors {
+                env.updateTopology(peerID, neighbors)
+            }
 
-        // Persist cryptographic identity and signing key for robust offline
-        // verification — only for verified announces. Persisting unverified
-        // announces would let an attacker who replays a victim's noisePublicKey
-        // overwrite the victim's stored signing key/nickname (identity poisoning).
-        env.persistIdentity(announcement)
+            // Persist cryptographic identity and signing key for robust offline
+            // verification — only for verified announces. Persisting unverified
+            // announces would let an attacker who replays a victim's noisePublicKey
+            // overwrite the victim's stored signing key/nickname (identity poisoning).
+            env.persistIdentity(announcement)
+        }
 
         let announceBackID = "announce-back-\(peerID)"
         let shouldSendBack = !env.dedupContains(announceBackID)
@@ -289,8 +298,11 @@ final class BLEAnnounceHandler {
         }
 
         // Track for sync — verified announces only (our own are tracked at
-        // send time).
-        env.trackPacketSeen(packet)
+        // send time). The gossip store keeps the last announce it is given, and
+        // drops the stored one when given a stale one, so skip outdated ones.
+        if !isOutdated {
+            env.trackPacketSeen(packet)
+        }
 
         if responsePlan.shouldSendAnnounceBack {
             // Reciprocate announce for bidirectional discovery

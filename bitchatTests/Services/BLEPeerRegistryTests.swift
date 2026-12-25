@@ -92,6 +92,95 @@ struct BLEPeerRegistryTests {
         #expect(registry.info(for: peerID)?.nickname == "victim-renamed")
     }
 
+    private static let orderedPeer = PeerID(str: "1122334455667788")
+
+    /// One announce from `orderedPeer`, sent at `timestamp` by its own clock.
+    private func announce(
+        _ registry: inout BLEPeerRegistry,
+        nickname: String,
+        timestamp: UInt64,
+        capabilities: PeerCapabilities = [],
+        bridgeGeohash: String? = nil,
+        signingKey: UInt8 = 0x42,
+        isConnected: Bool = true,
+        now: TimeInterval
+    ) -> BLEPeerAnnounceUpdate? {
+        registry.upsertVerifiedAnnounce(
+            peerID: Self.orderedPeer,
+            nickname: nickname,
+            noisePublicKey: Data(repeating: 0x11, count: 32),
+            signingPublicKey: Data(repeating: signingKey, count: 32),
+            isConnected: isConnected,
+            now: Date(timeIntervalSince1970: now),
+            capabilities: capabilities,
+            bridgeGeohash: bridgeGeohash,
+            announceTimestamp: timestamp
+        )
+    }
+
+    @Test("an older announce updates presence but not the peer's details")
+    func olderAnnounceKeepsNewerDetails() throws {
+        var registry = BLEPeerRegistry()
+        _ = announce(&registry, nickname: "bobby", timestamp: 2_000, capabilities: .bridge, bridgeGeohash: "u4pru", now: 100)
+
+        let older = try #require(announce(&registry, nickname: "bob", timestamp: 1_000, now: 105))
+        #expect(older.isOutdated)
+        #expect(!older.didChangeObservableState)
+        var info = try #require(registry.info(for: Self.orderedPeer))
+        #expect(info.nickname == "bobby")
+        #expect(info.capabilities == .bridge)
+        #expect(info.bridgeGeohash == "u4pru")
+        #expect(info.lastSeen == Date(timeIntervalSince1970: 105))
+
+        // Still older than the applied one, although newer than the last seen.
+        #expect(try #require(announce(&registry, nickname: "bob", timestamp: 1_500, now: 106)).isOutdated)
+
+        let newer = try #require(announce(&registry, nickname: "rob", timestamp: 2_001, now: 107))
+        #expect(!newer.isOutdated)
+        info = try #require(registry.info(for: Self.orderedPeer))
+        #expect(info.nickname == "rob")
+        #expect(info.capabilities.isEmpty)
+        #expect(info.bridgeGeohash == nil)
+    }
+
+    @Test("an older announce still reports a reconnect and keeps the connected count")
+    func olderAnnounceReportsReconnect() throws {
+        var registry = BLEPeerRegistry()
+        _ = announce(&registry, nickname: "bobby", timestamp: 2_000, isConnected: false, now: 100)
+        #expect(registry.connectedCount == 0)
+
+        let older = try #require(announce(&registry, nickname: "bob", timestamp: 1_000, now: 105))
+        #expect(older.isOutdated)
+        #expect(older.wasDisconnected)
+        #expect(older.didChangeObservableState)
+        #expect(registry.connectedCount == 1)
+        #expect(registry.nickname(for: Self.orderedPeer, connectedOnly: true) == "bobby")
+    }
+
+    @Test("an older announce with another signing key is refused before its age is checked")
+    func olderAnnounceWithAnotherSigningKeyIsRefused() throws {
+        var registry = BLEPeerRegistry()
+        _ = announce(&registry, nickname: "bobby", timestamp: 2_000, isConnected: false, now: 100)
+        let before = try #require(registry.info(for: Self.orderedPeer))
+
+        #expect(announce(&registry, nickname: "mallory", timestamp: 1_000, signingKey: 0x66, now: 105) == nil)
+
+        #expect(registry.info(for: Self.orderedPeer) == before)
+        #expect(registry.connectedCount == 0)
+    }
+
+    @Test("the applied timestamp is forgotten with the peer")
+    func removedPeerCanAnnounceWithAnEarlierClock() throws {
+        var registry = BLEPeerRegistry()
+        _ = announce(&registry, nickname: "bobby", timestamp: 2_000, now: 100)
+        registry.remove(Self.orderedPeer)
+
+        let returning = try #require(announce(&registry, nickname: "bob", timestamp: 1_000, now: 200))
+        #expect(returning.isNewPeer)
+        #expect(!returning.isOutdated)
+        #expect(registry.info(for: Self.orderedPeer)?.nickname == "bob")
+    }
+
     @Test("announce without a signing key keeps the pinned key")
     func upsertVerifiedAnnounceKeepsPinnedSigningKeyWhenAnnounceOmitsIt() throws {
         var registry = BLEPeerRegistry()
