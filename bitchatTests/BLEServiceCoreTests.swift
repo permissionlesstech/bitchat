@@ -1295,6 +1295,16 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func panicReset_forgetsOpenedCourierMessageIDs() {
+        let ble = makeService()
+        ble.onEngine { _ = ble.engine.openedCourierMessageIDs.insert("pre-wipe-message") }
+
+        ble.resetIdentityForPanic(currentNickname: "anon", restartServices: false)
+
+        #expect(!ble.onEngine { ble.engine.openedCourierMessageIDs.contains("pre-wipe-message") })
+    }
+
+    @Test
     func panicReset_rotatesPeerIDDerivedFromNewNoiseFingerprint() async throws {
         let ble = makeService()
         let originalPeerID = ble.myPeerID

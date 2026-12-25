@@ -564,6 +564,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
             pendingPrekeyBundles.removeAll()
+            openedCourierMessageIDs = BoundedIDSet(capacity: TransportConfig.courierOpenedMessageIDCap)
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
             linkAuth.removeAll()
