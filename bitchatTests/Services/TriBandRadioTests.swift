@@ -2333,6 +2333,16 @@ struct LoRaBridgeServiceTests {
         bridge.setEnabled(true)
         bridge.setRegionPreset(.longFast) // 6 frames / 60s budget
         bridge.connectToRadio(deviceID: "radio-1")
+        // The SOS below is one this device authenticates. Its type alone earns nothing.
+        bridge.authenticateGroupMessage = { payload in
+            payload == Data("CRITICAL-SOS".utf8)
+                ? LoRaAuthenticatedGroupMessage(
+                    messageIdentity: payload,
+                    authorID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                    signedAtMs: 1_765_000_000_101
+                )
+                : nil
+        }
 
         // Saturate the 6-frame/min LongFast budget with 6 normal messages
         for i in 0..<6 {
@@ -2850,6 +2860,71 @@ struct TriBandRadioCoordinatorTests {
         #expect(!lora.connectionState.isConnected)
         #expect(!transport.advertised.contains(.loraBridge))
         #expect(lora.pendingOutboundCount == 0)
+    }
+
+    @Test func configureHandsTheGroupAuthenticatorToTheLoRaBridge() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+        var now = Date(timeIntervalSince1970: 1_765_000_000)
+        let loraBackend = MockLoRaBackend()
+        let lora = LoRaBridgeService(backend: loraBackend, now: { now }, userDefaults: defaults)
+        lora.scheduleDrain = { _, _ in }
+        let coordinator = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults),
+            wifiBulkService: WiFiBulkTransferService(backend: LoopbackWiFiBulkBackend(), userDefaults: defaults),
+            loraBridgeService: lora
+        )
+
+        let transport = MockTriBandTransport()
+        let authenticatedSOS = Data("authenticated-sos".utf8)
+        coordinator.configure(
+            transport: transport,
+            localFingerprint: { String(repeating: "a", count: 64) },
+            isPeerBlocked: { _ in false },
+            authenticateGroupMessage: { payload in
+                payload == authenticatedSOS
+                    ? LoRaAuthenticatedGroupMessage(
+                        messageIdentity: payload,
+                        authorID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                        signedAtMs: 1_765_000_000_000
+                    )
+                    : nil
+            },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { _ in String(repeating: "b", count: 64) },
+            onPeerVerifiedByUWB: { _, _ in true }
+        )
+
+        lora.setEnabled(true)
+        lora.setRegionPreset(.longFast) // 6 frames/min budget
+        lora.connectToRadio(deviceID: "radio-priority")
+
+        func packet(_ type: MessageType, _ payload: Data, sentAt offset: UInt64) -> BitchatPacket {
+            BitchatPacket(
+                type: type.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: 1_765_000_000_000 + offset,
+                payload: payload,
+                signature: nil,
+                ttl: 5
+            )
+        }
+        for i in 0..<6 {
+            #expect(lora.enqueueForLoRaBridge(packet(.message, Data("fill-\(i)".utf8), sentAt: UInt64(i))))
+        }
+        #expect(lora.enqueueForLoRaBridge(packet(.message, Data("queued chat".utf8), sentAt: 100)))
+        #expect(lora.enqueueForLoRaBridge(packet(.groupMessage, authenticatedSOS, sentAt: 101)))
+        #expect(loraBackend.transmittedFrames.count == 6)
+
+        now = now.addingTimeInterval(61.0)
+        lora.drainOutboundQueue()
+        try #require(loraBackend.transmittedFrames.count == 8)
+
+        let seventhChunk = try #require(LoRaChunkFrame.decode(loraBackend.transmittedFrames[6].chunk))
+        let seventhRaw = try #require(LoRaFrameCodec.decodeReassembledBody(seventhChunk.payload, isCompressed: seventhChunk.isCompressed))
+        #expect(BitchatPacket.from(seventhRaw)?.payload == authenticatedSOS)
     }
 
     @Test func reloadIdentityAfterRestoreTearsDownActiveTriBandSessionsWhilePreservingPreferences() async throws {
