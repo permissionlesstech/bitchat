@@ -461,6 +461,35 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func duplicateAnnounceOnASecondLinkConnectsAPeerTheCooldownHeldBack() throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        ble.courierStore = CourierStore(persistsToDisk: false)
+        let firstLink = BLEIngressLinkID.central("central-first")
+        let secondLink = BLEIngressLinkID.central("central-second")
+        let oldPeerID = PeerID(str: "1122334455667788")
+        ble._test_seedConnectedPeer(oldPeerID, nickname: "alice")
+        ble._test_bindCentral("central-first", to: oldPeerID)
+
+        // The first rotation uses up the rebind allowance of the first link.
+        let rotated = try makeSignedAnnounce(by: makeNoiseService())
+        ble._test_ingestFrame(rotated.packet, link: firstLink)
+        #expect(ble._test_linkBinding(firstLink) == rotated.peerID)
+
+        // The second rotation is refused there, so the peer has no link yet.
+        let blocked = try makeSignedAnnounce(by: makeNoiseService())
+        ble._test_ingestFrame(blocked.packet, link: firstLink)
+        #expect(ble._test_linkBinding(firstLink) == rotated.peerID)
+        ble._test_fenceEngine()
+        #expect(ble._test_knownPeerIDs().contains(blocked.peerID))
+        #expect(!ble.isPeerConnected(blocked.peerID))
+
+        ble._test_ingestFrame(blocked.packet, link: secondLink)
+        #expect(ble._test_linkBinding(secondLink) == blocked.peerID)
+        ble._test_fenceEngine()
+        #expect(ble.isPeerConnected(blocked.peerID))
+    }
+
+    @Test
     func replayedDirectAnnounceCannotStealBoundIdentity() async throws {
         let ble = makeService()
         let attackerPeerID = PeerID(str: "1122334455667788")
@@ -2070,6 +2099,30 @@ private func makePublicPacket(content: String, sender: PeerID, timestamp: UInt64
         signature: nil,
         ttl: 3
     )
+}
+
+private func makeSignedAnnounce(
+    by signer: NoiseEncryptionService,
+    ttl: UInt8 = TransportConfig.messageTTLDefault,
+    age: TimeInterval = 0
+) throws -> (peerID: PeerID, packet: BitchatPacket) {
+    let announcement = AnnouncementPacket(
+        nickname: "alice",
+        noisePublicKey: signer.getStaticPublicKeyData(),
+        signingPublicKey: signer.getSigningPublicKeyData(),
+        directNeighbors: nil
+    )
+    let peerID = PeerID(publicKey: announcement.noisePublicKey)
+    let unsigned = BitchatPacket(
+        type: MessageType.announce.rawValue,
+        senderID: peerID.routingData ?? Data(),
+        recipientID: nil,
+        timestamp: UInt64((Date().timeIntervalSince1970 - age) * 1000),
+        payload: try #require(announcement.encode()),
+        signature: nil,
+        ttl: ttl
+    )
+    return (peerID, try #require(signer.signPacket(unsigned)))
 }
 
 private func makeLeavePacket(sender: PeerID, marker: String) -> BitchatPacket {

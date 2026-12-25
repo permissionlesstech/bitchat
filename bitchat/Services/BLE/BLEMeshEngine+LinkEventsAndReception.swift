@@ -672,6 +672,14 @@ extension BLEMeshEngine {
                linkBindings.boundPeer(for: link) == nil,
                verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
+                // The first copy may have hit the rebind cooldown, which left
+                // the peer registered without a link.
+                if linkBindings.boundPeer(for: link) == claimedSenderID {
+                    // Before promotion, so no one sends under a cached session
+                    // this link has not proven.
+                    refreshNoiseSessionForVerifiedDirectLink(link: link, peerID: claimedSenderID)
+                    promoteReboundPeerToConnected(claimedSenderID)
+                }
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
