@@ -2387,6 +2387,58 @@ struct LoRaBridgeServiceTests {
         #expect(seventhPacket.payload == Data("CRITICAL-SOS".utf8))
     }
 
+    @Test func droppedLoRaPacketCanRetryAfterTheOutboundQueueDrains() {
+        let defaults = makeIsolatedDefaults()
+        var now = Date(timeIntervalSince1970: 1_765_000_000)
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, now: { now }, userDefaults: defaults)
+        bridge.scheduleDrain = { _, _ in }
+        bridge.setEnabled(true)
+        bridge.setRegionPreset(.longFast)
+        bridge.connectToRadio(deviceID: "radio-1")
+
+        func chat(_ marker: String, timestamp: UInt64) -> BitchatPacket {
+            BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: timestamp,
+                payload: Data(marker.utf8),
+                signature: nil,
+                ttl: 5
+            )
+        }
+
+        for i in 0..<6 {
+            #expect(bridge.enqueueForLoRaBridge(chat("air-\(i)", timestamp: UInt64(1_765_000_000_000 + i))))
+        }
+        #expect(backend.transmittedFrames.count == 6)
+
+        // Fill the queue with critical group packets so a later normal chat
+        // cannot evict one of them and is dropped without being marked seen.
+        for i in 0..<24 {
+            let queued = BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: UInt64(1_765_000_000_100 + i),
+                payload: Data("queued-\(i)".utf8),
+                signature: nil,
+                ttl: 7
+            )
+            #expect(bridge.enqueueForLoRaBridge(queued))
+        }
+        #expect(bridge.pendingOutboundCount == 24)
+
+        let dropped = chat("retry-me", timestamp: 1_765_000_000_200)
+        #expect(!bridge.enqueueForLoRaBridge(dropped))
+
+        now = now.addingTimeInterval(61)
+        bridge.drainOutboundQueue()
+        #expect(bridge.pendingOutboundCount < 24)
+        #expect(bridge.enqueueForLoRaBridge(dropped))
+    }
+
     @Test func loraReassemblySurvivesMultiWindowLongFastAirtimeSchedule() throws {
         // High-entropy 1,250-byte courier payload requires 7 LongFast chunks (6 sent at t=0,
         // 7th sent after the 60s rolling airtime window at t=61s).
