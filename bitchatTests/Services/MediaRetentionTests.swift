@@ -95,6 +95,23 @@ struct MediaRetentionTests {
     }
 
     @Test
+    func retentionSweepLeavesDirectories() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BLEIncomingFileStore(
+            baseDirectory: root,
+            dateProvider: { Date(timeIntervalSinceNow: 30 * 24 * 60 * 60) }
+        )
+        let incoming = try store.incomingDirectory(subdirectory: "images/incoming")
+        let inner = try write("inner.jpg", in: incoming.appendingPathComponent("nested", isDirectory: true), modified: Date())
+        let aged = try write("aged.jpg", in: incoming, modified: Date())
+
+        #expect(store.expireAgedMedia() == 1)
+        #expect(!FileManager.default.fileExists(atPath: aged.path))
+        #expect(FileManager.default.fileExists(atPath: inner.path))
+    }
+
+    @Test
     func nonPositiveRetentionIsANoOp() throws {
         let root = makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
