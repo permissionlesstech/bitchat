@@ -9,6 +9,10 @@ struct BLEFileTransferHandlerTests {
         var peers: [PeerID: BLEPeerInfo] = [:]
         var signedName: String?
         var signatureVerifies = false
+        /// When set, the packet verifies under this key and no other.
+        var packetSigningKey: Data?
+        /// The signing key bound to the remote peer's Noise identity.
+        var authenticatedSigningKey: Data?
         var saveResult: URL? = URL(fileURLWithPath: "/tmp/files/incoming/sample.pdf")
 
         var signatureVerifyCount = 0
@@ -50,8 +54,11 @@ struct BLEFileTransferHandlerTests {
             localPeerID: { [localPeerID] in localPeerID },
             localNickname: { recorder.localNickname },
             peersSnapshot: { recorder.peers },
-            verifyPacketSignature: { _, _ in
+            verifyPacketSignature: { _, signingPublicKey in
                 recorder.signatureVerifyCount += 1
+                if let packetSigningKey = recorder.packetSigningKey {
+                    return signingPublicKey == packetSigningKey
+                }
                 return recorder.signatureVerifies
             },
             localSigningPublicKey: { [sampleSigningKey] in sampleSigningKey },
@@ -120,7 +127,8 @@ struct BLEFileTransferHandlerTests {
                 outcome = .accepted
                 completion()
             },
-            now: { recorder.now }
+            now: { recorder.now },
+            authenticatedSigningPublicKey: { _ in recorder.authenticatedSigningKey }
         )
         return BLEFileTransferHandler(environment: environment)
     }
@@ -345,6 +353,7 @@ struct BLEFileTransferHandlerTests {
         let recorder = Recorder()
         recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
         recorder.signatureVerifies = true
+        recorder.authenticatedSigningKey = sampleSigningKey
         let handler = makeHandler(recorder: recorder)
         let packet = try makeFileTransferPacket(
             sender: remotePeerID,
@@ -367,6 +376,103 @@ struct BLEFileTransferHandlerTests {
         // .sending, which the media views render as an in-flight send
         // (empty reveal mask, disabled reveal tap).
         #expect(recorder.deliveredMessages.first?.deliveryStatus == .delivered(to: "Me", at: Date(timeIntervalSince1970: 900)))
+    }
+
+    @Test
+    func directedFileSignedWithAnnounceKeyOnlyIsDroppedBeforeDiskWork() throws {
+        // The registry key comes from the sender's announce and verifies the
+        // packet, but nothing binds it to the sender's Noise identity.
+        let announcedKey = Data(repeating: 0xC1, count: 32)
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: announcedKey)]
+        recorder.packetSigningKey = announcedKey
+        let handler = makeHandler(recorder: recorder)
+        let packet = try makeFileTransferPacket(
+            sender: remotePeerID,
+            mimeType: "application/pdf",
+            content: Data("%PDF-1.7".utf8),
+            recipientID: Data(hexString: localPeerID.id)
+        )
+
+        #expect(!handler.handle(packet, from: remotePeerID))
+
+        #expect(recorder.quotaReservations.isEmpty)
+        #expect(recorder.saveCalls.isEmpty)
+        #expect(recorder.lastSeenUpdates.isEmpty)
+        #expect(recorder.deliveredMessages.isEmpty)
+    }
+
+    @Test
+    func directedFileSignedWithKeyOtherThanBoundKeyIsDropped() throws {
+        let announcedKey = Data(repeating: 0xC1, count: 32)
+        let boundKey = Data(repeating: 0xB0, count: 32)
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: announcedKey)]
+        recorder.packetSigningKey = announcedKey
+        recorder.authenticatedSigningKey = boundKey
+        let handler = makeHandler(recorder: recorder)
+        let packet = try makeFileTransferPacket(
+            sender: remotePeerID,
+            mimeType: "application/pdf",
+            content: Data("%PDF-1.7".utf8),
+            recipientID: Data(hexString: localPeerID.id)
+        )
+
+        #expect(!handler.handle(packet, from: remotePeerID))
+
+        #expect(recorder.saveCalls.isEmpty)
+        #expect(recorder.deliveredMessages.isEmpty)
+    }
+
+    @Test
+    func directedFileSignedWithBoundKeyIsDeliveredAsPrivate() throws {
+        let boundKey = Data(repeating: 0xB0, count: 32)
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: boundKey)]
+        recorder.packetSigningKey = boundKey
+        recorder.authenticatedSigningKey = boundKey
+        let handler = makeHandler(recorder: recorder)
+        let packet = try makeFileTransferPacket(
+            sender: remotePeerID,
+            mimeType: "application/pdf",
+            content: Data("%PDF-1.7".utf8),
+            recipientID: Data(hexString: localPeerID.id)
+        )
+
+        #expect(handler.handle(packet, from: remotePeerID))
+
+        #expect(recorder.deliveredMessages.count == 1)
+        #expect(recorder.deliveredMessages.first?.isPrivate == true)
+        #expect(recorder.deliveredMessages.first?.senderPeerID == remotePeerID)
+    }
+
+    @Test
+    func broadcastAndRelayedFilesNeedOnlyTheAnnounceKey() throws {
+        // Public files and packets for other recipients keep the announce
+        // key as their bar; only the private chat asks for the bound key.
+        let announcedKey = Data(repeating: 0xC1, count: 32)
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: announcedKey)]
+        recorder.packetSigningKey = announcedKey
+        let handler = makeHandler(recorder: recorder)
+
+        let broadcast = try makeFileTransferPacket(
+            sender: remotePeerID,
+            mimeType: "application/pdf",
+            content: Data("%PDF-1.7".utf8)
+        )
+        #expect(handler.handle(broadcast, from: remotePeerID))
+        #expect(recorder.deliveredMessages.count == 1)
+        #expect(recorder.deliveredMessages.first?.isPrivate == false)
+
+        let forSomeoneElse = try makeFileTransferPacket(
+            sender: remotePeerID,
+            mimeType: "application/pdf",
+            content: Data("%PDF-1.7".utf8),
+            recipientID: Data(hexString: "AABBCCDDEEFF0011")
+        )
+        #expect(handler.handle(forSomeoneElse, from: remotePeerID))
+        #expect(recorder.deliveredMessages.count == 1)
     }
 
     @Test
@@ -481,6 +587,7 @@ struct BLEFileTransferHandlerTests {
             signingPublicKey: sampleSigningKey
         )]
         recorder.signatureVerifies = true
+        recorder.authenticatedSigningKey = sampleSigningKey
         let handler = makeHandler(recorder: recorder)
         let content = TestImageFixtures.makeJPEG()
         let packet = try makeFileTransferPacket(
@@ -510,6 +617,7 @@ struct BLEFileTransferHandlerTests {
             signingPublicKey: sampleSigningKey
         )]
         recorder.signatureVerifies = true
+        recorder.authenticatedSigningKey = sampleSigningKey
         recorder.shouldAcceptDelivery = false
         let handler = makeHandler(recorder: recorder)
         let packet = try makeFileTransferPacket(
@@ -536,6 +644,7 @@ struct BLEFileTransferHandlerTests {
             signingPublicKey: sampleSigningKey
         )]
         recorder.signatureVerifies = true
+        recorder.authenticatedSigningKey = sampleSigningKey
         recorder.deliveryOutcome = .invokedUnconfirmed
         let handler = makeHandler(recorder: recorder)
         let packet = try makeFileTransferPacket(
