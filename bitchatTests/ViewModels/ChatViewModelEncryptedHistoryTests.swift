@@ -2624,6 +2624,215 @@ struct ChatViewModelEncryptedHistoryTests {
         asyncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
         #expect(try Data(contentsOf: fileURL) == corruptJSONSealed)
     }
+
+    @Test("Mark read clears offline short, account, and group-linked aliases while keeping location GeoDMs and groups isolated")
+    func setInboxConversationUnreadMarkReadClearsOfflineGroupAndAccountAliasesWhileIsolatingGeoDM() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let (vm, _, url, defaults, suiteName) = makeViewModel(
+                keychain: keychain,
+                identityManager: identityManager
+            )
+
+            // 1. Offline routed contact with unread short ID, linked account thread, and separate location GeoDM.
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
+            let aliceLocationGeoDM = PeerID(nostr_: aliceNostr.publicKeyHex, geohash: "9q8yy")
+            let groupPeer = PeerID(str: "group_1122334455667788")
+
+            defer {
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: aliceFP)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: aliceKey,
+                nostrPubkey: aliceNostr.publicKeyHex,
+                nickname: "Alice"
+            )
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceLocationGeoDM)
+            vm.registerGeoDMGeohash("9q8yy", for: aliceLocationGeoDM)
+
+            vm.markPrivateChatUnread(aliceShort)
+            vm.markPrivateChatUnread(aliceAccount)
+            vm.markPrivateChatUnread(aliceLocationGeoDM)
+            vm.markPrivateChatUnread(groupPeer)
+            #expect(vm.hasUnreadMessages(for: aliceStable))
+
+            vm.setInboxConversationUnread(false, for: aliceStable, pinKey: aliceFP)
+            #expect(!vm.hasUnreadMessages(for: aliceStable))
+            #expect(!vm.unreadPrivateMessages.contains(aliceShort))
+            #expect(!vm.unreadPrivateMessages.contains(aliceAccount))
+            #expect(vm.unreadPrivateMessages.contains(aliceLocationGeoDM))
+            #expect(vm.unreadPrivateMessages.contains(groupPeer))
+
+            // 2. Group-linked contact (no favorite or Nostr route) clears its verified group Nostr account thread.
+            let creatorSigning = Curve25519.Signing.PrivateKey()
+            let creatorKey = TestHelpers.generateRandomData(length: 32)
+            let creatorFP = creatorKey.sha256Fingerprint()
+            let bobSigning = Curve25519.Signing.PrivateKey()
+            let bobKey = TestHelpers.generateRandomData(length: 32)
+            let bobFP = bobKey.sha256Fingerprint()
+            let bobStable = PeerID(hexData: bobKey)
+            let bobNostr = try NostrIdentity.generate()
+            let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
+
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: creatorFP,
+                noisePublicKey: creatorKey,
+                signingPublicKey: creatorSigning.publicKey.rawRepresentation,
+                claimedNickname: "Creator"
+            )
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: bobFP,
+                noisePublicKey: bobKey,
+                signingPublicKey: bobSigning.publicKey.rawRepresentation,
+                claimedNickname: "Bob"
+            )
+
+            let groupID = TestHelpers.generateRandomData(length: 16)
+            let groupKey = TestHelpers.generateRandomData(length: 32)
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "Crew",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: creatorFP, signingKey: creatorSigning.publicKey.rawRepresentation, nickname: "Creator"),
+                    GroupMember(fingerprint: bobFP, signingKey: bobSigning.publicKey.rawRepresentation, nickname: "Bob"),
+                    GroupMember(fingerprint: vm.myNoiseFingerprint(), signingKey: vm.mySigningPublicKey(), nickname: "Me")
+                ],
+                creatorFingerprint: creatorFP
+            )
+            let inviteBytes = try #require(GroupStatePayload.makeSigned(
+                group: group,
+                key: groupKey,
+                sign: { try? creatorSigning.signature(for: $0) }
+            )?.encode())
+            vm.groupCoordinator.handleGroupInvitePayload(from: PeerID(hexData: creatorKey), payload: inviteBytes)
+
+            let bobBinding = try #require(GroupCrypto.makeSignedNostrBinding(
+                senderSigningKey: bobSigning.publicKey.rawRepresentation,
+                nostrIdentity: bobNostr,
+                signWithEd25519: { try? bobSigning.signature(for: $0) }
+            ))
+            let bobGroupMsg = try GroupCrypto.sealMessage(
+                content: "group ping",
+                messageID: "bob-group-bind-1",
+                senderNickname: "Bob",
+                senderSigningKey: bobSigning.publicKey.rawRepresentation,
+                senderNostrBinding: bobBinding,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: 1,
+                key: groupKey,
+                sign: { try? bobSigning.signature(for: $0) }
+            )
+            vm.groupCoordinator.handleGroupMessagePayload(bobGroupMsg, timestamp: Date())
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
+            vm.markPrivateChatUnread(bobAccount)
+            #expect(vm.hasUnreadMessages(for: bobStable))
+
+            vm.setInboxConversationUnread(false, for: bobStable, pinKey: bobFP)
+            #expect(!vm.hasUnreadMessages(for: bobStable))
+            #expect(!vm.unreadPrivateMessages.contains(bobAccount))
+        }
+    }
+
+    @Test("Mark unread keeps unread count at 1 for contacts with history and preserves empty short-thread badges across disconnect")
+    func setInboxConversationUnreadMarkUnreadCountsOnceAndSurvivesEmptyShortDisconnect() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let transport = try #require(vm.meshService as? MockTransport)
+
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+
+            let bobKey = TestHelpers.generateRandomData(length: 32)
+            let bobFP = bobKey.sha256Fingerprint()
+            let bobStable = PeerID(hexData: bobKey)
+            let bobShort = PeerID(publicKey: bobKey)
+
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: aliceKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: aliceKey, peerNickname: "Alice"))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNickname: "Bob"))
+
+            transport.connectedPeers = [aliceShort, bobShort]
+            transport.peerNicknames = [aliceShort: "Alice", bobShort: "Bob"]
+            transport.peerFingerprints = [aliceShort: aliceFP, bobShort: bobFP]
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: aliceShort,
+                    nickname: "Alice",
+                    isConnected: true,
+                    noisePublicKey: aliceKey,
+                    lastSeen: Date()
+                ),
+                TransportPeerSnapshot(
+                    peerID: bobShort,
+                    nickname: "Bob",
+                    isConnected: true,
+                    noisePublicKey: bobKey,
+                    lastSeen: Date()
+                )
+            ])
+            vm.unifiedPeerService.refreshPeers()
+
+            // 1. Connected contact with history in short thread + existing empty stable conversation:
+            // marking unread flags only short ID (unread count stays 1, not 2) and survives disconnect.
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "alice-hist-1",
+                    sender: "Alice",
+                    content: "hello",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: aliceShort
+                ),
+                to: .directPeer(aliceShort)
+            )
+            _ = vm.conversations.conversation(for: .directPeer(aliceStable))
+
+            vm.setInboxConversationUnread(true, for: aliceShort, pinKey: aliceFP)
+            #expect(vm.unreadPrivateMessages == [aliceShort])
+            #expect(vm.hasUnreadMessages(for: aliceShort))
+
+            // 2. Connected contact with empty short thread:
+            // marking unread flags canonical 64-hex stable ID (count 1) and survives peer-list refresh and disconnect.
+            vm.setInboxConversationUnread(true, for: bobShort, pinKey: bobFP)
+            #expect(vm.unreadPrivateMessages == [aliceShort, bobStable])
+            #expect(vm.hasUnreadMessages(for: bobShort))
+
+            vm.peerListCoordinator.didUpdatePeerListSynchronously([aliceShort, bobShort])
+            #expect(vm.unreadPrivateMessages == [aliceShort, bobStable])
+            #expect(vm.hasUnreadMessages(for: bobShort))
+
+            transport.connectedPeers = []
+            transport.peerFingerprints = [:]
+            transport.updatePeerSnapshots([])
+            vm.unifiedPeerService.refreshPeers()
+            vm.peerListCoordinator.didUpdatePeerListSynchronously([])
+
+            #expect(vm.unreadPrivateMessages == [aliceShort, bobStable])
+            #expect(vm.hasUnreadMessages(for: aliceStable))
+            #expect(vm.hasUnreadMessages(for: bobStable))
+        }
+    }
 }
 
 private actor AsyncSignalGate {
