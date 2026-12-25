@@ -790,11 +790,10 @@ extension ChatViewModel {
             return .failure(.invalidLink)
         }
 
-        let fingerprint = invite.noiseFingerprint
-        identityManager.upsertCryptographicIdentity(
-            fingerprint: fingerprint,
+        identityManager.recordInviteSigningKey(
+            invite.signingPublicKey,
+            fingerprint: invite.noiseFingerprint,
             noisePublicKey: invite.noisePublicKey,
-            signingPublicKey: invite.signingPublicKey,
             claimedNickname: invite.nickname
         )
 
@@ -845,12 +844,12 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool = true) {
-        if pinSigningKey {
-            identityManager.upsertCryptographicIdentity(
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
+        if invite.hasVerifiedEd25519Binding {
+            identityManager.recordInviteSigningKey(
+                invite.signingPublicKey,
                 fingerprint: invite.noiseFingerprint,
                 noisePublicKey: invite.noisePublicKey,
-                signingPublicKey: invite.signingPublicKey,
                 claimedNickname: invite.nickname
             )
         }

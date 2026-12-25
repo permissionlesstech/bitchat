@@ -543,10 +543,7 @@ extension ChatPrivateConversationCoordinator {
                 SecureLogger.warning("🚫 Rejecting invite acceptance with conflicting or unverified binding for a known Noise key", category: .security)
                 return
             }
-            context.registerVerifiedFriendInviteIdentity(
-                verifiedInvite,
-                pinSigningKey: verifiedInvite.hasVerifiedEd25519Binding
-            )
+            context.registerVerifiedFriendInviteIdentity(verifiedInvite)
             resolvedNoiseKey = verifiedInvite.noisePublicKey
             nostrPubkey = verifiedInvite.nostrNpub
         }

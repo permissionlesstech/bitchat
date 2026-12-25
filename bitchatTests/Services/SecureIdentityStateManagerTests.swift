@@ -132,6 +132,70 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         )
     }
 
+    func test_recordInviteSigningKey_onlyANoiseSessionSettlesAConflictingAnnounce() {
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain)
+        let noiseKey = Data(repeating: 0x11, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let peerID = PeerID(publicKey: noiseKey)
+        let inviteKey = Data(repeating: 0x22, count: 32)
+        let announcedKey = Data(repeating: 0x33, count: 32)
+
+        manager.recordInviteSigningKey(inviteKey, fingerprint: fingerprint, noisePublicKey: noiseKey, claimedNickname: "Bob")
+        XCTAssertNil(manager.signingPublicKey(forFingerprint: fingerprint))
+        XCTAssertEqual(manager.getSocialIdentity(for: fingerprint)?.claimedNickname, "Bob")
+
+        // A different announced key is not pinned either, also after a restart.
+        let reloaded = SecureIdentityStateManager(keychain)
+        reloaded.upsertCryptographicIdentity(
+            fingerprint: fingerprint, noisePublicKey: noiseKey, signingPublicKey: announcedKey, claimedNickname: nil
+        )
+        XCTAssertNil(reloaded.signingPublicKey(forFingerprint: fingerprint))
+        XCTAssertEqual(reloaded.getCryptoIdentitiesByPeerIDPrefix(peerID).first?.crewSigningPublicKey, inviteKey)
+
+        reloaded.applyAuthenticatedPeerState(
+            fingerprint: fingerprint, noisePublicKey: noiseKey, signingPublicKey: announcedKey, markPrivateMediaCapable: false
+        )
+        XCTAssertEqual(reloaded.signingPublicKey(forFingerprint: fingerprint), announcedKey)
+        XCTAssertEqual(reloaded.getCryptoIdentitiesByPeerIDPrefix(peerID).first?.crewSigningPublicKey, announcedKey)
+    }
+
+    func test_recordInviteSigningKey_matchingAnnounceIsPinned() {
+        let manager = SecureIdentityStateManager(MockKeychain())
+        let noiseKey = Data(repeating: 0x11, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let signingKey = Data(repeating: 0x22, count: 32)
+
+        manager.recordInviteSigningKey(signingKey, fingerprint: fingerprint, noisePublicKey: noiseKey, claimedNickname: "Bob")
+        manager.upsertCryptographicIdentity(
+            fingerprint: fingerprint, noisePublicKey: noiseKey, signingPublicKey: signingKey, claimedNickname: "Bob"
+        )
+        XCTAssertEqual(manager.signingPublicKey(forFingerprint: fingerprint), signingKey)
+    }
+
+    func test_lockedLaunch_replayedInviteKeyDoesNotChangeAPinnedContact() {
+        let keychain = LockableIdentityKeychain()
+        let noiseKey = Data(repeating: 0x11, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let pinnedKey = Data(repeating: 0x22, count: 32)
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.upsertCryptographicIdentity(
+            fingerprint: fingerprint, noisePublicKey: noiseKey, signingPublicKey: pinnedKey, claimedNickname: "Bob"
+        )
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        session.recordInviteSigningKey(
+            Data(repeating: 0x33, count: 32), fingerprint: fingerprint, noisePublicKey: noiseKey, claimedNickname: "Mallory"
+        )
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertEqual(session.signingPublicKey(forFingerprint: fingerprint), pinnedKey)
+        XCTAssertEqual(session.getSocialIdentity(for: fingerprint)?.claimedNickname, "Bob")
+    }
+
     func test_cryptographicIdentity_persistsAcrossReinitAndKeepsSigningKeyPin() async {
         let keychain = MockKeychain()
         let manager = SecureIdentityStateManager(keychain)

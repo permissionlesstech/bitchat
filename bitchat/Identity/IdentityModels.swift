@@ -20,7 +20,13 @@ struct CryptographicIdentity: Codable {
     let publicKey: Data         // Noise static public key
     // Optional Ed25519 signing public key (used to authenticate public messages)
     var signingPublicKey: Data? = nil
+    // Ed25519 key from an invite, not pinned. An invite is signed by a Nostr
+    // key, so it does not prove who holds the Noise key.
+    var inviteSigningPublicKey: Data? = nil
     let firstSeen: Date
+
+    /// The key for crew rosters, which may include friends known only from an invite.
+    var crewSigningPublicKey: Data? { signingPublicKey ?? inviteSigningPublicKey }
 }
 
 /// Represents the social layer of identity - user-assigned names and trust relationships.

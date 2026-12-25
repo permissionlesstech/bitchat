@@ -214,9 +214,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func mySigningPublicKey() -> Data
     /// Signs `data` with our Ed25519 mesh signing key (used to co-sign bidirectional invite bindings).
     func noiseSignData(_ data: Data) -> Data?
-    /// Registers an accepted/verified invite identity; `pinSigningKey` should be
-    /// false for unsolicited Nostr bundles lacking an Ed25519 co-signature.
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool)
     /// Persists that the peer favorited/unfavorited us (favorites store write).
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
@@ -275,10 +272,7 @@ extension ChatPrivateConversationContext {
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
-        registerVerifiedFriendInviteIdentity(invite, pinSigningKey: true)
-    }
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool) {}
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
     func mySigningPublicKey() -> Data { Data() }
     func noiseSignData(_ data: Data) -> Data? { nil }
     func canBindNostrIdentityFromUnauthenticatedChannel(

@@ -43,7 +43,7 @@ struct ChatViewModelFriendInviteTests {
         return (vm, identityManager)
     }
 
-    @Test("buildMyFriendInvite, acceptFriendInvite, and registerVerifiedFriendInviteIdentity enforce identity guards and pin keys")
+    @Test("buildMyFriendInvite, acceptFriendInvite, and registerVerifiedFriendInviteIdentity enforce identity guards and do not pin keys")
     func friendInviteBuildAcceptAndRegister() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let remoteNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
@@ -71,7 +71,7 @@ struct ChatViewModelFriendInviteTests {
                 Issue.record("Expected .failure(.cannotInviteSelf), got \(selfResult)")
             }
 
-            // 2. Accepting a valid remote invite pins identity, records Nostr route & mapping, and opens DM.
+            // 2. Accepting a valid remote invite records identity, Nostr route & mapping, and opens DM.
             defer {
                 FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: remoteNoiseKey)
             }
@@ -84,8 +84,9 @@ struct ChatViewModelFriendInviteTests {
             #expect(vm.selectedPrivateChatPeer == remoteInvite.stablePeerID)
             #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: remoteNoiseKey) == remoteNostr.publicKeyHex)
             #expect(vm.nostrKeyMapping[remoteInvite.stablePeerID] == remoteNostr.publicKeyHex)
-            let pinned = identityManager.getCryptoIdentitiesByPeerIDPrefix(PeerID(str: String(remoteInvite.noiseFingerprint.prefix(16))))
-            #expect(pinned.contains(where: { $0.fingerprint == remoteInvite.noiseFingerprint && $0.signingPublicKey == remoteSigningKey }))
+            // The invite's signing key is not pinned, but a crew invite can use it.
+            #expect(identityManager.signingPublicKey(forFingerprint: remoteInvite.noiseFingerprint) == nil)
+            #expect(vm.cryptoIdentity(for: remoteInvite.stablePeerID)?.signingKey == remoteSigningKey)
 
             // 4. registerVerifiedFriendInviteIdentity registers a second verified invite without changing selection.
             let secondNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
