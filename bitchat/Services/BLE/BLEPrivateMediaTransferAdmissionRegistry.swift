@@ -222,6 +222,12 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
         }
     }
 
+    func removeAll() {
+        state.withLock { state in
+            state = RegistryState()
+        }
+    }
+
     var count: Int {
         let (result, expiredActive) = state.withLock { state -> (Int, [String]) in
             let expiredActive = state.prune(

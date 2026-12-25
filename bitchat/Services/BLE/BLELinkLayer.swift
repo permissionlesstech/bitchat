@@ -722,20 +722,28 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         }
     }
 
+    private func resetTransientBuffersAndRadioLocked() {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        pendingPeripheralWrites.removeAll()
+        pendingNotifications.removeAll()
+        pendingWriteBuffers.removeAll()
+        postSubscribeAnnouncePendingPeripherals.removeAll()
+        serviceDiscoveryRetryCounts.removeAll()
+        subscriptionAnnounceLimiter.removeAll()
+        notificationBackpressureLogCount = 0
+        radio.reset()
+    }
+
     func clearPendingBuffersAndRadioForPanic() {
         bleQueue.sync {
-            pendingPeripheralWrites.removeAll()
-            pendingNotifications.removeAll()
-            pendingWriteBuffers.removeAll()
-            radio.reset()
+            resetTransientBuffersAndRadioLocked()
         }
     }
 
     func clearEmergencyPhysicalState() {
         bleQueue.sync {
             linkStateStore.clearAll()
-            radio.reset()
-            subscriptionAnnounceLimiter.removeAll()
+            resetTransientBuffersAndRadioLocked()
         }
     }
 
