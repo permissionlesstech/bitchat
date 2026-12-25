@@ -207,6 +207,53 @@ struct ProductPolishTests {
         #expect(summary.consumedControlMessageIDs == [fireOnOldest.id, myThumbs.id])
     }
 
+    /// DM and group message IDs come from UUID().uuidString, which is uppercase.
+    /// Reactions are looked up in lowercase, so the ID-prefix index must hold
+    /// lowercase keys. A key in another case never matches, and the cache then
+    /// computes the stable-ID aliases of every message to find the target.
+    /// The targets here are public lines with a sender peer, so such an alias
+    /// would show up as an extra key.
+    @Test @MainActor func reactionCacheIndexesUppercaseMessageIDsInLowercase() {
+        let peer = PeerID(str: "0102030405060708")
+        let isMe: (BitchatMessage) -> Bool = { _ in false }
+        func meshLine(_ id: String, _ content: String) -> BitchatMessage {
+            BitchatMessage(
+                id: id,
+                sender: "alice",
+                content: content,
+                timestamp: Date(timeIntervalSince1970: 1_730_000_300),
+                isRelay: false,
+                senderPeerID: peer
+            )
+        }
+        let first = meshLine("ABCDEF12-3456-4789-ABCD-EF0123456789", "dinner?")
+        let firstReaction = parityLine("r1", from: "bob", reactionText("👍", to: first))
+        let appended = meshLine("FEDCBA98-7654-4321-ABCD-EF0123456789", "at 8")
+        let appendedReaction = parityLine("r2", from: "bob", reactionText("🔥", to: appended))
+        let cache = MessageReactionSummaryCache()
+
+        // Full build: the ID prefix alone finds the target, so no alias is added.
+        let built = cache.summary(contextKey: "mesh", messages: [first, firstReaction], isCurrentUser: isMe)
+        #expect(built.reactionsByMessageID[first.id] == [
+            AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: false)
+        ])
+        #expect(cache.shortIDIndexKeysForTesting == ["abcdef12"])
+
+        // Tail append of a new target.
+        _ = cache.summary(contextKey: "mesh", messages: [first, firstReaction, appended], isCurrentUser: isMe)
+        #expect(cache.shortIDIndexKeysForTesting == ["abcdef12", "fedcba98"])
+
+        let updated = cache.summary(
+            contextKey: "mesh",
+            messages: [first, firstReaction, appended, appendedReaction],
+            isCurrentUser: isMe
+        )
+        #expect(updated.reactionsByMessageID[appended.id] == [
+            AggregatedReaction(emoji: "🔥", count: 1, includesCurrentUser: false)
+        ])
+        #expect(cache.shortIDIndexKeysForTesting == ["abcdef12", "fedcba98"])
+    }
+
     /// Gives the snapshots to one cache in order, as MessageListView does on each render.
     /// Each result must equal aggregateReactions on the same messages.
     private func expectReactionCacheParity(

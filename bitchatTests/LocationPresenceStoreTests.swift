@@ -46,4 +46,32 @@ struct LocationPresenceStoreTests {
         #expect(changes.value == 1)
         #expect(store.teleportedGeo.isEmpty)
     }
+
+    /// A cleared key must leave no entry in the eviction order. A stale entry
+    /// would evict the key as the oldest right after it is marked again.
+    @Test func clearedThenRemarkedKeyIsNotEvictedBeforeOlderKeys() {
+        let store = LocationPresenceStore(teleportedGeoCapacity: 2)
+        store.markTeleported("aa")
+        store.clearTeleported("aa")
+        store.markTeleported("bb")
+        store.markTeleported("aa")
+
+        store.markTeleported("cc")
+
+        #expect(store.teleportedGeo == ["aa", "cc"])
+    }
+
+    /// One participant that switches its teleport tag on and off must not
+    /// grow the eviction order.
+    @Test func repeatedMarkAndClearKeepsTheEvictionOrderBounded() {
+        let store = LocationPresenceStore(teleportedGeoCapacity: 4)
+        for _ in 0..<50 {
+            store.markTeleported("aa")
+            store.clearTeleported("aa")
+        }
+        store.markTeleported("aa")
+
+        #expect(store.teleportedGeo == ["aa"])
+        #expect(store.teleportedOrderCountForTesting == 1)
+    }
 }
