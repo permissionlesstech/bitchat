@@ -268,6 +268,18 @@ extension ChatViewModel {
                     "Refusing to clear private chat without durable media tombstones peer=\(peerID.id.prefix(8))…",
                     category: .session
                 )
+                // The bubbles stay, but their sends were canceled above.
+                for message in outgoingMedia {
+                    switch conversations.message(withID: message.id)?.deliveryStatus {
+                    case .sending, .partiallyDelivered:
+                        updateMessageDeliveryStatus(
+                            message.id,
+                            status: .failed(reason: mediaTransferCoordinator.privateMediaNotDeliveredReason)
+                        )
+                    default:
+                        break
+                    }
+                }
                 notifyPrivateMediaDeletionRefused(peerID: peerID)
                 completion()
                 return

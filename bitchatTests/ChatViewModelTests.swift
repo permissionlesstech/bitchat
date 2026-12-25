@@ -2051,6 +2051,14 @@ struct ChatViewModelPrivateMediaDeletionTests {
         )
         #expect(transport.cancelledTransfers == ["failed-clear-outgoing"])
         #expect(viewModel.messageIDToTransferId[outgoingID] == nil)
+        // Its send was canceled, so it must not stay "sending".
+        guard case .failed = messages.first(where: { $0.id == outgoingID })?.deliveryStatus else {
+            Issue.record("Expected the canceled send to be marked failed")
+            return
+        }
+        if case .failed = messages.first?.deliveryStatus {
+            Issue.record("The incoming row must not be marked failed")
+        }
     }
 
     @Test @MainActor
