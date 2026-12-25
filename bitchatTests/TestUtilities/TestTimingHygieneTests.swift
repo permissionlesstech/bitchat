@@ -232,7 +232,8 @@ struct TestTimingHygieneTests {
             pattern: #"\bNoiseEncryptionService\s*\("#
         )
         let literalTimeout = try NSRegularExpression(
-            pattern: #"[Hh]andshakeTimeout\s*:\s*[0-9]"#
+            // Zero turns the window off, so no timer can outrun the test.
+            pattern: #"(?:[Hh]andshakeTimeout\s*:\s*[0-9]|(?:CompletionGracePeriod|RollbackCooldown)\s*:\s*(?!0(?:\.0*)?\s*(?:[,)]|$))[0-9.])"#
         )
 
         var offenders: [String] = []
