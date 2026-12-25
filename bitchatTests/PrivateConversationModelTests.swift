@@ -2785,6 +2785,19 @@ struct PrivateConversationModelTests {
         return (blossomTransferID, bleTransferID, liveBubble, liveCaptureURL, remoteFP)
     }
 
+    private func authenticateNewReceiptSession(
+        for peer: PeerID,
+        transport: MockTransport,
+        coordinator: ChatMediaTransferCoordinator
+    ) async throws {
+        // Reauthenticating the original session skips retries even if the packet survived.
+        transport.privateMediaReceiptSessionGenerations[peer] = UUID()
+        coordinator.peerDidAuthenticate(peer)
+        try #require(await TestHelpers.waitUntil {
+            coordinator.peersResolvingReconnectRetry[peer] == nil
+        })
+    }
+
     private func seedLockedRestoreVoiceCapture(
         uiModel: ConversationUIModel,
         target: VoiceNoteTarget
@@ -2976,8 +2989,11 @@ struct PrivateConversationModelTests {
                     #expect(mockTransport.sentPrivateMessages.isEmpty)
                     #expect(harness.sentNostrEvents.get().isEmpty)
 
-                    harness.vm.mediaTransferCoordinator.peerDidAuthenticate(blePeer)
-                    await Task.yield()
+                    try await authenticateNewReceiptSession(
+                        for: blePeer,
+                        transport: mockTransport,
+                        coordinator: harness.vm.mediaTransferCoordinator
+                    )
                     #expect(mockTransport.sentFileReceiptRetries.isEmpty)
 
                     #expect(harness.vm.activeDirectVoiceTalker == nil)
@@ -3120,6 +3136,17 @@ struct PrivateConversationModelTests {
                         #expect(harness.pttManager.isSystemTransmitting)
                         #endif
                     }
+
+                    try await authenticateNewReceiptSession(
+                        for: blePeer,
+                        transport: mockTransport,
+                        coordinator: harness.vm.mediaTransferCoordinator
+                    )
+                    let original = try #require(mockTransport.sentPrivateFiles.first?.packet)
+                    #expect(mockTransport.sentFileReceiptRetries.count == 1)
+                    let (retry, recipient, _) = try #require(mockTransport.sentFileReceiptRetries.first)
+                    #expect(recipient == blePeer)
+                    #expect(retry.content == original.content)
 
                     // Resuming the suspended Blossom upload after same-identity reload completes normally.
                     harness.blossomHarness.resumeNext(urlString: "https://nostr.download/same-identity-ok.bin")
