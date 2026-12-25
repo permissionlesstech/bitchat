@@ -84,7 +84,7 @@ Residual risk: Nostr relay, Blossom server, and Cashu mint retention and logging
 - **Offline Crew Mode (opt-in per private group, hard-disabled in Stealth Mode):** When a member explicitly shares a Crew Radar pin or attaches location to a Crew Check-In, exact coordinates (microdegree precision), accuracy, optional heading, battery %, and TTL (default 30 min) are sealed inside an Ed25519-signed ChaCha20-Poly1305 `GroupMessageEnvelope` and sent over BLE mesh and Nostr (per-member `kind 1059` gift wraps). Received pins live in RAM only (`CrewRadarStore`), auto-expire after their TTL, and clear immediately on Stealth Mode, group removal, or panic wipe. Check-in status text (without coordinates) is appended to the group timeline.
 - Selected/bookmarked geohashes, teleport flags, and display names persist in local preferences; a fine geohash can identify a small area.
 - Friendly place names use `CLGeocoder.reverseGeocodeLocation`. Apple may process the supplied location under its own privacy terms, so this operation is not accurately described as wholly on-device.
-- Automatic presence is limited to lower-precision geohashes; precise posts occur through user-selected channels, Place Feed posts, notices, or the bridge behavior presented in the UI.
+- Automatic location-channel presence broadcasts are limited to lower-precision geohashes and are off in Stealth Mode; precise posts occur through user-selected channels, Place Feed posts, notices, or the bridge behavior presented in the UI.
 
 ## Tri-Band Radio
 

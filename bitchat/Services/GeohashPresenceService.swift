@@ -42,6 +42,7 @@ private final class GeohashPresenceTimerAdapter: GeohashPresenceTimerProtocol {
 /// - Sends nothing while location access is not authorized, so revoking it
 ///   mid-session stops presence; the loop keeps running and resumes once
 ///   access returns
+/// - Sends nothing in Stealth Mode, and resumes the same way in Everyday Mode
 @MainActor
 final class GeohashPresenceService {
     static let shared = GeohashPresenceService()
@@ -54,6 +55,7 @@ final class GeohashPresenceService {
     private var started = false
     private let availableChannelsProvider: () -> [GeohashChannel]
     private let isLocationAuthorized: () -> Bool
+    private let isStealthMode: () -> Bool
     private let locationChanges: AnyPublisher<[GeohashChannel], Never>
     private let torReadyPublisher: AnyPublisher<Void, Never>
     private let torIsReady: () -> Bool
@@ -86,6 +88,7 @@ final class GeohashPresenceService {
         let idBridge = NostrIdentityBridge.shared
         self.availableChannelsProvider = { LocationStateManager.shared.availableChannels }
         self.isLocationAuthorized = { LocationStateManager.shared.permissionState == .authorized }
+        self.isStealthMode = { PrivacyModeSettings.currentMode() == .stealth }
         self.locationChanges = ObservationToken.publisher { LocationStateManager.shared.availableChannels }
         self.torReadyPublisher = Publishers.Merge(
             NotificationCenter.default.publisher(for: .TorDidBecomeReady).map { _ in () },
@@ -139,6 +142,7 @@ final class GeohashPresenceService {
     internal init(
         availableChannelsProvider: @escaping () -> [GeohashChannel],
         isLocationAuthorized: @escaping () -> Bool,
+        isStealthMode: @escaping () -> Bool,
         locationChanges: AnyPublisher<[GeohashChannel], Never>,
         torReadyPublisher: AnyPublisher<Void, Never>,
         torIsReady: @escaping () -> Bool,
@@ -162,6 +166,7 @@ final class GeohashPresenceService {
     ) {
         self.availableChannelsProvider = availableChannelsProvider
         self.isLocationAuthorized = isLocationAuthorized
+        self.isStealthMode = isStealthMode
         self.locationChanges = locationChanges
         self.torReadyPublisher = torReadyPublisher
         self.torIsReady = torIsReady
@@ -295,7 +300,7 @@ final class GeohashPresenceService {
         // so they are only announced while location is still authorized.
         // Like geohash sampling, this checks the permission itself instead
         // of trusting the channel list to have been cleared.
-        guard isLocationAuthorized() else { return }
+        guard isLocationAuthorized(), !isStealthMode() else { return }
         let channels = availableChannelsProvider()
         guard !channels.isEmpty else { return }
 
@@ -319,13 +324,14 @@ final class GeohashPresenceService {
                 await sleeper(nanoseconds)
 
                 guard let self else { return }
-                // Re-verify all preconditions after the decorrelation delay so
-                // backgrounding, Tor teardown, or location revocation mid-sleep
-                // never queues a presence broadcast.
+                // Recheck the current conditions after the decorrelation delay.
+                // Skip the broadcast if Stealth Mode is active, location access
+                // is revoked, or the app or Tor is no longer available.
                 guard !Task.isCancelled,
                       self.started,
                       self.heartbeatGeneration == generation,
                       self.isLocationAuthorized(),
+                      !self.isStealthMode(),
                       self.torIsReady(),
                       self.torIsForeground() else {
                     self.pendingBroadcastTasks.removeValue(forKey: taskID)
