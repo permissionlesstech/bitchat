@@ -359,9 +359,16 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Returns callback tickets for pre-existing live holders whose engines
     /// must restart because this acquire escalated the category.
     private func activateOnQueue(_ use: Use, registering token: Token) throws -> [Token.CallbackTicket] {
-        let target: Category = (use == .capture || currentCategory == .playAndRecord) ? .playAndRecord : .playback
+        // Only a live holder or an active Push to Talk session may keep the
+        // capture category. `prepareForExternalActivation` sets it in advance,
+        // and playback must not inherit it when no transmission followed.
+        var captureInUse = !holders.isEmpty
+        #if os(iOS)
+        captureInUse = captureInUse || externallyManaged
+        #endif
+        let keepsCapture = captureInUse && currentCategory == .playAndRecord
+        let target: Category = (use == .capture || keepsCapture) ? .playAndRecord : .playback
         let categoryChanged = target != currentCategory
-        let previousCategory = currentCategory
         if categoryChanged {
             try session.setCategory(target)
             currentCategory = target
@@ -372,11 +379,10 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             } catch {
                 // Activation failed (e.g. a phone call owns the hardware):
                 // with no holder registered, an escalated category recorded
-                // here would stick and pin later playback-only acquires to
-                // .playAndRecord. Existing holders keep the category the
-                // hardware really has.
+                // here would stick. Forget it, so the next acquire sets its own.
+                // Existing holders keep the category the hardware really has.
                 if categoryChanged, holders.isEmpty {
-                    currentCategory = previousCategory
+                    currentCategory = nil
                 }
                 throw error
             }
@@ -451,7 +457,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// block on `queue.sync` behind in-flight CoreAudio work.
     func schedulePrepareForExternalActivation(_ use: Use) {
         queue.async { [weak self] in
-            self?.prepareForExternalActivationLocked(use)
+            _ = self?.prepareForExternalActivationLocked(use)
         }
     }
 
@@ -460,13 +466,21 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Uses exclusive `.playAndRecord` (without `.mixWithOthers`) so iOS
     /// PushToTalk grants background transmission audio priority.
     func prepareForExternalActivation(_ use: Use) {
-        queue.sync {
-            prepareForExternalActivationLocked(use)
+        // A voice note may be playing when Talk is pressed. The transmission
+        // needs the exclusive category, so its player restarts against it.
+        let tickets = queue.sync {
+            prepareForExternalActivationLocked(use, overridingPlayback: true)
         }
+        guard !tickets.isEmpty else { return }
+        Task { @MainActor in await self.deliver(tickets) }
     }
 
-    private func prepareForExternalActivationLocked(_ use: Use) {
-        guard self.holders.isEmpty else { return }
+    private func prepareForExternalActivationLocked(
+        _ use: Use,
+        overridingPlayback: Bool = false
+    ) -> [Token.CallbackTicket] {
+        let replacesPlayback = overridingPlayback && use == .capture && currentCategory == .playback
+        guard self.holders.isEmpty || replacesPlayback else { return [] }
         let target: Category = (use == .capture || self.currentCategory == .playAndRecord) ? .playAndRecord : .playback
         do {
             if target == .playAndRecord {
@@ -477,7 +491,11 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             self.currentCategory = target
         } catch {
             SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
+            return []
         }
+        return replacesPlayback
+            ? holders.values.compactMap { $0.token?.record(.categoryEscalated) }
+            : []
     }
 
     /// Records that iOS `PushToTalk` has activated `AVAudioSession` on our
