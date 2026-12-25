@@ -8,6 +8,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
     typealias Subscribe = @MainActor (_ filter: NostrFilter, _ id: String, _ relays: [String], _ handler: @escaping (NostrEvent) -> Void, _ onEOSE: (() -> Void)?) -> Void
     typealias Unsubscribe = @MainActor (_ id: String) -> Void
     typealias SendEvent = @MainActor (_ event: NostrEvent, _ relayUrls: [String]) -> Void
+    typealias SendGeoEvent = @MainActor (_ event: NostrEvent, _ relayUrls: [String], _ geohash: String) -> Void
 
     var relayLookup: RelayLookup
     var subscribe: Subscribe
@@ -27,6 +28,10 @@ struct LocationNotesDependencies: @unchecked Sendable {
     /// "loaded, empty" from "still connecting (Tor warming up)" when EOSE
     /// fires without data. Defaults to true so tests keep legacy behavior.
     var anyRelayConnected: @MainActor (_ relayUrls: [String]) -> Bool = { _ in true }
+    /// Isolation-scoped live connectivity check for the place's own `.nostrGeo`
+    /// sockets, so a connected DM socket at a shared URL cannot hide offline
+    /// place sockets. Falls back to `anyRelayConnected` when unset in tests.
+    var anyGeoRelayConnected: (@MainActor (_ relayUrls: [String], _ geohash: String) -> Bool)? = nil
     /// Whether outbound Nostr network activation is currently permitted.
     /// Defaults to true so existing unit tests keep legacy behavior.
     var activationAllowed: @MainActor () -> Bool = { true }
@@ -42,6 +47,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
     /// Rebroadcasts an inbound relay kind-1/kind-7 event onto the local BLE mesh
     /// when this device has Gateway Mode enabled.
     var rebroadcastToMesh: @MainActor (_ event: NostrEvent, _ geohash: String) -> Void = { _, _ in }
+    var sendGeoEvent: SendGeoEvent? = nil
 
     private static let idBridge = NostrIdentityBridge.shared
 
@@ -111,6 +117,12 @@ struct LocationNotesDependencies: @unchecked Sendable {
         anyRelayConnected: { relayUrls in
             NostrRelayManager.shared.isAnyRelayConnected(among: relayUrls)
         },
+        anyGeoRelayConnected: { relayUrls, geohash in
+            NostrRelayManager.shared.isAnyRelayConnected(
+                among: relayUrls,
+                isolationContext: .nostrGeo(geohash)
+            )
+        },
         activationAllowed: {
             NetworkActivationService.shared.activationAllowed
         },
@@ -132,6 +144,14 @@ struct LocationNotesDependencies: @unchecked Sendable {
                 event,
                 geohash: geohash,
                 signatureAlreadyVerified: true
+            )
+        },
+        sendGeoEvent: { event, relays, geohash in
+            NostrRelayManager.shared.sendEvent(
+                event,
+                to: relays,
+                isolationContext: .nostrGeo(geohash),
+                routingGeohash: geohash
             )
         }
     )

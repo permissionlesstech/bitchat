@@ -62,7 +62,7 @@ extension LocationNotesManager {
                 createdAt: dependencies.now()
             )
             let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
-            let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
+            let hasConnectedRelays = canSendToRelays && isAnyTargetRelayConnected(relays)
             let uplinked = !hasConnectedRelays
                 && dependencies.uplinkViaMesh(event, geohash, mirrorToDefaultRelays)
             guard canSendToRelays || uplinked else {
@@ -104,7 +104,7 @@ extension LocationNotesManager {
         attachments: [NostrProtocol.MediaAttachment] = []
     ) {
         if !relays.isEmpty {
-            dependencies.sendEvent(event, relays)
+            publish(event, to: relays, geohash: geohash)
         }
         let normalizedID = event.id.lowercased()
         let powDifficulty = NostrProtocol.validatedPoWDifficulty(idHex: event.id, tags: event.tags)
@@ -187,7 +187,7 @@ extension LocationNotesManager {
                         senderIdentity: existing.signer,
                         geohash: geohash
                     )
-                    dependencies.sendEvent(deletion, relays)
+                    publish(deletion, to: relays, geohash: geohash)
                 }
                 return true
             } else {
@@ -200,7 +200,7 @@ extension LocationNotesManager {
                     createdAt: dependencies.now()
                 )
                 let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
-                let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
+                let hasConnectedRelays = canSendToRelays && isAnyTargetRelayConnected(relays)
                 // Reactions are signed per geohash and never mirrored.
                 let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash, false)
                 guard canSendToRelays || uplinked else {
@@ -209,7 +209,7 @@ extension LocationNotesManager {
                     return false
                 }
                 if canSendToRelays {
-                    dependencies.sendEvent(reactionEvent, relays)
+                    publish(reactionEvent, to: relays, geohash: geohash)
                 }
                 let reactionID = reactionEvent.id.lowercased()
                 recordReactionEventID(reactionID)
@@ -234,11 +234,20 @@ extension LocationNotesManager {
         isOwnPubkey(note.pubkey)
     }
 
+    private func publish(_ event: NostrEvent, to relays: [String], geohash targetGeohash: String) {
+        if let sendGeoEvent = dependencies.sendGeoEvent {
+            sendGeoEvent(event, relays, targetGeohash)
+        } else {
+            dependencies.sendEvent(event, relays)
+        }
+    }
+
     /// Requests NIP-09 deletion of one of our own notes (top-level or reply) and removes it locally.
     @discardableResult
     func delete(note: Note) -> Bool {
         guard isOwnNote(note) else { return false }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
+        let targetGeohash = note.geohash.isEmpty ? geohash : note.geohash
+        let relays = dependencies.relayLookup(targetGeohash, TransportConfig.nostrGeoRelayCount)
         guard dependencies.activationAllowed(), !relays.isEmpty else {
             state = relays.isEmpty ? .noRelays : .connecting
             errorMessage = Strings.noRelays
@@ -252,13 +261,12 @@ extension LocationNotesManager {
             } else {
                 identity = try dependencies.deriveIdentity(geohash)
             }
-            let targetGeohash = note.geohash.isEmpty ? geohash : note.geohash
             let deletion = try NostrProtocol.createDeleteEvent(
                 ofEventID: note.id,
                 senderIdentity: identity,
                 geohash: targetGeohash
             )
-            dependencies.sendEvent(deletion, relays)
+            publish(deletion, to: relays, geohash: targetGeohash)
             if usedPublicHandle {
                 dependencies.sendToDefaultRelays(deletion)
             }

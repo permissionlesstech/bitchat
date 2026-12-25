@@ -28,6 +28,8 @@ enum NostrRequest: Encodable {
 }
 
 struct NostrFilter: Encodable {
+    /// Local routing intent, deliberately omitted from the wire filter.
+    var routingGeohash: String?
     var ids: [String]?
     var authors: [String]?
     var kinds: [Int]?
@@ -78,6 +80,7 @@ struct NostrFilter: Encodable {
     // For location channels: geohash-scoped ephemeral events (kind 20000) and presence (kind 20001)
     static func geohashEphemeral(_ geohash: String, since: Date? = nil, limit: Int = 1000) -> NostrFilter {
         var filter = NostrFilter()
+        filter.routingGeohash = geohash
         filter.kinds = [20000, 20001]
         filter.since = since?.timeIntervalSince1970.toInt()
         filter.tagFilters = ["g": [geohash]]
@@ -88,6 +91,7 @@ struct NostrFilter: Encodable {
     // For location notes with neighbors: subscribe to multiple geohashes (center + neighbors)
     static func geohashNotes(_ geohashes: [String], since: Date? = nil, limit: Int = 200) -> NostrFilter {
         var filter = NostrFilter()
+        filter.routingGeohash = geohashes.first
         filter.kinds = [1]
         filter.since = since?.timeIntervalSince1970.toInt()
         filter.tagFilters = ["g": geohashes]
@@ -101,6 +105,7 @@ struct NostrFilter: Encodable {
     // opening extra sockets/REQs over Tor).
     static func geohashFeed(_ geohashes: [String], since: Date? = nil, limit: Int = 200) -> NostrFilter {
         var filter = NostrFilter()
+        filter.routingGeohash = geohashes.first
         filter.kinds = [
             NostrProtocol.EventKind.textNote.rawValue,
             NostrProtocol.EventKind.reaction.rawValue,
@@ -135,6 +140,7 @@ struct NostrFilter: Encodable {
     // (kind 20001) tagged `#r` with one or more cells (own + neighbors).
     static func bridgeRendezvous(_ cells: [String], since: Date? = nil, limit: Int = 200) -> NostrFilter {
         var filter = NostrFilter()
+        filter.routingGeohash = cells.first
         filter.kinds = [20000, 20001]
         filter.since = since?.timeIntervalSince1970.toInt()
         filter.tagFilters = ["r": cells]

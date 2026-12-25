@@ -426,23 +426,30 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             Task { @MainActor [weak self] in
                 guard let context = self?.context else { return }
                 do {
-                    let identity = try context.deriveNostrIdentity(forGeohash: channel.geohash)
+                    guard Geohash.isValidGeohash(channel.geohash) else { return }
+                    let canonicalGeohash = channel.geohash.lowercased()
+                    let identity = try context.deriveNostrIdentity(forGeohash: canonicalGeohash)
                     let event = try NostrProtocol.createEphemeralGeohashEvent(
                         content: content,
-                        geohash: channel.geohash,
+                        geohash: canonicalGeohash,
                         senderIdentity: identity,
                         nickname: capturedNickname,
                         teleported: capturedTeleported
                     )
                     let targetRelays = GeoRelayDirectory.shared.closestRelays(
-                        toGeohash: channel.geohash,
+                        toGeohash: canonicalGeohash,
                         count: TransportConfig.nostrGeoRelayCount
                     )
                     guard !targetRelays.isEmpty else {
-                        SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); refusing default-relay fallback", category: .nostr)
+                        SecureLogger.warning("Geo: no geohash relays available for \(canonicalGeohash); refusing default-relay fallback", category: .nostr)
                         return
                     }
-                    NostrRelayManager.shared.sendEvent(event, to: targetRelays)
+                    NostrRelayManager.shared.sendEvent(
+                        event,
+                        to: targetRelays,
+                        isolationContext: .nostrGeo(canonicalGeohash),
+                        routingGeohash: canonicalGeohash
+                    )
                 } catch {
                     SecureLogger.error("❌ Failed to send geohash raw message: \(error)", category: .session)
                 }
