@@ -486,7 +486,8 @@ final class PrivateConversationModel {
     func contactProfileSummary(
         for peerID: PeerID,
         conversationPeerID explicitConversationPeerID: PeerID? = nil,
-        fallbackDisplayName: String? = nil
+        fallbackDisplayName: String? = nil,
+        sourcePublicChannel: ChannelID? = nil
     ) -> ContactProfileSummary {
         _ = contactStatusRevision
         _ = settingsRevision
@@ -540,6 +541,14 @@ final class PrivateConversationModel {
             }
             let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
             let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
+            // A DM belongs to its registered place, not to the public tab behind it.
+            // Public sender profiles use the timeline captured when the name was tapped.
+            let sourceGeohash: String?
+            if peerID.isGeoDM || explicitConversationPeerID?.isGeoDM == true {
+                sourceGeohash = convPeerID.flatMap { chatViewModel.geohashForGeoDM($0) }
+            } else {
+                sourceGeohash = sourcePublicChannel?.nostrGeohashTag
+            }
             return ContactProfileSummary(
                 conversationPeerID: convPeerID,
                 displayName: displayName,
@@ -548,7 +557,7 @@ final class PrivateConversationModel {
                 isGeoPeer: true,
                 isBridgedPeer: false,
                 nostrPubkeyHex: fullHex,
-                geoChannelGeohash: activeGeohash,
+                geoChannelGeohash: sourceGeohash,
                 canDirectMessage: peerID.isGeoDM || fullHex != nil,
                 canBlock: fullHex != nil,
                 hasDirectConversation: hasDirect

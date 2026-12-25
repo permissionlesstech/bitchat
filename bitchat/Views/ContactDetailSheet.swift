@@ -43,6 +43,7 @@ struct ContactDetailSheet: View {
     let peerID: PeerID
     let conversationPeerID: PeerID?
     var fallbackDisplayName: String? = nil
+    var sourcePublicChannel: ChannelID? = nil
     var isInDirectChat: Bool = false
     var actions: ContactDetailActions = ContactDetailActions()
 
@@ -70,7 +71,8 @@ struct ContactDetailSheet: View {
         let summary = privateConversationModel.contactProfileSummary(
             for: peerID,
             conversationPeerID: conversationPeerID,
-            fallbackDisplayName: fallbackDisplayName
+            fallbackDisplayName: fallbackDisplayName,
+            sourcePublicChannel: sourcePublicChannel
         )
         let resolvedConvPeerID = summary.conversationPeerID
         let fpState = verificationModel.fingerprintPresentation(for: peerID)
