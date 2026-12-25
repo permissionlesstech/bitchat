@@ -548,6 +548,209 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(runtime.chatViewModel.torTransientStatus == nil)
     }
 
+    @Test("Tor banners stay suppressed when network activation is closed or app is backgrounded, and sync on foreground entry")
+    func torBannersStaySuppressedWhenActivationClosedOrBackgroundedAndSyncOnForegroundEntry() async throws {
+        let suiteName = "tor-banner-gate-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Closed activation gate (e.g. post-panic push revocation holding a temporary Tor lease):
+        // `.TorWillStart`, `.TorWillRestart`, and `.TorBootstrapDidStall` must not arm UI banners.
+        let closedCenter = NotificationCenter()
+        let closedActivation = CurrentValueSubject<Bool, Never>(false)
+        let closedTorStarting = Box(true)
+        let closedTorStalled = Box(false)
+        var closedDeps = makeDeps(
+            locationManager: makeLocationManager(),
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        closedDeps.notificationCenter = closedCenter
+        closedDeps.activationAllowed = { closedActivation.value }
+        closedDeps.activationAllowedPublisher = { closedActivation.eraseToAnyPublisher() }
+        closedDeps.setTorAppForeground = { _ in }
+        closedDeps.torIsReadyOrStarting = { closedTorStarting.withLock { $0 } }
+        closedDeps.torBootstrapDidStall = { closedTorStalled.withLock { $0 } }
+        closedDeps.connectNostrRelays = {}
+        closedDeps.recoverFailedNostrRelays = {}
+        closedDeps.isNostrDMRelayConnected = { false }
+
+        let closedRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: closedDeps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        closedRuntime.chatViewModel.torTransientBannerDebounce = 0
+        closedRuntime.start()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        func flushMainDispatchQueue() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+
+        closedCenter.post(name: .TorWillStart, object: nil)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        closedCenter.post(name: .TorWillRestart, object: nil)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        closedCenter.post(name: .TorBootstrapDidStall, object: nil)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+        #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        // Opening activation in the foreground while the temporary lease's bootstrap is already
+        // in flight (`TorManager.startIfNeeded()` returns without re-posting `.TorWillStart`)
+        // resyncs the startup banner immediately.
+        closedActivation.send(true)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == .starting)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == .starting)
+        #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        // If the gate closes again and the temporary lease stalls while closed, reopening
+        // activation while Arti remains stalled resyncs `.torBlocked` instead of `.starting`.
+        closedActivation.send(false)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        closedTorStarting.withLock { $0 = false }
+        closedTorStalled.withLock { $0 = true }
+        closedCenter.post(name: .TorBootstrapDidStall, object: nil)
+        await flushMainDispatchQueue()
+        #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        closedActivation.send(true)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torBlocked)
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        // 2. Backgrounded runtime (cold background launch / silent-push wake) with activation open:
+        // Tor notifications stay off the UI until foreground entry, which syncs an in-flight bootstrap.
+        let bgCenter = NotificationCenter()
+        let isBackgrounded = Box(true)
+        let torReady = Box(false)
+        var bgDeps = makeDeps(
+            locationManager: makeLocationManager(),
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        let bgTorForeground = Box<Bool?>(nil)
+        bgDeps.notificationCenter = bgCenter
+        bgDeps.isApplicationBackgrounded = { isBackgrounded.withLock { $0 } }
+        bgDeps.setTorAppForeground = { flag in bgTorForeground.withLock { $0 = flag } }
+        bgDeps.torIsReady = { torReady.withLock { $0 } }
+        bgDeps.torIsReadyOrStarting = { true }
+        bgDeps.torBootstrapDidStall = { false }
+        bgDeps.connectNostrRelays = {}
+        bgDeps.recoverFailedNostrRelays = {}
+        bgDeps.isNostrDMRelayConnected = { false }
+
+        let bgRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: bgDeps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        bgRuntime.chatViewModel.torTransientBannerDebounce = 0
+        bgRuntime.start()
+        #expect(bgRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(bgRuntime.chatViewModel.torTransientStatus == nil)
+
+        bgCenter.post(name: .TorWillStart, object: nil)
+        bgCenter.post(name: .TorWillRestart, object: nil)
+        await flushMainDispatchQueue()
+
+        #expect(bgRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(bgRuntime.chatViewModel.torTransientStatus == nil)
+
+        #expect(bgTorForeground.withLock { $0 } == false)
+
+        // Entering foreground while Tor is still bootstrapping arms the transient `.starting` banner.
+        isBackgrounded.withLock { $0 = false }
+        bgRuntime.handleDidBecomeActiveNotification()
+        #expect(bgTorForeground.withLock { $0 } == true)
+        #expect(bgRuntime.chatViewModel.torPendingActivity == .starting)
+        #expect(bgRuntime.chatViewModel.torTransientStatus == .starting)
+
+        // Becoming ready clears it cleanly.
+        torReady.withLock { $0 = true }
+        bgCenter.post(name: .TorDidBecomeReady, object: nil)
+        let cleared = await TestHelpers.waitUntil({
+            bgRuntime.chatViewModel.torTransientStatus == nil && bgRuntime.chatViewModel.torPendingActivity == nil
+        })
+        #expect(cleared)
+
+        // 3. Stale `torBlocked` from a pre-background stall: if an overlapping background wake
+        // starts a fresh bootstrap (whose `.TorWillRestart`/`.TorWillStart` events are suppressed
+        // while backgrounded) and the user returns to foreground mid-bootstrap, foreground resync
+        // must clear `torBlocked` and arm `.starting` instead of leaving a dead Retry banner up.
+        let stalledBgCenter = NotificationCenter()
+        let stalledIsBackgrounded = Box(true)
+        var stalledBgDeps = makeDeps(
+            locationManager: makeLocationManager(),
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        stalledBgDeps.notificationCenter = stalledBgCenter
+        stalledBgDeps.isApplicationBackgrounded = { stalledIsBackgrounded.withLock { $0 } }
+        stalledBgDeps.setTorAppForeground = { _ in }
+        stalledBgDeps.torIsReadyOrStarting = { true }
+        stalledBgDeps.torBootstrapDidStall = { false }
+        stalledBgDeps.connectNostrRelays = {}
+        stalledBgDeps.recoverFailedNostrRelays = {}
+        stalledBgDeps.isNostrDMRelayConnected = { false }
+
+        let stalledBgRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: stalledBgDeps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        stalledBgRuntime.chatViewModel.torTransientBannerDebounce = 0
+        stalledBgRuntime.start()
+        // Seed the pre-background stalled state preserved across `handleTorDidStop()`.
+        stalledBgRuntime.chatViewModel.handleTorBootstrapDidStall()
+        stalledBgRuntime.chatViewModel.handleTorDidStop()
+        #expect(stalledBgRuntime.chatViewModel.torBlocked)
+
+        // Background wake starts Arti while still backgrounded; UI notifications stay suppressed.
+        stalledBgCenter.post(name: .TorWillRestart, object: nil)
+        stalledBgCenter.post(name: .TorWillStart, object: nil)
+        await flushMainDispatchQueue()
+        #expect(stalledBgRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(stalledBgRuntime.chatViewModel.torTransientStatus == nil)
+
+        // Foreground entry while that retry is still in flight reconciles the stale blocked banner.
+        stalledIsBackgrounded.withLock { $0 = false }
+        stalledBgRuntime.handleDidBecomeActiveNotification()
+        #expect(!stalledBgRuntime.chatViewModel.torBlocked)
+        #expect(stalledBgRuntime.chatViewModel.torPendingActivity == .starting)
+        #expect(stalledBgRuntime.chatViewModel.torTransientStatus == .starting)
+    }
+
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")
     func pushSeenEventIDsRingBuffer() {
         let suiteName = "push-seen-\(UUID().uuidString)"

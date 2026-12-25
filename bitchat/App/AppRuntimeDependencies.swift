@@ -91,6 +91,7 @@ struct AppRuntimeDependencies {
     }
     var torIsReady: () -> Bool = { TorManager.shared.isReady }
     var torIsReadyOrStarting: () -> Bool = { TorManager.shared.isReadyOrStarting }
+    var torBootstrapDidStall: () -> Bool = { TorManager.shared.bootstrapDidStall }
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }

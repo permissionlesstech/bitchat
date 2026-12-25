@@ -488,6 +488,16 @@ final class AppRuntime {
             || dependencies.isApplicationBackgrounded()
     }
 
+    private var isInBackgroundForTorUI: Bool {
+        didEnterBackground || dependencies.isApplicationBackgrounded()
+    }
+
+    private var canPresentTorActivityBanners: Bool {
+        chatViewModel.networkActivationAllowed
+            && dependencies.activationAllowed()
+            && !isInBackgroundForTorUI
+    }
+
     private func flushDeferredBackgroundGeoWorkIfNeeded() {
         guard hasDeferredBackgroundGeoWork,
               chatViewModel.networkActivationAllowed,
@@ -788,6 +798,10 @@ final class AppRuntime {
             dependencies.rebuildTorURLSession()
             if !dependencies.torIsReady() {
                 dependencies.torEnsureRunningOnForeground()
+                if chatViewModel.torPendingActivity == nil,
+                   chatViewModel.torTransientStatus == nil {
+                    syncInitialTorStatusIfNeeded()
+                }
             }
             foregroundTorReconnectTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -951,6 +965,11 @@ private extension AppRuntime {
                     return
                 }
                 guard self.chatViewModel.networkActivationAllowed else { return }
+                if self.started,
+                   self.chatViewModel.torPendingActivity == nil,
+                   self.chatViewModel.torTransientStatus == nil {
+                    self.syncInitialTorStatusIfNeeded()
+                }
                 self.chatViewModel.ensureNostrMessageHandlingSubscribed()
                 if self.isBackgroundedForWork {
                     self.hasDeferredBackgroundGeoWork = true
@@ -975,7 +994,7 @@ private extension AppRuntime {
         dependencies.notificationCenter.publisher(for: .TorWillRestart)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard self?.chatViewModel.networkActivationAllowed == true
+                guard self?.canPresentTorActivityBanners == true
                 else { return }
                 self?.chatViewModel.handleTorWillRestart()
             }
@@ -993,7 +1012,7 @@ private extension AppRuntime {
         dependencies.notificationCenter.publisher(for: .TorWillStart)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard self?.chatViewModel.networkActivationAllowed == true
+                guard self?.canPresentTorActivityBanners == true
                 else { return }
                 self?.chatViewModel.handleTorWillStart()
             }
@@ -1011,7 +1030,7 @@ private extension AppRuntime {
         dependencies.notificationCenter.publisher(for: .TorBootstrapDidStall)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard self?.chatViewModel.networkActivationAllowed == true
+                guard self?.canPresentTorActivityBanners == true
                 else { return }
                 self?.chatViewModel.handleTorBootstrapDidStall()
             }
@@ -1071,11 +1090,16 @@ private extension AppRuntime {
     }
 
     func syncInitialTorStatusIfNeeded() {
+        guard canPresentTorActivityBanners else { return }
         if dependencies.torEnforced() &&
             dependencies.userTorEnabled() &&
             dependencies.torIsAutoStartAllowed() &&
             !dependencies.torIsReady() {
-            chatViewModel.handleTorWillStart(torEnabled: true)
+            if dependencies.torBootstrapDidStall() && !dependencies.torIsReadyOrStarting() {
+                chatViewModel.handleTorBootstrapDidStall()
+            } else {
+                chatViewModel.handleTorWillStart(torEnabled: true)
+            }
         } else if !dependencies.torEnforced() {
             SecureLogger.info("Development build: Tor bypass enabled.", category: .tor)
         }
