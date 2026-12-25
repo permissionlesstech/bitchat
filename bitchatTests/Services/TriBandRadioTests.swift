@@ -815,6 +815,70 @@ struct UWBRangingServiceTests {
         #expect(sasAlice == sasBob)
     }
 
+    @Test func refusedProximityVerifyHandshakeIsAnsweredSoTheInitiatorLeavesAwaitingToken() {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        backendA.tokenToReturn = Data("alice-verify-token".utf8)
+        backendB.tokenToReturn = Data("bob-verify-token".utf8)
+
+        let alice = UWBRangingService(backend: backendA, userDefaults: defaultsA)
+        let bob = UWBRangingService(backend: backendB, userDefaults: defaultsB)
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let aliceFP = String(repeating: "a", count: 64)
+        let bobFP = String(repeating: "b", count: 64)
+
+        alice.localFingerprintProvider = { aliceFP }
+        alice.peerFingerprintProvider = { _ in bobFP }
+        alice.hasEstablishedNoiseSession = { _ in true }
+        bob.localFingerprintProvider = { bobFP }
+        bob.peerFingerprintProvider = { _ in aliceFP }
+        bob.hasEstablishedNoiseSession = { _ in true }
+
+        var bobSentPurposes: [UWBRangingPurpose] = []
+        alice.sendHandshakePayload = { payload, _ in
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            if let decoded = UWBHandshakePayload.decode(payload) {
+                bobSentPurposes.append(decoded.purpose)
+            }
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        // 1. Alice has the verification card open, Bob does not: Bob refuses the
+        //    handshake and must answer `.stop`, not drop it silently.
+        alice.setProximityVerifySheetPeer(bobID)
+        #expect(alice.startProximityVerification(with: bobID))
+
+        #expect(bobSentPurposes == [.stop])
+        #expect(backendB.createdPeers.isEmpty)
+        #expect(bob.verificationState == .idle)
+        #expect(alice.verificationState != .awaitingToken(peerID: bobID))
+        #expect(alice.activeSessionPeers.isEmpty)
+
+        // 2. Bob opens the card and starts. Alice holds no half-open session,
+        //    so she answers as the responder and both phones start ranging.
+        bob.setProximityVerifySheetPeer(aliceID)
+        #expect(bob.startProximityVerification(with: aliceID))
+
+        guard case .ranging(bobID, _, _, _) = alice.verificationState,
+              case .ranging(aliceID, _, _, _) = bob.verificationState else {
+            Issue.record("Expected both phones ranging, got A=\(alice.verificationState) B=\(bob.verificationState)")
+            return
+        }
+        #expect(backendA.ranPeers.last?.1 == Data("bob-verify-token".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-verify-token".utf8))
+    }
+
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
         let defaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaults)
