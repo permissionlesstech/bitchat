@@ -451,7 +451,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         if isOnBLEQueue {
             return accept()
         }
-        // queue-contract-ok: engine → bleQueue is the sanctioned sync direction.
+        // queue-contract-ok: when no link accepts the packet, the engine floods
+        // it or keeps the courier copy, so it needs the answer now.
         return bleQueue.sync(execute: accept)
     }
 
@@ -784,8 +785,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     func clearEmergencyPhysicalState() {
-        // queue-contract-ok: no old link may be left when the emergency
-        // disconnect returns.
+        // queue-contract-ok: the panic wipe goes on only when no old link is
+        // left in the store.
         bleQueue.sync {
             linkStateStore.clearAll()
             radio.reset()
@@ -812,7 +813,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     /// preserves state restoration and relaunches the app when peers appear.
     func prepareForSystemTerminationPreservingRestoration() {
         backgroundWakeCoordinator.endWakeWindow()
-        // queue-contract-ok: iOS can end the process as soon as this returns.
+        // queue-contract-ok: iOS can end the process soon after this returns,
+        // so an async block might never run.
         bleQueue.sync {
             maintenanceTimer?.cancel()
             maintenanceTimer = nil

@@ -326,8 +326,8 @@ extension BLELinkLayer: CBCentralManagerDelegate {
 
         // Physical teardown now; identity retirement and peer-disconnect
         // bookkeeping ride the link-event port. The scan restart and
-        // connect-slot refill below run on the very next bleQueue turn, never
-        // after a delay: iOS could suspend the app during an asyncAfter gap.
+        // connect-slot refill below run on the next bleQueue turn, without an
+        // asyncAfter delay: iOS could suspend the app during that gap.
         serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         discardPeripheralLinkPhysical(peripheralID)
         emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: true))

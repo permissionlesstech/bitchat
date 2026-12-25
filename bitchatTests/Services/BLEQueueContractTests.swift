@@ -84,9 +84,9 @@ struct BLEQueueContractTests {
         #expect(hits.isEmpty, "Engine delays must use BLEEngineScheduling so tests can drive protocol deadlines with a manual clock: \(hits)")
     }
 
-    /// CoreBluetooth can block bleQueue for seconds, and then each caller that
-    /// waits for the queue is blocked too. Link state needs no wait:
-    /// `readLinkState` reads a lock-backed copy.
+    /// CoreBluetooth can block bleQueue for 10 seconds or more, and then each
+    /// caller that waits for the queue is blocked too. Link state needs no
+    /// wait: `readLinkState` reads a lock-backed copy.
     @Test func everyWaitForBleQueueStatesItsReason() throws {
         let hits = try offenders(matching: "bleQueue.sync(") + offenders(matching: "bleQueue.sync {")
         #expect(hits.isEmpty, "A blocked bleQueue blocks each caller that waits for it; read link state through readLinkState or use async (or waive with a reason): \(hits)")
