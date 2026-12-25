@@ -18,8 +18,11 @@ import Foundation
 ///
 /// Defaults to hidden: a locked phone lying on a table or taken at a protest
 /// should not narrate conversations, and someone who wants previews can say so.
+///
+/// Also holds the switch for the nearby-peer alert.
 enum NotificationPrivacySettings {
     private static let hidePreviewsKey = "notifications.hideMessagePreviews"
+    static let nearbyAlertsKey = "notifications.nearbyAlerts"
 
     static var hideMessagePreviews: Bool {
         get { hideMessagePreviews(in: TestEnvironment.appUserDefaults) }
@@ -44,7 +47,27 @@ enum NotificationPrivacySettings {
 
     /// Panic-wipe hook. Removing the key restores the hidden default, so a
     /// wiped device cannot come back louder than a fresh install.
+    /// The nearby-peer alert returns to its default too.
     static func reset(in defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: hidePreviewsKey)
+        defaults.removeObject(forKey: nearbyAlertsKey)
+    }
+
+    /// Whether the "bitchatters nearby!" alert may appear. On by default.
+    /// Stealth Mode stops the alert even when this is on.
+    static func nearbyAlertsEnabled(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
+        defaults.object(forKey: nearbyAlertsKey) as? Bool ?? true
+    }
+
+    /// Turning the alert off also removes one that is shown or on its way.
+    static func setNearbyAlertsEnabled(
+        _ enabled: Bool,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
+        notificationService: NotificationService = .shared
+    ) {
+        defaults.set(enabled, forKey: nearbyAlertsKey)
+        if !enabled {
+            notificationService.clearNearbyNotifications()
+        }
     }
 }

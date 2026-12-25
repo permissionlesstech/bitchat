@@ -300,7 +300,7 @@ final class NotificationServiceTests: XCTestCase {
             nearbyGeneration: nearbyGeneration
         )
 
-        service.clearNearbyNotificationsForStealth()
+        service.clearNearbyNotifications()
 
         XCTAssertEqual(stillCurrentAtRemoval, false)
         XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
@@ -547,6 +547,69 @@ final class NotificationServiceTests: XCTestCase {
         )
         stealth.sendNetworkAvailableNotification(peerCount: 2)
         XCTAssertTrue(events.isEmpty)
+    }
+
+    func test_sendNetworkAvailableNotification_staysSilentWithNearbyAlertsOffWhileMessagesStillNotify() {
+        var events: [String] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { ids in
+            events.append("remove:\(ids.joined(separator: ","))")
+        }
+        deps.deliver = { events.append("deliver:\($0.content.threadIdentifier)") }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            isStealthModeProvider: { false },
+            nearbyAlertsEnabledProvider: { false }
+        )
+        let alice = PeerID(str: "0011223344556677")
+
+        service.sendNetworkAvailableNotification(peerCount: 3)
+        XCTAssertEqual(events, [])
+
+        service.sendPrivateMessageNotification(from: "Alice", message: "here", peerID: alice)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.hasPrefix("deliver:"), true)
+    }
+
+    func test_nearbyAlertsSetting_isOnByDefaultAndReturnsToOnAfterReset() {
+        let defaults = makeIsolatedDefaults()
+        XCTAssertTrue(NotificationPrivacySettings.nearbyAlertsEnabled(in: defaults))
+
+        NotificationPrivacySettings.setNearbyAlertsEnabled(false, in: defaults, notificationService: NotificationService())
+        XCTAssertFalse(NotificationPrivacySettings.nearbyAlertsEnabled(in: defaults))
+
+        NotificationPrivacySettings.reset(in: defaults)
+        XCTAssertTrue(NotificationPrivacySettings.nearbyAlertsEnabled(in: defaults))
+    }
+
+    func test_setNearbyAlertsEnabled_removesTheShownAndInFlightAlertOnlyWhenTurnedOff() {
+        let nearbyGeneration = NotificationPostGeneration()
+        let postedBefore = nearbyGeneration.current
+        var removedIDs: [[String]] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { removedIDs.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            nearbyGeneration: nearbyGeneration
+        )
+        let defaults = makeIsolatedDefaults()
+
+        NotificationPrivacySettings.setNearbyAlertsEnabled(true, in: defaults, notificationService: service)
+        XCTAssertEqual(removedIDs, [])
+        XCTAssertTrue(nearbyGeneration.isCurrent(postedBefore))
+
+        NotificationPrivacySettings.setNearbyAlertsEnabled(false, in: defaults, notificationService: service)
+        XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
+        XCTAssertFalse(nearbyGeneration.isCurrent(postedBefore))
+    }
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suiteName = "bitchat.tests.nearby-alerts.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        return defaults
     }
 
     private static func request(_ identifier: String) -> UNNotificationRequest {
