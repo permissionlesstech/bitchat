@@ -284,7 +284,7 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(center.removedPending, ["dm-1"])
     }
 
-    func test_clearNearbyNotifications_invalidatesGenerationBeforeRemovingFixedID() {
+    func test_clearNearbyNotificationsForStealth_invalidatesGenerationBeforeRemovingFixedID() {
         let nearbyGeneration = NotificationPostGeneration()
         let postedBefore = nearbyGeneration.current
         var stillCurrentAtRemoval: Bool?

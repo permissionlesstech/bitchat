@@ -45,6 +45,14 @@ enum NotificationPrivacySettings {
         defaults.set(hide, forKey: hidePreviewsKey)
     }
 
+    /// Panic-wipe hook. Removing the key restores the hidden default, so a
+    /// wiped device cannot come back louder than a fresh install.
+    /// The nearby-peer alert returns to its default too.
+    static func reset(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: hidePreviewsKey)
+        defaults.removeObject(forKey: nearbyAlertsKey)
+    }
+
     /// Whether the "bitchatters nearby!" alert may appear. On by default.
     /// Stealth Mode stops the alert even when this is on.
     static func nearbyAlertsEnabled(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
@@ -61,12 +69,5 @@ enum NotificationPrivacySettings {
         if !enabled {
             notificationService.clearNearbyNotifications()
         }
-    }
-
-    /// Panic-wipe hook. Removing the keys restores the defaults, so a wiped
-    /// device behaves like a fresh install.
-    static func reset(in defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: hidePreviewsKey)
-        defaults.removeObject(forKey: nearbyAlertsKey)
     }
 }
