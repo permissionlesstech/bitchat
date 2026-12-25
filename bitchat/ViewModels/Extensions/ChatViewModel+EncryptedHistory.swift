@@ -126,25 +126,25 @@ extension ChatViewModel {
         }
     }
 
-    /// Waits for initial cold-launch async stores (processed Nostr event dedup,
-    /// encrypted history, group roster, and peer routes) to settle before
-    /// evaluating network activation or snapshotting message counts on wakeup.
+    /// The stores that a tapped notification needs. The processed-event list is
+    /// not one of them, so a tap opens its chat without waiting for that list.
     var backgroundWakeStoresAreReady: Bool {
         !isInitialPrivateHistoryRestorePending
             && groupStore.isInitialLoadSettled
             && nostrPeerRouteStore.isInitialLoadSettled
     }
 
+    /// Bound all four initial loads together. Timing out must not cancel the
+    /// shared reads: a later wake or the foreground can still use their results.
     @discardableResult
     func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async -> Bool {
-        await deduplicationService.waitForPersistedNostrEventsLoaded()
-        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
-        while !backgroundWakeStoresAreReady,
-              !Task.isCancelled,
-              Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
+        let deadline = ContinuousClock.now + .seconds(max(0, timeoutSeconds))
+        while !(backgroundWakeStoresAreReady && deduplicationService.isNostrEventPreloadSettled) {
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            deduplicationService.retryNostrEventPreloadIfNeeded()
+            try? await Task.sleep(for: .milliseconds(10))
         }
-        guard !Task.isCancelled, backgroundWakeStoresAreReady else { return false }
+        guard !Task.isCancelled else { return false }
         syncDirectNostrRoutes()
         return true
     }

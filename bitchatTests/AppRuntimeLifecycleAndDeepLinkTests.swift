@@ -574,6 +574,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     private struct PushWakeTestHarness {
         let runtime: AppRuntime
+        let pushService: PushWakeupService
         let defaults: UserDefaults
         let suiteName: String
         let events: Box<[String]>
@@ -588,8 +589,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         initialTorAutoStartAllowed: Bool = true,
         pushWakeupEnabled: Bool = true,
         torAwaitResult: Bool = true,
+        onTorAwait: ((Box<Bool>) -> Void)? = nil,
         onSleep: (@Sendable () async -> Void)? = nil
-    ) throws -> PushWakeTestHarness {
+    ) async throws -> PushWakeTestHarness {
         let suiteName = "runtime-push-wake-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         PushWakeupSettings.setEnabled(pushWakeupEnabled, in: defaults)
@@ -656,6 +658,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             events.withLock { $0.append("torEnsureRunningOnForeground") }
         }
         deps.torAwaitReady = { _ in
+            onTorAwait?(activationAllowed)
             let canStart = torForeground.withLock { $0 } && torAutoStartAllowed.withLock { $0 }
             let resolved = canStart && torAwaitResult
             events.withLock { $0.append("torAwaitReady(\(resolved))") }
@@ -674,11 +677,17 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         let runtime = AppRuntime(
             keychain: MockKeychain(),
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            dependencies: deps
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
         )
 
+        // Settle real disk I/O outside the wake budget. Tests that need a
+        // pending store control the history flag independently of runner load.
+        await runtime.chatViewModel.deduplicationService.waitForNostrEventPreload()
         return PushWakeTestHarness(
             runtime: runtime,
+            pushService: pushService,
             defaults: defaults,
             suiteName: suiteName,
             events: events,
@@ -687,9 +696,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
     }
 
-    @Test("Warm background silent push wakes dormant Tor, rebuilds session, connects relays, and restores dormancy")
+    @Test("Warm background silent push connects without invalidating other Tor clients and restores dormancy")
     func warmBackgroundSilentPushWakesTorAndRestoresDormancy() async throws {
-        let harness = try makePushWakeHarness()
+        let harness = try await makePushWakeHarness()
         defer { harness.defaults.removePersistentDomain(forName: harness.suiteName) }
 
         harness.runtime.chatViewModel.setAppActive(false)
@@ -702,8 +711,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             "setTorAppForeground(true)",
             "torEnsureRunningOnForeground",
             "torAwaitReady(true)",
-            "rebuildTorURLSession",
-            "resetAllNostrConnections",
+            "connectNostrRelays",
             "disconnectNostrRelays",
             "setTorAppForeground(false)",
             "torGoDormantOnBackground"
@@ -720,7 +728,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("Warm background silent push fails without connecting relays when Tor readiness fails")
     func warmBackgroundSilentPushReturnsFailedWhenTorReadinessFails() async throws {
-        let harness = try makePushWakeHarness(torAwaitResult: false)
+        let harness = try await makePushWakeHarness(torAwaitResult: false)
         defer { harness.defaults.removePersistentDomain(forName: harness.suiteName) }
 
         harness.runtime.chatViewModel.setAppActive(false)
@@ -739,7 +747,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("Cold background launch seeds background posture, starts network activation on wake, and skips activation when push is disabled")
     func coldBackgroundLaunchWakeAndDisabledPushGuard() async throws {
-        let harness = try makePushWakeHarness(
+        let harness = try await makePushWakeHarness(
             backgroundedAtLaunch: true,
             initialActivationAllowed: false,
             initialTorAutoStartAllowed: false,
@@ -765,8 +773,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             "setTorAppForeground(true)",
             "torEnsureRunningOnForeground",
             "torAwaitReady(true)",
-            "rebuildTorURLSession",
-            "resetAllNostrConnections",
+            "connectNostrRelays",
             "disconnectNostrRelays",
             "setTorAppForeground(false)",
             "torGoDormantOnBackground"
@@ -784,7 +791,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         bailDeps.activationAllowed = { false }
         bailDeps.startNetworkActivation = { preBailEvents.append("startNetworkActivation") }
         bailDeps.disconnectNostrRelays = { preBailEvents.append("disconnectNostrRelays") }
-        bailDeps.performPushBackgroundWakeFetch = { _, _ in .noData }
+        bailDeps.performPushBackgroundWakeFetch = { budget, _ in
+            #expect(budget > 0 && budget < 18) // Cold activation consumes part of this wake's budget.
+            return .noData
+        }
         bailDeps.setTorAppForeground = { _ in }
         bailDeps.isApplicationBackgrounded = { true }
         bailDeps.isPushWakeupEnabled = { true }
@@ -793,12 +803,13 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             dependencies: bailDeps
         )
+        await bailRuntime.chatViewModel.deduplicationService.waitForNostrEventPreload()
         #expect(await bailRuntime.handleSilentPushWakeup(userInfo: [:]) == .noData)
         #expect(preBailEvents == ["startNetworkActivation", "disconnectNostrRelays"])
         #expect(bailRuntime.didEnterBackground)
 
         // Disabled push / Stealth Mode must never trigger network activation on cold launch.
-        let disabledHarness = try makePushWakeHarness(
+        let disabledHarness = try await makePushWakeHarness(
             backgroundedAtLaunch: true,
             initialActivationAllowed: false,
             initialTorAutoStartAllowed: false,
@@ -813,6 +824,36 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(disabledHarness.events.withLock { $0 }.isEmpty)
     }
 
+    @Test("Pending history blocks cold activation and warm relay sync until a later wake", arguments: [false, true])
+    func silentPushDefersWhileHistoryIsLoading(activationAllowed: Bool) async throws {
+        let harness = try await makePushWakeHarness(
+            backgroundedAtLaunch: true,
+            initialActivationAllowed: activationAllowed
+        )
+        defer { harness.defaults.removePersistentDomain(forName: harness.suiteName) }
+        let viewModel = harness.runtime.chatViewModel
+        viewModel.isInitialPrivateHistoryRestorePending = true
+        harness.events.withLock { $0.removeAll() }
+
+        let outcome = await harness.runtime.handleSilentPushWakeup(userInfo: [:])
+        #expect(outcome == .failed)
+        #expect(harness.pushService.lastWakeupAt == nil)
+        let events = harness.events.withLock { $0 }
+        #expect(!events.contains("startNetworkActivation"))
+        #expect(!events.contains("setTorAppForeground(true)"))
+        #expect(!events.contains("connectNostrRelays"))
+
+        // A row restored after the timeout is part of the next wake's baseline.
+        viewModel.appendPrivateMessage(
+            BitchatMessage(sender: "alice", content: "old", timestamp: Date(), isRelay: false),
+            to: PeerID(str: "0123456789abcdef")
+        )
+        viewModel.isInitialPrivateHistoryRestorePending = false
+        #expect(await harness.runtime.handleSilentPushWakeup(userInfo: [:]) == .noData)
+        #expect(harness.events.withLock { $0 }.contains("connectNostrRelays"))
+        #expect(harness.pushService.lastWakeupAt != nil)
+    }
+
     @Test("Overlapping background wakes hold a wake lease so Wake 1 exit does not drop Tor or relays under Wake 2")
     func overlappingBackgroundWakesPreserveTorAndRelaysUntilFinalExit() async throws {
         let sleepCallCount = Box(0)
@@ -821,7 +862,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         let wake2EnteredSleep = WakeAsyncGate()
         let releaseWake2 = WakeAsyncGate()
 
-        let harness = try makePushWakeHarness(onSleep: {
+        let harness = try await makePushWakeHarness(onSleep: {
             let index = sleepCallCount.withLock { count -> Int in
                 count += 1
                 return count
@@ -849,12 +890,12 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         }
         await wake2EnteredSleep.wait()
 
-        // Both wakes share a single Tor wake & session rebuild; neither has torn down yet.
+        // Neither wake can invalidate requests started by the other ready client.
         let activeEvents = harness.events.withLock { $0 }
         #expect(activeEvents.filter { $0 == "setTorAppForeground(true)" }.count == 1)
-        #expect(activeEvents.filter { $0 == "rebuildTorURLSession" }.count == 1)
-        #expect(activeEvents.filter { $0 == "resetAllNostrConnections" }.count == 1)
-        #expect(activeEvents.filter { $0 == "connectNostrRelays" }.count == 1)
+        #expect(!activeEvents.contains("rebuildTorURLSession"))
+        #expect(!activeEvents.contains("resetAllNostrConnections"))
+        #expect(activeEvents.filter { $0 == "connectNostrRelays" }.count == 2)
         #expect(!activeEvents.contains("disconnectNostrRelays"))
 
         // Releasing Wake 1 while Wake 2 is still in flight leaves relays and Tor awake.
@@ -879,7 +920,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     func foregroundTransitionDuringWakePreservesConnections() async throws {
         let wakeEnteredSleep = WakeAsyncGate()
         let releaseWake = WakeAsyncGate()
-        let harness = try makePushWakeHarness(onSleep: {
+        let harness = try await makePushWakeHarness(onSleep: {
             await wakeEnteredSleep.open()
             await releaseWake.wait()
         })
@@ -900,7 +941,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(!afterForegroundedWake.contains("torGoDormantOnBackground"))
 
         // Pure foreground wakeup also preserves relays and Tor foreground state.
-        let foregroundHarness = try makePushWakeHarness()
+        let foregroundHarness = try await makePushWakeHarness()
         defer { foregroundHarness.defaults.removePersistentDomain(forName: foregroundHarness.suiteName) }
         foregroundHarness.runtime.chatViewModel.setAppActive(true)
         let fgOutcome = await foregroundHarness.runtime.handleSilentPushWakeup(userInfo: [:])
@@ -911,64 +952,15 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("Closing network activation mid-Tor-await fails wake without rebuilding session or connecting relays")
     func activationClosedDuringTorAwaitFailsWithoutRelayConnect() async throws {
-        let suiteName = "runtime-push-activation-closed-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        PushWakeupSettings.setEnabled(true, in: defaults)
+        let harness = try await makePushWakeHarness(backgroundedAtLaunch: true, onTorAwait: { activation in
+            activation.withLock { $0 = false }
+        })
+        defer { harness.defaults.removePersistentDomain(forName: harness.suiteName) }
 
-        let events = Box<[String]>([])
-        let activationAllowed = Box(true)
-        let pushService = PushWakeupService(
-            keychain: PreviewKeychainManager(),
-            defaults: defaults,
-            dependencies: .init(
-                isNetworkActivationAllowed: { activationAllowed.withLock { $0 } },
-                isTorEnabled: { true },
-                awaitTorReady: { false },
-                isStealthMode: { false },
-                performRequest: { _ in throw URLError(.notConnectedToInternet) },
-                currentNostrIdentity: { nil },
-                requestSystemPushRegistration: {},
-                now: { Date() }
-            )
-        )
-
-        var deps = makeDeps(locationManager: makeLocationManager(), torEnforced: true, userTorEnabled: true, torAutoStartAllowed: true)
-        deps.activationAllowed = { activationAllowed.withLock { $0 } }
-        deps.torIsAutoStartAllowed = { true }
-        deps.disconnectNostrRelays = { events.withLock { $0.append("disconnectNostrRelays") } }
-        deps.connectNostrRelays = { events.withLock { $0.append("connectNostrRelays") } }
-        deps.resetAllNostrConnections = { events.withLock { $0.append("resetAllNostrConnections") } }
-        deps.rebuildTorURLSession = { events.withLock { $0.append("rebuildTorURLSession") } }
-        deps.performPushBackgroundWakeFetch = { budget, work in
-            await pushService.performBackgroundWakeFetch(budgetSeconds: budget, fetchAction: work)
-        }
-        deps.torIsReady = { false }
-        deps.setTorAppForeground = { flag in events.withLock { $0.append("setTorAppForeground(\(flag))") } }
-        deps.torGoDormantOnBackground = { events.withLock { $0.append("torGoDormantOnBackground") } }
-        deps.torEnsureRunningOnForeground = { events.withLock { $0.append("torEnsureRunningOnForeground") } }
-        deps.torAwaitReady = { _ in
-            // Network activation closes while Tor is waking (e.g., offline loss or policy revoke).
-            activationAllowed.withLock { $0 = false }
-            return true
-        }
-        deps.isApplicationBackgrounded = { true }
-        deps.isPushWakeupEnabled = { true }
-        deps.pushWakeupSyncDurationSeconds = 0
-        deps.sleepForPushWakeup = { _ in }
-
-        let runtime = AppRuntime(
-            keychain: MockKeychain(),
-            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            dependencies: deps,
-            transport: MockTransport(),
-            userDefaults: defaults
-        )
-
-        let outcome = await runtime.handleSilentPushWakeup(userInfo: [:])
+        let outcome = await harness.runtime.handleSilentPushWakeup(userInfo: [:])
         #expect(outcome == .failed)
-        #expect(pushService.lastWakeupAt == nil)
-        let recorded = events.withLock { $0 }
+        #expect(harness.pushService.lastWakeupAt == nil)
+        let recorded = harness.events.withLock { $0 }
         #expect(!recorded.contains("rebuildTorURLSession"))
         #expect(!recorded.contains("connectNostrRelays"))
         #expect(!recorded.contains("resetAllNostrConnections"))
