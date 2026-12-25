@@ -309,6 +309,12 @@ enum GlobeGeometry {
         // and for non-polar rings probes south of minLat cross an even number of edges.
         if lat > ring.maxLat { return false }
         if !ring.wrapsPole && lat < ring.minLat { return false }
+        // Non-polar rings that stay on one side of the antimeridian cannot
+        // contain a probe whose longitude sits outside the vertex span.
+        if !ring.wrapsPole && !ring.crossesAntimeridian
+            && (lon < ring.minLon || lon > ring.maxLon) {
+            return false
+        }
 
         let lats = ring.lats
         let lons = ring.lons
