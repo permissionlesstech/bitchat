@@ -28,6 +28,16 @@ import Foundation
 /// not at first open. Refusing new ciphertexts while accepting redeliveries
 /// is not possible (the recipient cannot distinguish them), so the window is
 /// kept short and fixed.
+///
+/// Clock regression: both windows compare the wall clock with a persisted
+/// stamp, so a stamp can end up ahead of the clock (the clock stepped back,
+/// or the batch came from a linked device that runs ahead). The two kinds of
+/// key fail in opposite directions on purpose. A consumed key whose stamp is
+/// ahead by more than normal device skew is dropped: keeping it would stretch
+/// the forward-secrecy window by the size of the step. An unconsumed key is
+/// kept and its retention restarts from the current clock: it is still in the
+/// published bundle, peers may be sealing to it, and nothing has been opened
+/// with it yet, so deleting it would lose mail and protect nothing.
 final class LocalPrekeyStore {
     struct Record: Codable, Equatable, Sendable {
         let id: UInt32
@@ -253,10 +263,11 @@ final class LocalPrekeyStore {
         return decoded
     }
 
-    /// Age of a persisted stamp. A stamp further ahead than the skew
+    /// Age of a consumed stamp. A stamp further ahead than the skew
     /// `PrekeyBundleStore` already accepts is not a live window: the clock
     /// stepped back, and `now - stamp` would stay negative until wall time
-    /// caught up. A smaller gap is normal between two devices.
+    /// caught up. A smaller gap is normal between two devices. Unconsumed
+    /// keys do not come through here; see `restampFutureUnconsumedLocked`.
     private func elapsed(since stamp: Date, now: Date) -> TimeInterval {
         let delta = now.timeIntervalSince(stamp)
         if delta >= 0 { return delta }
@@ -275,11 +286,12 @@ final class LocalPrekeyStore {
         // unconsumed ones rotate out (their bundle is too old to seal to).
         let recordsBefore = records.count
         let unconsumedBefore = records.filter { $0.consumedAt == nil }.count
+        let restamped = restampFutureUnconsumedLocked(now: date)
         records.removeAll { record in
             if let consumedAt = record.consumedAt {
                 return elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds
             }
-            return elapsed(since: record.createdAt, now: date) > Policy.unconsumedRetentionSeconds
+            return date.timeIntervalSince(record.createdAt) > Policy.unconsumedRetentionSeconds
         }
         // Only a change to the *unconsumed* set alters the published bundle;
         // grace-expired consumed keys were never in it.
@@ -297,8 +309,29 @@ final class LocalPrekeyStore {
             SecureLogger.debug("🔑 Replenished one-time prekeys (unconsumed was \(unconsumed))", category: .security)
         }
 
-        if bundleChanged || records.count != recordsBefore { _ = persistLocked() }
+        if bundleChanged || records.count != recordsBefore || restamped { _ = persistLocked() }
         return bundleChanged
+    }
+
+    /// Restarts the retention of unconsumed prekeys stamped ahead of the
+    /// clock. They stay in the published bundle under the same IDs, so the
+    /// bundle and its `generatedAt` do not change. Retention is then bounded
+    /// by one period from this call instead of growing with the clock step.
+    /// Returns true when a stamp changed and the store needs persisting.
+    private func restampFutureUnconsumedLocked(now date: Date) -> Bool {
+        var restamped = 0
+        for index in records.indices {
+            let record = records[index]
+            guard record.consumedAt == nil, record.createdAt > date else { continue }
+            records[index] = Record(id: record.id, privateKey: record.privateKey, createdAt: date, consumedAt: nil)
+            restamped += 1
+        }
+        guard restamped > 0 else { return false }
+        SecureLogger.warning(
+            "🔑 \(restamped) unconsumed prekey stamps were ahead of the clock; retention restarted",
+            category: .security
+        )
+        return true
     }
 
     /// Advance `generatedAt` strictly monotonically. Uses wall-clock millis but
