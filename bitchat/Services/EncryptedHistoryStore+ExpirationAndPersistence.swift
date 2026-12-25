@@ -484,21 +484,20 @@ extension EncryptedHistoryStore {
         }
     }
 
-    func resolveExistingKey() -> SymmetricKey? {
+    func resolveExistingKey() -> SealedKeyLookupResult {
         if let cachedKey {
-            return cachedKey
+            return .available(cachedKey)
         }
-        switch SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeyName) {
+        let result = SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeyName)
+        switch result {
         case .available(let key):
             cachedKey = key
-            return key
         case .missing:
-            return nil
+            break
         case .unavailable:
-            loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
-            return nil
         }
+        return result
     }
 
     func resolveOrCreateKey() -> SymmetricKey? {

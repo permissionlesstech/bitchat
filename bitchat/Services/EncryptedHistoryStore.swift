@@ -361,7 +361,14 @@ final class EncryptedHistoryStore {
             return nil
         }
 
-        guard let key = resolveExistingKey() else {
+        let key: SymmetricKey
+        switch resolveExistingKey() {
+        case .available(let existing):
+            key = existing
+        case .missing:
+            discardHistoryWithLostKey()
+            return nil
+        case .unavailable:
             loadUnavailable = true
             return nil
         }
@@ -405,6 +412,7 @@ final class EncryptedHistoryStore {
                 case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
+                case keyLost
                 case failed
             }
 
@@ -414,20 +422,19 @@ final class EncryptedHistoryStore {
                 case .success(nil):
                     return .empty
                 case .success(let sealedBytes?):
-                    let resolvedKey: SymmetricKey?
+                    let key: SymmetricKey
                     if let existingCachedKey {
-                        resolvedKey = existingCachedKey
+                        key = existingCachedKey
                     } else {
                         switch SealedFileStore.lookupExistingKey(in: keychainRef, key: Self.encryptionKeyName) {
-                        case .available(let key):
-                            resolvedKey = key
+                        case .available(let existing):
+                            key = existing
                         case .missing:
-                            resolvedKey = nil
+                            return .keyLost
                         case .unavailable:
                             return .keyUnavailable
                         }
                     }
-                    guard let key = resolvedKey else { return .failed }
                     do {
                         let decoded = try sealed.openJSON(Snapshot.self, from: sealedBytes, using: key)
                             .movingLocationThreadsToGeohashKeys()
@@ -508,6 +515,12 @@ final class EncryptedHistoryStore {
                     self.isLoadInFlight = false
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
+                case .keyLost:
+                    self.discardHistoryWithLostKey()
+                    self.isLoadInFlight = false
+                    runWithTestCacheScope {
+                        completion(nil, true)
+                    }
                 case .failed:
                     self.loadUnavailable = true
                     self.isLoadInFlight = false
@@ -567,6 +580,15 @@ final class EncryptedHistoryStore {
                 self.persistSnapshot(merged, synchronous: false)
             }
         }
+    }
+
+    /// Without its key the file can never be opened again, so keeping it would
+    /// only block every later save. Files that fail to decrypt with a present
+    /// key are kept.
+    private func discardHistoryWithLostKey() {
+        SecureLogger.warning("Private history key is gone; removing the unreadable file and starting clean", category: .security)
+        clearDiskFileOnly()
+        loadUnavailable = false
     }
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {

@@ -1142,7 +1142,10 @@ struct ChatViewModelEncryptedHistoryTests {
                 try FileManager.default.createDirectory(at: corruptHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let rawCorruptBytes = Data("not-valid-chacha-ciphertext".utf8)
                 try rawCorruptBytes.write(to: corruptHistoryURL, options: .atomic)
-                let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(historyURL: corruptHistoryURL)
+                // The key is still there. Without it the file would be removed.
+                let corruptKeychain = MockKeychain()
+                #expect(corruptKeychain.saveIdentityKey(Data(repeating: 7, count: 32), forKey: "privateHistoryEncryptionKey"))
+                let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(keychain: corruptKeychain, historyURL: corruptHistoryURL)
                 defer { dCorrupt.removePersistentDomain(forName: sCorrupt) }
                 let settledCorrupt = await TestHelpers.waitUntil(
                     { !vmCorrupt.encryptedHistoryStore.isLoadInFlight },
@@ -2423,11 +2426,8 @@ struct ChatViewModelEncryptedHistoryTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try backupSealedBytes.write(to: fileURL, options: .atomic)
         #expect(store.load() == nil)
-        #expect(store.isLoadUnavailable)
 
-        // Clearing resets availability; resuming Everyday Mode mints a brand-new 256-bit key.
-        store.clearPersistedHistory()
-        #expect(!store.isLoadUnavailable)
+        // Resuming Everyday Mode mints a brand-new 256-bit key.
         let resumedConversations = ConversationStore()
         _ = resumedConversations.append(
             BitchatMessage(
@@ -2455,6 +2455,56 @@ struct ChatViewModelEncryptedHistoryTests {
         )
         let snapshot = try #require(reloaded.load())
         #expect(snapshot.messagesByPeerID[peer.id]?.map(\.content) == ["fresh key after stealth"])
+    }
+
+    @Test("A history file whose key is gone is removed, so new history is saved again", arguments: [true, false])
+    func historyWithLostKeyDoesNotBlockLaterSaves(loadsSynchronously: Bool) async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-lost-key-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = MockKeychain()
+        func makeStore() -> EncryptedHistoryStore {
+            EncryptedHistoryStore(keychain: keychain, fileURL: fileURL, persistenceEnabledProvider: { true })
+        }
+        let peer = PeerID(str: "0102030405060708")
+        func conversations(messageID: String) -> ConversationStore {
+            let conversations = ConversationStore()
+            _ = conversations.append(
+                BitchatMessage(
+                    id: messageID,
+                    sender: "Alice",
+                    content: messageID,
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            return conversations
+        }
+        makeStore().save(from: conversations(messageID: "old"), nostrKeyMapping: [:], synchronous: true)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(keychain.deleteIdentityKey(forKey: "privateHistoryEncryptionKey"))
+
+        let store = makeStore()
+        if loadsSynchronously {
+            #expect(store.load() == nil)
+        } else {
+            let (snapshot, isAuthoritative) = await withCheckedContinuation { continuation in
+                store.loadAsyncWithOutcome { continuation.resume(returning: ($0, $1)) }
+            }
+            #expect(snapshot == nil)
+            #expect(isAuthoritative)
+        }
+        #expect(!store.isLoadUnavailable)
+        #expect(!store.hasPendingTimerLoad)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        store.save(from: conversations(messageID: "new"), nostrKeyMapping: [:], synchronous: true)
+        let reloaded = try #require(makeStore().load())
+        #expect(reloaded.messagesByPeerID[peer.id]?.map(\.id) == ["new"])
     }
 
     @Test("EncryptedHistoryStore binds explicit domain AAD on seal, migrates legacy empty-AAD files, and rejects wrong AAD")
