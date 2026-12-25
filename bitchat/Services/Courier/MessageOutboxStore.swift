@@ -14,6 +14,8 @@ import Foundation
 import Security
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Disk persistence for the MessageRouter outbox, so private messages queued
@@ -118,7 +120,20 @@ final class MessageOutboxStore: @unchecked Sendable {
     private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
     private let beforeRecoveryNotification: () -> Void
     private let lock = NSLock()
-    private var keyScrubPending = false
+    // Reopening the store in Everyday Mode must not make an old key usable
+    // again. Keep only the outstanding deletion flag alongside the privacy
+    // preference. The key and deferred messages never enter UserDefaults.
+    private static let keyScrubPendingKey = "chat.bitchat.outbox.keyScrubPending"
+    private var keyScrubPending: Bool {
+        get { defaults.bool(forKey: Self.keyScrubPendingKey) }
+        set {
+            if newValue {
+                defaults.set(true, forKey: Self.keyScrubPendingKey)
+            } else {
+                defaults.removeObject(forKey: Self.keyScrubPendingKey)
+            }
+        }
+    }
     private var lastPersistenceEnabled: Bool
     private var privacyModeObserver: NSObjectProtocol?
     private var diskState: DiskState = .unknown
@@ -162,9 +177,7 @@ final class MessageOutboxStore: @unchecked Sendable {
     /// Invalidates recovery callbacks already queued onto the main actor when
     /// panic wipe begins.
     private var lifecycleGeneration: UInt64 = 0
-    #if os(iOS)
-    private var protectedDataObserver: NSObjectProtocol?
-    #endif
+    private var recoveryObserver: NSObjectProtocol?
 
     init(
         keychain: KeychainManagerProtocol,
@@ -200,12 +213,19 @@ final class MessageOutboxStore: @unchecked Sendable {
             self?.handlePrivacyModeChanged()
         }
         #if os(iOS)
-        protectedDataObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+        let recoveryNotification = UIApplication.protectedDataDidBecomeAvailableNotification
+        #elseif os(macOS)
+        // A locked Keychain can defer the first Everyday save after a RAM-only scrub.
+        // Retry on activation even if the router is offline and no other save occurs.
+        let recoveryNotification = NSApplication.didBecomeActiveNotification
+        #endif
+        #if os(iOS) || os(macOS)
+        recoveryObserver = notificationCenter.addObserver(
+            forName: recoveryNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.handleProtectedDataDidBecomeAvailable()
+            self?.retryPendingPersistence()
         }
         #endif
         if !persistenceEnabled {
@@ -217,25 +237,19 @@ final class MessageOutboxStore: @unchecked Sendable {
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
         }
-        #if os(iOS)
-        if let protectedDataObserver {
-            NotificationCenter.default.removeObserver(protectedDataObserver)
+        if let recoveryObserver {
+            notificationCenter.removeObserver(recoveryObserver)
         }
-        #endif
     }
 
-    #if os(iOS)
-    private var shouldPersistToDisk: Bool {
-        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-    }
-
-    private func handleProtectedDataDidBecomeAvailable() {
-        retryKeyScrubIfPending()
-        if shouldPersistToDisk {
+    private func retryPendingPersistence() {
+        lock.lock()
+        let ready = finishPendingKeyScrubLocked()
+        lock.unlock()
+        if ready, fileURL != nil, PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             retryDeferredLoad()
         }
     }
-    #endif
 
     func handlePrivacyModeChanged() {
         lock.lock()
@@ -247,10 +261,12 @@ final class MessageOutboxStore: @unchecked Sendable {
             lock.unlock()
             return
         }
-        lock.unlock()
         if !wasEnabled {
-            retryKeyScrubIfPending()
+            // Back in Everyday Mode: finish a key delete that failed in RAM-only
+            // mode, so the next save seals with a fresh key.
+            finishPendingKeyScrubLocked()
         }
+        lock.unlock()
     }
 
     private func scrubDiskAndKeyForRAMOnlyMode() {
@@ -288,15 +304,16 @@ final class MessageOutboxStore: @unchecked Sendable {
         return false
     }
 
-    private func retryKeyScrubIfPending() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard keyScrubPending, !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
-            return
-        }
-        if deleteKeyAndVerifyAbsentLocked() {
-            keyScrubPending = false
-        }
+    /// Must be called with `lock` held. Finishes a key delete that failed
+    /// during a RAM-only scrub, in any mode: no file is sealed with that key
+    /// (the scrub removed it, and `readEncryptionKey()` refuses the key while
+    /// the delete is pending). Returns false while the old key is still stored.
+    @discardableResult
+    private func finishPendingKeyScrubLocked() -> Bool {
+        guard keyScrubPending else { return true }
+        cachedEncryptionKey = nil
+        keyScrubPending = !deleteKeyAndVerifyAbsentLocked()
+        return !keyScrubPending
     }
 
     // MARK: - API (call from the router's actor; IO is small and atomic)
@@ -664,6 +681,10 @@ final class MessageOutboxStore: @unchecked Sendable {
     }
 
     private func readEncryptionKey() -> EncryptionKeyReadResult {
+        // A key that a RAM-only scrub could not delete must never seal or open
+        // Everyday mail. Finish the delete first; until then, defer like a
+        // locked Keychain.
+        guard finishPendingKeyScrubLocked() else { return .unavailable(nil) }
         if let cachedEncryptionKey {
             return .available(cachedEncryptionKey)
         }
