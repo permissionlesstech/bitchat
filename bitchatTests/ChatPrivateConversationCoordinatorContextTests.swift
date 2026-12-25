@@ -332,7 +332,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     private(set) var peerFavoritedUsUpdates: [(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)] = []
     private(set) var privateMessageNotifications: [(senderName: String, message: String, peerID: PeerID)] = []
 
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey _: Bool) {
         registeredFriendInvites.append(invite)
     }
 
@@ -439,6 +439,20 @@ private func isDelivered(_ status: DeliveryStatus?, to expected: String) -> Bool
 private func isRead(_ status: DeliveryStatus?, by expected: String) -> Bool {
     if case .read(let by, _) = status { return by == expected }
     return false
+}
+
+private func makeSignedFavoritePayload(
+    nickname: String,
+    noiseKey: Data,
+    signingKey: Data = Data(repeating: 0x72, count: 32),
+    nostr: NostrIdentity
+) throws -> String {
+    try #require(FriendInvite.makeSigned(
+        nickname: nickname,
+        noisePublicKey: noiseKey,
+        signingPublicKey: signingKey,
+        nostrIdentity: nostr
+    )).favoriteAcceptancePayload()
 }
 
 private func makeFavoriteRelationship(
@@ -1734,6 +1748,10 @@ struct ChatPrivateConversationCoordinatorContextTests {
             nostrIdentity: aliceIdentity
         ))
         let signedPayload = signedInvite.favoriteAcceptancePayload()
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+            noiseKey: noiseKey,
+            isFavorite: true
+        )
 
         // First signed mesh [FAVORITED] silently flips theyFavoritedUs, binds the
         // verified npub, and stores the contact route without noisy chat banners.
@@ -1748,6 +1766,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         // Repeat state and [UNFAVORITED] update silently without system message spam.
         context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
             noiseKey: noiseKey,
+            isFavorite: true,
             theyFavoritedUs: true
         )
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
@@ -1777,6 +1796,12 @@ struct ChatPrivateConversationCoordinatorContextTests {
             senderNostrPubkeyHex: aliceIdentity.publicKeyHex
         )
         #expect(context.peerFavoritedUsUpdates.isEmpty)
+
+        // Seed local consent for Alice so the BLE mesh checks isolate npub validation.
+        context.favoriteRelationshipsByNoiseKey[aliceKey] = makeFavoriteRelationship(
+            noiseKey: aliceKey,
+            isFavorite: true
+        )
 
         // Over BLE mesh: an unsigned bare [FAVORITED]:<victim_npub> must NEVER
         // bind even an unbound victim npub; theyFavoritedUs still updates for
@@ -1821,6 +1846,126 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(context.peerFavoritedUsUpdates.count == 3)
         #expect(context.peerFavoritedUsUpdates.last?.nostrPublicKey == nil)
+    }
+
+    @Test @MainActor
+    func handleFavoriteNotification_everydayMeshRequiresLocalConsentAndExistingRelationship() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noise = Data(repeating: 0x51, count: 32)
+        let shortID = PeerID(publicKey: noise)
+        context.noiseKeysByPeerID[shortID] = noise
+        let payload = try makeSignedFavoritePayload(nickname: "stranger", noiseKey: noise, nostr: try NostrIdentity.generate())
+
+        // Unsolicited BLE [FAVORITED] via handlePrivateMessage is dropped with zero side effects.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(id: "ble-fav-stranger", sender: "stranger", content: payload, senderPeerID: shortID)
+        )
+        #expect(context.peerFavoritedUsUpdates.isEmpty && context.storedNostrPeerRoutes.isEmpty && context.privateChats.isEmpty)
+
+        // Inbound-only DM does not grant consent; [UNFAVORITED] without theyFavoritedUs is dropped.
+        context.privateChats[shortID] = [makeIncomingMessage(id: "hi", sender: "stranger", content: "hi", senderPeerID: shortID)]
+        coordinator.handleFavoriteNotification(payload, from: shortID, senderNickname: "stranger")
+        coordinator.handleFavoriteNotification("[UNFAVORITED]", from: shortID, senderNickname: "stranger")
+        context.favoriteRelationshipsByNoiseKey[noise] = makeFavoriteRelationship(noiseKey: noise, isFavorite: true, theyFavoritedUs: false)
+        coordinator.handleFavoriteNotification("[UNFAVORITED]", from: shortID, senderNickname: "stranger")
+        #expect(context.peerFavoritedUsUpdates.isEmpty && context.storedNostrPeerRoutes.isEmpty)
+    }
+
+    @Test @MainActor
+    func handleFavoriteNotification_stealthModeDropsConsentedMeshFavoriteAndUnfavorite() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noise = Data(repeating: 0x61, count: 32)
+        let peerID = PeerID(hexData: noise)
+        let payload = try makeSignedFavoritePayload(nickname: "alice", noiseKey: noise, nostr: try NostrIdentity.generate())
+        context.favoriteRelationshipsByNoiseKey[noise] = makeFavoriteRelationship(noiseKey: noise, isFavorite: true, theyFavoritedUs: true)
+        context.isStealthMode = true
+
+        coordinator.handleFavoriteNotification(payload, from: peerID, senderNickname: "alice")
+        coordinator.handleFavoriteNotification("[UNFAVORITED]", from: peerID, senderNickname: "alice")
+        #expect(context.peerFavoritedUsUpdates.isEmpty && context.storedNostrPeerRoutes.isEmpty)
+    }
+
+    @Test @MainActor
+    func handleFavoriteNotification_consentedMeshAllowsConsentSignalsAndUnfavoriteClear() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        // Sent DM under derived short ID grants consent when BLE [FAVORITED] arrives under 64-hex ID.
+        let dmNoise = Data(repeating: 0x71, count: 32)
+        let dmNostr = try NostrIdentity.generate()
+        context.privateChats[PeerID(publicKey: dmNoise)] = [
+            makeIncomingMessage(id: "sent-dm", sender: context.nickname, content: "hey", senderPeerID: context.myPeerID)
+        ]
+        let dmPayload = try makeSignedFavoritePayload(nickname: "dmPeer", noiseKey: dmNoise, nostr: dmNostr)
+        coordinator.handleFavoriteNotification(dmPayload, from: PeerID(hexData: dmNoise), senderNickname: "dmPeer")
+        #expect(context.peerFavoritedUsUpdates.count == 1)
+        #expect(context.storedNostrPeerRoutes.last?.nostrPubkey == dmNostr.npub)
+
+        // Stored Nostr route alone grants consent for signed BLE rotation.
+        let routeNoise = Data(repeating: 0x73, count: 32)
+        let newRouteNostr = try NostrIdentity.generate()
+        context.storeNostrPeerRoute(
+            noiseKey: routeNoise, nostrPubkey: try NostrIdentity.generate().npub, nickname: "routePeer", authenticatedOverNoise: true
+        )
+        let routePayload = try makeSignedFavoritePayload(nickname: "routePeer", noiseKey: routeNoise, nostr: newRouteNostr)
+        coordinator.handleFavoriteNotification(routePayload, from: PeerID(hexData: routeNoise), senderNickname: "routePeer")
+        #expect(context.peerFavoritedUsUpdates.count == 2)
+        #expect(context.storedNostrPeerRoutes.last?.nostrPubkey == newRouteNostr.npub)
+
+        // BLE [UNFAVORITED] clears theyFavoritedUs when previously true, even when isFavorite == false.
+        let unfavNoise = Data(repeating: 0x74, count: 32)
+        context.favoriteRelationshipsByNoiseKey[unfavNoise] = makeFavoriteRelationship(noiseKey: unfavNoise, isFavorite: false, theyFavoritedUs: true)
+        coordinator.handleFavoriteNotification("[UNFAVORITED]", from: PeerID(hexData: unfavNoise), senderNickname: "oldPeer")
+        #expect(context.peerFavoritedUsUpdates.count == 3)
+        #expect(context.peerFavoritedUsUpdates.last?.favorited == false)
+    }
+
+    @Test @MainActor
+    func handleFavoriteNotification_rejectsShortIDMeshBlockAndNostrBlockedPubkeys() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        // Short-ID mesh block rejects 64-hex BLE [FAVORITED].
+        let blockedNoise = Data(repeating: 0x81, count: 32)
+        context.favoriteRelationshipsByNoiseKey[blockedNoise] = makeFavoriteRelationship(noiseKey: blockedNoise, isFavorite: true)
+        context.blockedPeers.insert(PeerID(publicKey: blockedNoise))
+        let blockedPayload = try makeSignedFavoritePayload(nickname: "blocked", noiseKey: blockedNoise, nostr: try NostrIdentity.generate())
+        coordinator.handleFavoriteNotification(blockedPayload, from: PeerID(hexData: blockedNoise), senderNickname: "blocked")
+
+        // Nostr-blocked npub is rejected on both BLE signed bundle and Nostr invite acceptance.
+        let nostrBlockedNoise = Data(repeating: 0x83, count: 32)
+        let nostrBlocked = try NostrIdentity.generate()
+        let blockedHex = nostrBlocked.publicKeyHex.lowercased()
+        context.favoriteRelationshipsByNoiseKey[nostrBlockedNoise] = makeFavoriteRelationship(noiseKey: nostrBlockedNoise, isFavorite: true)
+        context.blockedNostrPubkeys.insert(blockedHex)
+        let nostrBlockedPayload = try makeSignedFavoritePayload(nickname: "nb", noiseKey: nostrBlockedNoise, nostr: nostrBlocked)
+        coordinator.handleFavoriteNotification(nostrBlockedPayload, from: PeerID(hexData: nostrBlockedNoise), senderNickname: "nb")
+        coordinator.handleFavoriteNotification(
+            nostrBlockedPayload, from: PeerID(nostr_: blockedHex), senderNickname: "nb", senderNostrPubkeyHex: blockedHex
+        )
+
+        #expect(context.peerFavoritedUsUpdates.isEmpty)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
+        #expect(context.registeredFriendInvites.isEmpty)
+    }
+
+    @Test @MainActor
+    func handleFavoriteNotification_nostrInviteAcceptanceWorksWithoutLocalConsent() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let remoteNoise = Data(repeating: 0x91, count: 32)
+        let remoteNostr = try NostrIdentity.generate()
+        let payload = try makeSignedFavoritePayload(nickname: "carol", noiseKey: remoteNoise, nostr: remoteNostr)
+
+        coordinator.handleFavoriteNotification(
+            payload, from: PeerID(nostr_: remoteNostr.publicKeyHex), senderNickname: "carol", senderNostrPubkeyHex: remoteNostr.publicKeyHex
+        )
+
+        #expect(context.registeredFriendInvites.first?.noisePublicKey == remoteNoise)
+        #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == remoteNostr.npub)
+        #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == remoteNostr.npub)
     }
 
     @Test @MainActor

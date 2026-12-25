@@ -91,15 +91,21 @@ final class FavoriteNotificationQueue {
         if isRecipientBlocked?(peerID, cachedNostrNpub) == true {
             return false
         }
-        if let transport = routes.connectedTransport(for: peerID) {
-            transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-            return true
-        }
-        if let transport = routes.transports.first(where: {
-            $0 !== routes.nostrTransport && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
-        }) {
-            transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-            return true
+        // Signed friend-invite acceptances (`customFavoritePayload`) must route
+        // over NIP-17 authenticated Nostr; BLE cannot deliver consentless invite
+        // acceptances and must not consume the queued Nostr payload.
+        let requiresNostrDelivery = isFavorite && (customFavoritePayload?.isEmpty == false)
+        if !requiresNostrDelivery {
+            if let transport = routes.connectedTransport(for: peerID) {
+                transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
+                return true
+            }
+            if let transport = routes.transports.first(where: {
+                $0 !== routes.nostrTransport && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
+            }) {
+                transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
+                return true
+            }
         }
         if (routes.isNostrDeliveryAllowed?() ?? true), let nostr = routes.nostrTransport, nostr.hasConnectedDMRelay {
             let canSendLive = nostr.canSendFavoriteNotification(to: peerID)
