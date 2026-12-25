@@ -20,7 +20,7 @@ struct CryptographicIdentity: Codable {
     let publicKey: Data         // Noise static public key
     // Optional Ed25519 signing public key (used to authenticate public messages)
     var signingPublicKey: Data? = nil
-    let firstSeen: Date
+    var firstSeen: Date
 }
 
 /// Represents the social layer of identity - user-assigned names and trust relationships.

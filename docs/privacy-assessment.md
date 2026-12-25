@@ -39,6 +39,8 @@ That randomization does not deliver the unlinkability it might suggest, because 
 
 Ingress validates announce structure, sender binding, signatures, payload sizes, and freshness. Current-link Noise authentication is required before destructive courier handoff or strict directed delivery. Floods, queues, fragments, ingress work, and per-peer state are bounded.
 
+The identity cache does not save a device that is only heard on the mesh, in either mode. It holds that device's Noise key, signing key, and nickname in memory, for the newest 1,000 such devices; an entry older than 24 hours is dropped the next time the cache changes, and all of them are gone when the app restarts. The signing-key pin of a stranger lasts only that long. In the keychain (`bitchat.identityCache.v2`, sealed with AES-GCM) the cache keeps those items, the signing key that a Noise session bound, and the private-media capability pin only for peers the user has a relationship with: verified, blocked, or given a petname or note, vouched for by a verified contact, a favorite, and, while local history is on, a private-group member or a private-chat partner. In Stealth Mode, with local history off, and for a RAM-only chat, group members and chat partners stay in memory only. The cache does not record when a peer was first heard. After an update, entries that earlier builds saved for other devices are deleted once favorites, groups, and private history have loaded. Panic wipe deletes the cache.
+
 ## Private Messaging and Courier Delivery
 
 - Direct mesh sessions use Noise XX with X25519, ChaCha20-Poly1305, and SHA-256.

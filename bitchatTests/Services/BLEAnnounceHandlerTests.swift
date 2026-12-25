@@ -797,6 +797,9 @@ struct BLEAnnounceHandlerTests {
 
         let identityKeychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(identityKeychain)
+        // The pin of a contact survives a restart. A stranger's pin lasts
+        // only while the app runs, because strangers are not saved.
+        identityManager.setVerified(fingerprint: victimNoiseKey.sha256Fingerprint(), verified: true)
 
         final class RegistryBox {
             var registry = BLEPeerRegistry()

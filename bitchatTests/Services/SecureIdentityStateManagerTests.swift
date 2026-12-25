@@ -141,6 +141,8 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let victimSigningKey = Data(repeating: 0x24, count: 32)
         let attackerSigningKey = Data(repeating: 0x77, count: 32)
 
+        // Only a peer the user has a relationship with is saved.
+        manager.setVerified(fingerprint: fingerprint, verified: true)
         manager.upsertCryptographicIdentity(
             fingerprint: fingerprint,
             noisePublicKey: noisePublicKey,
@@ -395,6 +397,8 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let keychain = MockKeychain()
         let fingerprint = Data(repeating: 0x42, count: 32).sha256Fingerprint()
         let manager = SecureIdentityStateManager(keychain)
+        // Only a peer the user has a relationship with is saved.
+        manager.setVerified(fingerprint: fingerprint, verified: true)
 
         XCTAssertFalse(manager.hasObservedPrivateMediaCapability(fingerprint: fingerprint))
         manager.markPrivateMediaCapable(fingerprint: fingerprint)
@@ -425,6 +429,8 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let firstKey = Data(repeating: 0x41, count: 32)
         let rotatedKey = Data(repeating: 0x42, count: 32)
         let manager = SecureIdentityStateManager(keychain)
+        // Only a peer the user has a relationship with is saved.
+        manager.setVerified(fingerprint: fingerprint, verified: true)
 
         manager.bindAuthenticatedSigningPublicKey(firstKey, fingerprint: fingerprint)
         XCTAssertEqual(manager.authenticatedSigningPublicKey(forFingerprint: fingerprint), firstKey)
@@ -465,6 +471,9 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let noisePublicKey = Data(repeating: 0x42, count: 32)
         let signingPublicKey = Data(repeating: 0x43, count: 32)
         let fingerprint = noisePublicKey.sha256Fingerprint()
+        // Only a peer the user has a relationship with is saved.
+        manager.setVerified(fingerprint: fingerprint, verified: true)
+        XCTAssertEqual(keychain.cacheSaveCount, 1)
 
         manager.upsertCryptographicIdentity(
             fingerprint: fingerprint,
@@ -472,7 +481,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
             signingPublicKey: signingPublicKey,
             claimedNickname: "Alice"
         )
-        let savedInitial = await waitUntil { keychain.cacheSaveCount == 1 }
+        let savedInitial = await waitUntil { keychain.cacheSaveCount == 2 }
         XCTAssertTrue(savedInitial)
 
         // Repeated identical periodic announces must not re-encrypt and flush the Keychain cache.
@@ -486,7 +495,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         }
         // Fence barrier writes with a synchronous read.
         XCTAssertEqual(manager.getSocialIdentity(for: fingerprint)?.claimedNickname, "Alice")
-        XCTAssertEqual(keychain.cacheSaveCount, 1)
+        XCTAssertEqual(keychain.cacheSaveCount, 2)
 
         // A real mutation (nickname update) still persists.
         manager.upsertCryptographicIdentity(
@@ -495,26 +504,30 @@ final class SecureIdentityStateManagerTests: XCTestCase {
             signingPublicKey: signingPublicKey,
             claimedNickname: "Alice2"
         )
-        let savedUpdate = await waitUntil { keychain.cacheSaveCount == 2 }
+        let savedUpdate = await waitUntil { keychain.cacheSaveCount == 3 }
         XCTAssertTrue(savedUpdate)
     }
 
     func test_upsertCryptographicIdentity_retriesFailedKeychainWriteOnIdenticalAnnounce() async {
-        let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: true)
+        let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: false)
         let manager = SecureIdentityStateManager(keychain)
         let noisePublicKey = Data(repeating: 0x52, count: 32)
         let signingPublicKey = Data(repeating: 0x53, count: 32)
         let fingerprint = noisePublicKey.sha256Fingerprint()
         let peerID = PeerID(publicKey: noisePublicKey)
+        // Only a peer the user has a relationship with is saved.
+        manager.setVerified(fingerprint: fingerprint, verified: true)
+        XCTAssertEqual(keychain.cacheSaveCount, 1)
 
         // First write fails transiently.
+        keychain.setShouldFailCacheSave(true)
         manager.upsertCryptographicIdentity(
             fingerprint: fingerprint,
             noisePublicKey: noisePublicKey,
             signingPublicKey: signingPublicKey,
             claimedNickname: "Bob"
         )
-        let attemptedInitial = await waitUntil { keychain.cacheSaveCount == 1 }
+        let attemptedInitial = await waitUntil { keychain.cacheSaveCount == 2 }
         XCTAssertTrue(attemptedInitial)
 
         // Keychain recovers; an identical periodic announce must retry and persist.
@@ -525,7 +538,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
             signingPublicKey: signingPublicKey,
             claimedNickname: "Bob"
         )
-        let retried = await waitUntil { keychain.cacheSaveCount == 2 }
+        let retried = await waitUntil { keychain.cacheSaveCount == 3 }
         XCTAssertTrue(retried)
 
         let reloaded = SecureIdentityStateManager(keychain)
@@ -620,13 +633,15 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let signingPublicKey = Data(repeating: 0x63, count: 32)
         let fingerprint = noisePublicKey.sha256Fingerprint()
 
+        // Only a peer the user has a relationship with is saved.
+        manager.setVerified(fingerprint: fingerprint, verified: true)
         manager.upsertCryptographicIdentity(
             fingerprint: fingerprint,
             noisePublicKey: noisePublicKey,
             signingPublicKey: signingPublicKey,
             claimedNickname: "Carol"
         )
-        let attemptedInitial = await waitUntil { keychain.cacheSaveCount == 1 }
+        let attemptedInitial = await waitUntil { keychain.cacheSaveCount == 2 }
         XCTAssertTrue(attemptedInitial)
 
         // Panic wipe while a failed save is still pending must not let a later
@@ -635,7 +650,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         keychain.setShouldFailCacheSave(false)
         manager.forceSave()
 
-        XCTAssertEqual(keychain.cacheSaveCount, 1)
+        XCTAssertEqual(keychain.cacheSaveCount, 2)
         XCTAssertNil(keychain.getIdentityKey(forKey: "bitchat.identityCache.v2"))
     }
 
@@ -804,6 +819,8 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let forgedKey = Data(repeating: 0x33, count: 32)
 
         let earlier = SecureIdentityStateManager(keychain)
+        // Only a peer the user has a relationship with is saved.
+        earlier.setVerified(fingerprint: fingerprint, verified: true)
         earlier.upsertCryptographicIdentity(
             fingerprint: fingerprint,
             noisePublicKey: noiseKey,
@@ -1000,7 +1017,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let verifiedNoiseKey = newNoiseKey()
         let verifiedFingerprint = verifiedNoiseKey.sha256Fingerprint()
         let verifiedKey = newSigningKey()
-        // Unverified peer with a Noise-authenticated binding.
+        // Unverified contact (the user gave it a name) with a Noise-authenticated binding.
         let boundNoiseKey = newNoiseKey()
         let boundFingerprint = boundNoiseKey.sha256Fingerprint()
         let boundKey = newSigningKey()
@@ -1017,6 +1034,15 @@ final class SecureIdentityStateManagerTests: XCTestCase {
             markPrivateMediaCapable: false
         )
         earlier.setVerified(fingerprint: verifiedFingerprint, verified: true)
+        earlier.updateSocialIdentity(SocialIdentity(
+            fingerprint: boundFingerprint,
+            localPetname: "Bo",
+            claimedNickname: "bo",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: false,
+            notes: nil
+        ))
         earlier.applyAuthenticatedPeerState(
             fingerprint: boundFingerprint,
             noisePublicKey: boundNoiseKey,
@@ -1106,6 +1132,16 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let rotatedKey = Data(repeating: 0xBB, count: 32)
 
         let earlier = SecureIdentityStateManager(keychain)
+        // Only a peer the user has a relationship with is saved.
+        earlier.updateSocialIdentity(SocialIdentity(
+            fingerprint: fingerprint,
+            localPetname: "Al",
+            claimedNickname: "alice",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: false,
+            notes: nil
+        ))
         earlier.applyAuthenticatedPeerState(
             fingerprint: fingerprint,
             noisePublicKey: noiseKey,
