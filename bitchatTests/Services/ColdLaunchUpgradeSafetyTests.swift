@@ -10,6 +10,9 @@ import BitFoundation
 import Foundation
 import XCTest
 @testable import bitchat
+#if os(iOS)
+import BackgroundTasks
+#endif
 
 @MainActor
 final class ColdLaunchUpgradeSafetyTests: XCTestCase {
@@ -502,6 +505,63 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         }
         await fulfillment(of: [finished], timeout: TestConstants.settleTimeout)
         XCTAssertEqual(fakeTask.completedWith, false)
+    }
+
+    /// Runs the block that the app registers, on the queue that the app asks for.
+    /// Swift adds a main-actor check to a closure that a main-actor function writes
+    /// directly in the `register` call. That check stops the test process here with
+    /// SIGTRAP, as it stopped 2.2.4 in TestFlight.
+    func test_appDelegate_registeredBackgroundRefreshBlockRunsOffMainThread() async throws {
+        // A test cannot create a `BGTaskScheduler` or a `BGTask`. These objects
+        // answer the Objective-C messages that the app sends to them.
+        final class FakeScheduler: NSObject {
+            var queue: DispatchQueue?
+            var launchHandler: ((BGTask) -> Void)?
+
+            @objc(registerForTaskWithIdentifier:usingQueue:launchHandler:)
+            func register(identifier: String, queue: DispatchQueue?, launchHandler: @escaping (BGTask) -> Void) -> Bool {
+                self.queue = queue
+                self.launchHandler = launchHandler
+                return true
+            }
+        }
+        final class FakeRefreshTask: NSObject, @unchecked Sendable {
+            let completed = XCTestExpectation(description: "refresh task completed")
+            var completedWith: Bool?
+            var completedOnMainThread: Bool?
+
+            override func isKind(of aClass: AnyClass) -> Bool {
+                aClass == BGAppRefreshTask.self || super.isKind(of: aClass)
+            }
+
+            @objc(setTaskCompletedWithSuccess:)
+            func setTaskCompleted(success: Bool) {
+                completedWith = success
+                completedOnMainThread = Thread.isMainThread
+                completed.fulfill()
+            }
+        }
+
+        let appDelegate = AppDelegate()
+        let scheduler = FakeScheduler()
+        AppDelegate.registerBackgroundRefreshTask(
+            appDelegate: appDelegate,
+            scheduler: unsafeBitCast(scheduler, to: BGTaskScheduler.self)
+        )
+        nonisolated(unsafe) let launchHandler = try XCTUnwrap(scheduler.launchHandler)
+
+        // For `nil`, the system uses a background queue.
+        let queue = scheduler.queue ?? .global(qos: .utility)
+        let task = FakeRefreshTask()
+        queue.async {
+            launchHandler(unsafeBitCast(task, to: BGTask.self))
+        }
+        await fulfillment(of: [task.completed], timeout: TestConstants.settleTimeout)
+
+        // No runtime is attached, so the app completes the task with `false`. It
+        // does this on the main thread only for a task of the refresh class.
+        XCTAssertEqual(task.completedWith, false)
+        XCTAssertEqual(task.completedOnMainThread, true)
     }
     #endif
 
