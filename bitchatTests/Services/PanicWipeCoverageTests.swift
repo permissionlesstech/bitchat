@@ -158,6 +158,7 @@ final class PanicWipeCoverageTests: XCTestCase {
         let service = GeohashPresenceService(
             availableChannelsProvider: { [] },
             isLocationAuthorized: { true },
+            isStealthMode: { false },
             locationChanges: Empty().eraseToAnyPublisher(),
             torReadyPublisher: Empty().eraseToAnyPublisher(),
             torIsReady: { false },
