@@ -45,11 +45,27 @@ struct PanicNetworkLifecycle: Sendable {
 struct PanicNotificationOperations: Sendable {
     let fenceExtension: @MainActor @Sendable () -> Void
     let clear: @MainActor @Sendable () -> Void
+    let syncPersistPrivateHistory: @MainActor @Sendable (Bool) -> Void
+
+    init(
+        fenceExtension: @escaping @MainActor @Sendable () -> Void,
+        clear: @escaping @MainActor @Sendable () -> Void,
+        syncPersistPrivateHistory: @escaping @MainActor @Sendable (Bool) -> Void = { persist in
+            PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+        }
+    ) {
+        self.fenceExtension = fenceExtension
+        self.clear = clear
+        self.syncPersistPrivateHistory = syncPersistPrivateHistory
+    }
 
     static var live: PanicNotificationOperations {
         PanicNotificationOperations(
             fenceExtension: { PushNotificationExtensionBridge.clearAll() },
-            clear: { NotificationService.shared.clearAllNotificationsForPanic() }
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() },
+            syncPersistPrivateHistory: { persist in
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+            }
         )
     }
 }
@@ -593,5 +609,52 @@ extension ChatViewModel {
             SecureLogger.info("🧹 Swept \(removedCount) stale temporary file(s) from tmp/", category: .session)
         }
         return removedCount
+    }
+
+    // MARK: - Identity Replacement Cleanup
+
+    /// Fences the Notification Service Extension and clears pre-restore local UI
+    /// drafts, buffered public message batches, staged share-extension handoffs,
+    /// and in-flight history timers before the restored identity re-syncs its own
+    /// extension bridge payload. The caller clears Notification Center and the
+    /// inbox pins and mutes after this returns.
+    @MainActor
+    func resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: NotificationCenter = .default) {
+        let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+        panicNotificationOperations.fenceExtension()
+        panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
+
+        cancelPendingHistoryAndExpirationTasks()
+        publicMessagePipeline.reset()
+        lifecycleCoordinator.resetForPanic()
+        ComposerDraftStore.reset()
+        notificationCenter.post(
+            name: ComposerDraftModel.resetForIdentityChangeNotification,
+            object: self
+        )
+
+        autocompleteSuggestions.removeAll()
+        showAutocomplete = false
+        autocompleteRange = nil
+        selectedAutocompleteIndex = 0
+
+        notificationCenter.post(
+            name: SharedContentImportModel.resetForIdentityChangeNotification,
+            object: self,
+            userInfo: [SharedContentImportModel.ephemeralPrivacyModeUserInfoKey: !shouldPersistHistory]
+        )
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            let sharedStore = SharedContentStore(defaults: sharedDefaults)
+            sharedStore.discardAll()
+            sharedStore.setEphemeralPrivacyMode(!shouldPersistHistory)
+        }
+    }
+
+    @MainActor
+    func cancelPendingHistoryAndExpirationTasks() {
+        historyPersistTask?.cancel()
+        historyPersistTask = nil
+        expirationSweepTask?.cancel()
+        expirationSweepTask = nil
     }
 }

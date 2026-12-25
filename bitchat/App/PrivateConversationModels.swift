@@ -339,6 +339,20 @@ final class PrivateConversationModel {
             && PrivacyModeSettings.shouldPersistPrivateHistory(in: chatViewModel.userDefaults)
     }
 
+    func bindComposerDraft(_ draftModel: ComposerDraftModel) {
+        draftModel.bindIdentityChangeReset(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
+    func bindSharedContentImport(_ sharedContentImportModel: SharedContentImportModel) {
+        sharedContentImportModel.bindIdentityChangeReset(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
     func reloadIdentityAfterRestore(
         previousNostrIdentity: NostrIdentity? = nil,
         didReplaceIdentity: Bool? = nil
@@ -361,6 +375,10 @@ final class PrivateConversationModel {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.mediaTransferCoordinator.resetForPanic()
             chatViewModel.liveVoiceCoordinator.resetForPanic()
+            // Fence the push extension before Notification Center is emptied, so
+            // a push that is still being decrypted for the old identity cannot
+            // show its alert after the clear.
+            chatViewModel.resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: notificationCenter)
             chatViewModel.notificationService.clearAllNotificationsForPanic()
             chatViewModel.cancelAllLegacyPrivateMediaConsents()
             chatViewModel.privateConversationCoordinator.resetForPanic()
@@ -387,6 +405,7 @@ final class PrivateConversationModel {
             NostrPeerInteropStore.shared.resetForPanic()
             NostrTransport.sharedAckPacer.resetForPanic()
             chatViewModel.clearReadReceiptsForPanic()
+            chatViewModel.cancelPendingHistoryAndExpirationTasks()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
             chatViewModel.identityManager.clearAllIdentityData()
