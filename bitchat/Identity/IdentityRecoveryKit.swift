@@ -128,8 +128,9 @@ enum IdentityRecoveryKit {
         let blockSizeR: UInt32
         let parallelizationP: UInt32
 
-        /// Default production parameters: N = 32,768 (2^15), r = 8, p = 1 (~32 MiB).
-        static let standard = ScryptParameters(costN: 32_768, blockSizeR: 8, parallelizationP: 1)
+        /// Default production parameters: N = 32,768 (2^15), r = 8, p = 3, as OWASP
+        /// recommends for this N. The lanes share one buffer, so memory stays ~32 MiB.
+        static let standard = ScryptParameters(costN: 32_768, blockSizeR: 8, parallelizationP: 3)
 
         static let minCostN: UInt32 = 1_024
         static let maxCostN: UInt32 = 131_072
@@ -137,7 +138,8 @@ enum IdentityRecoveryKit {
         static let maxBlockSizeR: UInt32 = 32
         static let minParallelizationP: UInt32 = 1
         static let maxParallelizationP: UInt32 = 16
-        static let maxMemoryBytes: UInt64 = 128 * 1024 * 1024
+        /// 128 MiB for `V` at `maxCostN` with r = 8, plus 1 MiB for the small buffers.
+        static let maxMemoryBytes: UInt64 = 129 * 1024 * 1024
         private static let maxWorkFactor: UInt64 = 131_072 * 8 * 4
 
         var isValidForBackup: Bool {
