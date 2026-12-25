@@ -244,7 +244,8 @@ struct ChatLiveVoiceCoordinatorTests {
                 session: SilentSession(),
                 testingHooks: .init(beforeAcquireHandoff: { try? await Task.sleep(nanoseconds: 60_000_000_000) })
             )
-            let player = try #require(PTTBurstPlayer(coordinator: session, makeEngine: { SilentPlaybackEngine() }))
+            let candidate = PTTBurstPlayer(coordinator: session, makeEngine: { SilentPlaybackEngine() })
+            let player = try #require(candidate)
             coordinator.makeBurstPlayer = { player }
             let burstID = makeBurstID(0xD8)
             send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
@@ -273,7 +274,8 @@ struct ChatLiveVoiceCoordinatorTests {
             let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
             coordinator.liveVoiceEnabled = { true }
             coordinator.isForegroundAppActive = { true }
-            let player = try #require(PTTBurstPlayer(makeEngine: { SilentPlaybackEngine() }))
+            let candidate = PTTBurstPlayer(makeEngine: { SilentPlaybackEngine() })
+            let player = try #require(candidate)
             coordinator.makeBurstPlayer = { player }
             send(try #require(VoiceBurstPacket(burstID: makeBurstID(0xD7), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
             let bubble = try #require(context.handledPrivateMessages.first)
