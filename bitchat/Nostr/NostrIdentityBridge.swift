@@ -21,6 +21,10 @@ final class NostrIdentityBridge: @unchecked Sendable {
         // Keychain load or HMAC derivation that started before a wipe can never
         // repopulate the shared cache with pre-wipe private keys.
         var generation: UInt64 = 0
+        // Monotonic counters incremented whenever an import replaces an existing
+        // persisted primary Nostr identity vs. an existing 32-byte device seed.
+        var primaryReplacementGeneration: UInt64 = 0
+        var deviceSeedReplacementGeneration: UInt64 = 0
     }
 
     private let cacheState = Mutex(CacheState())
@@ -101,11 +105,56 @@ final class NostrIdentityBridge: @unchecked Sendable {
         }
     }
 
+    var currentPrimaryIdentityReplacementGeneration: UInt64 {
+        cacheState.withLock { $0.primaryReplacementGeneration }
+    }
+
+    var currentDeviceSeedReplacementGeneration: UInt64 {
+        cacheState.withLock { $0.deviceSeedReplacementGeneration }
+    }
+
+    struct ReplacementGenerationSnapshot: Sendable, Equatable {
+        let primary: UInt64
+        let deviceSeed: UInt64
+    }
+
+    func captureReplacementGenerations() -> ReplacementGenerationSnapshot {
+        cacheState.withLock { state in
+            ReplacementGenerationSnapshot(
+                primary: state.primaryReplacementGeneration,
+                deviceSeed: state.deviceSeedReplacementGeneration
+            )
+        }
+    }
+
+    func restoreReplacementGenerations(_ snapshot: ReplacementGenerationSnapshot) {
+        cacheState.withLock { state in
+            state.primaryReplacementGeneration = snapshot.primary
+            state.deviceSeedReplacementGeneration = snapshot.deviceSeed
+        }
+    }
+
+    /// Reads the persisted Nostr identity if one already exists in memory or
+    /// Keychain, without generating or saving a new identity on `.itemNotFound`.
+    func existingNostrIdentityIfPresent() -> NostrIdentity? {
+        if let cached = cacheState.withLock({ $0.currentIdentity }) {
+            return cached
+        }
+        if case .success(let existingData) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
+           let identity = try? JSONDecoder().decode(NostrIdentity.self, from: existingData) {
+            return identity
+        }
+        return nil
+    }
+
     /// Imports a restored or linked Nostr identity (and optional geohash/bridge
     /// device seed) into the Keychain and invalidates all cached derived identities.
     @discardableResult
     func importNostrIdentity(_ identity: NostrIdentity, deviceSeed: Data? = nil) throws -> Bool {
         try keyCreationMutex.withLock { _ in
+            let priorIdentity = existingNostrIdentityIfPresent()
+            let priorSeed = exportDeviceSeedIfPresent()
+
             let encoded = try JSONEncoder().encode(identity)
             keychain.save(key: currentIdentityKey, data: encoded, service: keychainService, accessible: nil)
             guard case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
@@ -134,8 +183,20 @@ final class NostrIdentityBridge: @unchecked Sendable {
                 persistedSeed = nil
             }
 
+            let replacedExistingIdentity = priorIdentity.map {
+                $0.publicKeyHex.lowercased() != identity.publicKeyHex.lowercased()
+                    || $0.privateKey != identity.privateKey
+            } ?? false
+            let replacedExistingSeed = (priorSeed != nil && priorSeed != persistedSeed)
+
             cacheState.withLock { state in
                 state.generation &+= 1
+                if replacedExistingIdentity {
+                    state.primaryReplacementGeneration &+= 1
+                }
+                if replacedExistingSeed {
+                    state.deviceSeedReplacementGeneration &+= 1
+                }
                 state.currentIdentity = identity
                 state.deviceSeed = persistedSeed
                 state.derivedIdentities.removeAll()

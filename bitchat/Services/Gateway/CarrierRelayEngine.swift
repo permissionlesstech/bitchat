@@ -82,6 +82,17 @@ final class CarrierRelayEngine {
         rebroadcastEventIDs = BoundedIDSet(capacity: config.maxTrackedEventIDs)
     }
 
+    /// Seed-only rotation hook: drops pending downlink broadcasts before
+    /// re-opening rendezvous under a rotated device seed while preserving
+    /// accepted third-party peer uplinks, deposit/downlink rate-limit windows,
+    /// and local-island loop-prevention caches.
+    func resetDownlinksForSeedChange() {
+        pendingDownlinks.removeAll(keepingCapacity: false)
+        downlinkDrainTask?.cancel()
+        downlinkDrainTask = nil
+        downlinkDrainScheduled = false
+    }
+
     // MARK: - Freshness & Dedup
 
     /// True when `event.created_at` is within the accepted clock skew window.

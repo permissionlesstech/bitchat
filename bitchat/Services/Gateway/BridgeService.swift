@@ -258,8 +258,17 @@ final class BridgeService {
     @ObservationIgnored private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
 
+    /// Verified third-party mesh peer `.toBridge` uplink event IDs handed to the
+    /// relay layer, tracked so seed-only device rotation preserves neighbor
+    /// uplinks queued behind disconnected `.nostrGeo` sockets.
+    @ObservationIgnored private var peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
         relayEngine.queuedUplinks
+    }
+
+    func hasPublishedPeerCarriedUplink(eventID: String) -> Bool {
+        peerCarriedUplinkEventIDs.contains(eventID)
     }
 
     private static func effectiveEnabled(in defaults: UserDefaults) -> Bool {
@@ -359,20 +368,28 @@ final class BridgeService {
         onEnabledChanged?(enabled)
     }
 
-    /// Panic-wipe hook: disable bridge mode, clear its persisted toggle, drop
-    /// queued uplinks/downlinks, forget the active cell and remote participants,
-    /// and reset all loop-prevention caches.
-    func resetForPanic() {
-        if activeCell != nil || !subscribedCells.isEmpty {
+    /// Identity-replacement hook: drops pending downlinks (and on full persona
+    /// replacement, queued uplinks and loop-prevention caches), clears
+    /// participant caches, closes any active rendezvous subscription bound to
+    /// the previous seed, and re-opens rendezvous under the new identity/seed
+    /// when `isEnabled` is true (preserving the user's enabled toggle).
+    func resetSessionForIdentityChange(
+        preserveTimelineReconciliationState: Bool = false,
+        preservePeerUplinks: Bool = false
+    ) {
+        let hadActiveCell = activeCell != nil
+        if hadActiveCell || !subscribedCells.isEmpty {
             closeSubscription?()
         }
-        isEnabled = false
-        nearbyOnly = false
-        defaults.removeObject(forKey: Self.enabledKey)
         activeCell = nil
         activeCellFromOwnLocation = false
         subscribedCells = []
-        relayEngine.resetForPanic()
+        if preservePeerUplinks {
+            relayEngine.resetDownlinksForSeedChange()
+        } else {
+            relayEngine.resetForPanic()
+            peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        }
         presenceTimerTask?.cancel()
         presenceTimerTask = nil
         presenceTimerArmed = false
@@ -385,13 +402,33 @@ final class BridgeService {
         oldestParticipantSeenAt = .distantFuture
         bridgedPeerCount = 0
         bridgedParticipants = []
-        injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
-        observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
-        injectedRadioAliases.removeAll(keepingCapacity: false)
-        injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
-        injectedRadioAliasOrder.removeAll(keepingCapacity: false)
-        nextAliasPruneThreshold = Limits.maxTrackedRadioAliases + max(1, Limits.maxTrackedRadioAliases / 4)
+        if !preserveTimelineReconciliationState {
+            injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+            observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+            injectedRadioAliases.removeAll(keepingCapacity: false)
+            injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
+            injectedRadioAliasOrder.removeAll(keepingCapacity: false)
+            nextAliasPruneThreshold = Limits.maxTrackedRadioAliases + max(1, Limits.maxTrackedRadioAliases / 4)
+        }
+        if isEnabled {
+            refreshRendezvous()
+            if hadActiveCell, activeCell == nil {
+                onActiveCellChanged?(nil)
+            }
+        } else if hadActiveCell {
+            onActiveCellChanged?(nil)
+        }
+    }
+
+    /// Panic-wipe hook: disable bridge mode, clear its persisted toggle, drop
+    /// queued uplinks/downlinks, forget the active cell and remote participants,
+    /// and reset all loop-prevention caches.
+    func resetForPanic() {
+        isEnabled = false
+        nearbyOnly = false
+        defaults.removeObject(forKey: Self.enabledKey)
+        resetSessionForIdentityChange()
         onEnabledChanged?(false)
     }
 
@@ -748,6 +785,7 @@ final class BridgeService {
     }
 
     private func publish(_ event: NostrEvent, cell: String) {
+        peerCarriedUplinkEventIDs.insert(event.id)
         relayEngine.publishedEventIDs.insert(event.id)
         // A carried event is a peer's, for the peer's cell. It says nothing
         // about this device's location, so revocation must not drop it.

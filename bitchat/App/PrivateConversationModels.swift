@@ -167,12 +167,17 @@ final class PrivateConversationModel {
     @ObservationIgnored private let pushWakeupService: PushWakeupService
     @ObservationIgnored private let nostrIdentityBridge: NostrIdentityBridge
     @ObservationIgnored private let nostrRelayManager: NostrRelayManager
+    @ObservationIgnored private let geohashPresenceService: GeohashPresenceService
     @ObservationIgnored private let networkActivationService: NetworkActivationService
     @ObservationIgnored private let linkingService: DeviceLinkingService
     @ObservationIgnored private let verificationService: VerificationService
     @ObservationIgnored private let triBandRadioCoordinator: TriBandRadioCoordinator
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
+    @ObservationIgnored private var lastObservedPrimaryReplacementGeneration: UInt64
+    @ObservationIgnored private var lastObservedSeedReplacementGeneration: UInt64
+    @ObservationIgnored private var lastObservedPrimaryPublicKeyHex: String?
+    @ObservationIgnored private var lastObservedDeviceSeedFingerprint: String?
     @ObservationIgnored private let nostrFollowsStore: NostrFollowsStore
     @ObservationIgnored private let nostrProfileStore: NostrProfileStore
     @ObservationIgnored private let prekeyBundleStore: PrekeyBundleStore
@@ -189,6 +194,7 @@ final class PrivateConversationModel {
         pushWakeupService: PushWakeupService? = nil,
         nostrIdentityBridge: NostrIdentityBridge? = nil,
         nostrRelayManager: NostrRelayManager? = nil,
+        geohashPresenceService: GeohashPresenceService? = nil,
         networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
         verificationService: VerificationService? = nil,
@@ -206,8 +212,14 @@ final class PrivateConversationModel {
         self.favoritesService = favoritesService ?? .shared
         self.pttPreferences = pttPreferences ?? .shared
         self.pushWakeupService = pushWakeupService ?? .shared
-        self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
+        let resolvedIdentityBridge = nostrIdentityBridge ?? .shared
+        self.nostrIdentityBridge = resolvedIdentityBridge
         self.nostrRelayManager = nostrRelayManager ?? .shared
+        self.geohashPresenceService = geohashPresenceService ?? .shared
+        self.lastObservedPrimaryReplacementGeneration = resolvedIdentityBridge.currentPrimaryIdentityReplacementGeneration
+        self.lastObservedSeedReplacementGeneration = resolvedIdentityBridge.currentDeviceSeedReplacementGeneration
+        self.lastObservedPrimaryPublicKeyHex = resolvedIdentityBridge.existingNostrIdentityIfPresent()?.publicKeyHex.lowercased()
+        self.lastObservedDeviceSeedFingerprint = resolvedIdentityBridge.exportDeviceSeedIfPresent()?.sha256Fingerprint()
         self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
@@ -354,8 +366,42 @@ final class PrivateConversationModel {
                     || previous.privateKey != current.privateKey
             }
         } ?? false
-        let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
-        if didIdentityChange {
+        let primaryReplacementGeneration = nostrIdentityBridge.currentPrimaryIdentityReplacementGeneration
+        let seedReplacementGeneration = nostrIdentityBridge.currentDeviceSeedReplacementGeneration
+        let currentPrimaryKeyHex = currentNostrIdentity?.publicKeyHex.lowercased()
+        let currentDeviceSeedFingerprint = nostrIdentityBridge.exportDeviceSeedIfPresent()?.sha256Fingerprint()
+        let generationReplacedPrimary = primaryReplacementGeneration != lastObservedPrimaryReplacementGeneration
+        let generationReplacedSeed = seedReplacementGeneration != lastObservedSeedReplacementGeneration
+        let bridgeReplacedPrimaryIdentity: Bool
+        if generationReplacedPrimary,
+           let lastObservedPrimaryPublicKeyHex,
+           let currentPrimaryKeyHex {
+            bridgeReplacedPrimaryIdentity = lastObservedPrimaryPublicKeyHex != currentPrimaryKeyHex
+        } else {
+            bridgeReplacedPrimaryIdentity = generationReplacedPrimary
+        }
+        let bridgeReplacedDeviceSeed: Bool
+        if generationReplacedSeed,
+           let lastObservedDeviceSeedFingerprint {
+            bridgeReplacedDeviceSeed = lastObservedDeviceSeedFingerprint != currentDeviceSeedFingerprint
+        } else {
+            bridgeReplacedDeviceSeed = generationReplacedSeed
+        }
+        lastObservedPrimaryReplacementGeneration = primaryReplacementGeneration
+        lastObservedSeedReplacementGeneration = seedReplacementGeneration
+        if let currentPrimaryKeyHex {
+            lastObservedPrimaryPublicKeyHex = currentPrimaryKeyHex
+        } else if generationReplacedPrimary {
+            lastObservedPrimaryPublicKeyHex = nil
+        }
+        if let currentDeviceSeedFingerprint {
+            lastObservedDeviceSeedFingerprint = currentDeviceSeedFingerprint
+        } else if generationReplacedSeed {
+            lastObservedDeviceSeedFingerprint = nil
+        }
+
+        let primaryIdentityChanged = (didReplaceIdentity == true) || nostrIdentityChanged || bridgeReplacedPrimaryIdentity || hasNoiseOrSigningKeyChange()
+        if primaryIdentityChanged {
             chatViewModel.commandProcessor.cancelInFlightPayTasks()
             chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()
@@ -379,6 +425,12 @@ final class PrivateConversationModel {
             BLEIncomingFileStore.activeForLifecycle?.clearAllMedia()
             if !TestEnvironment.isRunningTests {
                 _ = GossipMessageArchive.wipeDefault()
+            }
+            GatewayService.shared.resetSessionForIdentityChange()
+            nostrRelayManager.resetOutboundQueuesAndDerivedIdentitiesForIdentityChange()
+            if let vmRelayManager = chatViewModel.nostrRelayManager,
+               vmRelayManager !== nostrRelayManager {
+                vmRelayManager.resetOutboundQueuesAndDerivedIdentitiesForIdentityChange()
             }
             CrewRadarStore.shared.wipe()
             triBandRadioCoordinator.resetForIdentityChange()
@@ -412,11 +464,45 @@ final class PrivateConversationModel {
             chatViewModel.nostrCoordinator.subscriptions.resetDMRelayListPublisher()
             settingsRevision &+= 1
         }
+        if primaryIdentityChanged || bridgeReplacedDeviceSeed {
+            BridgeService.shared.resetSessionForIdentityChange(
+                preserveTimelineReconciliationState: !primaryIdentityChanged,
+                preservePeerUplinks: !primaryIdentityChanged
+            )
+            geohashPresenceService.resetForIdentityChange()
+            if !primaryIdentityChanged {
+                GatewayService.shared.pruneRetiredSeedOwnUplinks(
+                    retainedPrimaryPublicKeyHex: currentPrimaryKeyHex
+                )
+                let isPreservedPeerUplink: (String) -> Bool = {
+                    GatewayService.shared.hasPublishedPeerCarriedUplink(eventID: $0)
+                        || BridgeService.shared.hasPublishedPeerCarriedUplink(eventID: $0)
+                }
+                nostrRelayManager.resetDerivedGeohashStateForSeedChange(
+                    retainedPrimaryPublicKeyHex: currentPrimaryKeyHex,
+                    isPreservedPeerCarriedEventID: isPreservedPeerUplink
+                )
+                if let vmRelayManager = chatViewModel.nostrRelayManager,
+                   vmRelayManager !== nostrRelayManager {
+                    vmRelayManager.resetDerivedGeohashStateForSeedChange(
+                        retainedPrimaryPublicKeyHex: currentPrimaryKeyHex,
+                        isPreservedPeerCarriedEventID: isPreservedPeerUplink
+                    )
+                }
+                chatViewModel.clearGeoDeliveryAcksForPanic()
+            }
+            LocationNotesDependencies.clearCachedIdentitiesForPanic()
+            LocationNotesPool.shared.resetForIdentityChange()
+            HomeFeedManager.shared.resetForIdentityChange()
+            chatViewModel.participantTracker.clear()
+            chatViewModel.locationPresenceStore.clearGeoNicknames()
+            chatViewModel.locationPresenceStore.clearTeleportedGeo()
+        }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
-        if didIdentityChange {
+        if primaryIdentityChanged {
             chatViewModel.unifiedPeerService.refreshPeers()
             let refreshedPeers = chatViewModel.unifiedPeerService.peers
             var uniquePeers: [PeerID: BitchatPeer] = [:]

@@ -792,6 +792,81 @@ final class NostrRelayManager {
         }
     }
 
+    /// Clears derived per-geohash identity mappings and drops queued outbound
+    /// geohash/bridge sends bound to the previous device seed, while keeping
+    /// primary account `.nostrDM` sends, unchanged-primary-signed `.publicHandle`
+    /// place sends, and third-party mesh peer uplinks accepted by `GatewayService`
+    /// or `BridgeService`.
+    func resetDerivedGeohashStateForSeedChange(
+        retainedPrimaryPublicKeyHex: String? = nil,
+        isPreservedPeerCarriedEventID: (String) -> Bool = { _ in false }
+    ) {
+        let retainedPrimaryHex = retainedPrimaryPublicKeyHex?.lowercased()
+        func shouldPreserveInDynamicGeohash(_ event: NostrEvent) -> Bool {
+            if let retainedPrimaryHex, event.pubkey.lowercased() == retainedPrimaryHex {
+                return true
+            }
+            return isPreservedPeerCarriedEventID(event.id)
+        }
+
+        for index in messageQueue.indices {
+            if shouldPreserveInDynamicGeohash(messageQueue[index].event) {
+                continue
+            }
+            messageQueue[index].pendingPools = messageQueue[index].pendingPools.filter {
+                !$0.context.isDynamicGeohash
+            }
+        }
+        messageQueue.removeAll { $0.pendingPools.isEmpty }
+        // A failed write goes back to the queue, so drop unfinished writes too.
+        inFlightFireAndForgetWrites = inFlightFireAndForgetWrites.filter {
+            !$0.key.poolKey.context.isDynamicGeohash || shouldPreserveInDynamicGeohash($0.value.event)
+        }
+
+        var failedConfirmedCompletions: [(Bool) -> Void] = []
+        for (eventID, var state) in Array(confirmedSends) {
+            if shouldPreserveInDynamicGeohash(state.event) {
+                continue
+            }
+            state.awaitingConnectPools = state.awaitingConnectPools.filter { !$0.context.isDynamicGeohash }
+            state.awaitingPools = state.awaitingPools.filter { !$0.context.isDynamicGeohash }
+            state.pendingOKCountByPool = state.pendingOKCountByPool.filter { !$0.key.context.isDynamicGeohash }
+            state.pendingWriteTokensByPool = state.pendingWriteTokensByPool.filter { !$0.key.context.isDynamicGeohash }
+            if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
+                confirmedSends.removeValue(forKey: eventID)
+                if let completion = state.completion {
+                    failedConfirmedCompletions.append(completion)
+                }
+            } else {
+                confirmedSends[eventID] = state
+            }
+        }
+
+        geohashByDerivedPubkeyHex.removeAll()
+        derivedPubkeyInsertionOrder.removeAll()
+        for completion in failedConfirmedCompletions {
+            completion(false)
+        }
+    }
+
+    /// Purges queued and unfinished outbound events, fails pending confirmed
+    /// sends, clears derived per-geohash identity mappings, and resets pending
+    /// gift-wrap IDs when replacing the active identity, while keeping standing
+    /// relay connections alive for the incoming identity's subscriptions.
+    func resetOutboundQueuesAndDerivedIdentitiesForIdentityChange() {
+        messageQueue.removeAll()
+        inFlightFireAndForgetWrites.removeAll()
+        pendingSendDropCount = 0
+        let pendingConfirmed = Array(confirmedSends.values)
+        confirmedSends.removeAll()
+        geohashByDerivedPubkeyHex.removeAll()
+        derivedPubkeyInsertionOrder.removeAll()
+        Self.clearPendingGiftWraps()
+        for state in pendingConfirmed {
+            state.completion?(false)
+        }
+    }
+
     /// Panic wipe reset: close sockets and drop every user/session-specific
     /// relay intent without invoking old callbacks.
     func resetForPanicWipe() {

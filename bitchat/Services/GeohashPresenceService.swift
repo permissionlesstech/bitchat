@@ -193,6 +193,13 @@ final class GeohashPresenceService {
     /// ignore task cancellation and return later.
     func stopForPanic() {
         started = false
+        resetForIdentityChange()
+    }
+
+    /// Cancels in-flight decorrelated presence broadcasts signed by the
+    /// previous seed, clears the derived identity cache, and re-arms the
+    /// heartbeat loop when the service is running.
+    func resetForIdentityChange() {
         heartbeatGeneration &+= 1
         pendingLocationUpdateScheduled = false
         heartbeatTimer?.invalidate()
@@ -200,6 +207,9 @@ final class GeohashPresenceService {
         pendingBroadcastTasks.values.forEach { $0.cancel() }
         pendingBroadcastTasks.removeAll(keepingCapacity: false)
         clearIdentityCache()
+        if started {
+            scheduleNextHeartbeat()
+        }
     }
 
     private func setupObservers() {

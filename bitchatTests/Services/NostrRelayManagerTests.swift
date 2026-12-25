@@ -4780,6 +4780,83 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
     }
 
+    func test_identityReset_doesNotSendUnfinishedWritesOfTheOldIdentityAgain() async throws {
+        let relayURL = "wss://write-identity-reset.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.deferSendCompletions = true
+
+        let oldEvent = try makeSignedEvent(content: "signed by the old identity")
+        context.manager.sendEvent(oldEvent, to: [relayURL])
+        let oldInFlight = await waitUntil {
+            connection.sentStrings.count == 1 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 1
+        }
+        XCTAssertTrue(oldInFlight)
+
+        context.manager.resetOutboundQueuesAndDerivedIdentitiesForIdentityChange()
+        XCTAssertEqual(context.manager.debugInFlightFireAndForgetWriteCount, 0)
+
+        let newEvent = try makeSignedEvent(content: "signed by the new identity")
+        context.manager.sendEvent(newEvent, to: [relayURL])
+        let newSent = await waitUntil { connection.sentStrings.count == 2 }
+        XCTAssertTrue(newSent)
+
+        // Both writes fail. Only the write of the new identity goes back to the queue.
+        connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+        let newRequeued = await waitUntil {
+            context.manager.messageQueue.contains { $0.event.id == newEvent.id }
+        }
+        XCTAssertTrue(newRequeued)
+        XCTAssertEqual(context.manager.messageQueue.map(\.event.id), [newEvent.id])
+    }
+
+    func test_seedChange_dropsUnfinishedLocationWritesOfTheOldSeedOnly() async throws {
+        let geoRelay = "wss://write-seed-change-geo.example"
+        let dmRelay = "wss://write-seed-change-dm.example"
+        let context = makeContext(permission: .authorized)
+        context.manager.ensureConnections(to: [geoRelay], isolationContext: .nostrGeo("u4pruy"))
+        context.manager.ensureConnections(to: [dmRelay], isolationContext: .nostrDM)
+
+        let connected = await waitUntil {
+            [geoRelay, dmRelay].allSatisfy { url in
+                context.manager.relays.first(where: { $0.url == url })?.isConnected == true
+            }
+        }
+        XCTAssertTrue(connected)
+        for url in [geoRelay, dmRelay] {
+            try XCTUnwrap(context.sessionFactory.latestConnection(for: url)).deferSendCompletions = true
+        }
+
+        let oldSeedPost = try makeSignedEvent(content: "signed by the old seed")
+        let primaryPost = try makeSignedEvent(content: "signed by the primary key")
+        let peerPost = try makeSignedEvent(content: "carried for a mesh peer")
+        let directMessage = try makeSignedEvent(content: "direct message")
+        for event in [oldSeedPost, primaryPost, peerPost] {
+            context.manager.sendEvent(event, to: [geoRelay], isolationContext: .nostrGeo("u4pruy"))
+        }
+        context.manager.sendEvent(directMessage, to: [dmRelay], isolationContext: .nostrDM)
+        let allInFlight = await waitUntil { context.manager.debugInFlightFireAndForgetWriteCount == 4 }
+        XCTAssertTrue(allInFlight)
+
+        context.manager.resetDerivedGeohashStateForSeedChange(
+            retainedPrimaryPublicKeyHex: primaryPost.pubkey,
+            isPreservedPeerCarriedEventID: { $0 == peerPost.id }
+        )
+
+        XCTAssertEqual(
+            Set(context.manager.inFlightFireAndForgetWrites.values.map(\.event.id)),
+            [primaryPost.id, peerPost.id, directMessage.id]
+        )
+    }
+
     func test_unsubscribe_invokesPendingEOSECallbackForActiveAndTorParkedSubscriptionsWithoutDoubleFire() async throws {
         // 1. Active EOSE tracker on a live relay.
         let liveRelay = "wss://unsubscribe-eose-active.example"

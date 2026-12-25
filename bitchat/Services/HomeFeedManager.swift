@@ -481,6 +481,37 @@ final class HomeFeedManager {
         }
     }
 
+    /// Identity-change hook: clears pre-restore feed items and cached author state,
+    /// while resuming active following/place subscriptions when a Home Feed view
+    /// is currently mounted.
+    func resetForIdentityChange() {
+        guard isActive else {
+            resetForPanic()
+            return
+        }
+        isSending = false
+        rebuildScheduled = false
+        stopExpiryPruneTimer()
+        closeFollowingSubscription()
+        followingNotes.removeAll(keepingCapacity: false)
+        followingRepliesByRootID.removeAll(keepingCapacity: false)
+        followingNoteIDs.removeAll(keepingCapacity: false)
+        deletedFollowingIDs.removeAll(keepingCapacity: false)
+        requestedProfilePubkeys.removeAll(keepingCapacity: false)
+        items.removeAll(keepingCapacity: false)
+        errorMessage = nil
+        let ownPublicHex: String? = dependencies.isPublicHandleEnabled()
+            ? (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+            : nil
+        subscribedOwnPublicHex = ownPublicHex
+        resubscribeFollowing(
+            pubkeys: subscribedFollows,
+            pubkeysByGeohash: subscribedFollowsByGeohash,
+            ownPublicHex: ownPublicHex
+        )
+        rebuildItems()
+    }
+
     /// Panic-wipe hook: tears down all subscriptions, releases pooled managers,
     /// and erases cached feed items.
     func resetForPanic() {
