@@ -372,9 +372,9 @@ final class PanicWipeCoverageTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        // A choice to send receipts is a preference like any other: it goes.
         PrivacyModeSettings.setMode(.everyday, in: defaults)
-        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
-        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
 
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
@@ -387,6 +387,61 @@ final class PanicWipeCoverageTests: XCTestCase {
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
         XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+    }
+
+    /// With its keys gone, Everyday Mode defaults to history on disk and read
+    /// receipts sent. A wipe must not hand that default to someone who had
+    /// switched either off, which includes a 1.x upgrade that stayed RAM-only.
+    func test_privacyModeSettings_resetForPanic_keepsHistoryAndReadReceiptsOffInEverydayMode() {
+        let suite = "PanicWipeStricterChoices-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .everyday)
+        XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+    }
+
+    func test_privacyModeSettings_resetForPanic_restoresDefaultsThatWereNotTightened() {
+        let suite = "PanicWipeDefaultChoices-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.persistHistoryKey))
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
+        XCTAssertTrue(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertTrue(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+    }
+
+    /// Stealth Mode forces receipts off whatever is stored, so a wipe from it
+    /// has no stored choice to carry: leaving Stealth later gives the default.
+    func test_privacyModeSettings_resetForPanic_fromStealthStoresNoReadReceiptsChoice() {
+        let suite = "PanicWipeStealthReceipts-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .stealth)
+        XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
     }
 
     func test_encryptedHistoryStore_wipe_clearsSealedReadReceipts() {
