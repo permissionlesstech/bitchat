@@ -50,6 +50,23 @@ class FetchGeoRelaysWorkflowTests(unittest.TestCase):
         self.assertNotIn("git push origin main", self.workflow)
         self.assertNotIn("git push --force origin main", self.workflow)
 
+    def test_only_this_repositorys_branch_counts_as_the_automation_pr(self) -> None:
+        # `gh pr list --head` filters on the branch name only. Without the owner
+        # check, a fork's pull request from a branch of the same name would be
+        # given the automation's title and its "passed validation" body, or be
+        # closed as obsolete, and the real proposal would never be opened.
+        lookups = re.findall(r"^.*\$\(gh pr list .*$", self.workflow, re.MULTILINE)
+        self.assertEqual(2, len(lookups))
+        for lookup in lookups:
+            with self.subTest(lookup=lookup.strip()):
+                self.assertIn('--head "$UPDATE_BRANCH"', lookup)
+                self.assertIn("isCrossRepository", lookup)
+                self.assertIn('--jq "$OWN_BRANCH_PR"', lookup)
+        self.assertIn(
+            'OWN_BRANCH_PR: "[.[] | select(.isCrossRepository | not)][0].number // empty"',
+            self.workflow,
+        )
+
     def test_workflow_runs_all_validator_tests(self) -> None:
         self.assertIn(
             'python3 -m unittest discover -s scripts/tests -p "test_*.py" -v',

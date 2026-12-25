@@ -18,6 +18,10 @@ env:
   SOURCE_REPOSITORY: https://github.com/permissionlesstech/georelays.git
   UPDATE_BRANCH: automation/georelay-data
   TRACKING_ISSUE_TITLE: GeoRelay update awaiting pull request
+  # `gh pr list --head` matches on the branch name alone, so a fork's pull
+  # request from a branch with the same name is listed too. Only a pull request
+  # whose head is this repository's own branch is the automation's.
+  OWN_BRANCH_PR: "[.[] | select(.isCrossRepository | not)][0].number // empty"
 
 jobs:
   propose-relay-data:
@@ -129,7 +133,7 @@ jobs:
             echo "This PR is intentionally not auto-merged. Review the relay additions/removals before merging."
           } > "$body_file"
 
-          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$UPDATE_BRANCH" --json number --jq '.[0].number // empty')
+          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$UPDATE_BRANCH" --json number,isCrossRepository --jq "$OWN_BRANCH_PR")
           pr_error="$RUNNER_TEMP/georelay-pr-error.txt"
           pr_url=""
           if [[ -n "$existing_pr" ]]; then
@@ -202,7 +206,7 @@ jobs:
           set -euo pipefail
           gh auth setup-git
 
-          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$UPDATE_BRANCH" --json number --jq '.[0].number // empty')
+          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$UPDATE_BRANCH" --json number,isCrossRepository --jq "$OWN_BRANCH_PR")
           if [[ -n "$existing_pr" ]]; then
             gh pr close "$existing_pr" --repo "$GITHUB_REPOSITORY" --comment "Upstream now matches the reviewed file on main; closing this obsolete automation proposal."
             echo "Closed obsolete PR #$existing_pr." >> "$GITHUB_STEP_SUMMARY"
