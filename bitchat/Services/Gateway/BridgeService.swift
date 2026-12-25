@@ -49,9 +49,13 @@ import Observation
 ///    mesh message ID) — remote islands' traffic is the only thing worth
 ///    airtime.
 /// Receivers key bridge rows by the signed Nostr event ID. The event's `m` tag
-/// is only a radio-copy hint: its mesh sender/timestamp fields are public and
-/// cannot authenticate the event signer, so letting them own the timeline ID
-/// would allow a different signer to front-run the genuine event's dedup slot.
+/// is only a radio-copy hint: anyone can copy it into an event of their own,
+/// so it cannot authenticate the event signer, and letting it own the timeline
+/// ID would allow a different signer to front-run the genuine event's dedup
+/// slot. The hint is a tag derived from the radio packet's signature
+/// (`MeshMessageIdentity.radioCopyTag`), which names no device; events from
+/// earlier releases and from Android carry the mesh sender ID and wire
+/// timestamp instead, and those are still read.
 /// When the radio copy is already present the hint avoids duplicate rendering
 /// and downlink airtime. If the bridge copy wins the race, a later
 /// authenticated radio copy replaces every bridge row that claimed the same
@@ -105,8 +109,11 @@ final class BridgeService {
     /// A validated rendezvous message ready for the timeline.
     struct InboundBridgeMessage {
         let messageID: String
-        /// Unauthenticated mesh coordinates can only be used to notice that a
-        /// verified radio copy is already present; they never own bridge dedup.
+        /// The radio copy this event claims to duplicate: the key of a
+        /// radio-copy tag, or the mesh message ID that an older sender's
+        /// coordinates derive. Unauthenticated, so it can only be used to
+        /// notice that a verified radio copy is already present; it never
+        /// owns bridge dedup.
         let radioMessageIDHint: String?
         let senderNickname: String
         let participantNickname: String?
@@ -192,6 +199,13 @@ final class BridgeService {
     /// True when the mesh timeline already holds this message ID (the radio
     /// copy) — used to skip pointless downlink airtime.
     @ObservationIgnored var isMessageSeenLocally: (@MainActor (String) -> Bool)?
+    /// The radio-copy tag of the authenticated radio packet behind a received
+    /// public mesh message, by message ID, while the transport still holds it.
+    @ObservationIgnored var radioCopyTag: (@MainActor (String) -> String?)?
+    /// The radio-copy tag of a public mesh message this device has just sent,
+    /// by message ID. The transport signs the packet off the main actor, so
+    /// the tag (nil when no packet was signed) comes back in a callback.
+    @ObservationIgnored var sentRadioCopyTag: (@MainActor (String, @escaping @MainActor @Sendable (String?) -> Void) -> Void)?
     /// Derives the unlinkable per-cell rendezvous identity.
     @ObservationIgnored var deriveIdentity: (@MainActor (String) throws -> NostrIdentity)?
     /// Local nickname for the `n` tag.
@@ -217,6 +231,9 @@ final class BridgeService {
     /// Authenticated radio IDs observed this session. These close the
     /// bridge-first race even before the UI pipeline flushes its radio row.
     @ObservationIgnored private var observedRadioMessageIDs: BoundedIDSet
+    /// The radio-copy tags of those messages, as hints. The timeline lookup
+    /// knows message IDs only, so this set is as large as the timeline.
+    @ObservationIgnored private var observedRadioCopyTags: BoundedIDSet
     /// event ID -> untrusted radio hint. Event IDs own bridge
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
@@ -294,6 +311,7 @@ final class BridgeService {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        self.observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
         self.privacyModeCancellable = Self.subscribePrivacyModeChanges(
             center: notificationCenter,
             service: self
@@ -388,6 +406,7 @@ final class BridgeService {
         injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
@@ -515,20 +534,39 @@ final class BridgeService {
     /// message. Call after the radio send; no-op when the bridge is off,
     /// no cell is known, or the message was flagged nearby-only upstream.
     /// `senderPeerID`/`timestamp` are the origin coordinates of the radio
-    /// send — they (with the content) derive the cross-device-stable mesh
-    /// message ID that receivers dedup on.
+    /// send. They (with the content) derive the mesh message ID, which is
+    /// used here only to ask the transport for the radio packet's tag: the
+    /// copy carries that tag, and neither the coordinates nor the ID.
     func bridgeOutgoing(content: String, senderPeerID: PeerID, timestamp: Date) {
         guard isEnabled, !nearbyOnly, let cell = activeCell ?? resolveCell()?.cell else { return }
         guard content.utf8.count <= Limits.maxContentBytes else { return }
-        let timestampMs = MeshMessageIdentity.millisecondTimestamp(timestamp)
+        guard let sentRadioCopyTag else {
+            publishOutgoing(content: content, cell: cell, radioCopyTag: nil)
+            return
+        }
+        let radioMessageID = MeshMessageIdentity.stableID(
+            senderIDHex: senderPeerID.toShort().id,
+            timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
+            content: content
+        )
+        sentRadioCopyTag(radioMessageID) { [weak self] tag in
+            self?.publishOutgoing(content: content, cell: cell, radioCopyTag: tag)
+        }
+    }
+
+    /// Second half of `bridgeOutgoing`, once the radio packet's tag is known.
+    /// The bridge can have been switched off, or have lost or changed its
+    /// cell, while the transport signed the packet; the copy then stays
+    /// unsent.
+    private func publishOutgoing(content: String, cell: String, radioCopyTag tag: String?) {
+        guard isEnabled, (activeCell ?? resolveCell()?.cell) == cell else { return }
         guard let identity = try? deriveIdentity?(cell),
               let event = try? NostrProtocol.createBridgeMeshEvent(
                 content: content,
                 cell: cell,
                 senderIdentity: identity,
                 nickname: myNickname?(),
-                meshSenderID: senderPeerID.id,
-                meshTimestampMs: timestampMs
+                radioCopyTag: tag
               ) else {
             SecureLogger.error("🌉 Bridge: failed to compose rendezvous event", category: .courier)
             return
@@ -673,8 +711,25 @@ final class BridgeService {
     func handleAuthenticatedRadioMessage(messageID: String) {
         guard !messageID.isEmpty else { return }
         observedRadioMessageIDs.insert(messageID)
+        removeBridgedCopies(claiming: messageID)
+        // A current sender's bridged copy names the radio packet by its tag,
+        // not by the coordinates that derive `messageID`.
+        if let tag = radioCopyTag?(messageID).flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
+            let hint = Self.radioCopyHint(forTag: tag)
+            observedRadioCopyTags.insert(hint)
+            removeBridgedCopies(claiming: hint)
+        }
+    }
 
-        guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: messageID),
+    /// The hint under which a radio-copy tag is tracked. No mesh message ID
+    /// contains a colon, so a tag can only ever match a tag: an event cannot
+    /// claim a radio copy by quoting an ID derived from public coordinates.
+    private static func radioCopyHint(forTag tag: String) -> String {
+        "tag:" + tag
+    }
+
+    private func removeBridgedCopies(claiming hint: String) {
+        guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: hint),
               !eventIDs.isEmpty else { return }
         for eventID in eventIDs {
             removeInjectedInbound?(eventID)
@@ -688,7 +743,7 @@ final class BridgeService {
         // authenticated radio packet proved this island already has a copy.
         relayEngine.removePendingDownlinks { item in
             guard case .message(let message)? = classify(item.event, cell: item.scope) else { return false }
-            return message.radioMessageIDHint == messageID
+            return message.radioMessageIDHint == hint
         }
     }
 
@@ -881,8 +936,10 @@ final class BridgeService {
         return true
     }
 
-    private func radioCopyAlreadyPresent(_ messageID: String) -> Bool {
-        observedRadioMessageIDs.contains(messageID) || (isMessageSeenLocally?(messageID) ?? false)
+    private func radioCopyAlreadyPresent(_ hint: String) -> Bool {
+        observedRadioMessageIDs.contains(hint)
+            || observedRadioCopyTags.contains(hint)
+            || (isMessageSeenLocally?(hint) ?? false)
     }
 
     private func recordRadioAlias(
@@ -1010,12 +1067,15 @@ final class BridgeService {
             let content = event.content
             guard !content.trimmed.isEmpty, content.utf8.count <= Limits.maxContentBytes else { return nil }
             let nickname = event.tags.first(where: { $0.count >= 2 && $0[0] == "n" })?[1]
-            // The `m` tag is `[stable ID, sender ID, wire timestamp ms]` for
-            // radio/bridge duplicate detection. Those coordinates are public
-            // and not cryptographically bound to this Nostr signer, so they
-            // are never allowed to own bridge dedup. A copied tag can at most
-            // make the attacker's own event look like a radio duplicate; it
-            // cannot reserve the genuine signed event's timeline ID.
+            // The `m` tag is for radio/bridge duplicate detection. From a
+            // current sender it is `[radio-copy tag]`. Earlier releases and
+            // Android send `[stable ID, sender ID, wire timestamp ms]`, from
+            // which the radio copy's message ID is recomputed. Either
+            // form is public and not cryptographically bound to this Nostr
+            // signer, so it is never allowed to own bridge dedup. A copied
+            // tag can at most make the attacker's own event look like a radio
+            // duplicate; it cannot reserve the genuine signed event's
+            // timeline ID.
             let m = event.tags.first(where: { $0.count >= 2 && $0[0] == "m" })
             let radioMessageIDHint: String?
             if let m, m.count >= 4, m[2].count == 16, m[2].allSatisfy(\.isHexDigit),
@@ -1025,6 +1085,8 @@ final class BridgeService {
                     timestampMs: timestampMs,
                     content: content
                 )
+            } else if let m, let tag = MeshMessageIdentity.normalizedRadioCopyTag(m[1]) {
+                radioMessageIDHint = Self.radioCopyHint(forTag: tag)
             } else {
                 radioMessageIDHint = nil
             }

@@ -30,6 +30,9 @@ struct BridgeServiceTests {
         var bridgePeers: [PeerID] = []
         var sendSucceeds = true
         var locallySeenMessageIDs: Set<String> = []
+        /// Mesh message ID -> the tag of the radio packet that carried it,
+        /// as the transport answers for heard and for sent messages.
+        var radioCopyTags: [String: String] = [:]
         var injectedPresenceOverride: ((String) -> Bool)?
         var nickname = "tester"
 
@@ -112,6 +115,12 @@ struct BridgeServiceTests {
             service.isMessageSeenLocally = { [weak self] id in
                 self?.locallySeenMessageIDs.contains(id) ?? false
             }
+            service.radioCopyTag = { [weak self] id in
+                self?.radioCopyTags[id]
+            }
+            service.sentRadioCopyTag = { [weak self] id, completion in
+                completion(self?.radioCopyTags[id])
+            }
             service.deriveIdentity = { [weak self] _ in
                 guard let self else { throw NostrError.invalidEvent }
                 return self.identity
@@ -143,6 +152,9 @@ struct BridgeServiceTests {
     nonisolated private static let remoteMeshSenderID = "feedfacecafef00d"
     nonisolated private static let remoteMeshTimestampMs: UInt64 = 1_750_000_000_000
 
+    /// A bridged copy as earlier releases and Android publish it: the `m`
+    /// tag names the mesh sender and the wire timestamp. Receivers must keep
+    /// reading it.
     private func makeRemoteEvent(
         cell: String = BridgeServiceTests.cell,
         content: String = "hi \(UUID().uuidString.prefix(8))",
@@ -150,14 +162,44 @@ struct BridgeServiceTests {
         meshTimestampMs: UInt64 = BridgeServiceTests.remoteMeshTimestampMs,
         identity: NostrIdentity? = nil
     ) throws -> NostrEvent {
+        let signer = try identity ?? NostrIdentity.generate()
+        return try NostrEvent(
+            pubkey: signer.publicKeyHex,
+            createdAt: Date(),
+            kind: .ephemeralEvent,
+            tags: [
+                ["r", cell],
+                ["n", "remote"],
+                [
+                    "m",
+                    stableID(content: content, meshSenderID: meshSenderID, meshTimestampMs: meshTimestampMs),
+                    meshSenderID,
+                    String(meshTimestampMs)
+                ]
+            ],
+            content: content
+        ).sign(with: signer.schnorrSigningKey())
+    }
+
+    /// A bridged copy as this version publishes it: the `m` tag is the tag
+    /// of the radio packet and names no device.
+    private func makeTaggedEvent(
+        content: String,
+        radioCopyTag: String,
+        identity: NostrIdentity? = nil
+    ) throws -> NostrEvent {
         try NostrProtocol.createBridgeMeshEvent(
             content: content,
-            cell: cell,
+            cell: Self.cell,
             senderIdentity: identity ?? NostrIdentity.generate(),
             nickname: "remote",
-            meshSenderID: meshSenderID,
-            meshTimestampMs: meshTimestampMs
+            radioCopyTag: radioCopyTag
         )
+    }
+
+    /// The tag of a radio packet whose signature is 64 copies of `byte`.
+    private func radioCopyTag(signatureByte byte: UInt8) throws -> String {
+        try #require(MeshMessageIdentity.radioCopyTag(signature: Data(repeating: byte, count: 64)))
     }
 
     /// The dedup key receivers derive for an event built by `makeRemoteEvent`.
@@ -502,11 +544,20 @@ struct BridgeServiceTests {
 
     // MARK: - Outgoing
 
-    @Test func outgoingPublishesSignedRendezvousEventWithOriginCoordinates() throws {
+    @Test func outgoingPublishesSignedRendezvousEventWithTheRadioPacketTag() throws {
         let fixture = Fixture(enabled: true)
         fixture.service.refreshRendezvous()
         let sender = PeerID(str: "0011223344556677")
         let timestamp = Date()
+        let tag = try radioCopyTag(signatureByte: 0x51)
+        // The transport holds the tag under the ID that sender, wire
+        // timestamp and content derive, as it does for a received packet.
+        let radioMessageID = MeshMessageIdentity.stableID(
+            senderIDHex: sender.id,
+            timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
+            content: "hello hill"
+        )
+        fixture.radioCopyTags[radioMessageID] = tag
 
         fixture.service.bridgeOutgoing(content: "hello hill", senderPeerID: sender, timestamp: timestamp)
 
@@ -514,27 +565,63 @@ struct BridgeServiceTests {
         #expect(published.cell == Self.cell)
         #expect(published.event.isValidSignature())
         #expect(published.event.content == "hello hill")
-        #expect(published.event.tags.contains(["r", Self.cell]))
-        let timestampMs = MeshMessageIdentity.millisecondTimestamp(timestamp)
-        #expect(published.event.tags.contains([
-            "m",
-            MeshMessageIdentity.stableID(senderIDHex: sender.id, timestampMs: timestampMs, content: "hello hill"),
-            sender.id,
-            String(timestampMs)
-        ]))
-        #expect(published.event.tags.contains(["n", "tester"]))
+        #expect(published.event.tags == [["r", Self.cell], ["n", "tester"], ["m", tag]])
     }
 
-    @Test func newMeshTagStaysPerMessageUniqueForOldParsers() throws {
+    @Test func outgoingWithoutASignedRadioPacketCarriesNoHint() throws {
+        // No packet went out (or the transport signs nothing): there is no
+        // radio copy to pair with, so the copy goes out without an `m` tag
+        // rather than with coordinates that name the sender.
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+
+        fixture.service.bridgeOutgoing(content: "hello hill", senderPeerID: PeerID(str: "0011223344556677"), timestamp: Date())
+
+        let published = try #require(fixture.publishedMessages.last)
+        #expect(published.event.tags == [["r", Self.cell], ["n", "tester"]])
+    }
+
+    @Test func copyIsNotPublishedWhenTheBridgeIsSwitchedOffBeforeItsTagArrives() throws {
+        // The transport signs the radio packet off the main actor and hands
+        // the tag back later. Switching the bridge off in between must win.
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        var pending: [@MainActor @Sendable (String?) -> Void] = []
+        fixture.service.sentRadioCopyTag = { _, completion in pending.append(completion) }
+        let tag = try radioCopyTag(signatureByte: 0x52)
+
+        fixture.service.bridgeOutgoing(content: "one", senderPeerID: PeerID(str: "0011223344556677"), timestamp: Date())
+        #expect(fixture.publishedMessages.isEmpty)
+        try #require(pending.count == 1)
+        pending[0](tag)
+        #expect(fixture.publishedMessages.count == 1)
+
+        fixture.service.bridgeOutgoing(content: "two", senderPeerID: PeerID(str: "0011223344556677"), timestamp: Date())
+        fixture.service.setEnabled(false)
+        try #require(pending.count == 2)
+        pending[1](tag)
+        #expect(fixture.publishedMessages.count == 1)
+    }
+
+    @Test func meshTagStaysPerMessageUniqueForOldParsers() throws {
         // v1.7.0 parsers take m[1] unconditionally as the dedup key whenever
-        // the tag has >= 2 elements. A constant m[1] (e.g. the bare sender
-        // ID) would make old receivers inject-dedup away every message from
-        // a sender after their first — so element 1 must be the
-        // per-message-unique stable ID itself.
+        // the tag has >= 2 elements. A constant m[1] would make old receivers
+        // inject-dedup away every message from a sender after their first,
+        // so element 1 must be unique per message. Each radio packet has its
+        // own signature, and so its own tag.
         let fixture = Fixture(enabled: true)
         fixture.service.refreshRendezvous()
         let sender = PeerID(str: "0011223344556677")
         let timestamp = Date()
+        let timestampMs = MeshMessageIdentity.millisecondTimestamp(timestamp)
+        let tags = try [radioCopyTag(signatureByte: 0x01), radioCopyTag(signatureByte: 0x02)]
+        for (content, tag) in zip(["first", "second"], tags) {
+            fixture.radioCopyTags[MeshMessageIdentity.stableID(
+                senderIDHex: sender.id,
+                timestampMs: timestampMs,
+                content: content
+            )] = tag
+        }
 
         fixture.service.bridgeOutgoing(content: "first", senderPeerID: sender, timestamp: timestamp)
         fixture.service.bridgeOutgoing(content: "second", senderPeerID: sender, timestamp: timestamp)
@@ -543,15 +630,8 @@ struct BridgeServiceTests {
         let oldParserKeys = fixture.publishedMessages.compactMap {
             $0.event.tags.first(where: { $0.count >= 2 && $0[0] == "m" })?[1]
         }
-        #expect(oldParserKeys.count == 2)
+        #expect(oldParserKeys == tags)
         #expect(oldParserKeys[0] != oldParserKeys[1])
-        // And old and new receivers key the same message identically: m[1]
-        // equals the ID the new parser recomputes from elements 2-3.
-        let timestampMs = MeshMessageIdentity.millisecondTimestamp(timestamp)
-        #expect(oldParserKeys == [
-            MeshMessageIdentity.stableID(senderIDHex: sender.id, timestampMs: timestampMs, content: "first"),
-            MeshMessageIdentity.stableID(senderIDHex: sender.id, timestampMs: timestampMs, content: "second")
-        ])
     }
 
     @Test func nearbyOnlySuppressesTheBridgedCopy() {
@@ -587,13 +667,10 @@ struct BridgeServiceTests {
         // must catch them with no cache state at all.
         let fixture = Fixture(enabled: true)
         fixture.service.refreshRendezvous()
-        let ownOldEvent = try NostrProtocol.createBridgeMeshEvent(
+        let ownOldEvent = try makeRemoteEvent(
             content: "sent before the restart",
-            cell: Self.cell,
-            senderIdentity: fixture.identity, // == deriveIdentity(cell)
-            nickname: "tester",
             meshSenderID: "0011223344556677",
-            meshTimestampMs: Self.remoteMeshTimestampMs
+            identity: fixture.identity // == deriveIdentity(cell)
         )
 
         fixture.service.handleRendezvousEvent(ownOldEvent)
@@ -723,6 +800,110 @@ struct BridgeServiceTests {
         // radio authentication cannot put a bridge alias back into the row.
         fixture.service.handleRendezvousEvent(try makeRemoteEvent(content: content))
         #expect(fixture.injected.count == 1)
+    }
+
+    @Test func heardRadioPacketHidesItsTaggedBridgedCopy() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let content = "heard on the radio"
+        let radioMessageID = stableID(content: content)
+        let tag = try radioCopyTag(signatureByte: 0x61)
+        fixture.radioCopyTags[radioMessageID] = tag
+
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+        fixture.service.handleRendezvousEvent(try makeTaggedEvent(content: content, radioCopyTag: tag))
+        fixture.fireScheduledTimers()
+
+        // One row, the radio one, and no airtime spent on the copy.
+        #expect(fixture.injected.isEmpty)
+        #expect(fixture.broadcasts.isEmpty)
+        #expect(fixture.service.bridgedPeerCount == 0)
+    }
+
+    @Test func radioCopyTagIsKnownForAsManyMessagesAsTheTimelineHolds() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        func hearRadioPacket(_ index: Int) throws -> (content: String, tag: String) {
+            let content = "busy mesh \(index)"
+            let radioMessageID = stableID(content: content)
+            let tag = try #require(MeshMessageIdentity.radioCopyTag(signature: Data("signature \(index)".utf8)))
+            fixture.radioCopyTags[radioMessageID] = tag
+            fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+            return (content, tag)
+        }
+
+        // The oldest message is still the first row of a full timeline.
+        let oldest = try hearRadioPacket(0)
+        for index in 1..<TransportConfig.meshTimelineCap {
+            _ = try hearRadioPacket(index)
+        }
+        fixture.service.handleRendezvousEvent(
+            try makeTaggedEvent(content: oldest.content, radioCopyTag: oldest.tag)
+        )
+        fixture.fireScheduledTimers()
+
+        // The timeline knows message IDs only. It cannot answer for a tag.
+        #expect(fixture.injected.isEmpty)
+        #expect(fixture.broadcasts.isEmpty)
+    }
+
+    @Test func taggedBridgedCopyIsReplacedWhenItsRadioPacketArrives() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let content = "bridge arrived first"
+        let radioMessageID = stableID(content: content)
+        let tag = try radioCopyTag(signatureByte: 0x62)
+        let event = try makeTaggedEvent(content: content, radioCopyTag: tag)
+
+        fixture.service.handleRendezvousEvent(event)
+        #expect(fixture.injected.map(\.messageID) == [event.id])
+
+        // The packet authenticates and the transport now holds its tag.
+        fixture.radioCopyTags[radioMessageID] = tag
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+        fixture.fireScheduledTimers()
+
+        #expect(fixture.removedInjectedMessageIDs == [event.id])
+        #expect(fixture.broadcasts.isEmpty)
+    }
+
+    @Test func anotherRadioPacketWithTheSameWordsDoesNotClaimATaggedCopy() throws {
+        // A peer on this island repeats a remote message word for word, with
+        // the same timestamp. Its packet has its own signature, so its own
+        // tag: it neither hides nor replaces the bridged row, and the remote
+        // message keeps its own attribution.
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let content = "meet at the fountain"
+        let event = try makeTaggedEvent(content: content, radioCopyTag: radioCopyTag(signatureByte: 0x63))
+        let echoMessageID = stableID(content: content, meshSenderID: "00000000000000aa")
+        fixture.radioCopyTags[echoMessageID] = try radioCopyTag(signatureByte: 0x64)
+
+        fixture.service.handleRendezvousEvent(event)
+        fixture.service.handleAuthenticatedRadioMessage(messageID: echoMessageID)
+        #expect(fixture.injected.map(\.messageID) == [event.id])
+        #expect(fixture.removedInjectedMessageIDs.isEmpty)
+
+        // Same when the echo is heard before the bridged copy.
+        let later = try makeTaggedEvent(content: content, radioCopyTag: radioCopyTag(signatureByte: 0x65))
+        fixture.service.handleRendezvousEvent(later)
+        #expect(fixture.injected.map(\.messageID) == [event.id, later.id])
+    }
+
+    @Test func quotedMeshMessageIDIsNotARadioCopyTag() throws {
+        // The mesh message ID derives from public coordinates. An event that
+        // puts it where the tag goes has not shown that it holds the packet.
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let content = "heard on the radio"
+        let radioMessageID = stableID(content: content)
+        fixture.locallySeenMessageIDs = [radioMessageID]
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+
+        let event = try makeTaggedEvent(content: content, radioCopyTag: radioMessageID)
+        fixture.service.handleRendezvousEvent(event)
+
+        #expect(fixture.injected.map(\.messageID) == [event.id])
     }
 
     @Test func disablingBridgeDoesNotForgetAliasNeededByLaterRadioCopy() throws {
