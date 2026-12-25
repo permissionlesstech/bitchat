@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
@@ -1111,19 +1112,16 @@ struct PrivateConversationModelTests {
             // while keeping Persona B's restored favorites synchronized in NostrFollowsStore.
             let followsNoticeCount = CounterBox()
             let profileNoticeCount = CounterBox()
-            let followsObs = NotificationCenter.default.addObserver(
-                forName: NostrFollowsStore.didChangeNotification,
-                object: followsStore,
-                queue: nil
-            ) { _ in followsNoticeCount.increment() }
-            let profileObs = NotificationCenter.default.addObserver(
-                forName: NostrProfileStore.didChangeNotification,
-                object: profileStore,
-                queue: nil
-            ) { _ in profileNoticeCount.increment() }
-            defer {
-                NotificationCenter.default.removeObserver(followsObs)
-                NotificationCenter.default.removeObserver(profileObs)
+            withObservationTracking {
+                _ = followsStore.explicitFollows
+                _ = followsStore.allFollowedPubkeys
+            } onChange: {
+                followsNoticeCount.increment()
+            }
+            withObservationTracking {
+                _ = profileStore.ownProfile
+            } onChange: {
+                profileNoticeCount.increment()
             }
 
             let noiseB = Curve25519.KeyAgreement.PrivateKey()
@@ -2101,12 +2099,13 @@ struct PrivateConversationModelTests {
             #expect(ble.myPeerID == initialPeerID)
             #expect(ble.noiseStaticPublicKeyData() == initialNoisePub)
 
-            // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload.
+            // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload asynchronously.
             keychain.simulatedReadError = nil
             NotificationCenter.default.post(
                 name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
                 object: nil
             )
+            ble._test_fenceEngine()
             #expect(!ble.hasEphemeralStaticIdentityKey)
             #expect(!ble.hasEphemeralSigningKey)
             #expect(ble.noiseStaticPublicKeyData() == noiseB.publicKey.rawRepresentation)
@@ -2127,6 +2126,7 @@ struct PrivateConversationModelTests {
 
             keychain.simulatedReadError = nil
             ble.appDidBecomeActive()
+            ble._test_fenceEngine()
             #expect(ble.noiseStaticPublicKeyData() == noiseC.publicKey.rawRepresentation)
             #expect(ble.noiseSigningPublicKeyData() == signingC.publicKey.rawRepresentation)
             #expect(ble.myPeerID != peerIDB)
@@ -2582,7 +2582,7 @@ struct PrivateConversationModelTests {
             nostrKeyMapping: { [remoteDMNoisePeer: remotePeerNostr.publicKeyHex] }
         )
 
-        let identityManager = (resolvedTransport as? BLEService)?.identityManager ?? MockIdentityManager(keychain)
+        let identityManager = (resolvedTransport as? BLEService)?.engine.identityManager ?? MockIdentityManager(keychain)
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
@@ -3220,6 +3220,7 @@ struct PrivateConversationModelTests {
     }
 }
 
+@MainActor
 private struct RestoreCrossPersonaHarness {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
