@@ -290,7 +290,6 @@ extension ChatMediaTransferCoordinator {
         // Stop every exact sender owner before the durable receiver commit.
         // Otherwise a retained retry or admitted legacy send could transmit
         // after the bubble and payload have been deleted.
-        let wasSending = messageIDToTransferId[messageID] != nil
         cancelAllMediaSendOwners(messageID: messageID)
 
         guard let context else { return }
@@ -318,13 +317,6 @@ extension ChatMediaTransferCoordinator {
                     "Refusing to delete private media without a durable tombstone id=\(messageID.prefix(12))…",
                     category: .media
                 )
-                if wasSending {
-                    // The bubble stays, but nothing sends it any more.
-                    context.updateMessageDeliveryStatus(
-                        messageID,
-                        status: .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when a message was not delivered"))
-                    )
-                }
                 context.notifyMediaDeletionRefused(
                     messageID: messageID
                 )
