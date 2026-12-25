@@ -399,7 +399,10 @@ struct ContentView: View {
     }
 
     private func syncNearbyViewingState() {
-        publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && selectedPrivatePeerID == nil)
+        // Split view keeps #mesh in the leading pane while a DM is open.
+        publicChatModel.setViewingNearbyMesh(
+            selectedTab == .nearby && (isSplitLayout || selectedPrivatePeerID == nil)
+        )
         let isViewingPlaceChat: Bool = {
             guard selectedTab == .places else { return false }
             if isSplitLayout {
