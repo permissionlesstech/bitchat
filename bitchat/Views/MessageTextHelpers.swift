@@ -51,13 +51,27 @@ extension String {
         return current >= threshold
     }
 
+    private func hasMoreLines(than limit: Int) -> Bool {
+        // Every line break takes at least one byte.
+        guard utf8.count >= limit else { return false }
+        var lines = 1
+        for ch in self where ch.isNewline {
+            lines += 1
+            if lines > limit { return true }
+        }
+        return false
+    }
+
     /// True when the message should collapse behind Show more in the UI.
     /// Length alone decides this — embedding a Cashu-looking token must not
-    /// disable the guard (remote DoS via unbounded layout).
+    /// disable the guard (remote DoS via unbounded layout). Lines count too: a
+    /// blank line is one character but takes a full row.
     func isLongForDisplay(
         lengthThreshold: Int = TransportConfig.uiLongMessageLengthThreshold,
-        tokenThreshold: Int = TransportConfig.uiVeryLongTokenThreshold
+        tokenThreshold: Int = TransportConfig.uiVeryLongTokenThreshold,
+        lineLimit: Int = TransportConfig.uiLongMessageLineLimit
     ) -> Bool {
+        if hasMoreLines(than: lineLimit) { return true }
         if utf8.count < min(lengthThreshold, tokenThreshold) { return false }
         return count > lengthThreshold || hasVeryLongToken(threshold: tokenThreshold)
     }
