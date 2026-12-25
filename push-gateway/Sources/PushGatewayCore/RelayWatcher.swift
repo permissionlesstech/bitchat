@@ -89,6 +89,9 @@ public final class RelayWatcher: @unchecked Sendable {
         var subscriptionLimitClosedCount: Int = 0
         var preferCloseBeforeOpen: Bool = false
         var adaptiveChunkSize: Int? = nil
+        /// `adaptiveChunkSize` was reset, but the open subscriptions still use the
+        /// larger chunks. Global slot diffs do not fit them until the next full rebuild.
+        var hasOutdatedChunkLayout: Bool = false
         var consecutiveEOSEStalls: Int = 0
         var pendingIsFullRebuild: Bool = true
         var slotLiveSubID: [Int: String] = [:]
