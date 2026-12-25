@@ -32,6 +32,11 @@ struct CashuWalletSheetView: View {
     }
 
     var body: some View {
+        let spendable = Self.spendableBalancesByUnit(from: wallet)
+        let summaries = Self.balanceSummaries(
+            spendableByUnit: spendable,
+            pendingByUnit: wallet.pendingClaimBalancesByUnit
+        )
         VStack(spacing: 0) {
             ThemedSheetHeader(
                 title: String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"),
@@ -43,7 +48,7 @@ struct CashuWalletSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    balanceCard
+                    balanceCard(summaries)
                     if let statusBanner = controller.statusBanner {
                         bannerRow(text: statusBanner, tint: palette.accent)
                     }
@@ -51,7 +56,7 @@ struct CashuWalletSheetView: View {
                         bannerRow(text: errorBanner, tint: .orange)
                     }
                     receiveCard
-                    sendCard
+                    sendCard(summaries.filter { $0.spendable > 0 })
                     if !wallet.transactions.isEmpty {
                         historyCard
                     }
@@ -69,6 +74,9 @@ struct CashuWalletSheetView: View {
         }
         .onDisappear {
             controller.onDisappear()
+        }
+        .onChange(of: spendable, initial: true) { _, balances in
+            controller.updateSendUnits(balances)
         }
         .onChange(of: onSendTokenToActiveChat != nil) { _, _ in
             controller.invalidatePendingSend()
@@ -168,11 +176,15 @@ struct CashuWalletSheetView: View {
         )
     }
 
-    private var balanceCard: some View {
-        let summaries = Self.balanceSummaries(
-            spendableByUnit: Self.spendableBalancesByUnit(from: wallet),
-            pendingByUnit: wallet.pendingClaimBalancesByUnit
-        )
+    // Cashu amounts stay in integer base units, including cents for USD and EUR.
+    static func unitLabel(_ unit: String) -> String {
+        switch unit {
+        case "usd", "eur": return "\(unit) ¢"
+        default: return unit
+        }
+    }
+
+    private func balanceCard(_ summaries: [UnitBalanceSummary]) -> some View {
         let primarySummary = summaries.first ?? UnitBalanceSummary(unit: "sat", spendable: 0, pendingOffline: 0)
         let additionalSpendable = summaries.dropFirst().filter { $0.spendable > 0 }
         let pendingSummaries = summaries.filter { $0.pendingOffline > 0 }
@@ -184,11 +196,11 @@ struct CashuWalletSheetView: View {
                         Text(String(localized: "cashu.wallet.balance_label", defaultValue: "AVAILABLE BALANCE", comment: "Label above the user's confirmed Cashu balance"))
                             .bitchatFont(size: 11, weight: .semibold)
                             .foregroundColor(palette.secondary)
-                        Text(verbatim: "\(primarySummary.spendable) \(primarySummary.unit)")
+                        Text(verbatim: "\(primarySummary.spendable) \(Self.unitLabel(primarySummary.unit))")
                             .bitchatFont(size: 28, weight: .bold)
                             .foregroundColor(palette.primary)
                         if !additionalSpendable.isEmpty {
-                            Text(verbatim: additionalSpendable.map { "\($0.spendable) \($0.unit)" }.joined(separator: " · "))
+                            Text(verbatim: additionalSpendable.map { "\($0.spendable) \(Self.unitLabel($0.unit))" }.joined(separator: " · "))
                                 .bitchatFont(size: 15, weight: .semibold)
                                 .foregroundColor(palette.primary.opacity(0.85))
                         }
@@ -276,17 +288,42 @@ struct CashuWalletSheetView: View {
         }
     }
 
-    private var sendCard: some View {
-        ThemedCard {
+    private func sendCard(_ balances: [UnitBalanceSummary]) -> some View {
+        let amountLabel = String(
+            format: String(localized: "cashu.wallet.amount_placeholder", defaultValue: "Amount (%@)", comment: "Amount in the selected Cashu unit"),
+            locale: .current,
+            controller.sendUnit.map(Self.unitLabel) ?? "…"
+        )
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 10) {
                 Text(String(localized: "cashu.wallet.send_title", defaultValue: "Create Ecash Token", comment: "Section title for creating a Cashu bearer token to send"))
                     .bitchatFont(size: 14, weight: .semibold)
 
+                if controller.showsUnitPicker {
+                    Menu {
+                        ForEach(balances) { balance in
+                            Button {
+                                controller.selectSendUnit(balance.unit)
+                            } label: {
+                                Text(verbatim: "\(balance.spendable) \(Self.unitLabel(balance.unit))")
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(verbatim: amountLabel)
+                            Image(systemName: "chevron.up.chevron.down")
+                        }
+                    }
+                    .disabled(balances.isEmpty || controller.isBusy)
+                }
+
                 HStack(spacing: 8) {
                     TextField(
-                        String(localized: "cashu.wallet.amount_placeholder", defaultValue: "Amount (sat)", comment: "Placeholder for satoshi amount"),
-                        text: $controller.sendAmountInput
+                        amountLabel,
+                        text: $controller.sendAmountInput,
+                        prompt: controller.showsUnitPicker ? Text(verbatim: "0") : nil
                     )
+                    .disabled(controller.sendUnit == nil || controller.isBusy)
                     .textFieldStyle(.roundedBorder)
                     #if os(iOS)
                     .keyboardType(.numberPad)
@@ -298,6 +335,7 @@ struct CashuWalletSheetView: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .privacyAutocorrectionDisabled()
+                    .disabled(controller.isBusy)
                 }
 
                 Button {
@@ -320,13 +358,17 @@ struct CashuWalletSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .disabled((Int(controller.sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) <= 0 || controller.isBusy)
+                .disabled(controller.sendUnit == nil || (Int(controller.sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) <= 0 || controller.isBusy)
 
                 if let generatedToken = controller.generatedToken {
                     HStack {
-                        Text(verbatim: String(generatedToken.prefix(28)) + "…")
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: "\(generatedToken.amount) \(Self.unitLabel(generatedToken.unit))")
+                                .bitchatFont(size: 12, weight: .semibold)
+                            Text(verbatim: String(generatedToken.value.prefix(28)) + "…")
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                        }
                         Spacer()
                         Button {
                             controller.copyGeneratedToken()
@@ -354,7 +396,7 @@ struct CashuWalletSheetView: View {
                         Image(systemName: tx.direction == .sent ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                             .foregroundColor(tx.direction == .sent ? palette.accentBlue : palette.accent)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: "\(tx.direction == .sent ? "-" : "+")\(tx.amount) \(tx.unit) · \(tx.mintHost)")
+                            Text(verbatim: Self.historyRowLabel(for: tx))
                                 .strikethrough(status == .notReceived)
                                 .bitchatFont(size: 12, weight: .semibold)
                                 .foregroundColor(status == .pending || status == .notReceived ? palette.secondary : palette.primary)
@@ -372,7 +414,7 @@ struct CashuWalletSheetView: View {
                         }
                         if tx.isReclaimablePendingSend {
                             Button {
-                                controller.reclaimTransaction(tx.id, wallet: wallet)
+                                controller.reclaimTransaction(tx, wallet: wallet)
                             } label: {
                                 Text(String(localized: "cashu.wallet.reclaim", defaultValue: "Reclaim", comment: "Button to reclaim an unclaimed outbound Cashu token"))
                                     .bitchatFont(size: 11, weight: .semibold)
@@ -396,6 +438,10 @@ struct CashuWalletSheetView: View {
         case notReceived
         /// A send that was taken back, and the entry for the amount that came back.
         case reclaimed
+    }
+
+    static func historyRowLabel(for tx: CashuWalletTransaction) -> String {
+        "\(tx.direction == .sent ? "-" : "+")\(tx.amount) \(unitLabel(tx.unit)) · \(tx.mintHost)"
     }
 
     static func historyRowStatus(for tx: CashuWalletTransaction) -> HistoryRowStatus? {
@@ -454,7 +500,9 @@ struct CashuWalletSheetView: View {
         var receiveTokenInput = ""
         var sendAmountInput = ""
         var sendMemoInput = ""
-        private(set) var generatedToken: String?
+        private(set) var showsUnitPicker = false
+        private(set) var sendUnit: String? = "sat"
+        private(set) var generatedToken: (value: String, amount: Int, unit: String)?
         private(set) var statusBanner: String?
         private(set) var errorBanner: String?
         private(set) var pendingUntrustedMintClaim: PendingUntrustedMintClaim?
@@ -503,7 +551,7 @@ struct CashuWalletSheetView: View {
 
         func copyGeneratedToken() {
             guard let generatedToken else { return }
-            copyToClipboard(generatedToken)
+            copyToClipboard(generatedToken.value)
             statusBanner = Self.copiedBannerText
         }
 
@@ -572,12 +620,35 @@ struct CashuWalletSheetView: View {
             }
         }
 
+        func updateSendUnits(_ balances: [String: Int]) {
+            // Once the sheet has offered a choice, never fall back to sats on a balance change.
+            if !showsUnitPicker {
+                guard balances.contains(where: { $0.key != "sat" && $0.value > 0 }) else { return }
+                showsUnitPicker = true
+                if errorBanner == CashuWalletError.storageUnavailable.localizedDescription {
+                    errorBanner = nil
+                }
+            } else if let sendUnit, balances[sendUnit, default: 0] > 0 {
+                return
+            }
+            selectSendUnit(nil)
+        }
+
+        func selectSendUnit(_ unit: String?) {
+            guard sendUnit != unit else { return }
+            sendUnit = unit
+            sendAmountInput = ""
+        }
+
         func createSendToken(
             wallet: CashuWalletStore,
             onSendTokenToActiveChat: ((String) -> Void)?,
             onDismiss: @escaping () -> Void
         ) {
             guard isPresented, !isBusy else { return }
+            updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: wallet))
+            guard let unit = sendUnit else { return }
+            let usesDefaultSat = !showsUnitPicker
             guard let amount = Int(sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)), amount > 0 else { return }
             let memo = sendMemoInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let actionID = beginAction(isSend: true)
@@ -586,9 +657,15 @@ struct CashuWalletSheetView: View {
                 guard self?.isPresented == true,
                       self?.activeSendActionID == actionID else { return }
                 do {
+                    if usesDefaultSat {
+                        // Recovery or a sync can reveal another unit after the tap.
+                        guard wallet.reloadIfNeeded() else { throw CashuWalletError.storageUnavailable }
+                        self?.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: wallet))
+                        guard self?.showsUnitPicker == false else { return }
+                    }
                     let token = try await wallet.prepareSendToken(
                         amount: amount,
-                        unit: "sat",
+                        unit: unit,
                         memo: memo.isEmpty ? nil : memo,
                         allowOnlineSplit: true,
                         maxEncodedUTF8Bytes: onSendTokenToActiveChat != nil
@@ -598,7 +675,7 @@ struct CashuWalletSheetView: View {
                     guard let self,
                           self.isPresented,
                           self.activeSendActionID == actionID else { return }
-                    self.generatedToken = token
+                    self.generatedToken = (token, amount, unit)
                     self.sendAmountInput = ""
                     self.sendMemoInput = ""
                     if let onSendTokenToActiveChat {
@@ -618,15 +695,15 @@ struct CashuWalletSheetView: View {
             }
         }
 
-        func reclaimTransaction(_ txID: String, wallet: CashuWalletStore) {
+        func reclaimTransaction(_ tx: CashuWalletTransaction, wallet: CashuWalletStore) {
             guard isPresented, !isBusy else { return }
             let actionID = beginAction(isSend: false)
             Task { @MainActor [weak self] in
                 defer { self?.finishAction(actionID) }
                 do {
-                    let amount = try await wallet.reclaimSentTransaction(id: txID)
+                    let amount = try await wallet.reclaimSentTransaction(id: tx.id)
                     guard let self, self.isPresented, self.activeActionID == actionID else { return }
-                    self.statusBanner = "+\(amount) sat"
+                    self.statusBanner = "+\(amount) \(CashuWalletSheetView.unitLabel(tx.unit))"
                 } catch {
                     guard let self, self.isPresented, self.activeActionID == actionID else { return }
                     self.errorBanner = error.localizedDescription

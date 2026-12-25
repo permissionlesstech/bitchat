@@ -44499,373 +44499,373 @@
       }
     },
     "cashu.wallet.amount_placeholder": {
-      "comment": "Placeholder for satoshi amount",
+      "comment": "Amount in the selected Cashu unit",
       "extractionState": "manual",
       "localizations": {
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "መጠን (sat)"
+            "value": "መጠን (%@)"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "المبلغ (sat)"
+            "value": "المبلغ (%@)"
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "Məbləğ (sat)"
+            "value": "Məbləğ (%@)"
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Сума (сат)"
+            "value": "Сума (%@)"
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Сума (sat)"
+            "value": "Сума (%@)"
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "পরিমাণ (sat)"
+            "value": "পরিমাণ (%@)"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "بڕ (سات)"
+            "value": "بڕ (%@)"
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Částka (sat)"
+            "value": "Částka (%@)"
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Beløb (sat)"
+            "value": "Beløb (%@)"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Betrag (sat)"
+            "value": "Betrag (%@)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ποσό (sat)"
+            "value": "Ποσό (%@)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Amount (sat)"
+            "value": "Amount (%@)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Importe (sat)"
+            "value": "Importe (%@)"
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Monto (sat)"
+            "value": "Monto (%@)"
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "مبلغ (sat)"
+            "value": "مبلغ (%@)"
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Summa (sat)"
+            "value": "Summa (%@)"
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Halaga (sat)"
+            "value": "Halaga (%@)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Montant (sat)"
+            "value": "Montant (%@)"
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "રકમ (sat)"
+            "value": "રકમ (%@)"
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adadi (sat)"
+            "value": "Adadi (%@)"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "סכום (sat)"
+            "value": "סכום (%@)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "राशि (sat)"
+            "value": "राशि (%@)"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Iznos (sat)"
+            "value": "Iznos (%@)"
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Összeg (sat)"
+            "value": "Összeg (%@)"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jumlah (sat)"
+            "value": "Jumlah (%@)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Importo (sat)"
+            "value": "Importo (%@)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "金額 (sat)"
+            "value": "金額 (%@)"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "თანხა (sat)"
+            "value": "თანხა (%@)"
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Сома (sat)"
+            "value": "Сома (%@)"
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "ចំនួនទឹកប្រាក់ (sat)"
+            "value": "ចំនួនទឹកប្រាក់ (%@)"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ಮೊತ್ತ (sat)"
+            "value": "ಮೊತ್ತ (%@)"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "금액 (sat)"
+            "value": "금액 (%@)"
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "തുക (sat)"
+            "value": "തുക (%@)"
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "रक्कम (sat)"
+            "value": "रक्कम (%@)"
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jumlah (sat)"
+            "value": "Jumlah (%@)"
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ပမာဏ (sat)"
+            "value": "ပမာဏ (%@)"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Beløp (sat)"
+            "value": "Beløp (%@)"
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "रकम (sat)"
+            "value": "रकम (%@)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bedrag (sat)"
+            "value": "Bedrag (%@)"
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "ਰਕਮ (sat)"
+            "value": "ਰਕਮ (%@)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kwota (sat)"
+            "value": "Kwota (%@)"
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "اندازه (سات)"
+            "value": "اندازه (%@)"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Valor (sat)"
+            "value": "Valor (%@)"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Montante (sat)"
+            "value": "Montante (%@)"
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sumă (sat)"
+            "value": "Sumă (%@)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Сумма (sat)"
+            "value": "Сумма (%@)"
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "මුදල (sat)"
+            "value": "මුදල (%@)"
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Износ (sat)"
+            "value": "Износ (%@)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Belopp (sat)"
+            "value": "Belopp (%@)"
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kiasi (sat)"
+            "value": "Kiasi (%@)"
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "தொகை (sat)"
+            "value": "தொகை (%@)"
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "మొత్తం (sat)"
+            "value": "మొత్తం (%@)"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "จำนวน (sat)"
+            "value": "จำนวน (%@)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tutar (sat)"
+            "value": "Tutar (%@)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Сума (sat)"
+            "value": "Сума (%@)"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "رقم (sat)"
+            "value": "رقم (%@)"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "Miqdor (sat)"
+            "value": "Miqdor (%@)"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Số lượng (sat)"
+            "value": "Số lượng (%@)"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "金額（sat）"
+            "value": "金額（%@）"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "金额 (sat)"
+            "value": "金额 (%@)"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "金額 (sat)"
+            "value": "金額 (%@)"
           }
         }
       }
