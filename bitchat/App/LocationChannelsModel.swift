@@ -140,21 +140,31 @@ final class LocationChannelsModel {
     /// keeping saved teleport state intact when no current regional fix is
     /// loaded (for example after location permission is revoked).
     func selectPlaceChannel(_ channel: GeohashChannel) {
+        let trimmed = channel.geohash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Geohash.isValidGeohash(trimmed) else {
+            return
+        }
+        let normalized = trimmed.lowercased()
+        let canonical = GeohashChannel(
+            level: GeohashCoverage.level(forLength: normalized.count),
+            geohash: normalized
+        )
         // Only set the mark: select(_:) clears it when the manager's own current
         // fix covers the cell, while this mirror can lag the manager by a hop.
         if !availableChannels.isEmpty,
-           !availableChannels.contains(where: { $0.geohash == channel.geohash }) {
-            markTeleported(for: channel.geohash, true)
+           !availableChannels.contains(where: { $0.geohash == normalized }) {
+            markTeleported(for: normalized, true)
         }
-        select(.location(channel))
+        select(.location(canonical))
     }
 
     @discardableResult
     func openLocationChannel(for geohash: String) -> GeohashChannel? {
-        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Geohash.isValidGeohash(normalized) else {
+        let trimmed = geohash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Geohash.isValidGeohash(trimmed) else {
             return nil
         }
+        let normalized = trimmed.lowercased()
 
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         selectPlaceChannel(channel)
@@ -163,10 +173,11 @@ final class LocationChannelsModel {
 
     @discardableResult
     func teleport(to geohash: String) -> GeohashChannel? {
-        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Geohash.isValidGeohash(normalized) else {
+        let trimmed = geohash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Geohash.isValidGeohash(trimmed) else {
             return nil
         }
+        let normalized = trimmed.lowercased()
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         // Always mark: select(_:) clears the mark when the manager's own current
         // fix covers the cell, while this mirror can lag the manager by a hop.
