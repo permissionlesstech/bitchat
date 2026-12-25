@@ -134,9 +134,11 @@ final class CashuWalletStore {
         var cachedKeysets: [String: [String: [Int: String]]]
         /// mintURL -> keysetID -> NUT-02 input_fee_ppk
         var cachedKeysetFees: [String: [String: Int]]
+        /// mintURL -> keysetID -> lowercased unit (used to scope offline short v2 DLEQ lookups)
+        var cachedKeysetUnits: [String: [String: String]]
         var transactions: [CashuWalletTransaction]
         var pendingSwaps: [PendingSwapIntent]
-        /// Original input proof IDs (`mintURL|keysetID|secret`) already swapped online
+        /// Original input proof IDs (`mintURL||secret`) already swapped online
         /// so retrying a partially failed multi-mint V3 token skips completed entries.
         var claimedInputProofIDs: [String]
         /// Canonical mint URLs explicitly approved by the user for mint contact.
@@ -147,6 +149,7 @@ final class CashuWalletStore {
             proofs: [StoredCashuProof] = [],
             cachedKeysets: [String: [String: [Int: String]]] = [:],
             cachedKeysetFees: [String: [String: Int]] = [:],
+            cachedKeysetUnits: [String: [String: String]] = [:],
             transactions: [CashuWalletTransaction] = [],
             pendingSwaps: [PendingSwapIntent] = [],
             claimedInputProofIDs: [String] = [],
@@ -156,6 +159,7 @@ final class CashuWalletStore {
             self.proofs = proofs
             self.cachedKeysets = cachedKeysets
             self.cachedKeysetFees = cachedKeysetFees
+            self.cachedKeysetUnits = cachedKeysetUnits
             self.transactions = transactions
             self.pendingSwaps = pendingSwaps
             self.claimedInputProofIDs = claimedInputProofIDs
@@ -163,7 +167,7 @@ final class CashuWalletStore {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case version, proofs, cachedKeysets, cachedKeysetFees, transactions, pendingSwaps, claimedInputProofIDs
+            case version, proofs, cachedKeysets, cachedKeysetFees, cachedKeysetUnits, transactions, pendingSwaps, claimedInputProofIDs
             case trustedMintURLs
         }
 
@@ -173,6 +177,7 @@ final class CashuWalletStore {
             proofs = try c.decode([StoredCashuProof].self, forKey: .proofs)
             cachedKeysets = try c.decode([String: [String: [Int: String]]].self, forKey: .cachedKeysets)
             cachedKeysetFees = try c.decodeIfPresent([String: [String: Int]].self, forKey: .cachedKeysetFees) ?? [:]
+            cachedKeysetUnits = try c.decodeIfPresent([String: [String: String]].self, forKey: .cachedKeysetUnits) ?? [:]
             transactions = try c.decode([CashuWalletTransaction].self, forKey: .transactions)
             pendingSwaps = try c.decodeIfPresent([PendingSwapIntent].self, forKey: .pendingSwaps) ?? []
             claimedInputProofIDs = try c.decodeIfPresent([String].self, forKey: .claimedInputProofIDs) ?? []
@@ -225,8 +230,18 @@ final class CashuWalletStore {
     var isSyncing: Bool = false
     var lastSyncError: String?
 
+    struct VerifiedKeysetMetadata: Equatable {
+        let unit: String
+        let inputFeePPK: Int
+    }
+
     @ObservationIgnored var cachedKeysets: [String: [String: [Int: String]]] = [:]
     @ObservationIgnored var cachedKeysetFees: [String: [String: Int]] = [:]
+    @ObservationIgnored var cachedKeysetUnits: [String: [String: String]] = [:]
+    /// Cryptographically verified NUT-02 v2 metadata populated strictly from
+    /// `fetchVerifiedKeyset` so unverified `/v1/keysets` rows or `cacheKeyset`
+    /// can never bypass commitment verification.
+    @ObservationIgnored var verifiedV2KeysetMetadata: [String: [String: VerifiedKeysetMetadata]] = [:]
     /// Canonical mint URLs explicitly approved by the user for mint contact.
     @ObservationIgnored var trustedMintURLs: Set<String> = []
     @ObservationIgnored let keychain: KeychainManagerProtocol
@@ -539,11 +554,15 @@ final class CashuWalletStore {
     }
 
     /// Pre-caches a mint's keyset public keys for offline NUT-12 DLEQ verification and NUT-03 swaps.
-    func cacheKeyset(mintURL: String, keysetID: String, keys: [Int: String]) {
+    func cacheKeyset(mintURL: String, keysetID: String, unit: String? = nil, keys: [Int: String]) {
         _ = reloadIfNeeded()
         guard !loadUnavailable else { return }
         let canonicalMint = CashuProtocol.canonicalMintURL(mintURL)
-        cachedKeysets[canonicalMint, default: [:]][keysetID] = keys
+        let normalizedKeysetID = Self.normalizedKeysetIDKey(keysetID)
+        cachedKeysets[canonicalMint, default: [:]][normalizedKeysetID] = keys
+        if let unit, !unit.isEmpty {
+            cachedKeysetUnits[canonicalMint, default: [:]][normalizedKeysetID] = unit.lowercased()
+        }
         persistToDisk()
     }
 
@@ -562,6 +581,8 @@ final class CashuWalletStore {
         swapRecoveryBackoff.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         cachedKeysetFees.removeAll(keepingCapacity: false)
+        cachedKeysetUnits.removeAll(keepingCapacity: false)
+        verifiedV2KeysetMetadata.removeAll(keepingCapacity: false)
         trustedMintURLs.removeAll(keepingCapacity: false)
         cachedKnownProofIDs.removeAll(keepingCapacity: false)
         cachedReceivedTokenStrings.removeAll(keepingCapacity: false)

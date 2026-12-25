@@ -57,7 +57,8 @@ extension CashuWalletStore {
         for (rawMint, ksMap) in raw.cachedKeysets {
             let canon = CashuProtocol.canonicalMintURL(rawMint)
             for (ksID, denomMap) in ksMap {
-                normalizedKeysets[canon, default: [:]][ksID, default: [:]].merge(denomMap) { _, new in new }
+                let normalizedID = normalizedKeysetIDKey(ksID)
+                normalizedKeysets[canon, default: [:]][normalizedID, default: [:]].merge(denomMap) { _, new in new }
             }
         }
 
@@ -65,7 +66,19 @@ extension CashuWalletStore {
         for (rawMint, feeMap) in raw.cachedKeysetFees {
             let canon = CashuProtocol.canonicalMintURL(rawMint)
             for (ksID, fee) in feeMap {
-                normalizedFees[canon, default: [:]][ksID] = min(CashuKeysetInfo.maxInputFeePPK, max(0, fee))
+                let normalizedID = normalizedKeysetIDKey(ksID)
+                guard !normalizedID.isEmpty, !isShortV2KeysetID(normalizedID) else { continue }
+                normalizedFees[canon, default: [:]][normalizedID] = min(CashuKeysetInfo.maxInputFeePPK, max(0, fee))
+            }
+        }
+
+        var normalizedUnits: [String: [String: String]] = [:]
+        for (rawMint, unitMap) in raw.cachedKeysetUnits {
+            let canon = CashuProtocol.canonicalMintURL(rawMint)
+            for (ksID, unit) in unitMap where !unit.isEmpty {
+                let normalizedID = normalizedKeysetIDKey(ksID)
+                guard !normalizedID.isEmpty, !isShortV2KeysetID(normalizedID) else { continue }
+                normalizedUnits[canon, default: [:]][normalizedID] = unit.lowercased()
             }
         }
 
@@ -94,6 +107,7 @@ extension CashuWalletStore {
             proofs: dedupedProofs,
             cachedKeysets: normalizedKeysets,
             cachedKeysetFees: normalizedFees,
+            cachedKeysetUnits: normalizedUnits,
             transactions: raw.transactions,
             pendingSwaps: raw.pendingSwaps,
             claimedInputProofIDs: normalizedClaimedIDs,
@@ -165,6 +179,7 @@ extension CashuWalletStore {
             self.proofs = snapshot.proofs
             self.cachedKeysets = snapshot.cachedKeysets
             self.cachedKeysetFees = snapshot.cachedKeysetFees
+            self.cachedKeysetUnits = snapshot.cachedKeysetUnits
             self.transactions = persistMetadata ? snapshot.transactions : []
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
@@ -202,6 +217,7 @@ extension CashuWalletStore {
             proofs: proofs,
             cachedKeysets: cachedKeysets,
             cachedKeysetFees: cachedKeysetFees,
+            cachedKeysetUnits: cachedKeysetUnits,
             transactions: persistedTransactions,
             pendingSwaps: pendingSwaps,
             claimedInputProofIDs: claimedInputProofIDs,

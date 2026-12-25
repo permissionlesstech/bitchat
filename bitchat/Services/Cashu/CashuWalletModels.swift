@@ -16,8 +16,8 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
         makeID(canonicalMintURL: CashuProtocol.canonicalMintURL(mintURL), keysetID: keysetID, secret: secret)
     }
 
-    static func makeID(canonicalMintURL: String, keysetID: String, secret: String) -> String {
-        "\(canonicalMintURL)|\(keysetID)|\(secret)"
+    static func makeID(canonicalMintURL: String, keysetID _: String, secret: String) -> String {
+        "\(canonicalMintURL)||\(secret)"
     }
 
     /// Cached in-memory canonical proof ID (omitted from `CodingKeys` so JSON

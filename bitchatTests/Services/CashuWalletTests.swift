@@ -14,8 +14,10 @@ import Testing
 
 /// Deterministic in-memory Cashu mint for unit-testing full BDHKE / NUT-03 / NUT-07 flows without network.
 private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable {
-    let keysetID = "00ad268c4d1f5826"
-    let unit = "sat"
+    let keysetID: String
+    let unit: String
+    var extraKeysets: [CashuKeysetInfo] = []
+    var requireExactKeysetIDInSwap = false
     var isOffline = false
     var inputFeePPK = 0
     var dropNextSwapResponse = false
@@ -25,6 +27,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var rejectSwapOnceForMintURL: String?
     var swapOverrideError: CashuMintError?
     var fetchKeysOverrideError: CashuMintError?
+    var fetchVerifiedKeysetOverrideError: CashuMintError?
+    var fetchVerifiedKeysetErrorByID: [String: CashuMintError] = [:]
+    var verifiedMetadataUnitOverride: String?
+    var verifiedMetadataFeeOverride: Int?
     var restoreOverrideError: CashuMintError?
     var checkStatesOverrideError: CashuMintError?
     var forceCheckStatesUnspent = false
@@ -34,8 +40,12 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var onCheckStates: (@Sendable () async -> Void)?
     private var _fetchKeysCallCount = 0
     private var _checkStatesCallCount = 0
+    private var _swapCallCount = 0
+    private var _lastSwapInputKeysetIDs: [String] = []
     var fetchKeysCallCount: Int { lock.withLock { _fetchKeysCallCount } }
     var checkStatesCallCount: Int { lock.withLock { _checkStatesCallCount } }
+    var swapCallCount: Int { lock.withLock { _swapCallCount } }
+    var lastSwapInputKeysetIDs: [String] { lock.withLock { _lastSwapInputKeysetIDs } }
     var hasPendingDropError: Bool { lock.withLock { dropNextSwapResponseError != nil } }
     private var _restoreCallCount = 0
     var restoreCallCount: Int { lock.withLock { _restoreCallCount } }
@@ -47,7 +57,13 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     private var pendingSecrets: Set<String> = []
     private var issuedSignaturesByB: [String: (CashuBlindedMessage, CashuBlindSignature)] = [:]
 
-    init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]) throws {
+    init(
+        keysetID: String = "00ad268c4d1f5826",
+        unit: String = "sat",
+        amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+    ) throws {
+        self.keysetID = keysetID
+        self.unit = unit
         for amount in amounts {
             let key = try BitSecp256k1.SchnorrPrivateKey()
             let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
@@ -107,7 +123,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             await hook()
         }
         if isOffline { throw CashuMintError.torUnavailable }
-        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: inputFeePPK)]
+        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: inputFeePPK)] + extraKeysets
     }
 
     func fetchKeys(mintURL _: String, keysetID _: String) async throws -> [Int: String] {
@@ -120,9 +136,38 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         return pubKeysByAmount.filter { !omitted.contains($0.key) }
     }
 
+    func fetchVerifiedKeyset(mintURL: String, keysetID: String) async throws -> CashuVerifiedKeysetMetadata {
+        if isOffline { throw CashuMintError.torUnavailable }
+        let (overrideErr, perIDErr, unitOverride, feeOverride) = lock.withLock {
+            (
+                fetchVerifiedKeysetOverrideError,
+                fetchVerifiedKeysetErrorByID[keysetID.lowercased()],
+                verifiedMetadataUnitOverride,
+                verifiedMetadataFeeOverride
+            )
+        }
+        if let perIDErr { throw perIDErr }
+        if let overrideErr { throw overrideErr }
+        let keys = try await fetchKeys(mintURL: mintURL, keysetID: keysetID)
+        return CashuVerifiedKeysetMetadata(
+            id: keysetID.lowercased(),
+            unit: unitOverride ?? unit,
+            inputFeePPK: feeOverride ?? inputFeePPK,
+            finalExpiry: nil,
+            keys: keys
+        )
+    }
+
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
         try Task.checkCancellation()
+        lock.withLock {
+            _swapCallCount += 1
+            _lastSwapInputKeysetIDs = inputs.map(\.id)
+        }
         if isOffline { throw CashuMintError.torUnavailable }
+        if requireExactKeysetIDInSwap, inputs.contains(where: { $0.id != keysetID }) {
+            throw CashuMintError.httpError(422)
+        }
         if let override = lock.withLock({ swapOverrideError }) {
             throw override
         }
@@ -141,7 +186,12 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         }
         let inputTotal = inputs.reduce(0) { $0 + $1.amount }
         let outputTotal = outputs.reduce(0) { $0 + $1.amount }
-        let expectedFee = inputFeePPK == 0 ? 0 : ((inputs.count * inputFeePPK) + 999) / 1000
+        var feeByID: [String: Int] = [keysetID: inputFeePPK]
+        for extra in extraKeysets {
+            feeByID[extra.id] = extra.inputFeePPK
+        }
+        let totalPPK = inputs.reduce(0) { $0 + (feeByID[$1.id] ?? inputFeePPK) }
+        let expectedFee = totalPPK == 0 ? 0 : (totalPPK + 999) / 1000
         guard inputTotal - expectedFee == outputTotal else {
             throw CashuMintError.mintRejected("Inputs minus fees do not equal outputs")
         }
@@ -3045,6 +3095,1236 @@ struct CashuWalletTests {
         #expect(!store.cancelUnsentPreparedToken(wipedToken))
     }
 
+    @MainActor
+    private static func makeTempWalletStore(
+        mintClient: CashuMintClientProtocol,
+        tempDir: URL
+    ) -> CashuWalletStore {
+        CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mintClient
+        )
+    }
+
+    @Test @MainActor func v4TokenWithShortKeysetIDv2ExpandsBeforeFeeAndSwap() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.inputFeePPK = 1000 // 1 sat per input proof
+        mint.requireExactKeysetIDInSwap = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-short-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let fullProof = try mint.mintProof(amount: 64, secret: "v2-short-online-64")
+        let shortProof = CashuProof(
+            id: shortV2ID,
+            amount: fullProof.amount,
+            secret: fullProof.secret,
+            C: fullProof.C,
+            dleq: fullProof.dleq
+        )
+        let rawToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "v2-short", proofs: [shortProof])
+        )
+
+        let outcome = try await store.claimToken(rawToken, allowUntrustedMint: true)
+        guard case .claimedOnline(let netAmount, let unit, _) = outcome else {
+            Issue.record("Expected online claim after expanding short keyset ID v2, got \(outcome)")
+            return
+        }
+        #expect(netAmount == 63)
+        #expect(unit == "sat")
+        #expect(mint.lastSwapInputKeysetIDs == [fullV2ID])
+        #expect(store.spendableBalance() == 63)
+        let unspentProofs = store.proofs.filter { $0.status == .unspent }
+        #expect(!unspentProofs.isEmpty)
+        #expect(unspentProofs.allSatisfy { $0.proof.id == fullV2ID })
+        #expect(store.isTokenClaimed(rawToken))
+    }
+
+    @Test @MainActor func offlineV4ShortKeysetIDv2VerifiesDLEQAgainstCachedFullKeysetAndSyncsOnline() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.inputFeePPK = 1000
+        mint.requireExactKeysetIDInSwap = true
+        mint.isOffline = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+
+        let fullProof = try mint.mintProof(amount: 64, secret: "v2-short-offline-64", withDLEQ: true)
+        let shortProof = CashuProof(
+            id: shortV2ID,
+            amount: fullProof.amount,
+            secret: fullProof.secret,
+            C: fullProof.C,
+            dleq: fullProof.dleq
+        )
+        let rawToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "v2-offline", proofs: [shortProof])
+        )
+
+        let offlineOutcome = try await store.claimToken(rawToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        guard case .savedOfflinePendingSwap(let pendingAmount, let unit, _, let dleqVerified) = offlineOutcome else {
+            Issue.record("Expected offline pending swap, got \(offlineOutcome)")
+            return
+        }
+        #expect(pendingAmount == 64)
+        #expect(unit == "sat")
+        #expect(dleqVerified)
+
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+        #expect(store.lastSyncError == nil)
+        #expect(mint.lastSwapInputKeysetIDs == [fullV2ID])
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        #expect(store.spendableBalance() == 63)
+        #expect(store.transactions.first { $0.memo == "v2-offline" }?.state == .confirmed)
+        #expect(store.isTokenClaimed(rawToken))
+    }
+
+    @Test @MainActor func unknownShortKeysetIDv2RejectsBeforeSwapWithSpecificError() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let unknownShortID = "01deadbeef010203"
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-unknown-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let proof = try mint.mintProof(amount: 16, secret: "v2-unknown-16")
+        let badToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: unknownShortID, amount: proof.amount, secret: proof.secret, C: proof.C, dleq: nil)]
+            )
+        )
+        do {
+            _ = try await store.claimToken(badToken, allowUntrustedMint: true)
+            Issue.record("Expected unknown short keyset ID to fail before swap")
+        } catch CashuWalletError.mintSwapFailed(let message) {
+            #expect(message.contains("does not recognize"))
+            #expect(mint.swapCallCount == 0)
+        }
+    }
+
+    @Test @MainActor func ambiguousShortKeysetIDv2RejectsBeforeSwapWithSpecificError() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let collidingV2ID = "01fc0ec0e59cd6faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.extraKeysets = [CashuKeysetInfo(id: collidingV2ID, unit: "sat", active: false, inputFeePPK: 0)]
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-ambiguous-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let proof = try mint.mintProof(amount: 16, secret: "v2-ambiguous-16")
+        let collidingToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: shortV2ID, amount: proof.amount, secret: proof.secret, C: proof.C, dleq: nil)]
+            )
+        )
+        do {
+            _ = try await store.claimToken(collidingToken, allowUntrustedMint: true)
+            Issue.record("Expected ambiguous short keyset ID to fail before swap")
+        } catch CashuWalletError.mintSwapFailed(let message) {
+            #expect(message.contains("Ambiguous"))
+            #expect(mint.swapCallCount == 0)
+        }
+    }
+
+    @Test @MainActor func duplicateIdenticalKeysetRowInKeysetsDeduplicatesAndSwaps() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.extraKeysets = [CashuKeysetInfo(id: fullV2ID.uppercased(), unit: "sat", active: true, inputFeePPK: 0)]
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-dup-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let proof = try mint.mintProof(amount: 16, secret: "v2-dup-16")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: shortV2ID, amount: proof.amount, secret: proof.secret, C: proof.C, dleq: nil)]
+            )
+        )
+        let outcome = try await store.claimToken(token, allowUntrustedMint: true)
+        guard case .claimedOnline(let amount, _, _) = outcome else {
+            Issue.record("Expected duplicate keyset row to deduplicate cleanly, got \(outcome)")
+            return
+        }
+        #expect(amount == 16)
+        #expect(mint.lastSwapInputKeysetIDs == [fullV2ID])
+    }
+
+    @Test @MainActor func collidingKeysetOfDifferentUnitIsRejectedPerNUT00() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let collidingUSDID = "01fc0ec0e59cd6faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.extraKeysets = [CashuKeysetInfo(id: collidingUSDID, unit: "usd", active: true, inputFeePPK: 0)]
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-unit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let proof = try mint.mintProof(amount: 16, secret: "v2-unit-16")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: shortV2ID, amount: proof.amount, secret: proof.secret, C: proof.C, dleq: nil)]
+            )
+        )
+        do {
+            _ = try await store.claimToken(token, allowUntrustedMint: true)
+            Issue.record("Expected cross-unit short keyset ID collision to fail per NUT-00")
+        } catch CashuWalletError.mintSwapFailed(let message) {
+            #expect(message.contains("Ambiguous"))
+            #expect(mint.swapCallCount == 0)
+        }
+    }
+
+    @Test @MainActor func offlinePendingClaimBatchIsolatesUnknownShortKeysetIDSoHealthySiblingsSettle() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let unknownShortID = "01deadbeef010203"
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+        mint.isOffline = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-poison-unknown-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let goodProof = try mint.mintProof(amount: 16, secret: "healthy-v2-16")
+        let poisonProof = try mint.mintProof(amount: 8, secret: "poison-unknown-8")
+        let goodToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "good",
+                proofs: [CashuProof(id: shortV2ID, amount: goodProof.amount, secret: goodProof.secret, C: goodProof.C, dleq: goodProof.dleq)]
+            )
+        )
+        let poisonToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "poison",
+                proofs: [CashuProof(id: unknownShortID, amount: poisonProof.amount, secret: poisonProof.secret, C: poisonProof.C, dleq: nil)]
+            )
+        )
+        _ = try await store.claimToken(goodToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        _ = try await store.claimToken(poisonToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+
+        #expect(store.spendableBalance() == 16)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 8)
+        #expect(store.transactions.first { $0.memo == "good" }?.state == .confirmed)
+        #expect(store.transactions.first { $0.memo == "poison" }?.state == .pendingOffline)
+        #expect(store.proofs.contains { $0.proof.secret == poisonProof.secret && $0.status == .pendingClaim })
+    }
+
+    @Test @MainActor func offlinePendingClaimBatchIsolatesAmbiguousShortKeysetIDSoHealthySiblingsSettle() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let collidingA = "01abcdef0123456711111111111111111111111111111111111111111111111111"
+        let collidingB = "01abcdef0123456722222222222222222222222222222222222222222222222222"
+        let shortGood = String(fullV2ID.prefix(16))
+        let shortAmbiguous = String(collidingA.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.extraKeysets = [
+            CashuKeysetInfo(id: collidingA, unit: "sat", active: false, inputFeePPK: 0),
+            CashuKeysetInfo(id: collidingB, unit: "sat", active: false, inputFeePPK: 0)
+        ]
+        mint.requireExactKeysetIDInSwap = true
+        mint.isOffline = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-poison-ambig-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let goodProof = try mint.mintProof(amount: 16, secret: "healthy-ambig-16")
+        let ambigProof = try mint.mintProof(amount: 4, secret: "poison-ambig-4")
+        let goodToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "good-ambig",
+                proofs: [CashuProof(id: shortGood, amount: goodProof.amount, secret: goodProof.secret, C: goodProof.C, dleq: goodProof.dleq)]
+            )
+        )
+        let ambigToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "poison-ambig",
+                proofs: [CashuProof(id: shortAmbiguous, amount: ambigProof.amount, secret: ambigProof.secret, C: ambigProof.C, dleq: nil)]
+            )
+        )
+        _ = try await store.claimToken(goodToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        _ = try await store.claimToken(ambigToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+
+        #expect(store.spendableBalance() == 16)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 4)
+        #expect(store.transactions.first { $0.memo == "good-ambig" }?.state == .confirmed)
+        #expect(store.transactions.first { $0.memo == "poison-ambig" }?.state == .pendingOffline)
+    }
+
+    @Test @MainActor func claimingShortV2TokenBlocksFullIDReplayOfflineAndOnline() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-replay-s2f-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+
+        let fullProof = try mint.mintProof(amount: 32, secret: "replay-s2f-32", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let shortToken = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof]))
+        let fullToken = try CashuProtocol.encodeV3Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [fullProof]))
+
+        _ = try await store.claimToken(shortToken, allowUntrustedMint: true)
+        #expect(store.isTokenClaimed(shortToken))
+        #expect(store.isTokenClaimed(fullToken))
+
+        let swapsBefore = mint.swapCallCount
+        let offlineReplay = try await store.claimToken(fullToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        let onlineReplay = try await store.claimToken(fullToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+        #expect(offlineReplay == .alreadyClaimed)
+        #expect(onlineReplay == .alreadyClaimed)
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        #expect(store.spendableBalance() == 32)
+        #expect(mint.swapCallCount == swapsBefore)
+    }
+
+    @Test @MainActor func claimingFullV2TokenBlocksShortIDReplayOfflineAndOnline() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-replay-f2s-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+
+        let fullProof = try mint.mintProof(amount: 32, secret: "replay-f2s-32", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let fullToken = try CashuProtocol.encodeV3Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [fullProof]))
+        let shortToken = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof]))
+
+        _ = try await store.claimToken(fullToken, allowUntrustedMint: true)
+        #expect(store.isTokenClaimed(fullToken))
+        #expect(store.isTokenClaimed(shortToken))
+
+        let swapsBefore = mint.swapCallCount
+        let offlineReplay = try await store.claimToken(shortToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        let onlineReplay = try await store.claimToken(shortToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+        #expect(offlineReplay == .alreadyClaimed)
+        #expect(onlineReplay == .alreadyClaimed)
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        #expect(store.spendableBalance() == 32)
+        #expect(mint.swapCallCount == swapsBefore)
+    }
+
+    @Test @MainActor func spentShortV2ProofBlocksFullIDOfflineReplay() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.isOffline = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-spent-replay-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+
+        let fullProof = try mint.mintProof(amount: 16, secret: "spent-elsewhere-16", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let shortToken = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof]))
+        let fullToken = try CashuProtocol.encodeV3Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [fullProof]))
+
+        _ = try await store.claimToken(shortToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        mint.markSpentElsewhere(secret: fullProof.secret)
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == fullProof.secret && $0.status == .spent })
+
+        do {
+            _ = try await store.claimToken(fullToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+            Issue.record("Expected spent proof replayed with full keyset ID to throw already spent")
+        } catch CashuWalletError.mintSwapFailed(let message) {
+            #expect(message.contains("already been spent"))
+            #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        }
+    }
+
+    @Test @MainActor func offlineDLEQRejectsAmbiguousCollidingShortV2Keysets() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let collidingV2ID = "01fc0ec0e59cd6faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.isOffline = true
+        let fullProof = try mint.mintProof(amount: 16, secret: "dleq-ambig-16", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-dleq-ambig-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+        store.cacheKeyset(mintURL: mintURL, keysetID: collidingV2ID, unit: "usd", keys: mint.keysetPublicKeys())
+        let token = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof]))
+        guard case .savedOfflinePendingSwap(_, _, _, let dleqVerified) = try await store.claimToken(token, attemptOnlineSwap: false, allowUntrustedMint: true) else {
+            Issue.record("Expected offline pending swap")
+            return
+        }
+        #expect(!dleqVerified)
+    }
+
+    @Test @MainActor func offlineDLEQRejectsUnknownShortV2Keyset() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let otherV2ID = "0199999999999999bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.isOffline = true
+        let fullProof = try mint.mintProof(amount: 16, secret: "dleq-miss-16", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-dleq-miss-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: otherV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+        let token = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof]))
+        guard case .savedOfflinePendingSwap(_, _, _, let dleqVerified) = try await store.claimToken(token, attemptOnlineSwap: false, allowUntrustedMint: true) else {
+            Issue.record("Expected offline pending swap")
+            return
+        }
+        #expect(!dleqVerified)
+    }
+
+    @Test @MainActor func offlineDLEQFailsClosedWhenCachedV2KeysetLacksUnitMetadata() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.isOffline = true
+        let fullProof = try mint.mintProof(amount: 16, secret: "dleq-nounit-16", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-dleq-nounit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, keys: mint.keysetPublicKeys())
+        let token = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof]))
+        guard case .savedOfflinePendingSwap(_, _, _, let dleqVerified) = try await store.claimToken(token, attemptOnlineSwap: false, allowUntrustedMint: true) else {
+            Issue.record("Expected offline pending swap")
+            return
+        }
+        #expect(!dleqVerified)
+    }
+
+    @Test @MainActor func offlineDLEQRejectsCrossUnitSpoofedShortV2Token() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.isOffline = true
+        let fullProof = try mint.mintProof(amount: 16, secret: "dleq-xunit-16", withDLEQ: true)
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-dleq-xunit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+        store.cacheKeyset(mintURL: mintURL, keysetID: fullV2ID, unit: "sat", keys: mint.keysetPublicKeys())
+        let spoofedToken = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "usd", memo: nil, proofs: [shortProof]))
+        guard case .savedOfflinePendingSwap(_, _, _, let dleqVerified) = try await store.claimToken(spoofedToken, attemptOnlineSwap: false, allowUntrustedMint: true) else {
+            Issue.record("Expected offline pending swap")
+            return
+        }
+        #expect(!dleqVerified)
+    }
+
+    @Test @MainActor func shortV2ExpansionRejectsInflatedFeeBetweenKeysetsAndVerifiedKeys() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.inputFeePPK = 5000 // advertised in /v1/keysets
+        mint.verifiedMetadataFeeOverride = 0 // committed in /v1/keys/{id}
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-fee-spoof-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let proof = try mint.mintProof(amount: 64, secret: "fee-spoof-64")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: shortV2ID, amount: proof.amount, secret: proof.secret, C: proof.C, dleq: nil)]
+            )
+        )
+        do {
+            _ = try await store.claimToken(token, allowUntrustedMint: true)
+            Issue.record("Expected fee mismatch between /v1/keysets and /v1/keys/{id} to fail")
+        } catch CashuWalletError.mintSwapFailed(let message) {
+            #expect(message.contains("NUT-02 commitment"))
+            #expect(mint.swapCallCount == 0)
+        }
+    }
+
+    @Test @MainActor func shortV2ExpansionSavesPendingClaimWhenFetchVerifiedKeysetReturnsInvalidResponse() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.coinos.io"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.fetchVerifiedKeysetOverrideError = .invalidResponse
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-commit-fail-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let proof = try mint.mintProof(amount: 64, secret: "commit-fail-64")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "coinos-64-key",
+                proofs: [CashuProof(id: shortV2ID, amount: proof.amount, secret: proof.secret, C: proof.C, dleq: nil)]
+            )
+        )
+        let outcome = try await store.claimToken(token, allowUntrustedMint: true)
+        guard case .savedOfflinePendingSwap(let pendingAmount, let unit, _, _) = outcome else {
+            Issue.record("Expected .invalidResponse from fetchVerifiedKeyset to save claim as .pendingClaim for retry, got \(outcome)")
+            return
+        }
+        #expect(pendingAmount == 64)
+        #expect(unit == "sat")
+        #expect(mint.swapCallCount == 0)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 64)
+        #expect(store.proofs.contains { $0.proof.secret == proof.secret && $0.status == .pendingClaim })
+    }
+
+    @Test @MainActor func offlinePendingClaimBatchIsolatesUnreadableShortKeysetMetadataSoHealthySiblingsSettle() async throws {
+        let healthyV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let brokenV2ID = "0199999999999999bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let shortHealthy = String(healthyV2ID.prefix(16))
+        let shortBroken = String(brokenV2ID.prefix(16))
+        let mintURL = "https://mint.coinos.io"
+
+        let mint = try MockCashuMint(keysetID: healthyV2ID)
+        mint.extraKeysets = [
+            CashuKeysetInfo(id: brokenV2ID, unit: "sat", active: false, inputFeePPK: 0)
+        ]
+        mint.fetchVerifiedKeysetErrorByID[brokenV2ID] = .invalidResponse
+        mint.requireExactKeysetIDInSwap = true
+        mint.isOffline = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-poison-invalid-resp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let goodProof = try mint.mintProof(amount: 16, secret: "healthy-invalid-resp-16")
+        let brokenProof = try mint.mintProof(amount: 8, secret: "broken-invalid-resp-8")
+        let goodToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "good-sibling",
+                proofs: [CashuProof(id: shortHealthy, amount: goodProof.amount, secret: goodProof.secret, C: goodProof.C, dleq: goodProof.dleq)]
+            )
+        )
+        let brokenToken = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: "broken-keyset",
+                proofs: [CashuProof(id: shortBroken, amount: brokenProof.amount, secret: brokenProof.secret, C: brokenProof.C, dleq: nil)]
+            )
+        )
+        _ = try await store.claimToken(goodToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        _ = try await store.claimToken(brokenToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+
+        #expect(store.spendableBalance(unit: "sat", mintURL: mintURL) == 16)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 8)
+        #expect(store.transactions.first { $0.memo == "good-sibling" }?.state == .confirmed)
+        #expect(store.transactions.first { $0.memo == "broken-keyset" }?.state == .pendingOffline)
+        #expect(store.proofs.contains { $0.proof.secret == brokenProof.secret && $0.status == .pendingClaim })
+    }
+
+    @Test @MainActor func shortV2ExpansionWithWarmCachedKeysStillRejectsInflatedFeeFromKeysets() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.inputFeePPK = 0
+        mint.requireExactKeysetIDInSwap = true
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-warm-bypass-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let p1 = try mint.mintProof(amount: 32, secret: "warm-legit-32")
+        let token1 = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: shortV2ID, amount: p1.amount, secret: p1.secret, C: p1.C, dleq: nil)]
+            )
+        )
+        _ = try await store.claimToken(token1, allowUntrustedMint: true)
+        let swapsAfterFirst = mint.swapCallCount
+
+        mint.inputFeePPK = 5000
+        mint.verifiedMetadataFeeOverride = 0
+        let p2 = try mint.mintProof(amount: 64, secret: "warm-inflated-64")
+        let token2 = try CashuProtocol.encodeV4Token(
+            CashuToken(
+                mintURL: mintURL,
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(id: shortV2ID, amount: p2.amount, secret: p2.secret, C: p2.C, dleq: nil)]
+            )
+        )
+        do {
+            _ = try await store.claimToken(token2, allowUntrustedMint: true)
+            Issue.record("Expected warm-cache keyset to still reject inflated /v1/keysets fee")
+        } catch CashuWalletError.mintSwapFailed(let message) {
+            #expect(message.contains("NUT-02 commitment"))
+            #expect(mint.swapCallCount == swapsAfterFirst)
+        }
+    }
+
+    @Test @MainActor func legacyBase64KeysetFeeIsPreservedAcrossMergeAndSwap() async throws {
+        let activeHexID = "00ad268c4d1f5826"
+        let legacyBase64ID = "AbCdEfGh1234"
+        let mintURL = "https://mint.legacy.example"
+
+        let mint = try MockCashuMint(keysetID: activeHexID)
+        mint.inputFeePPK = 0
+        mint.extraKeysets = [
+            CashuKeysetInfo(id: legacyBase64ID, unit: "sat", active: false, inputFeePPK: 1000)
+        ]
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-legacy-b64-fee-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let rawProof = try mint.mintProof(amount: 8, secret: "legacy-b64-8")
+        let legacyProof = CashuProof(
+            id: legacyBase64ID,
+            amount: rawProof.amount,
+            secret: rawProof.secret,
+            C: rawProof.C,
+            dleq: nil
+        )
+        let v3Token = try CashuProtocol.encodeV3Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "legacy-b64", proofs: [legacyProof])
+        )
+
+        let outcome = try await store.claimToken(v3Token, allowUntrustedMint: true)
+        guard case .claimedOnline(let netAmount, let unit, _) = outcome else {
+            Issue.record("Expected legacy base64 keyset swap to succeed with 1 sat fee deducted, got \(outcome)")
+            return
+        }
+        #expect(netAmount == 7)
+        #expect(unit == "sat")
+        #expect(store.spendableBalance(unit: "sat", mintURL: mintURL) == 7)
+        #expect(store.cachedKeysetFees[mintURL]?[legacyBase64ID] == 1000)
+    }
+
+    @Test @MainActor func shortV2KeysetIDHelpersEnforceBoundariesASCIIHexInactiveKeysetsAndMixedBatches() throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let collidingV2ID = "01fc0ec0e59cd6faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let v1ID = "00ad268c4d1f5826"
+        let base64ID = "AbCdEfGh1234"
+        let dummyC = "02" + String(repeating: "11", count: 32)
+
+        #expect(CashuWalletStore.isShortV2KeysetID(shortV2ID))
+        #expect(CashuWalletStore.isShortV2KeysetID(shortV2ID.uppercased()))
+        #expect(!CashuWalletStore.isShortV2KeysetID(String(shortV2ID.dropLast())))
+        #expect(!CashuWalletStore.isShortV2KeysetID(shortV2ID + "0"))
+        #expect(!CashuWalletStore.isShortV2KeysetID(fullV2ID))
+        #expect(!CashuWalletStore.isShortV2KeysetID(v1ID))
+        #expect(!CashuWalletStore.isShortV2KeysetID(base64ID))
+        #expect(!CashuWalletStore.isShortV2KeysetID("02fc0ec0e59cd6fa"))
+        #expect(!CashuWalletStore.isShortV2KeysetID("01fc0ec0e59cd6fz"))
+        #expect(!CashuWalletStore.isShortV2KeysetID("01fc0ec0e59cd6f\u{FF10}"))
+
+        #expect(CashuWalletStore.resolveShortKeysetID(shortV2ID, matching: [shortV2ID]) == .notFound)
+        #expect(CashuWalletStore.resolveShortKeysetID(shortV2ID, matching: [fullV2ID, fullV2ID.uppercased()]) == .resolved(fullV2ID))
+        #expect(CashuWalletStore.resolveShortKeysetID(shortV2ID, matching: [fullV2ID, collidingV2ID]) == .ambiguous)
+        #expect(CashuWalletStore.resolveShortKeysetID(v1ID, matching: []) == .resolved(v1ID))
+        #expect(CashuWalletStore.resolveShortKeysetID(fullV2ID, matching: []) == .resolved(fullV2ID))
+
+        let inactiveKeysets = [
+            CashuKeysetInfo(id: fullV2ID, unit: "sat", active: false, inputFeePPK: 100),
+            CashuKeysetInfo(id: v1ID, unit: "sat", active: true, inputFeePPK: 0)
+        ]
+        let shortProof = CashuProof(id: shortV2ID, amount: 16, secret: "m1", C: dummyC, dleq: nil)
+        let v1Proof = CashuProof(id: v1ID, amount: 8, secret: "m2", C: dummyC, dleq: nil)
+        let fullProof = CashuProof(id: fullV2ID, amount: 4, secret: "m3", C: dummyC, dleq: nil)
+        let expanded = try CashuWalletStore.expandShortKeysetIDs(
+            in: [shortProof, v1Proof, fullProof],
+            using: inactiveKeysets,
+            unit: "sat"
+        )
+        #expect(expanded.map(\.id) == [fullV2ID, v1ID, fullV2ID])
+
+        // Direct computeInputFee lookup handles full v2 (case-insensitive hex), v1, and case-sensitive base64.
+        let feeMap = [fullV2ID: 1000, v1ID: 500, base64ID: 1000]
+        let upperFullProof = CashuProof(id: fullV2ID.uppercased(), amount: 64, secret: "s1", C: dummyC, dleq: nil)
+        let b64Proof = CashuProof(id: base64ID, amount: 8, secret: "s2", C: dummyC, dleq: nil)
+        #expect(CashuWalletStore.computeInputFee(for: [upperFullProof], feePPKByKeysetID: feeMap) == 1)
+        #expect(CashuWalletStore.computeInputFee(for: [v1Proof], feePPKByKeysetID: feeMap) == 1)
+        #expect(CashuWalletStore.computeInputFee(for: [b64Proof], feePPKByKeysetID: feeMap) == 1)
+    }
+
+    @Test @MainActor func concurrentShortIDClaimAndFullIDReclaimCannotDoubleSubmitSameProofToMint() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-race-reclaim-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let fullProof = try mint.mintProof(amount: 32, secret: "race-reclaim-32")
+        let sentTxID = "sent-v2-race"
+        store.proofs = [
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: fullProof,
+                status: .pendingSend,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: sentTxID
+            )
+        ]
+        store.transactions = [
+            CashuWalletTransaction(
+                id: sentTxID,
+                direction: .sent,
+                amount: 32,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: Date(),
+                state: .pendingRecipient
+            )
+        ]
+
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let shortToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof])
+        )
+
+        let gate = CashuAsyncGate()
+        defer { Task { await gate.open() } }
+        mint.onFetchKeysets = { await gate.waitFirstOnly() }
+
+        let claimTask = Task { @MainActor in
+            try await store.claimToken(shortToken, allowUntrustedMint: true)
+        }
+        await gate.waitUntilWaiting()
+
+        do {
+            _ = try await store.reclaimSentTransaction(id: sentTxID)
+            Issue.record("Expected concurrent reclaimSentTransaction to be rejected while short-ID claim is in flight")
+        } catch CashuWalletError.transactionNotReclaimable {
+            // Expected synchronous rejection via unified mint||secret proof ID lock.
+        }
+        #expect(mint.swapCallCount == 0)
+
+        await gate.open()
+
+        let claimOutcome = try await claimTask.value
+        guard case .claimedOnline(let amount, _, _) = claimOutcome else {
+            Issue.record("Expected short-ID self-reclaim via claimToken to succeed, got \(claimOutcome)")
+            return
+        }
+        #expect(amount == 32)
+        #expect(mint.swapCallCount == 1)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.reservedProofIDs.isEmpty)
+        #expect(store.inFlightClaimProofIDs.isEmpty)
+        #expect(store.spendableBalance(unit: "sat", mintURL: mintURL) == 32)
+        #expect(store.transactions.first { $0.id == sentTxID }?.state == .failed)
+    }
+
+    @Test @MainActor func concurrentFullIDReclaimBlocksShortIDClaimOnlineAndOffline() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-race-reclaim-reverse-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let fullProof = try mint.mintProof(amount: 32, secret: "race-reclaim-reverse-32")
+        let sentTxID = "sent-v2-race-reverse"
+        store.proofs = [
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: fullProof,
+                status: .pendingSend,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: sentTxID
+            )
+        ]
+        store.transactions = [
+            CashuWalletTransaction(
+                id: sentTxID,
+                direction: .sent,
+                amount: 32,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: Date(),
+                state: .pendingRecipient
+            )
+        ]
+
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let shortToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [shortProof])
+        )
+
+        let gate = CashuAsyncGate()
+        defer { Task { await gate.open() } }
+        mint.onFetchKeysets = { await gate.waitFirstOnly() }
+
+        let reclaimTask = Task { @MainActor in
+            try await store.reclaimSentTransaction(id: sentTxID)
+        }
+        await gate.waitUntilWaiting()
+
+        let offlineOutcome = try await store.claimToken(shortToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        guard case .alreadyClaimed = offlineOutcome else {
+            Issue.record("Expected offline short-ID claim during in-flight full-ID reclaim to return .alreadyClaimed, got \(offlineOutcome)")
+            return
+        }
+        let onlineOutcome = try await store.claimToken(shortToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+        guard case .alreadyClaimed = onlineOutcome else {
+            Issue.record("Expected online short-ID claim during in-flight full-ID reclaim to return .alreadyClaimed, got \(onlineOutcome)")
+            return
+        }
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        #expect(mint.swapCallCount == 0)
+
+        await gate.open()
+
+        let reclaimedAmount = try await reclaimTask.value
+        #expect(reclaimedAmount == 32)
+        #expect(mint.swapCallCount == 1)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.reservedProofIDs.isEmpty)
+        #expect(store.inFlightClaimProofIDs.isEmpty)
+        #expect(store.spendableBalance(unit: "sat", mintURL: mintURL) == 32)
+        #expect(store.transactions.first { $0.id == sentTxID }?.state == .failed)
+    }
+
+    @Test @MainActor func concurrentSwapProofsWithMintRejectsShortAndFullKeysetAliasOfSameSecret() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-race-swap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let fullProof = try mint.mintProof(amount: 16, secret: "race-swap-alias-16")
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+
+        let gate = CashuAsyncGate()
+        defer { Task { await gate.open() } }
+        mint.onFetchKeysets = { await gate.waitFirstOnly() }
+        let gen = store.wipeGeneration
+
+        let firstSwap = Task { @MainActor in
+            try await store.swapProofsWithMint(
+                mintURL: mintURL,
+                unit: "sat",
+                inputProofs: [shortProof],
+                generation: gen,
+                origin: .claim
+            ) { _ in [16] }
+        }
+        await gate.waitUntilWaiting()
+
+        do {
+            _ = try await store.swapProofsWithMint(
+                mintURL: mintURL,
+                unit: "sat",
+                inputProofs: [fullProof],
+                generation: gen,
+                origin: .reclaim
+            ) { _ in [16] }
+            Issue.record("Expected concurrent full-ID swap for the same secret to be rejected by reservation")
+        } catch CashuWalletError.insufficientBalance {
+            // Expected synchronous unified proof ID reservation conflict.
+        }
+        #expect(mint.swapCallCount == 0)
+
+        await gate.open()
+        let result = try await firstSwap.value
+        #expect(result.reduce(0) { $0 + $1.amount } == 16)
+        #expect(mint.swapCallCount == 1)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.reservedProofIDs.isEmpty)
+    }
+
+    @Test @MainActor func shortIDInFlightClaimAndPendingIntentTrackAliasesAcrossReclaimAndSync() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-pending-intent-lock-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let fullProof = try mint.mintProof(amount: 16, secret: "pending-intent-alias-16")
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let unspentProof = try mint.mintProof(amount: 8, secret: "unspent-sheet-balance-8")
+        let sentTxID = "sent-v2-pending-intent"
+        store.proofs = [
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: fullProof,
+                status: .pendingSend,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: sentTxID
+            ),
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: unspentProof,
+                status: .unspent,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: nil
+            )
+        ]
+        store.transactions = [
+            CashuWalletTransaction(
+                id: sentTxID,
+                direction: .sent,
+                amount: 16,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: Date(),
+                state: .pendingRecipient
+            )
+        ]
+
+        // 1. An in-flight short-ID claim must block both full-ID reclaim AND Step 2 of `syncPendingWithMints()`.
+        let shortPID = StoredCashuProof.makeID(mintURL: mintURL, keysetID: shortV2ID, secret: fullProof.secret)
+        let fullPID = StoredCashuProof.makeID(mintURL: mintURL, keysetID: fullV2ID, secret: fullProof.secret)
+        #expect(shortPID == fullPID)
+        store.inFlightClaimProofIDs.insert(shortPID)
+        mint.markSpentElsewhere(secret: fullProof.secret)
+
+        #expect(store.hasPendingReclaimWork(forTxID: sentTxID))
+        do {
+            _ = try await store.reclaimSentTransaction(id: sentTxID)
+            Issue.record("Expected reclaimSentTransaction to be rejected while short-ID claim is in flight")
+        } catch CashuWalletError.transactionNotReclaimable {
+            // Expected synchronous lock rejection via unified proof ID.
+        }
+        #expect(mint.swapCallCount == 0)
+
+        await store.syncPendingWithMints()
+        #expect(mint.checkStatesCallCount == 0)
+        #expect(store.transactions.first { $0.id == sentTxID }?.state == .pendingRecipient)
+        #expect(store.proofs.first { $0.proof.secret == fullProof.secret }?.status == .pendingSend)
+
+        store.inFlightClaimProofIDs.remove(shortPID)
+
+        // 2. Unresolved short-ID PendingSwapIntent tracks hasPendingReclaimWork and isIntentActive across aliases.
+        let draft = try CashuProtocol.blindMessage(amount: 16, keysetID: fullV2ID)
+        let pendingIntent = CashuWalletStore.PendingSwapIntent(
+            id: "short-claim-intent-1",
+            mintURL: mintURL,
+            unit: "sat",
+            keysetID: fullV2ID,
+            inputProofs: [shortProof],
+            drafts: [
+                CashuWalletStore.PendingSwapOutputDraft(
+                    amount: draft.message.amount,
+                    keysetID: draft.message.id,
+                    secret: draft.secret,
+                    blindingFactorHex: draft.blindingFactor.hexEncodedString(),
+                    blindedMessageB_: draft.message.B_
+                )
+            ],
+            createdAt: Date(),
+            origin: .claim
+        )
+        store.pendingSwaps = [pendingIntent]
+        #expect(store.hasPendingReclaimWork(forTxID: sentTxID))
+
+        store.reservedProofIDs.insert(fullPID)
+        #expect(store.isIntentActive(pendingIntent))
+        store.reservedProofIDs.remove(fullPID)
+        #expect(!store.isIntentActive(pendingIntent))
+
+        // 3. CashuWalletSheetView.spendableBalancesByUnit automatically honors unified proof ID locks.
+        let unspentShortPID = StoredCashuProof.makeID(mintURL: mintURL, keysetID: shortV2ID, secret: unspentProof.secret)
+        #expect(CashuWalletSheetView.spendableBalancesByUnit(from: store)["sat"] == 8)
+        store.reservedProofIDs.insert(unspentShortPID)
+        #expect(store.spendableBalance(unit: "sat", mintURL: mintURL) == 0)
+        #expect(CashuWalletSheetView.spendableBalancesByUnit(from: store)["sat"] == nil)
+        store.reservedProofIDs.remove(unspentShortPID)
+        #expect(CashuWalletSheetView.spendableBalancesByUnit(from: store)["sat"] == 8)
+    }
+
+    @Test @MainActor func recoverPendingSwapsReconcilesShortIDIntentAgainstStoredFullIDPendingSend() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-recover-alias-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let spentFullProof = try mint.mintProof(amount: 16, secret: "recover-alias-spent-16")
+        let spentShortProof = CashuProof(id: shortV2ID, amount: spentFullProof.amount, secret: spentFullProof.secret, C: spentFullProof.C, dleq: spentFullProof.dleq)
+        let sentTxSpent = "sent-v2-recover-spent"
+        mint.markSpentElsewhere(secret: spentFullProof.secret)
+
+        let unspentFullProof = try mint.mintProof(amount: 32, secret: "recover-alias-unspent-32")
+        let unspentShortProof = CashuProof(id: shortV2ID, amount: unspentFullProof.amount, secret: unspentFullProof.secret, C: unspentFullProof.C, dleq: unspentFullProof.dleq)
+        let freshFullProof = try mint.mintProof(amount: 8, secret: "recover-alias-fresh-8")
+        let freshShortProof = CashuProof(id: shortV2ID, amount: freshFullProof.amount, secret: freshFullProof.secret, C: freshFullProof.C, dleq: freshFullProof.dleq)
+        let sentTxUnspent = "sent-v2-recover-unspent"
+
+        store.proofs = [
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: spentFullProof,
+                status: .pendingSend,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: sentTxSpent
+            ),
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: unspentFullProof,
+                status: .pendingSend,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: sentTxUnspent
+            )
+        ]
+        store.transactions = [
+            CashuWalletTransaction(
+                id: sentTxSpent,
+                direction: .sent,
+                amount: 16,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: Date(),
+                state: .pendingRecipient
+            ),
+            CashuWalletTransaction(
+                id: sentTxUnspent,
+                direction: .sent,
+                amount: 32,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: Date(),
+                state: .pendingRecipient
+            )
+        ]
+
+        let draftSpent = try CashuProtocol.blindMessage(amount: 16, keysetID: fullV2ID)
+        let draftMixed = try CashuProtocol.blindMessage(amount: 40, keysetID: fullV2ID)
+        store.pendingSwaps = [
+            CashuWalletStore.PendingSwapIntent(
+                id: "short-reclaim-spent",
+                mintURL: mintURL,
+                unit: "sat",
+                keysetID: fullV2ID,
+                inputProofs: [spentShortProof],
+                drafts: [
+                    CashuWalletStore.PendingSwapOutputDraft(
+                        amount: draftSpent.message.amount,
+                        keysetID: draftSpent.message.id,
+                        secret: draftSpent.secret,
+                        blindingFactorHex: draftSpent.blindingFactor.hexEncodedString(),
+                        blindedMessageB_: draftSpent.message.B_
+                    )
+                ],
+                createdAt: Date(),
+                origin: .reclaim,
+                reclaimTransactionID: sentTxSpent
+            ),
+            CashuWalletStore.PendingSwapIntent(
+                id: "short-mixed-unspent",
+                mintURL: mintURL,
+                unit: "sat",
+                keysetID: fullV2ID,
+                inputProofs: [unspentShortProof, freshShortProof],
+                drafts: [
+                    CashuWalletStore.PendingSwapOutputDraft(
+                        amount: draftMixed.message.amount,
+                        keysetID: draftMixed.message.id,
+                        secret: draftMixed.secret,
+                        blindingFactorHex: draftMixed.blindingFactor.hexEncodedString(),
+                        blindedMessageB_: draftMixed.message.B_
+                    )
+                ],
+                createdAt: Date(),
+                origin: .claim
+            )
+        ]
+
+        await store.syncPendingWithMints()
+
+        #expect(store.pendingSwaps.isEmpty)
+        let spentMatching = store.proofs.filter { $0.proof.secret == spentFullProof.secret }
+        #expect(spentMatching.count == 1)
+        #expect(spentMatching.first?.proof.id == fullV2ID)
+        #expect(spentMatching.first?.status == .spent)
+        #expect(store.transactions.first { $0.id == sentTxSpent }?.state == .confirmed)
+
+        let unspentMatching = store.proofs.filter { $0.proof.secret == unspentFullProof.secret }
+        #expect(unspentMatching.count == 1)
+        #expect(unspentMatching.first?.proof.id == fullV2ID)
+        #expect(unspentMatching.first?.status == .pendingSend)
+        #expect(store.transactions.first { $0.id == sentTxUnspent }?.state == .pendingRecipient)
+        #expect(store.spendableBalance(unit: "sat", mintURL: mintURL) == 8)
+    }
+
+    @Test @MainActor func ambiguousSwapDropWithShortKeysetIDv2RecoversViaNUT09AndReconcilesPendingClaim() async throws {
+        let fullV2ID = "01fc0ec0e59cd6fa01b7a88f8cd77fce81fd1e64bca67d752e984992b7a3c3a821"
+        let shortV2ID = String(fullV2ID.prefix(16))
+        let mintURL = "https://mint.minibits.cash/Bitcoin"
+
+        let mint = try MockCashuMint(keysetID: fullV2ID)
+        mint.requireExactKeysetIDInSwap = true
+        mint.isOffline = true
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-v2-nut09-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = Self.makeTempWalletStore(mintClient: mint, tempDir: tempDir)
+
+        let fullProof = try mint.mintProof(amount: 32, secret: "v2-nut09-32")
+        let shortProof = CashuProof(id: shortV2ID, amount: fullProof.amount, secret: fullProof.secret, C: fullProof.C, dleq: fullProof.dleq)
+        let rawToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: "v2-nut09", proofs: [shortProof])
+        )
+        _ = try await store.claimToken(rawToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+
+        mint.isOffline = false
+        mint.dropNextSwapResponse = true
+        await store.syncPendingWithMints()
+        #expect(mint.lastSwapInputKeysetIDs == [fullV2ID])
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.pendingSwapInputIDs.contains(StoredCashuProof.makeID(mintURL: mintURL, keysetID: shortV2ID, secret: fullProof.secret)))
+
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        #expect(store.spendableBalance() == 32)
+        #expect(store.transactions.first { $0.memo == "v2-nut09" }?.state == .confirmed)
+        #expect(store.isTokenClaimed(rawToken))
+    }
+
     private static func historyEntry(
         id: String,
         direction: CashuWalletTransaction.Direction,
@@ -3225,6 +4505,11 @@ private actor CashuAsyncGate {
         await withCheckedContinuation { cont in
             waiters.append(cont)
         }
+    }
+
+    func waitFirstOnly() async {
+        if waitingCount > 0 || isOpen { return }
+        await wait()
     }
 
     func waitCancellable() async throws {
