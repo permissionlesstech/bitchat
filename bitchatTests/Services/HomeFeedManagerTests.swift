@@ -149,11 +149,14 @@ struct HomeFeedManagerTests {
         let coffeeItem = try #require(manager.items.first { $0.id == expiringRoot.id })
         #expect(!manager.isOwn(coffeeItem))
         #expect(manager.replyCount(for: coffeeItem) == 1)
+        #expect(manager.replyCount(for: coffeeItem, excludingAuthors: [reply.pubkey.lowercased()]) == 0)
         #expect(manager.reactions(for: coffeeItem).isEmpty)
         #expect(manager.totalReactionCount(for: coffeeItem) == 0)
 
         // Scope filtering: following has 2, savedPlaces has 0, query filters by text.
         #expect(manager.filteredItems(scope: .following, sort: .latest, filter: .all).count == 2)
+        let ranked = manager.filteredItems(scope: .following, sort: .top, filter: .all, blockedPubkeys: [reply.pubkey.lowercased()])
+        #expect(ranked.map(\.id) == [permanentRoot.id, expiringRoot.id])
         #expect(manager.filteredItems(scope: .savedPlaces, sort: .latest, filter: .all).isEmpty)
         #expect(manager.filteredItems(scope: .all, sort: .latest, filter: .all, query: "antennas").map(\.id) == [permanentRoot.id])
 

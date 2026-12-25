@@ -67,11 +67,8 @@ struct HomeFeedView: View {
         self.injectedFeedManager = feedManager
     }
 
-    private var visibleItems: [HomeFeedItem] {
-        let items = feedManager.filteredItems(scope: scope, sort: sort, filter: filter)
-        let blockedPubkeys = webOfTrust.blockedNostrPubkeys()
-        guard !blockedPubkeys.isEmpty else { return items }
-        return items.filter { !blockedPubkeys.contains($0.note.pubkey.lowercased()) }
+    private func visibleItems(excluding blockedPubkeys: Set<String>) -> [HomeFeedItem] {
+        feedManager.filteredItems(scope: scope, sort: sort, filter: filter, blockedPubkeys: blockedPubkeys)
     }
 
     private var hasAnySources: Bool {
@@ -178,7 +175,8 @@ struct HomeFeedView: View {
     }
 
     private var scrollList: some View {
-        let items = visibleItems
+        let blockedPubkeys = webOfTrust.blockedNostrPubkeys()
+        let items = visibleItems(excluding: blockedPubkeys)
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 scopeAndFilterBar
@@ -230,7 +228,7 @@ struct HomeFeedView: View {
                         HomeFeedPostRow(
                             item: item,
                             isOwn: isOwn,
-                            replyCount: feedManager.replyCount(for: item),
+                            replyCount: feedManager.replyCount(for: item, excludingAuthors: blockedPubkeys),
                             reactions: feedManager.reactions(for: item),
                             postGeohash: postGeohash,
                             placeLabel: placeLabel,

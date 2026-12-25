@@ -336,13 +336,15 @@ final class HomeFeedManager {
         placeManagers[geohash.lowercased()]
     }
 
-    func replyCount(for item: HomeFeedItem) -> Int {
+    func replyCount(for item: HomeFeedItem, excludingAuthors blocked: Set<String> = []) -> Int {
         _ = metadataRevision
         var ids = Set<String>()
         if let gh = item.savedPlaceGeohash, let manager = placeManagers[gh] {
-            for r in manager.replies(forRootID: item.id) { ids.insert(r.id) }
+            for r in manager.replies(forRootID: item.id) where blocked.isEmpty || !blocked.contains(r.pubkey.lowercased()) {
+                ids.insert(r.id)
+            }
         }
-        for r in followingRepliesByRootID[item.id] ?? [] {
+        for r in followingRepliesByRootID[item.id] ?? [] where blocked.isEmpty || !blocked.contains(r.pubkey.lowercased()) {
             ids.insert(r.id)
         }
         return ids.count
@@ -377,7 +379,8 @@ final class HomeFeedManager {
         scope: HomeFeedScope,
         sort: PlaceFeedSort,
         filter: PlaceFeedFilter,
-        query: String = ""
+        query: String = "",
+        blockedPubkeys: Set<String> = []
     ) -> [HomeFeedItem] {
         let scoped = items.filter { item in
             switch scope {
@@ -395,9 +398,10 @@ final class HomeFeedManager {
             sort: sort,
             filter: filter,
             query: query,
+            blockedPubkeys: blockedPubkeys,
             replyCount: { id in
                 guard let item = lookup[id] else { return 0 }
-                return self.replyCount(for: item)
+                return self.replyCount(for: item, excludingAuthors: blockedPubkeys)
             },
             reactionCount: { id in
                 guard let item = lookup[id] else { return 0 }
