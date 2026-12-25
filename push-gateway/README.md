@@ -73,6 +73,12 @@ Cluster environment variables (configured in the shipped `fly.toml` by default):
 - `CLUSTER_ENABLED=false` — disable peer discovery and run standalone.
 - `CLUSTER_SELF_URL` & `CLUSTER_PEERS` — comma-separated static peer URLs for local or non-Fly multi-node testing.
 
+Optional limits. The hourly limits count only pubkeys that are not registered yet, separately on each machine:
+- `REGISTER_MAX_NEW_PER_IP_PER_HOUR` — new pubkeys per client IP (default `120`). The app registers through Tor by default, so many users can share one exit IP.
+- `REGISTER_MAX_NEW_PER_HOUR` — new pubkeys from all IPs together (default `600`).
+- `REGISTER_MIN_POW_BITS` — NIP-13 proof of work required for a new pubkey (default `0`, off). The app does not send proof of work yet, so any other value blocks its new users.
+- `RELAY_MAX_PUBKEYS_PER_SUB` — pubkeys in one relay subscription (default `512`, at most `2048`).
+
 Then on your iPhone in **BitChat → Settings**:
 1. Make sure Privacy Mode is **Everyday** (push is always disabled in Stealth Mode).
 2. Under **NOTIFICATIONS**, toggle **Background Notifications** ON.

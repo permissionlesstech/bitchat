@@ -250,6 +250,14 @@ let maxPubkeysPerSub = env["RELAY_MAX_PUBKEYS_PER_SUB"]
     .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     .map { max(1, min(RelayWatcher.maxAdaptivePubkeysPerSubscription, $0)) }
     ?? RelayWatcher.defaultMaxPubkeysPerSubscription
+let newPubkeyPerIPPerHour = env["REGISTER_MAX_NEW_PER_IP_PER_HOUR"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(1, $0) }
+    ?? PushGatewayRouter.defaultNewPubkeyPerIPRatePerHour
+let newPubkeyGlobalPerHour = env["REGISTER_MAX_NEW_PER_HOUR"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(1, $0) }
+    ?? PushGatewayRouter.defaultNewPubkeyGlobalRatePerHour
 let minRegisterPoWBits = env["REGISTER_MIN_POW_BITS"]
     .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     .map { max(0, min(32, $0)) }
@@ -283,6 +291,8 @@ let publicRouter = PushGatewayRouter(
     region: region,
     routeScope: internalPort == nil ? .all : .publicOnly,
     trustFlyClientIP: trustFlyClientIP,
+    newPubkeyPerIPRatePerHour: newPubkeyPerIPPerHour,
+    newPubkeyGlobalRatePerHour: newPubkeyGlobalPerHour,
     minRegisterPoWBits: minRegisterPoWBits,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
