@@ -905,11 +905,18 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     }
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
+        var didBlockChange = false
         withExclusiveAccess {
             let previous = self.cache.socialIdentities[identity.fingerprint]
             guard previous != identity || self.pendingSave else { return }
             self.cache.socialIdentities[identity.fingerprint] = identity
+            let wasBlocked = previous?.isBlocked ?? false
+            // A replay posts once, after it finishes.
+            didBlockChange = wasBlocked != identity.isBlocked && !self.isReplayingDeferredMutations
             self.saveIdentityCache(recording: .updateSocialIdentity(previous: previous, updated: identity))
+        }
+        if didBlockChange {
+            Self.postBlockedUsersDidChange()
         }
     }
     
@@ -933,16 +940,22 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     
     func setBlocked(_ fingerprint: String, isBlocked: Bool) {
         SecureLogger.info("User \(isBlocked ? "blocked" : "unblocked"): \(fingerprint)", category: .security)
-        
+
+        var didBlockChange = false
         withExclusiveAccess {
             var changed = false
+            var blockChanged = false
             if var identity = self.cache.socialIdentities[fingerprint] {
+                let wasBlocked = identity.isBlocked
                 let nextFavorite = isBlocked ? false : identity.isFavorite
                 if identity.isBlocked != isBlocked || identity.isFavorite != nextFavorite {
                     identity.isBlocked = isBlocked
                     identity.isFavorite = nextFavorite
                     self.cache.socialIdentities[fingerprint] = identity
                     changed = true
+                    if wasBlocked != isBlocked {
+                        blockChanged = true
+                    }
                 }
             } else {
                 // Create new social identity for this fingerprint
@@ -957,6 +970,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 )
                 self.cache.socialIdentities[fingerprint] = newIdentity
                 changed = true
+                if isBlocked {
+                    blockChanged = true
+                }
             }
 
             if !isBlocked {
@@ -978,18 +994,25 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                         let stillInPrimary = remainingPrimary?.contains(associatedHex) ?? false
                         let stillInAdditional = remainingAdditional?.contains(where: { $0.contains(associatedHex) }) ?? false
                         if !stillInPrimary && !stillInAdditional {
-                            self.cache.blockedNostrPubkeys.remove(associatedHex)
+                            if self.cache.blockedNostrPubkeys.remove(associatedHex) != nil {
+                                blockChanged = true
+                            }
                         }
                     }
                     changed = true
                 }
             }
 
+            // A replay posts once, after it finishes.
+            didBlockChange = blockChanged && !self.isReplayingDeferredMutations
             // Record explicit unblocks (and blocks) while persistence is degraded even
             // when the incomplete session cache already matches, so recovery replay
             // does not restore a cleared persisted block.
             guard changed || self.pendingSave || self.isPersistenceDegraded else { return }
             self.saveIdentityCache(recording: .setBlocked(fingerprint: fingerprint, isBlocked: isBlocked))
+        }
+        if didBlockChange {
+            Self.postBlockedUsersDidChange()
         }
     }
 
@@ -998,6 +1021,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
     static let identityStateDidRecoverNotification = Notification.Name("bitchat.identityStateDidRecover")
     static let managerIDUserInfoKey = "managerID"
+
+    private static func postBlockedUsersDidChange() {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+            }
+        }
+    }
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -1047,9 +1080,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.saveIdentityCache(recording: .setNostrBlocked(pubkeyHex: key, isBlocked: isBlocked))
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
 
@@ -1090,9 +1121,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.saveIdentityCache(recording: .setAssociatedNostrBlock(fingerprint: fingerprint, nostrPubkeyHex: key))
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
     

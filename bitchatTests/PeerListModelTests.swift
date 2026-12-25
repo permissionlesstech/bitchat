@@ -1401,6 +1401,114 @@ struct PeerListModelTests {
         }
     }
 
+    @Test func fingerprintOnlyBlockAndUnblockRefreshesPeerListWithoutNostrBlock() async throws {
+        let transport = MockTransport()
+        let keychain = MockKeychain()
+        let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+        defer {
+            if let suiteName = storage.volatileDomainNames.first {
+                _ = suiteName
+            }
+        }
+        let identityManager = SecureIdentityStateManager(keychain)
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: identityManager,
+            transport: transport,
+            locationManager: locationManager,
+            userDefaults: storage,
+            panicMediaWipe: {}
+        )
+        let now = Date()
+
+        // 1. Connected BLE stranger with no favorite record and no Nostr route.
+        let meshNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let meshSigningKey = TestHelpers.generateRandomData(length: 32)
+        let meshPeerID = PeerID(publicKey: meshNoiseKey)
+        let meshFP = meshNoiseKey.sha256Fingerprint()
+        identityManager.upsertCryptographicIdentity(
+            fingerprint: meshFP,
+            noisePublicKey: meshNoiseKey,
+            signingPublicKey: meshSigningKey,
+            claimedNickname: "MeshStranger"
+        )
+        transport.connectedPeers.insert(meshPeerID)
+        transport.reachablePeers.insert(meshPeerID)
+        transport.peerNicknames[meshPeerID] = "MeshStranger"
+        transport.peerFingerprints[meshPeerID] = meshFP
+        let snapshots = [
+            TransportPeerSnapshot(
+                peerID: meshPeerID,
+                nickname: "MeshStranger",
+                isConnected: true,
+                noisePublicKey: meshNoiseKey,
+                lastSeen: now
+            )
+        ]
+        transport.updatePeerSnapshots(snapshots)
+        viewModel.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+
+        // 2. Offline passerby 64-hex Noise DM with no favorite record and no Nostr route.
+        let offlineNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let offlinePeerID = PeerID(hexData: offlineNoiseKey)
+        let offlineFP = offlineNoiseKey.sha256Fingerprint()
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "passerby-dm-1",
+                sender: "Passerby",
+                content: "offline hello",
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: offlinePeerID
+            ),
+            to: .directPeer(offlinePeerID)
+        )
+
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: locationManager),
+            favoritesProvider: { [:] }
+        )
+
+        let ready = await TestHelpers.waitUntil({
+            model.meshRows.first(where: { $0.peerID == meshPeerID })?.isBlocked == false
+                && model.inboxRows.contains { $0.peerID == offlinePeerID }
+                && model.recentChatRows.contains { $0.peerID == offlinePeerID }
+        }, timeout: TestConstants.settleTimeout)
+        try #require(ready)
+        #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == meshFP }))
+
+        // Fingerprint-only blocks (no `setNostrBlocked`) must refresh PeerListModel immediately.
+        identityManager.setBlocked(meshFP, isBlocked: true)
+        identityManager.setBlocked(offlineFP, isBlocked: true)
+
+        let blockedRefreshed = await TestHelpers.waitUntil({
+            model.meshRows.first(where: { $0.peerID == meshPeerID })?.isBlocked == true
+                && !model.inboxRows.contains { $0.peerID == offlinePeerID }
+                && !model.recentChatRows.contains { $0.peerID == offlinePeerID }
+        }, timeout: TestConstants.settleTimeout)
+        #expect(blockedRefreshed)
+        #expect(!model.groupInviteCandidates().contains(where: { $0.fingerprint == meshFP }))
+
+        // Unblocking via `setBlocked` and `updateSocialIdentity` refreshes PeerListModel back immediately.
+        identityManager.setBlocked(meshFP, isBlocked: false)
+        if var social = identityManager.getSocialIdentity(for: offlineFP) {
+            social.isBlocked = false
+            identityManager.updateSocialIdentity(social)
+        }
+
+        let unblockedRefreshed = await TestHelpers.waitUntil({
+            model.meshRows.first(where: { $0.peerID == meshPeerID })?.isBlocked == false
+                && model.inboxRows.contains { $0.peerID == offlinePeerID }
+                && model.recentChatRows.contains { $0.peerID == offlinePeerID }
+        }, timeout: TestConstants.settleTimeout)
+        #expect(unblockedRefreshed)
+        #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == meshFP }))
+    }
+
     @Test func lateRouteOrFavoriteAssociationToBlockedNostrKeyHidesRecentChatRow() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let transport = MockTransport()

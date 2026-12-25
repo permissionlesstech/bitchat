@@ -19,11 +19,18 @@ final class PrivateInboxModel {
     }
 
     var unreadPeerIDs: Set<PeerID> {
-        conversations.unreadDirectRoutingPeerIDs()
+        _ = visibilityRevision
+        return Self.filterVisibleUnreadPeerIDs(
+            conversations.unreadDirectRoutingPeerIDs(),
+            filterVisiblePeers: filterVisiblePeers
+        )
     }
 
     var hasUnreadConversations: Bool {
-        conversations.hasUnreadDirectConversations
+        if filterVisiblePeers == nil {
+            return conversations.hasUnreadDirectConversations
+        }
+        return !unreadPeerIDs.isEmpty
     }
 
     /// Session-scoped unread anchor for the currently open DM/group so the
@@ -38,10 +45,20 @@ final class PrivateInboxModel {
         conversations.privateLandingRequestToken
     }
 
-    @ObservationIgnored private let conversations: ConversationStore
+    private var visibilityRevision: UInt64 = 0
 
-    init(conversations: ConversationStore) {
+    @ObservationIgnored private let conversations: ConversationStore
+    @ObservationIgnored private let filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+
+    init(
+        conversations: ConversationStore,
+        filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)? = nil,
+        invalidationPublishers: [AnyPublisher<Void, Never>] = []
+    ) {
         self.conversations = conversations
+        self.filterVisiblePeers = filterVisiblePeers
+        bindVisibilityInvalidations(invalidationPublishers: invalidationPublishers)
     }
 
     func unreadAnchorMessageID(for peerID: PeerID?) -> String? {
@@ -76,6 +93,46 @@ final class PrivateInboxModel {
         // it exists so the first append switches to per-conversation tracking.
         _ = conversations.conversationIDs
         return nil
+    }
+
+    private func bindVisibilityInvalidations(invalidationPublishers: [AnyPublisher<Void, Never>]) {
+        if filterVisiblePeers != nil {
+            NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.invalidateUnreadVisibility()
+                }
+                .store(in: &cancellables)
+
+            NotificationCenter.default.publisher(for: .favoriteStatusChanged)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.invalidateUnreadVisibility()
+                }
+                .store(in: &cancellables)
+        }
+
+        for publisher in invalidationPublishers {
+            publisher
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] in
+                    self?.invalidateUnreadVisibility()
+                }
+                .store(in: &cancellables)
+        }
+    }
+
+    private func invalidateUnreadVisibility() {
+        guard conversations.hasUnreadDirectConversations else { return }
+        visibilityRevision &+= 1
+    }
+
+    private static func filterVisibleUnreadPeerIDs(
+        _ rawPeerIDs: Set<PeerID>,
+        filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)?
+    ) -> Set<PeerID> {
+        guard let filterVisiblePeers, !rawPeerIDs.isEmpty else { return rawPeerIDs }
+        return filterVisiblePeers(rawPeerIDs)
     }
 }
 
@@ -585,8 +642,8 @@ final class PrivateConversationModel {
             case .offline: return .offline
             }
         }()
-        let hasFingerprint = chatViewModel.getFingerprint(for: headerPeerID) != nil
-            || chatViewModel.getFingerprint(for: peerID) != nil
+        let canBlock = chatViewModel.canModifyBlockState(for: headerPeerID)
+            || chatViewModel.canModifyBlockState(for: peerID)
         let hasDirect = !(conversations.conversationsByID[.directPeer(convPeerID)]?.messages.isEmpty ?? true)
 
         return ContactProfileSummary(
@@ -598,7 +655,7 @@ final class PrivateConversationModel {
             isBridgedPeer: false,
             nostrPubkeyHex: nil,
             canDirectMessage: true,
-            canBlock: hasFingerprint,
+            canBlock: canBlock,
             hasDirectConversation: hasDirect
         )
     }
@@ -646,7 +703,8 @@ final class PrivateConversationModel {
 
     func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
         _ = groupRevision
-        guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return [] }
+        guard let fingerprint = chatViewModel.getFingerprint(for: peerID)
+            ?? chatViewModel.resolveBlockTargetFingerprint(for: peerID) else { return [] }
         return chatViewModel.groupStore.groups.filter { group in
             group.members.contains(where: { $0.fingerprint == fingerprint })
         }
