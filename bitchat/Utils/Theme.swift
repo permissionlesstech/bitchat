@@ -131,15 +131,8 @@ struct ThemePalette {
     }
 }
 
-private struct AppThemeKey: EnvironmentKey {
-    static let defaultValue: AppTheme = .liquidGlass
-}
-
 extension EnvironmentValues {
-    var appTheme: AppTheme {
-        get { self[AppThemeKey.self] }
-        set { self[AppThemeKey.self] = newValue }
-    }
+    @Entry var appTheme: AppTheme = .liquidGlass
 }
 
 /// Resolves the active theme's palette against the view's color scheme.
@@ -292,7 +285,14 @@ extension View {
     /// real Liquid Glass capsule on iOS 26+ matching Apple's native vertical
     /// bars, or a crisp bordered capsule under Matrix.
     func themedVerticalRailCapsule() -> some View {
-        modifier(ThemedVerticalRailCapsuleModifier())
+        modifier(ThemedCapsuleSurfaceModifier())
+    }
+
+    /// Floating capsule surface for transient status pills (e.g. Tor startup):
+    /// real Liquid Glass on iOS 26+, frosted material fallback on earlier OSes,
+    /// or a bordered card capsule under Matrix.
+    func themedStatusPill() -> some View {
+        modifier(ThemedCapsuleSurfaceModifier())
     }
 
     /// Root background for sheets — same backdrop as the main window so every
@@ -347,7 +347,7 @@ private struct ThemedOverlayPanelModifier: ViewModifier {
     }
 }
 
-private struct ThemedVerticalRailCapsuleModifier: ViewModifier {
+private struct ThemedCapsuleSurfaceModifier: ViewModifier {
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
