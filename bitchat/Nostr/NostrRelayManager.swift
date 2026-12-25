@@ -579,7 +579,9 @@ final class NostrRelayManager {
     ) -> TorURLSession.IsolationContext {
         if let explicit { return explicit }
         if filter.kinds?.contains(NostrProtocol.EventKind.courierDrop.rawValue) == true {
-            return .nostrCourier
+            // Not `.nostrCourier`: that context publishes drops, and a relay
+            // must not see who watches which tags on the same connection.
+            return .nostrGeo("courier-watch")
         }
         if filter.authors == nil,
            filter.kinds != [1059],

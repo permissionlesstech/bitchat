@@ -27,7 +27,7 @@ import AppKit
 ///   signed with a fresh throwaway key per publish — the envelope
 ///   authenticates its sender internally via Noise-X, and a stable publisher
 ///   key would leak courier traffic patterns to relays.
-/// - Recipient: subscribes for its own candidate tags (adjacent UTC days)
+/// - Recipient: subscribes for its own tags of yesterday and today (UTC)
 ///   and opens matching drops directly.
 /// - Gateway (bridge + gateway toggles): additionally watches the tags of
 ///   verified local mesh peers and hands matching drops to them as directed
@@ -36,8 +36,14 @@ import AppKit
 /// Privacy: a drop reveals to relays only that "someone" is messaging "some
 /// 16-byte day-rotating tag". Only parties who already know the recipient's
 /// Noise static key can compute the tag; the payload is an opaque Noise-X
-/// seal. Duplicate deliveries (drop + physical courier + direct link) are
-/// absorbed downstream by message-ID dedup.
+/// seal. A relay can still relate tags that one connection shows it, so the
+/// tags are split over connections (`DropWatch`): one UTC day per
+/// connection, this device's own tag apart from its peers' tags, and drops
+/// published where no tag was asked for. With Tor on, each of these
+/// connections has its own circuit. With Tor off they share one IP address
+/// and the relay can relate them again. Duplicate deliveries (drop +
+/// physical courier + direct link) are absorbed downstream by message-ID
+/// dedup.
 @MainActor
 final class BridgeCourierService {
     enum Limits {
@@ -45,10 +51,31 @@ final class BridgeCourierService {
         static let maxPendingDrops = 20
         /// Republish cooldown for gateway-held envelopes.
         static let heldEnvelopePublishCooldown: TimeInterval = 30 * 60
-        /// Local peers a gateway watches drops for (x3 candidate tags each).
+        /// Local peers a gateway watches drops for (two day-tags each).
         static let maxWatchedPeers = 16
-        /// Tag-set refresh cadence (also covers UTC day rollover).
+        /// Tag-set refresh cadence. The UTC day change has its own refresh.
         static let refreshIntervalSeconds: TimeInterval = 30 * 60
+        /// A watch asks for the drops created since the start of its UTC day,
+        /// less this slack for a publisher whose clock runs behind. Every
+        /// device asks the same for the same day, so the value does not tell
+        /// a relay which of its connections belong to one device (the time a
+        /// subscription was opened would). With a day of slack, no watch asks
+        /// for less than a subscription that looked back 24 hours from the
+        /// moment it opened.
+        static let watchSinceSlackSeconds: TimeInterval = CourierEnvelope.maxLifetimeSeconds
+        /// How long the connections that published drops stay open after the
+        /// last relay answer. It equals the relay manager's confirmed-send
+        /// deadline, so a relay that was still connecting can take the drop.
+        static let dropConnectionLingerSeconds: TimeInterval = 10
+        /// How long those connections stay open after a publish that no
+        /// relay accepted. A failed drop is published again by its owner: the
+        /// message router sweeps its deposits every 120 seconds. When the
+        /// failure was a relay that took too long to connect, the retry must
+        /// find the connection open, or it would time out the same way.
+        static let failedDropRetryWindowSeconds: TimeInterval = 150
+        /// A held drop that no relay accepted is tried once more after this
+        /// time, while the connections of the failed try are still open.
+        static let heldDropRetrySeconds: TimeInterval = 60
         /// Minimum spacing for announce-driven refreshes.
         static let announceRefreshDebounceSeconds: TimeInterval = 60
         /// Encoded envelope cap for a drop (16 KiB ciphertext + TLV slack).
@@ -60,13 +87,57 @@ final class BridgeCourierService {
         static let dedupPersistCoalesceSeconds: TimeInterval = 1.0
     }
 
+    /// Drops are published in this context. It carries no subscription.
     nonisolated static let isolationContext: TorURLSession.IsolationContext = .nostrCourier
     static let shared = BridgeCourierService()
 
-    /// Wires `BridgeCourierService` to `relayManager` on the dedicated
-    /// `.nostrCourier` WebSocket pool and Tor stream-isolation context so
-    /// throwaway kind-1401 courier drops and `#x` tag subscriptions never share
-    /// sockets or Tor circuits with permanent account DMs or geohash channels.
+    /// One relay subscription of the drop watch: the tags of one UTC day, for
+    /// this device or for the local peers it watches for. Each watch has a
+    /// relay connection of its own, so no connection shows a relay two
+    /// day-tags of one identity, or this device's tag next to a peer's.
+    ///
+    /// The peers of one day share a watch. A watch per peer would be 34
+    /// circuits and 136 sockets for 16 peers on four relays; this is four
+    /// circuits and 16 sockets.
+    struct DropWatch: Equatable {
+        /// Names the watch inside the app, for example `own-20000`. A relay
+        /// never sees it.
+        let key: String
+        /// The UTC day whose tags this watch asks for.
+        let day: UInt32
+        /// Random. Makes the subscription ID that the relay does see.
+        let token: String
+        let tagsHex: [String]
+
+        /// The `since` of the subscription: see `Limits.watchSinceSlackSeconds`.
+        var since: Date {
+            Date(timeIntervalSince1970: TimeInterval(day) * 86_400 - Limits.watchSinceSlackSeconds)
+        }
+    }
+
+    /// The Tor context of one watch.
+    nonisolated static func watchIsolationContext(_ watchKey: String) -> TorURLSession.IsolationContext {
+        .nostrGeo("courier-\(watchKey)")
+    }
+
+    /// The UTC days whose tags are watched: yesterday, because a drop lives
+    /// for up to 24 hours, and today. Tomorrow is left out. A sender whose
+    /// clock runs ahead of this device's may already seal with tomorrow's tag;
+    /// that drop waits on the relay until this device's own day changes.
+    nonisolated static func watchedDays(around date: Date) -> [UInt32] {
+        let day = CourierEnvelope.epochDay(for: date)
+        return day == 0 ? [day] : [day - 1, day]
+    }
+
+    /// Wires `BridgeCourierService` to `relayManager`: each watch subscribes
+    /// in its own context, and drops are published in `.nostrCourier`, which
+    /// carries no subscription. So throwaway kind-1401 courier drops and `#x`
+    /// tag subscriptions never share sockets or Tor circuits with each other,
+    /// with permanent account DMs or with geohash channels.
+    ///
+    /// Drops go to the default (DM) relays, not geo relays: sender and
+    /// recipient share no cell. The confirmed path never falls back to the
+    /// volatile relay queue.
     func bindRelayManager(
         _ relayManager: NostrRelayManager,
         subscriptionID: String = "courier-drops"
@@ -85,23 +156,31 @@ final class BridgeCourierService {
                 completion: completion
             )
         }
-        openSubscription = { [weak self, weak relayManager] tagsHex in
+        closeDropConnections = { [weak relayManager] in
             guard let relayManager else { return }
-            relayManager.unsubscribe(id: subscriptionID)
+            relayManager.disconnectIsolationContext(Self.isolationContext)
+            // The next drops also start on a new circuit.
+            relayManager.dependencies.rotateSessionForContext?(Self.isolationContext)
+        }
+        openSubscription = { [weak self, weak relayManager] watch in
+            guard let relayManager else { return }
+            let id = "\(subscriptionID)-\(watch.token)"
+            relayManager.unsubscribe(id: id)
             relayManager.subscribe(
-                filter: .courierDrops(
-                    recipientTagsHex: tagsHex,
-                    since: Date().addingTimeInterval(-CourierEnvelope.maxLifetimeSeconds)
-                ),
-                id: subscriptionID,
-                isolationContext: Self.isolationContext,
+                filter: .courierDrops(recipientTagsHex: watch.tagsHex, since: watch.since),
+                id: id,
+                isolationContext: Self.watchIsolationContext(watch.key),
                 handler: { [weak self] event in
                     self?.handleDropEvent(event)
                 }
             )
         }
-        closeSubscription = { [weak relayManager] in
-            relayManager?.unsubscribe(id: subscriptionID)
+        closeSubscription = { [weak relayManager] watch in
+            guard let relayManager else { return }
+            relayManager.unsubscribe(id: "\(subscriptionID)-\(watch.token)")
+            // The idle cleanup skips a pool that is not connected. Such a pool
+            // would keep reconnecting for a day that nobody watches any more.
+            relayManager.disconnectIsolationContext(Self.watchIsolationContext(watch.key))
         }
     }
 
@@ -114,9 +193,14 @@ final class BridgeCourierService {
     /// accepts the event via NIP-01 `OK`; this must never mean "queued in RAM"
     /// or merely "written to a socket".
     var publishEvent: (@MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void)?
-    /// (Re)opens the drop subscription for the given hex tags.
-    var openSubscription: (@MainActor ([String]) -> Void)?
-    var closeSubscription: (@MainActor () -> Void)?
+    /// (Re)opens the drop subscription of one watch.
+    var openSubscription: (@MainActor (DropWatch) -> Void)?
+    /// Closes the drop subscription of one watch, and its connections.
+    var closeSubscription: (@MainActor (DropWatch) -> Void)?
+    /// Closes the connections that published drops. Called when no publish is
+    /// in flight any more, so that later drops use other connections and a
+    /// relay cannot relate them to these.
+    var closeDropConnections: (@MainActor () -> Void)?
     /// Our own Noise static public key.
     var myNoiseKey: (@MainActor () -> Data?)?
     /// Verified reachable local peers with known Noise keys.
@@ -160,8 +244,13 @@ final class BridgeCourierService {
     /// window.
     private var publishedDropKeys: ExpiringIDSet
     private var seenDropEventIDs: ExpiringIDSet
-    private var subscriptionOpen = false
-    private var lastSubscribedTags: Set<String> = []
+    /// The watches with an open subscription, by watch key.
+    private var openWatches: [String: DropWatch] = [:]
+    /// Publishes handed to a relay that have not reported back yet.
+    private var dropPublishesInFlight = 0
+    private var dropConnectionCloseGeneration: UInt64 = 0
+    /// End of the retry window of the last failed publish.
+    private var keepDropConnectionsUntil = Date.distantPast
     private var refreshTimerArmed = false
     private var announceRefreshTimerArmed = false
     private var lastAnnounceRefresh = Date.distantPast
@@ -177,6 +266,9 @@ final class BridgeCourierService {
     /// in-flight identity: repeated refreshes inside the relay-OK wait window
     /// must not mint duplicate relay events for the same opaque envelope.
     private var heldDropOperations: [Data: UUID] = [:]
+    /// Held envelopes whose publish failed and that wait for their one extra
+    /// try. A timer is pending while this is not empty.
+    private var heldDropRetryKeys: Set<Data> = []
     /// Deterministically invalid envelopes are suppressed for this process,
     /// but never persisted as if a relay accepted them. Bound and age them so
     /// rotating oversize IDs cannot grow process memory forever.
@@ -336,11 +428,7 @@ final class BridgeCourierService {
     func wipe() {
         cancelPendingDedupPersist()
         cancelActivePublishes()
-        if subscriptionOpen {
-            closeSubscription?()
-            subscriptionOpen = false
-        }
-        lastSubscribedTags = []
+        closeAllWatches()
         myTagsHex = []
         watchedPeerTags = []
         rejectedDropKeys = ExpiringIDSet(
@@ -438,12 +526,14 @@ final class BridgeCourierService {
     }
 
     /// Publishes held envelopes (mail we carry for others) as drops,
-    /// honoring the per-envelope cooldown.
-    func publishHeldEnvelopes() {
+    /// honoring the per-envelope cooldown. `failedKeys` limits the pass to
+    /// envelopes that just failed. A failure in such a pass plans no further
+    /// try: the next refresh offers the envelope again.
+    func publishHeldEnvelopes(retrying failedKeys: Set<Data>? = nil) {
         guard bridgeEnabled?() ?? false, relaysConnected?() ?? false else { return }
         for envelope in heldEnvelopes?(Limits.heldEnvelopePublishCooldown) ?? [] {
             let key = envelope.ciphertext
-            guard heldDropOperations[key] == nil else { continue }
+            guard failedKeys?.contains(key) ?? true, heldDropOperations[key] == nil else { continue }
             let operationID = UUID()
             heldDropOperations[key] = operationID
             publishDrop(envelope) { [weak self] succeeded in
@@ -451,7 +541,32 @@ final class BridgeCourierService {
                 self.heldDropOperations.removeValue(forKey: key)
                 if succeeded {
                     self.markHeldEnvelopePublished?(envelope)
+                } else if failedKeys == nil {
+                    self.retryHeldDropOnce(key)
                 }
+            }
+        }
+    }
+
+    /// Plans one more publish of a held envelope. It only publishes, on the
+    /// connections for drops. A full refresh could open a watch or send this
+    /// device's own drops at the same moment, and a relay could relate them.
+    private func retryHeldDropOnce(_ key: Data) {
+        let timerPending = !heldDropRetryKeys.isEmpty
+        heldDropRetryKeys.insert(key)
+        guard !timerPending else { return }
+        let fire: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.heldDropRetryKeys.isEmpty else { return }
+            let failedKeys = self.heldDropRetryKeys
+            self.heldDropRetryKeys.removeAll()
+            self.publishHeldEnvelopes(retrying: failedKeys)
+        }
+        if let scheduleTimer {
+            scheduleTimer(Limits.heldDropRetrySeconds, fire)
+        } else {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(Limits.heldDropRetrySeconds * 1_000_000_000))
+                fire()
             }
         }
     }
@@ -523,8 +638,10 @@ final class BridgeCourierService {
             )
             return
         }
+        dropPublishesInFlight += 1
         publishEvent(event) { [weak self] succeeded in
             guard let self else { return }
+            self.dropPublishReported(succeeded: succeeded)
             guard self.finishPublish(
                 dedupKey: dedupKey,
                 operationID: operationID,
@@ -587,22 +704,25 @@ final class BridgeCourierService {
         armRefreshTimerIfNeeded()
         guard bridgeEnabled?() ?? false else {
             cancelActivePublishes()
-            if subscriptionOpen {
-                closeSubscription?()
-                subscriptionOpen = false
-            }
+            closeAllWatches()
             return
         }
         guard relaysConnected?() ?? false else {
-            if subscriptionOpen {
-                closeSubscription?()
-                subscriptionOpen = false
-            }
+            closeAllWatches()
             return
         }
-        let date = now()
+        let days = Self.watchedDays(around: now())
+        func tagHex(_ noiseKey: Data, _ day: UInt32) -> String {
+            CourierEnvelope.recipientTag(noiseStaticKey: noiseKey, epochDay: day).hexEncodedString()
+        }
+        // One watch per UTC day, and this device's own tag apart from its
+        // peers' tags: see `DropWatch`.
+        var wanted: [String: (day: UInt32, tagsHex: Set<String>)] = [:]
         if let myKey = myNoiseKey?() {
-            myTagsHex = Set(CourierEnvelope.candidateTags(noiseStaticKey: myKey, around: date).map { $0.hexEncodedString() })
+            myTagsHex = Set(days.map { tagHex(myKey, $0) })
+            for day in days {
+                wanted["own-\(day)"] = (day, [tagHex(myKey, day)])
+            }
         } else {
             myTagsHex = []
         }
@@ -610,27 +730,45 @@ final class BridgeCourierService {
         // verified local peers — the single-switch analogue of gateway duty.
         let peers = (localVerifiedPeers?() ?? []).prefix(Limits.maxWatchedPeers)
         watchedPeerTags = peers.map { peer in
-            (peer.peerID, Set(CourierEnvelope.candidateTags(noiseStaticKey: peer.noiseKey, around: date).map { $0.hexEncodedString() }))
+            (peer.peerID, Set(days.map { tagHex(peer.noiseKey, $0) }))
         }
-        let allTags = myTagsHex.union(watchedPeerTags.flatMap(\.tagsHex))
-        guard !allTags.isEmpty else {
-            if subscriptionOpen {
-                closeSubscription?()
-                subscriptionOpen = false
-                lastSubscribedTags = []
+        if !peers.isEmpty {
+            for day in days {
+                wanted["watch-\(day)"] = (day, Set(peers.map { tagHex($0.noiseKey, day) }))
             }
-            return
         }
-        // Resubscribe only when the watched set actually changed — refresh
+        for key in openWatches.keys.sorted() where wanted[key] == nil {
+            closeWatch(key)
+        }
+        guard !wanted.isEmpty else { return }
+        // Resubscribe only when a watch's tags actually changed — refresh
         // fires on every verified announce (field logs showed the drop
         // subscription rebuilt every ~60s for an unchanged tag set).
-        if !subscriptionOpen || allTags != lastSubscribedTags {
-            openSubscription?(allTags.sorted())
-            subscriptionOpen = true
-            lastSubscribedTags = allTags
+        for (key, want) in wanted.sorted(by: { $0.key < $1.key }) {
+            let tagsHex = want.tagsHex.sorted()
+            guard openWatches[key]?.tagsHex != tagsHex else { continue }
+            let watch = DropWatch(
+                key: key,
+                day: want.day,
+                token: openWatches[key]?.token ?? String(UUID().uuidString.prefix(12)).lowercased(),
+                tagsHex: tagsHex
+            )
+            openWatches[key] = watch
+            openSubscription?(watch)
         }
         flushPendingDrops()
         publishHeldEnvelopes()
+    }
+
+    private func closeWatch(_ key: String) {
+        guard let watch = openWatches.removeValue(forKey: key) else { return }
+        closeSubscription?(watch)
+    }
+
+    private func closeAllWatches() {
+        for key in openWatches.keys.sorted() {
+            closeWatch(key)
+        }
     }
 
     /// Announce-driven refresh, debounced — a newly verified peer should be
@@ -676,11 +814,48 @@ final class BridgeCourierService {
             self.refreshTimerArmed = false
             self.refresh()
         }
+        // The watched days change with the UTC day. Refresh one second into
+        // the new day, so its tag is asked for at once: no "tomorrow" tag
+        // covers the time until the next periodic refresh.
+        let secondsIntoDay = now().timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400)
+        let delay = min(Limits.refreshIntervalSeconds, 86_400 - secondsIntoDay + 1)
         if let scheduleTimer {
-            scheduleTimer(Limits.refreshIntervalSeconds, fire)
+            scheduleTimer(delay, fire)
         } else {
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(Limits.refreshIntervalSeconds * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                fire()
+            }
+        }
+    }
+
+    /// One publish reported back. When none is in flight any more, the
+    /// connections that published close after a short linger, or at the end
+    /// of the retry window of a failed publish.
+    private func dropPublishReported(succeeded: Bool) {
+        dropPublishesInFlight = max(0, dropPublishesInFlight - 1)
+        let date = now()
+        if !succeeded {
+            keepDropConnectionsUntil = max(
+                keepDropConnectionsUntil,
+                date.addingTimeInterval(Limits.failedDropRetryWindowSeconds)
+            )
+        }
+        guard dropPublishesInFlight == 0, closeDropConnections != nil else { return }
+        dropConnectionCloseGeneration &+= 1
+        let generation = dropConnectionCloseGeneration
+        let fire: @MainActor () -> Void = { [weak self] in
+            guard let self,
+                  self.dropConnectionCloseGeneration == generation,
+                  self.dropPublishesInFlight == 0 else { return }
+            self.closeDropConnections?()
+        }
+        let linger = max(Limits.dropConnectionLingerSeconds, keepDropConnectionsUntil.timeIntervalSince(date))
+        if let scheduleTimer {
+            scheduleTimer(linger, fire)
+        } else {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(linger * 1_000_000_000))
                 fire()
             }
         }
@@ -738,6 +913,16 @@ final class BridgeCourierService {
         // Untracked held publishes are invalidated too. Their late relay
         // callbacks compare operation IDs and no-op after this reset.
         heldDropOperations.removeAll()
+        heldDropRetryKeys.removeAll()
+        // The lines below cancel the planned close, so close now. The close
+        // reports the sends in flight, so it comes after the operations are
+        // invalidated and before the count starts over.
+        closeDropConnections?()
+        // A panic wipe drops the relay manager's pending sends without a
+        // callback, so the count of publishes in flight starts over.
+        dropPublishesInFlight = 0
+        dropConnectionCloseGeneration &+= 1
+        keepDropConnectionsUntil = .distantPast
         invalidated.forEach { $0(false) }
     }
 

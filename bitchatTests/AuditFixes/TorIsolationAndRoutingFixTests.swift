@@ -244,15 +244,20 @@ struct TorIsolationAndRoutingFixTests {
             to: .location(GeohashChannel(level: .city, geohash: "9q8yy"))
         )
 
-        // 3. BridgeCourierService courier drop subscription + confirmed drop publish on `.nostrCourier` targeting the SAME `wss://relay.primal.net`.
+        // 3. BridgeCourierService courier drop subscriptions (one context per watched UTC day) + confirmed drop publish on `.nostrCourier` targeting the SAME `wss://relay.primal.net`.
         let dedupURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("courier-dedup-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: dedupURL) }
+        let courierNow = Date()
         let courier = BridgeCourierService(
+            now: { courierNow },
             dedupStore: BridgeDropDedupStore(persistsToDisk: false, fileURL: dedupURL)
         )
         courier.bindRelayManager(harness.manager, subscriptionID: "audit-courier-sub")
         courier.bridgeEnabled = { true }
+        // No courier timer fires by itself: neither the periodic refresh nor
+        // the close of the drop connections after a publish.
+        courier.scheduleTimer = { _, _ in }
         let myNoiseKey = Data(repeating: 0x5A, count: 32)
         courier.myNoiseKey = { myNoiseKey }
         courier.localVerifiedPeers = { [] }
@@ -276,28 +281,32 @@ struct TorIsolationAndRoutingFixTests {
         )
         try #require(dmAndGeoConnected)
 
+        // The courier watches its own tags of yesterday and today, each in a context of its own.
+        let watchContexts = BridgeCourierService.watchedDays(around: courierNow)
+            .map { BridgeCourierService.watchIsolationContext("own-\($0)") }
         courier.refresh()
-        let courierConnected = await TestHelpers.waitUntil(
-            { harness.sessionRegistry.connection(context: .nostrCourier, url: sharedRelay) != nil },
+        let courierWatching = await TestHelpers.waitUntil(
+            {
+                watchContexts.allSatisfy {
+                    harness.sessionRegistry.connection(context: $0, url: sharedRelay)?.sentSubscriptionIDs().count == 1
+                }
+            },
             timeout: TestConstants.settleTimeout
         )
-        try #require(courierConnected)
+        try #require(courierWatching)
 
         let dmConn = try #require(harness.sessionRegistry.connection(context: .nostrDM, url: sharedRelay))
         let geoConn = try #require(harness.sessionRegistry.connection(context: .nostrGeo("9q8yy"), url: sharedRelay))
-        let courierConn = try #require(harness.sessionRegistry.connection(context: .nostrCourier, url: sharedRelay))
+        let watchConns = try watchContexts.map {
+            try #require(harness.sessionRegistry.connection(context: $0, url: sharedRelay))
+        }
 
-        // Distinct WebSocket instances on the exact same relay URL across all 3 scopes!
+        // Distinct WebSocket instances on the exact same relay URL across all scopes!
         #expect(dmConn !== geoConn)
-        #expect(dmConn !== courierConn)
-        #expect(geoConn !== courierConn)
-        #expect(harness.manager.debugActivePoolContexts(for: sharedRelay) == [
-            .nostrDM,
-            .nostrGeo("9q8yy"),
-            .nostrCourier
-        ])
+        #expect(watchConns.allSatisfy { $0 !== dmConn && $0 !== geoConn })
+        #expect(harness.manager.debugActivePoolContexts(for: sharedRelay) == Set([.nostrDM, .nostrGeo("9q8yy")] + watchContexts))
 
-        // Publish a courier drop and confirm it travels ONLY on `courierConn` (not `dmConn` or `geoConn`).
+        // Publish a courier drop and confirm it travels ONLY on `courierConn` (not `dmConn`, `geoConn` or a watch connection).
         let dropAccepted = OSAllocatedUnfairLock(initialState: [Bool]())
         let recipientNoiseKey = Data(repeating: 0x77, count: 32)
         courier.depositDrop(
@@ -309,10 +318,15 @@ struct TorIsolationAndRoutingFixTests {
         }
 
         let dropSentOnCourier = await TestHelpers.waitUntil(
-            { courierConn.sentEventIDs().count == 1 },
+            { harness.sessionRegistry.connection(context: .nostrCourier, url: sharedRelay)?.sentEventIDs().count == 1 },
             timeout: TestConstants.settleTimeout
         )
         try #require(dropSentOnCourier)
+        let courierConn = try #require(harness.sessionRegistry.connection(context: .nostrCourier, url: sharedRelay))
+        #expect(dmConn !== courierConn)
+        #expect(geoConn !== courierConn)
+        #expect(watchConns.allSatisfy { $0 !== courierConn && $0.sentEventIDs().isEmpty })
+        #expect(courierConn.sentSubscriptionIDs().isEmpty)
         #expect(dmConn.sentEventIDs().isEmpty)
         #expect(geoConn.sentEventIDs().isEmpty)
 
@@ -341,13 +355,14 @@ struct TorIsolationAndRoutingFixTests {
         #expect(dmDelivered)
 
         // Switching away from `"9q8yy"` to `.mesh` immediately closes `geoConn`
-        // and evicts `.nostrGeo("9q8yy")` while keeping `.nostrDM` and `.nostrCourier` open!
+        // and evicts `.nostrGeo("9q8yy")` while keeping `.nostrDM` and the courier contexts open!
         subscriptionManager.switchLocationChannel(to: .mesh)
         #expect(geoConn.cancelCount >= 1)
         #expect(harness.evictedContexts.withLock { $0.contains(.nostrGeo("9q8yy")) })
-        #expect(harness.manager.debugActivePoolContexts(for: sharedRelay) == [.nostrDM, .nostrCourier])
+        #expect(harness.manager.debugActivePoolContexts(for: sharedRelay) == Set([.nostrDM, .nostrCourier] + watchContexts))
         #expect(dmConn.cancelCount == 0)
         #expect(courierConn.cancelCount == 0)
+        #expect(watchConns.allSatisfy { $0.cancelCount == 0 })
 
         // Panic wipe closes remaining pools and evicts `.nostrCourier`.
         courier.wipe()
