@@ -8,6 +8,465 @@ import XCTest
 final class NostrRelayManagerTests: XCTestCase {
     private let expectedDefaultRelayCount = 4
 
+    func test_composedGeoMessageWaitsForAnInitiallyEmptyDirectory() async throws {
+        let center = NotificationCenter()
+        let selected = MutableRelayList(urls: [])
+        let context = makeContext(permission: .denied, notificationCenter: center, geoRelayLookup: { _ in selected.urls })
+        let relayManager = context.manager
+        let chat = MockChatNostrContext()
+        chat.nostrRelayManager = relayManager
+        let presence = GeoPresenceTracker(context: chat)
+        let inbound = NostrInboundPipeline(context: chat, presence: presence)
+        let subscriptions = GeohashSubscriptionManager(
+            context: chat,
+            inbound: inbound,
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { relayManager },
+                closestRelays: { _, _ in selected.urls },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+        let identity = try NostrIdentity.generate()
+        let channel = GeohashChannel(level: .building, geohash: "s0000000")
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "synthetic queued composition",
+            geohash: channel.geohash,
+            senderIdentity: identity
+        )
+
+        subscriptions.sendGeohash(context: (
+            channel: channel,
+            event: event,
+            identity: identity,
+            teleported: false
+        ))
+
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 1)
+        XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
+
+        selected.urls = ["wss://composed.example"]
+        center.post(name: .geoRelayDirectoryDidRefresh, object: nil)
+        let published = await waitUntil {
+            context.sessionFactory.latestConnection(for: "wss://composed.example")?.sentStrings.contains { $0.contains(event.id) } == true &&
+            context.manager.debugPendingMessageQueueCount == 0
+        }
+        XCTAssertTrue(published)
+        XCTAssertEqual(chat.recordedNostrEventIDs, [event.id])
+    }
+
+    func test_unsubscribingLastGeoOwnerCancelsRetries() async {
+        let url = "wss://retired-region.example"
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in [url] })
+        context.sessionFactory.pingErrorByURL[url] = URLError(.cannotFindHost)
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "retired-geo", handler: { _ in })
+        let failed = await waitUntil { context.scheduler.scheduled.count == 1 }
+        XCTAssertTrue(failed)
+
+        context.manager.unsubscribe(id: "retired-geo")
+        XCTAssertTrue(context.manager.relays.isEmpty)
+        context.clock.now = context.clock.now.addingTimeInterval(TransportConfig.nostrRelayFailureCooldownSeconds + 2)
+        context.scheduler.runNext()
+        await drainMainQueue()
+
+        XCTAssertEqual(context.sessionFactory.requestedURLs, [url])
+        XCTAssertTrue(context.scheduler.scheduled.isEmpty)
+    }
+
+    func test_unsubscribingWhileTorBootstrapsRemovesQueuedConnections() async {
+        let url = "wss://removed-during-bootstrap.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            geoRelayLookup: { _ in [url] }
+        )
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "bootstrap-geo", handler: { _ in })
+        XCTAssertEqual(context.torWaiter.awaitCallCount, 1)
+
+        context.manager.unsubscribe(id: "bootstrap-geo")
+        context.torWaiter.resolve(true)
+        await drainMainQueue()
+
+        XCTAssertTrue(context.manager.relays.isEmpty)
+        XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
+    }
+
+    func test_staleRetryCannotReconnectARecreatedRelayRow() async {
+        let url = "wss://new-lifetime.example"
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in [url] })
+        context.sessionFactory.pingErrorByURL[url] = URLError(.cannotConnectToHost)
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "old-owner", handler: { _ in })
+        let firstFailed = await waitUntil { context.scheduler.scheduled.count == 1 }
+        XCTAssertTrue(firstFailed)
+
+        context.manager.unsubscribe(id: "old-owner")
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "new-owner", handler: { _ in })
+        let replacementFailed = await waitUntil { context.scheduler.scheduled.count == 2 }
+        XCTAssertTrue(replacementFailed)
+
+        context.scheduler.runNext()
+        await drainMainQueue()
+        XCTAssertEqual(context.sessionFactory.requestedURLs, [url, url])
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+    }
+
+    func test_keepaliveRetiresAnUnsubscribedLiveGeoSocketWithoutRetrying() async throws {
+        let url = "wss://idle-region.example"
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in [url] })
+        context.manager.isKeepaliveEnabled = true
+        context.manager.keepaliveIntervalSeconds = 0.02
+        context.manager.keepalivePongTimeoutSeconds = 0.5
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "idle-geo", handler: { _ in })
+        let connected = await waitUntil { context.manager.isConnected }
+        XCTAssertTrue(connected)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: url))
+
+        context.manager.unsubscribe(id: "idle-geo")
+        let retired = await waitUntil { context.manager.relays.isEmpty }
+
+        XCTAssertTrue(retired)
+        XCTAssertEqual(connection.cancelCallCount, 1)
+        XCTAssertEqual(context.sessionFactory.requestedURLs, [url])
+    }
+
+    func test_manualRetryDoesNotPinARelayAfterItsGeoOwnerUnsubscribes() async {
+        let url = "wss://manual-retry-region.example"
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in [url] })
+        context.sessionFactory.pingErrorByURL[url] = URLError(.cannotConnectToHost)
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "retry-owner", handler: { _ in })
+        let failed = await waitUntil { context.scheduler.scheduled.count == 1 }
+        XCTAssertTrue(failed)
+        context.manager.retryConnection(to: url)
+        let retried = await waitUntil { context.scheduler.scheduled.count == 2 }
+        XCTAssertTrue(retried)
+
+        context.manager.unsubscribe(id: "retry-owner")
+        XCTAssertTrue(context.manager.relays.isEmpty)
+        context.scheduler.runNext()
+        context.scheduler.runNext()
+        await drainMainQueue()
+        XCTAssertEqual(context.sessionFactory.requestedURLs, [url, url])
+        XCTAssertTrue(context.scheduler.scheduled.isEmpty)
+    }
+
+    func test_sharedSubscriptionAndDefaultsRetainFailedRelays() async {
+        let url = "wss://shared-region.example"
+        let context = makeContext(permission: .authorized, geoRelayLookup: { _ in [url] })
+        context.sessionFactory.pingErrorByURL[url] = URLError(.cannotConnectToHost)
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "geo-owner", handler: { _ in })
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "same-pool-owner",
+            relayUrls: [url],
+            isolationContext: .nostrGeo("s0000000"),
+            handler: { _ in }
+        )
+        let failed = await waitUntil { context.scheduler.scheduled.count == 1 }
+        XCTAssertTrue(failed)
+
+        context.manager.unsubscribe(id: "geo-owner")
+        XCTAssertTrue(context.manager.relays.contains { $0.url == url && $0.isolationContext == .nostrGeo("s0000000") })
+        context.manager.unsubscribe(id: "same-pool-owner")
+        XCTAssertFalse(context.manager.relays.contains { $0.url == url })
+        XCTAssertEqual(context.manager.relays.count, expectedDefaultRelayCount)
+    }
+
+    func test_pendingGeoWriteRetainsRelayAfterUnsubscribeUntilRecovery() async throws {
+        let url = "wss://pending-region.example"
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in [url] })
+        context.sessionFactory.pingErrorByURL[url] = URLError(.cannotConnectToHost)
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "geo-owner", handler: { _ in })
+        let event = try makeSignedEvent(content: "retained pending write", geohash: "s0000000")
+        context.manager.sendEvent(event)
+        let failed = await waitUntil { context.scheduler.scheduled.count == 1 }
+        XCTAssertTrue(failed)
+
+        context.manager.unsubscribe(id: "geo-owner")
+        XCTAssertTrue(context.manager.relays.contains { $0.url == url })
+        context.sessionFactory.pingErrorByURL[url] = nil
+        context.clock.now = context.clock.now.addingTimeInterval(2)
+        context.scheduler.runNext()
+        let published = await waitUntil {
+            context.sessionFactory.latestConnection(for: url)?.sentStrings.contains { $0.contains(event.id) } == true &&
+            context.manager.debugPendingMessageQueueCount == 0
+        }
+        XCTAssertTrue(published)
+    }
+
+    func test_unsubscribeClosesReqBeforeItsWriteCompletionRuns() async throws {
+        let url = "wss://deferred-subscription.example"
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in [url] })
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "shared-owner",
+            relayUrls: [url],
+            isolationContext: .nostrGeo("s0000000"),
+            handler: { _ in }
+        )
+        let connected = await waitUntil { context.manager.isConnected }
+        XCTAssertTrue(connected)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: url))
+        connection.deferSendCompletions = true
+
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "pending-close", handler: { _ in })
+        context.manager.unsubscribe(id: "pending-close")
+
+        XCTAssertTrue(connection.sentStrings.contains { $0.contains("CLOSE") && $0.contains("pending-close") })
+        XCTAssertEqual(connection.cancelCallCount, 0)
+        connection.flushDeferredSendCompletions()
+        await drainMainQueue()
+        XCTAssertEqual(context.manager.debugSubscriptionRequestCount, 1)
+    }
+
+    func test_refreshRetiresAlreadyWrittenGeoTargetsButKeepsSharedOwners() async throws {
+        for shared in [false, true] {
+            let center = NotificationCenter()
+            let written = "wss://already-written.example"
+            let failed = "wss://still-pending.example"
+            let replacement = "wss://refreshed.example"
+            let selected = MutableRelayList(urls: [written, failed])
+            let context = makeContext(permission: .denied, notificationCenter: center, geoRelayLookup: { _ in selected.urls })
+            context.sessionFactory.pingErrorByURL[failed] = URLError(.cannotConnectToHost)
+            if shared {
+                context.manager.subscribe(
+                    filter: makeFilter(),
+                    id: "shared-owner",
+                    relayUrls: [written],
+                    isolationContext: .nostrGeo("s0000000"),
+                    handler: { _ in }
+                )
+            }
+            let event = try makeSignedEvent(content: "partly delivered", geohash: "s0000000")
+            context.manager.sendEvent(event)
+            let partiallyDelivered = await waitUntil {
+                context.sessionFactory.latestConnection(for: written)?.sentStrings.contains { $0.contains(event.id) } == true &&
+                context.manager.relays.first(where: { $0.url == written })?.messagesSent == 1 &&
+                context.manager.debugInFlightFireAndForgetWriteCount == 0 &&
+                context.manager.debugPendingMessageQueueCount == 1
+            }
+            XCTAssertTrue(partiallyDelivered)
+            let oldConnection = context.sessionFactory.latestConnection(for: written)
+
+            selected.urls = [replacement]
+            center.post(name: .geoRelayDirectoryDidRefresh, object: nil)
+            let migrated = await waitUntil {
+                context.sessionFactory.latestConnection(for: replacement)?.sentStrings.contains { $0.contains(event.id) } == true &&
+                context.manager.debugPendingMessageQueueCount == 0
+            }
+            XCTAssertTrue(migrated)
+            XCTAssertEqual(context.manager.relays.contains { $0.url == written }, shared)
+            XCTAssertEqual(oldConnection?.cancelCallCount, shared ? 0 : 1)
+            XCTAssertFalse(context.manager.relays.contains { $0.url == failed })
+        }
+    }
+
+    func test_allPrimaryRelaysDownStillPublishesAndSubscribesOnBackups() async throws {
+        let urls = (1...10).map { "wss://r\($0).example" }
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in urls })
+        for url in urls.prefix(5) { context.sessionFactory.pingErrorByURL[url] = URLError(.cannotFindHost) }
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "geo", handler: { _ in })
+        context.manager.sendEvent(try makeSignedEvent(content: "synthetic-outage", geohash: "s0000000"))
+        let reachedBackups = await waitUntil {
+            urls.suffix(5).allSatisfy { url in
+                let sent = context.sessionFactory.latestConnection(for: url)?.sentStrings ?? []
+                return sent.contains { $0.contains("REQ") && $0.contains("geo") } &&
+                       sent.contains { $0.contains("synthetic-outage") }
+            }
+        }
+        XCTAssertTrue(reachedBackups)
+        XCTAssertEqual(context.manager.relays.filter(\.isConnected).count, 5)
+        XCTAssertEqual(Set(context.sessionFactory.requestedURLs), Set(urls))
+    }
+
+    func test_healthyPeersAlsoPublishAndSubscribeOnTheSharedBackups() async throws {
+        let urls = (1...10).map { "wss://healthy-\($0).example" }
+        let context = makeContext(permission: .denied, geoRelayLookup: { _ in urls })
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "healthy", handler: { _ in })
+        context.manager.sendEvent(try makeSignedEvent(content: "synthetic-healthy", geohash: "s0000000"))
+        let allReached = await waitUntil {
+            urls.allSatisfy {
+                let sent = context.sessionFactory.latestConnection(for: $0)?.sentStrings ?? []
+                return sent.contains { $0.contains("REQ") } && sent.contains { $0.contains("synthetic-healthy") }
+            }
+        }
+        XCTAssertTrue(allReached)
+    }
+
+    func test_directoryRefreshMovesSubscriptionsAndPendingWritesWithTheSameIdentity() async throws {
+        let center = NotificationCenter()
+        let selected = MutableRelayList(urls: ["wss://removed.example"])
+        let context = makeContext(permission: .denied, notificationCenter: center, geoRelayLookup: { _ in selected.urls })
+        context.sessionFactory.pingErrorByURL["wss://removed.example"] = URLError(.cannotConnectToHost)
+        var receivedEventIDs: [String] = []
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000", limit: 7), id: "unchanged-id") { event in
+            receivedEventIDs.append(event.id)
+        }
+        let event = try makeSignedEvent(content: "queued-before-refresh", geohash: "s0000000")
+        context.manager.sendEvent(event)
+        let failed = await waitUntil {
+            context.manager.debugPendingMessageQueueCount == 1 &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(failed)
+
+        selected.urls = ["wss://replacement.example"]
+        center.post(name: .geoRelayDirectoryDidRefresh, object: nil)
+        let moved = await waitUntil {
+            let sent = context.sessionFactory.latestConnection(for: "wss://replacement.example")?.sentStrings ?? []
+            return sent.contains { $0.contains("unchanged-id") && $0.contains("\"limit\":7") } &&
+                   sent.contains { $0.contains(event.id) && $0.contains(event.pubkey) }
+        }
+        XCTAssertTrue(moved)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+        XCTAssertFalse(context.manager.relays.contains { $0.url == "wss://removed.example" })
+        context.scheduler.runNext() // The old scheduled retry must not recreate its socket.
+        await drainMainQueue()
+        let oldAttempts = context.sessionFactory.requestedURLs.filter { $0 == "wss://removed.example" }.count
+        XCTAssertEqual(oldAttempts, 1)
+
+        // Verify the migrated relay is registered with the off-main inbound scope router.
+        let inboundEvent = try makeSignedEvent(content: "after-migration", geohash: "s0000000")
+        try context.sessionFactory.latestConnection(for: "wss://replacement.example")?
+            .emitEventMessage(subscriptionID: "unchanged-id", event: inboundEvent)
+        let delivered = await waitUntil { receivedEventIDs == [inboundEvent.id] }
+        XCTAssertTrue(delivered)
+    }
+
+    func test_emptyDirectoryRetainsGeoIntentUntilARefreshSuppliesRelays() async throws {
+        let center = NotificationCenter()
+        let selected = MutableRelayList(urls: [])
+        let context = makeContext(permission: .denied, notificationCenter: center, geoRelayLookup: { _ in selected.urls })
+        context.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "waiting", handler: { _ in })
+        context.manager.sendEvent(try makeSignedEvent(content: "waiting-for-directory", geohash: "s0000000"))
+        XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "waiting"))
+
+        selected.urls = ["wss://arrived.example"]
+        center.post(name: .geoRelayDirectoryDidRefresh, object: nil)
+        let recovered = await waitUntil {
+            let sent = context.sessionFactory.latestConnection(for: "wss://arrived.example")?.sentStrings ?? []
+            return sent.contains { $0.contains("waiting-for-directory") } &&
+                   sent.contains { $0.contains("waiting") && $0.contains("REQ") }
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "waiting"))
+    }
+
+    func test_geoPoolRecoversAutomaticallyAfterDNSAndMaxAttemptOutages() async {
+        // 1. Transient DNS failure on a geo pool with active subscription schedules cooldown recovery.
+        let dnsURL = "wss://geo-dns-recovery.example"
+        let dnsContext = makeContext(permission: .denied, geoRelayLookup: { _ in [dnsURL] })
+        dnsContext.sessionFactory.pingErrorByURL[dnsURL] = URLError(.cannotFindHost)
+        dnsContext.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "geo-dns", handler: { _ in })
+        let dnsCooldownScheduled = await waitUntil {
+            dnsContext.scheduler.scheduled.count == 1 &&
+            (dnsContext.scheduler.scheduled.first?.delay ?? 0) >= TransportConfig.nostrRelayFailureCooldownSeconds
+        }
+        XCTAssertTrue(dnsCooldownScheduled)
+
+        dnsContext.sessionFactory.pingErrorByURL[dnsURL] = nil
+        dnsContext.clock.now = dnsContext.clock.now.addingTimeInterval(TransportConfig.nostrRelayFailureCooldownSeconds + 2)
+        dnsContext.scheduler.runNext()
+        let dnsRecovered = await waitUntil {
+            dnsContext.manager.isConnected &&
+            dnsContext.sessionFactory.latestConnection(for: dnsURL)?.sentStrings.contains { $0.contains("geo-dns") } == true
+        }
+        XCTAssertTrue(dnsRecovered)
+
+        // 2. Sustained non-DNS outage keeps scheduling recovery at the backoff ceiling after max attempts.
+        let outageURL = "wss://geo-long-outage.example"
+        let outageContext = makeContext(permission: .denied, geoRelayLookup: { _ in [outageURL] })
+        outageContext.sessionFactory.pingErrorByURL[outageURL] = URLError(.cannotConnectToHost)
+        outageContext.manager.subscribe(filter: .geohashEphemeral("s0000000"), id: "geo-outage", handler: { _ in })
+        for attempt in 1...TransportConfig.nostrRelayMaxReconnectAttempts {
+            let scheduled = await waitUntil { outageContext.scheduler.scheduled.count == 1 }
+            XCTAssertTrue(scheduled, "expected scheduled retry for attempt \(attempt)")
+            let delay = outageContext.scheduler.scheduled.first?.delay ?? 0
+            if attempt < TransportConfig.nostrRelayMaxReconnectAttempts {
+                let expectedBase = min(pow(2.0, Double(attempt - 1)), TransportConfig.nostrRelayMaxBackoffSeconds)
+                XCTAssertEqual(delay, expectedBase)
+            } else {
+                XCTAssertEqual(delay, TransportConfig.nostrRelayMaxBackoffSeconds)
+            }
+            outageContext.clock.now = outageContext.clock.now.addingTimeInterval(delay + 1)
+            if attempt < TransportConfig.nostrRelayMaxReconnectAttempts {
+                outageContext.scheduler.runNext()
+            }
+        }
+        outageContext.sessionFactory.pingErrorByURL[outageURL] = nil
+        outageContext.scheduler.runNext()
+        let outageRecovered = await waitUntil {
+            outageContext.manager.isConnected &&
+            outageContext.sessionFactory.latestConnection(for: outageURL)?.sentStrings.contains { $0.contains("geo-outage") } == true
+        }
+        XCTAssertTrue(outageRecovered)
+    }
+
+    func test_explicitRelaysAndValidatedRoutingGeohashOverrideSpoofedEventTags() async throws {
+        let spoofedRelay = "wss://spoofed-cell.example"
+        let explicitCarrierRelay = "wss://explicit-carrier.example"
+        let validatedRelay = "wss://validated-cell.example"
+        let context = makeContext(
+            permission: .denied,
+            geoRelayLookup: { geohash in
+                switch geohash {
+                case "u4pru": return [spoofedRelay]
+                case "s0000000": return [validatedRelay]
+                default: return []
+                }
+            }
+        )
+        let identity = try NostrIdentity.generate()
+        let multiTagEvent = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(),
+            kind: .textNote,
+            tags: [["g", "u4pru"], ["g", "s0000000"]],
+            content: "multi-tag carried event"
+        ).sign(with: identity.schnorrSigningKey())
+
+        // Explicit relay list without routingGeohash must not be hijacked by the first tag.
+        context.manager.sendEvent(multiTagEvent, to: [explicitCarrierRelay])
+        let sentExplicit = await waitUntil {
+            context.sessionFactory.latestConnection(for: explicitCarrierRelay)?.sentStrings.contains { $0.contains(multiTagEvent.id) } == true
+        }
+        XCTAssertTrue(sentExplicit)
+        XCTAssertFalse(context.sessionFactory.requestedURLs.contains(spoofedRelay))
+
+        // Validated routingGeohash takes precedence over an earlier spoofed tag for both target relays and isolation context.
+        context.manager.sendEvent(multiTagEvent, to: [validatedRelay], routingGeohash: "s0000000")
+        let sentValidated = await waitUntil {
+            context.sessionFactory.latestConnection(for: validatedRelay)?.sentStrings.contains { $0.contains(multiTagEvent.id) } == true
+        }
+        XCTAssertTrue(sentValidated)
+        XCTAssertFalse(context.sessionFactory.requestedURLs.contains(spoofedRelay))
+        XCTAssertTrue(context.manager.debugActivePoolContexts(for: validatedRelay).contains(.nostrGeo("s0000000")))
+        XCTAssertFalse(context.manager.debugActivePoolContexts(for: validatedRelay).contains(.nostrGeo("u4pru")))
+    }
+
+    func test_publicHandleMirrorToDefaultRelaysIgnoresGeoTags() async throws {
+        let geoRelay = "wss://geo-only.example"
+        let context = makeContext(permission: .authorized, geoRelayLookup: { _ in [geoRelay] })
+        let dmConnected = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(dmConnected)
+
+        let event = try makeSignedEvent(content: "public handle place post", geohash: "s0000000")
+        context.manager.sendEvent(event, isolationContext: .nostrDM)
+
+        let sentToDefaults = await waitUntil {
+            NostrRelayManager.builtInRelayURLs.allSatisfy { url in
+                context.sessionFactory.latestConnection(for: url)?.sentStrings.contains { $0.contains(event.id) } == true
+            }
+        }
+        XCTAssertTrue(sentToDefaults)
+        XCTAssertFalse(context.sessionFactory.requestedURLs.contains(geoRelay))
+    }
+
     func test_connect_directMode_connectsExistingDefaultRelaysWhenActivationBecomesAllowed() async {
         let context = makeContext(permission: .authorized, activationAllowed: false)
 
@@ -4853,7 +5312,8 @@ final class NostrRelayManagerTests: XCTestCase {
         jitterUnit: @escaping () -> Double = { 0.5 }, // 0.5 -> jitter factor 1.0 (no jitter)
         rotateSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil,
         ensureTorRunning: (() -> Void)? = nil,
-        restartTorForStalledCircuits: (() -> Void)? = nil
+        restartTorForStalledCircuits: (() -> Void)? = nil,
+        geoRelayLookup: (@MainActor (String) -> [String])? = nil
     ) -> RelayManagerTestContext {
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>(favorites)
@@ -4887,7 +5347,8 @@ final class NostrRelayManagerTests: XCTestCase {
                 hasFollowedAuthorsPublisher: hasFollowedAuthorsSubject?.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher(),
                 rotateSessionForContext: rotateSessionForContext,
                 ensureTorRunning: ensureTorRunning,
-                restartTorForStalledCircuits: restartTorForStalledCircuits
+                restartTorForStalledCircuits: restartTorForStalledCircuits,
+                geoRelayLookup: geoRelayLookup
             )
         )
         return RelayManagerTestContext(
@@ -4909,13 +5370,13 @@ final class NostrRelayManagerTests: XCTestCase {
         return filter
     }
 
-    private func makeSignedEvent(content: String) throws -> NostrEvent {
+    private func makeSignedEvent(content: String, geohash: String? = nil) throws -> NostrEvent {
         let identity = try NostrIdentity.generate()
         let event = NostrEvent(
             pubkey: identity.publicKeyHex,
             createdAt: Date(),
             kind: .textNote,
-            tags: [],
+            tags: geohash.map { [["g", $0]] } ?? [],
             content: content
         )
         return try event.sign(with: identity.schnorrSigningKey())

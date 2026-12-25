@@ -521,7 +521,7 @@ extension ChatViewModelBootstrapper {
         logPrefix: String,
         queueIfDisconnected: Bool = true,
         requiresLocationAuthorization: Bool = false,
-        closestRelays: @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        closestRelays: @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.routingRelays(toGeohash: $0, count: $1) },
         relayManager: NostrRelayManager = .shared
     ) {
         let relays = closestRelays(geohash, TransportConfig.nostrGeoRelayCount)
@@ -534,7 +534,8 @@ extension ChatViewModelBootstrapper {
             event,
             to: relays,
             queueIfDisconnected: queueIfDisconnected,
-            requiresLocationAuthorization: requiresLocationAuthorization
+            requiresLocationAuthorization: requiresLocationAuthorization,
+            routingGeohash: geohash
         )
     }
 

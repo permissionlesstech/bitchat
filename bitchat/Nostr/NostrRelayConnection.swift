@@ -167,6 +167,10 @@ struct NostrRelayManagerDependencies {
     /// Restarts Arti when all standing DM relays fail across consecutive
     /// rotated Tor circuits while Tor still reports ready (blackholed guard).
     var restartTorForStalledCircuits: (() -> Void)? = nil
+    /// Resolves the current bounded geographic routing relay list for a geohash
+    /// so `NostrRelayManager` can retain geographic intent while the directory
+    /// loads and migrate active subscriptions and queued writes on refresh.
+    var geoRelayLookup: (@MainActor (String) -> [String])? = nil
 }
 
 extension NostrRelayManagerDependencies {
@@ -232,6 +236,12 @@ extension NostrRelayManagerDependencies {
             },
             restartTorForStalledCircuits: {
                 TorManager.shared.ensureRunningOnForeground(forceRestart: true)
+            },
+            geoRelayLookup: {
+                GeoRelayDirectory.shared.routingRelays(
+                    toGeohash: $0,
+                    count: TransportConfig.nostrGeoRelayCount
+                )
             }
         )
     }

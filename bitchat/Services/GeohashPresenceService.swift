@@ -105,7 +105,7 @@ final class GeohashPresenceService {
         self.deriveIdentity = { try idBridge.deriveIdentity(forGeohash: $0) }
         self.clearIdentityCache = { idBridge.clearInMemoryCaches() }
         self.relayLookup = { geohash, count in
-            GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
+            GeoRelayDirectory.shared.routingRelays(toGeohash: geohash, count: count)
         }
         self.relaySender = { event, relays in
             NostrRelayManager.shared.sendEvent(

@@ -68,7 +68,7 @@ struct HomeFeedDependencies {
         now: Date.init,
         isPublicHandleEnabled: { NostrProfileStore.shared.isPublicHandleEnabled },
         geoRelayLookup: { geohash, count in
-            GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
+            GeoRelayDirectory.shared.routingRelays(toGeohash: geohash, count: count)
         },
         subscribeGeoRelays: { filter, id, relays, isolationContext, handler, onEOSE in
             NostrRelayManager.shared.subscribe(
@@ -640,7 +640,8 @@ final class HomeFeedManager {
         geoFollowingSubscriptionIDs[gh] = subID
         pendingFollowingEOSEIDs.insert(subID)
         isLoadingFollowing = true
-        let filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
+        var filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
+        filter.routingGeohash = gh
 
         dependencies.subscribeGeoRelays(filter, subID, relays, .nostrGeo(gh), { [weak self] event in
             guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }

@@ -348,6 +348,13 @@ extension NostrRelayManager {
         generation: Int,
         token: UUID
     ) {
+        if poolKey.context.isDynamicGeohash && !retainedPoolKeys().contains(poolKey) {
+            dropRelayPools([poolKey], pruneSubscriptionIntent: false)
+            if !relayStates.contains(where: { $0.isolationContext == poolKey.context }) {
+                dependencies.evictSessionForContext?(poolKey.context)
+            }
+            return
+        }
         let timeoutTask = sendBoundedPing(
             on: connection,
             timeoutSeconds: keepalivePongTimeoutSeconds
@@ -539,12 +546,13 @@ extension NostrRelayManager {
                 relayStates[index].nextReconnectTime = nil
             }
             pendingSubscriptions[poolKey] = nil
-            // Standing default DM pools, and feed pools with a registered
-            // subscription, must not stay dead forever after a transient
+            // Standing default DM pools, feed pools with a registered
+            // subscription, and geographic pools with active subscription or
+            // pending write intent must not stay dead forever after a transient
             // DNS/WAF outage: schedule a cooldown retry so they recover
             // automatically once `failureCooldownSeconds` elapses.
-            if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
-                scheduleStandingPoolCooldownRetry(for: poolKey, delay: backoffPolicy.failureCooldownSeconds + 1.0)
+            if shouldScheduleCooldownRecovery(for: poolKey) {
+                schedulePoolCooldownRetry(for: poolKey, delay: backoffPolicy.failureCooldownSeconds + 1.0)
             }
             return
         }
@@ -555,11 +563,19 @@ extension NostrRelayManager {
 
         if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
             SecureLogger.warning("Max reconnection attempts (\(maxReconnectAttempts)) reached for \(poolKey.pipelineKey)", category: .nostr)
-            if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
-                let retryDelay = isDMRelayConnected
+            if shouldScheduleCooldownRecovery(for: poolKey) {
+                let hasConnectedPeer: Bool
+                if poolKey.context.isDynamicGeohash {
+                    hasConnectedPeer = relayStates.contains {
+                        $0.isolationContext == poolKey.context && $0.isConnected
+                    }
+                } else {
+                    hasConnectedPeer = isDMRelayConnected
+                }
+                let retryDelay = hasConnectedPeer
                     ? backoffPolicy.failureCooldownSeconds + 1.0
                     : backoffPolicy.maxBackoffInterval
-                scheduleStandingPoolCooldownRetry(for: poolKey, delay: retryDelay)
+                schedulePoolCooldownRetry(for: poolKey, delay: retryDelay)
             }
             return
         }
@@ -579,11 +595,13 @@ extension NostrRelayManager {
 
         let gen = connectionGeneration
         let expectedAttempt = relayStates[index].reconnectAttempts
+        let expectedRelayID = relayStates[index].id
         dependencies.scheduleAfter(backoffInterval) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 guard gen == self.connectionGeneration else { return }
                 guard let currentIndex = self.relayIndexByKey[poolKey],
+                      self.relayStates[currentIndex].id == expectedRelayID,
                       self.relayStates[currentIndex].nextReconnectTime == nextReconnectTime,
                       self.relayStates[currentIndex].reconnectAttempts == expectedAttempt else {
                     return
@@ -656,20 +674,20 @@ extension NostrRelayManager {
         return false
     }
 
-    private func scheduleStandingPoolCooldownRetry(for poolKey: RelayPoolKey, delay: TimeInterval) {
+    private func schedulePoolCooldownRetry(for poolKey: RelayPoolKey, delay: TimeInterval) {
+        guard let initialIndex = relayIndexByKey[poolKey] else { return }
+        let expectedRelayID = relayStates[initialIndex].id
         let scheduledReconnectTime = dependencies.now().addingTimeInterval(delay)
-        if let index = relayIndexByKey[poolKey] {
-            relayStates[index].nextReconnectTime = scheduledReconnectTime
-        }
+        relayStates[initialIndex].nextReconnectTime = scheduledReconnectTime
         let gen = connectionGeneration
         dependencies.scheduleAfter(delay) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self,
                       gen == self.connectionGeneration,
                       self.dependencies.activationAllowed(),
-                      self.recoversAfterFailureCooldown(poolKey),
-                      self.allowDefaultRelays,
+                      self.shouldScheduleCooldownRecovery(for: poolKey),
                       let index = self.relayIndexByKey[poolKey],
+                      self.relayStates[index].id == expectedRelayID,
                       self.relayStates[index].nextReconnectTime == scheduledReconnectTime,
                       !self.relayStates[index].isConnected,
                       self.connections[poolKey] == nil else { return }
