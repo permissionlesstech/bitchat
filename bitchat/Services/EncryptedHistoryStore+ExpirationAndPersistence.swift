@@ -150,7 +150,7 @@ extension EncryptedHistoryStore {
     // MARK: - Expiration Filtering
 
     nonisolated static func prunedSnapshot(_ snapshot: Snapshot, now: Date) -> Snapshot {
-        let (pruned, orphanedMedia) = pruneSnapshotCollectingOrphanedMedia(snapshot, now: now)
+        let (pruned, orphanedMedia, _) = pruneSnapshotCollectingOrphanedMedia(snapshot, now: now)
         if !orphanedMedia.isEmpty {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -172,7 +172,11 @@ extension EncryptedHistoryStore {
     nonisolated static func pruneSnapshotCollectingOrphanedMedia(
         _ snapshot: Snapshot,
         now: Date
-    ) -> (snapshot: Snapshot, orphanedDescriptors: [EncryptedRemoteMediaDescriptor]) {
+    ) -> (
+        snapshot: Snapshot,
+        orphanedDescriptors: [EncryptedRemoteMediaDescriptor],
+        droppedMessages: [BitchatMessage]
+    ) {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
         var validFirstUnread: [String: String] = [:]
@@ -279,7 +283,7 @@ extension EncryptedHistoryStore {
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
         )
-        return (pruned, orphanedDescriptors)
+        return (pruned, orphanedDescriptors, droppedMessages)
     }
 
     static func mergeSnapshots(
