@@ -151,7 +151,7 @@ struct NoisePrekeyTests {
         let payload = Data("blocked sender payload".utf8)
 
         let sealed = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
-        let skipped = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id) { senderKey in
+        let skipped = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id) { senderKey, _ in
             senderKey != alice.getStaticPublicKeyData()
         }
         #expect(skipped.payload == payload)
@@ -171,8 +171,8 @@ struct NoisePrekeyTests {
     }
 }
 
-/// Local one-time prekey lifecycle: batch generation, consumption, the 48h
-/// redelivery grace window, replenishment, and the panic wipe.
+/// Local one-time prekey lifecycle: batch generation, consumption, how long
+/// a consumed private key is kept, replenishment, and the panic wipe.
 struct LocalPrekeyStoreTests {
 
     private final class Clock {
@@ -230,8 +230,7 @@ struct LocalPrekeyStoreTests {
     @Test func consumingAPrekeyRepublishesANewerBundlePeersAccept() {
         // Codex P1: consuming a prekey (even above the replenish threshold)
         // must republish a strictly newer bundle so a peer that cached the old
-        // one replaces it and stops assigning the consumed ID before its 48h
-        // grace lapses.
+        // one replaces it and stops assigning the consumed ID.
         let clock = Clock()
         let store = makeStore(clock: clock)
         let noiseKey = Data(repeating: 0xC0, count: 32)
@@ -255,9 +254,10 @@ struct LocalPrekeyStoreTests {
         #expect(peerCache.ingest(bundle(noiseKey: noiseKey, prekeys: afterConsume, generatedAt: secondGeneratedAt)))
         #expect(peerCache.assignPrekey(messageID: "m2", recipientNoiseKey: noiseKey)?.id != consumedID)
 
-        // 48h grace: the owner can still open a redelivery of the in-flight
-        // ciphertext sealed to the consumed ID until the window lapses.
-        clock.now = clock.now.addingTimeInterval(LocalPrekeyStore.Policy.consumedGraceSeconds - 60)
+        // The owner can still open mail sealed to the consumed ID, a
+        // redelivery or mail from a peer that kept the old bundle, until that
+        // bundle can no longer be sealed to and its envelopes have expired.
+        clock.now = clock.now.addingTimeInterval(LocalPrekeyStore.Policy.sealedMailArrivalSeconds - 60)
         #expect(store.privateKey(for: consumedID) != nil)
         clock.now = clock.now.addingTimeInterval(120)
         #expect(store.privateKey(for: consumedID) == nil)
@@ -270,11 +270,12 @@ struct LocalPrekeyStoreTests {
         let id = prekeys[0].id
 
         store.markConsumed(id)
-        // Within the grace window: still retrievable for redeliveries.
-        clock.now = clock.now.addingTimeInterval(LocalPrekeyStore.Policy.consumedGraceSeconds - 60)
+        // While mail sealed from the bundle that offered it can still arrive:
+        // retrievable for redeliveries and for senders with that bundle.
+        clock.now = clock.now.addingTimeInterval(LocalPrekeyStore.Policy.sealedMailArrivalSeconds - 60)
         #expect(store.privateKey(for: id) != nil)
 
-        // Past the grace window: gone (even before replenish prunes it).
+        // Past that window: gone (even before replenish prunes it).
         clock.now = clock.now.addingTimeInterval(120)
         #expect(store.privateKey(for: id) == nil)
         store.replenishIfNeeded()

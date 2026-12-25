@@ -456,7 +456,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// Encrypt a payload to one of the recipient's gossiped one-time prekeys
     /// (Noise X where the responder static is the prekey, not the identity
     /// key). Unlike `sealCourierPayload`, this is forward secret: once the
-    /// recipient consumes the prekey and its grace window lapses, the private
+    /// recipient consumes the prekey and its retention lapses, the private
     /// key is deleted and captured ciphertext becomes undecryptable even if
     /// the recipient's identity key is later compromised. The initiator's
     /// static still rides inside (encrypted), and `recipientStaticKey` is mixed
@@ -481,9 +481,13 @@ final class NoiseEncryptionService: @unchecked Sendable {
     }
 
     /// Decrypt an envelope sealed to one of our one-time prekeys. When
-    /// `shouldConsume` returns true for the sender's authenticated static key,
-    /// the prekey is marked consumed (its private key survives a 48h grace
-    /// window for spray-and-wait redeliveries, then is deleted for good).
+    /// `shouldConsume` returns true for the sender's authenticated static key
+    /// and the decrypted payload, the prekey is marked consumed: it leaves
+    /// the published bundle, and its private key is deleted once no mail
+    /// sealed to it can still arrive (see `LocalPrekeyStore`). Anyone can
+    /// seal to a published prekey, so the caller decides from what the
+    /// envelope carried: one that opens but holds nothing the device
+    /// delivers must not use a prekey up.
     /// Returns the payload, the sender's authenticated static key (same
     /// contract as `openCourierPayload`), and whether this open actually
     /// retired the prekey — false for a redelivery of already-consumed mail
@@ -492,7 +496,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
     func openPrekeyPayload(
         _ envelopeCiphertext: Data,
         prekeyID: UInt32,
-        shouldConsume: (Data) -> Bool = { _ in true }
+        shouldConsume: (_ senderStaticKey: Data, _ payload: Data) -> Bool = { _, _ in true }
     ) throws -> (payload: Data, senderStaticKey: Data, consumedPrekey: Bool) {
         guard let prekeyPrivate = localPrekeys.privateKey(for: prekeyID) else {
             throw NoiseEncryptionError.unknownPrekey
@@ -512,7 +516,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
             throw NoiseError.missingKeys
         }
         let senderStaticKey = senderKey.rawRepresentation
-        let consumedPrekey = shouldConsume(senderStaticKey)
+        let consumedPrekey = shouldConsume(senderStaticKey, payload)
             ? localPrekeys.markConsumed(prekeyID)
             : false
         return (payload: payload, senderStaticKey: senderStaticKey, consumedPrekey: consumedPrekey)
@@ -1024,6 +1028,6 @@ enum NoiseEncryptionError: Error {
     /// generation-bound transport state. No receive nonce was consumed.
     case transportGenerationNotReady
     /// Envelope references a prekey ID we don't hold (never ours, already
-    /// deleted after its grace window, or wiped in a panic).
+    /// deleted after its retention, or wiped in a panic).
     case unknownPrekey
 }

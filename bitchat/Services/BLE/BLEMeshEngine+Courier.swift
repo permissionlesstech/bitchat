@@ -200,10 +200,12 @@ extension BLEMeshEngine {
                 let opened = try noiseService.openPrekeyPayload(
                     envelope.ciphertext,
                     prekeyID: prekeyID,
-                    shouldConsume: { [identityManager] senderKey in
+                    shouldConsume: { [identityManager] senderKey, opened in
                         let blocked = identityManager.isBlocked(fingerprint: senderKey.sha256Fingerprint())
                         isBlockedSender = blocked
-                        return !blocked
+                        // A bundle is public, so anyone can seal to its
+                        // prekeys. Only mail delivered below uses one up.
+                        return !blocked && Self.isDeliverableCourierPayload(opened)
                     }
                 )
                 (typedPayload, senderStaticKey, consumedPrekey) = (
@@ -226,12 +228,12 @@ extension BLEMeshEngine {
             }
             if consumedPrekey {
                 // Envelope v2: sealed to one of our one-time prekeys. Opening
-                // consumes the prekey (48h redelivery grace), which shrinks our
-                // published bundle under a strictly newer generatedAt. Re-gossip
-                // so peers replace their cached copy and stop assigning the
-                // consumed ID before the grace lapses; force the broadcast when
-                // the batch also topped back up (low-water), otherwise let the
-                // rebroadcast throttle coalesce bursts.
+                // mail consumes the prekey, which shrinks our published bundle
+                // under a strictly newer generatedAt. Re-gossip so peers
+                // replace their cached copy and stop assigning the consumed
+                // ID; force the broadcast when the batch also topped back up
+                // (low-water), otherwise let the rebroadcast throttle
+                // coalesce bursts.
                 let replenished = noiseService.replenishPrekeysIfNeeded()
                 sendPrekeyBundle(force: replenished)
             }
@@ -281,6 +283,13 @@ extension BLEMeshEngine {
             SecureLogger.debug("📦 Courier envelope failed to open: \(error)", category: .encryption)
             return false
         }
+    }
+
+    /// Whether an opened courier payload is one `openCourierEnvelope`
+    /// delivers: a private message that decodes.
+    private static func isDeliverableCourierPayload(_ typedPayload: Data) -> Bool {
+        guard typedPayload.first == NoisePayloadType.privateMessage.rawValue else { return false }
+        return PrivateMessagePacket.decode(from: Data(typedPayload.dropFirst())) != nil
     }
 
     private func isDepositorBlocked(_ depositorKey: Data) -> Bool {

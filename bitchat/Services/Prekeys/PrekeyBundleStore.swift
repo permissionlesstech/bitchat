@@ -45,8 +45,11 @@ final class PrekeyBundleStore: @unchecked Sendable {
 
     enum Limits {
         static let maxPeers = 200
-        /// Don't seal to bundles older than this: the owner may have rotated
-        /// the unconsumed keys out (see `LocalPrekeyStore.Policy`).
+        /// Don't seal to bundles older than this: the owner keeps a prekey's
+        /// private key only this long after the last bundle that offered it,
+        /// plus the envelope lifetime (see
+        /// `LocalPrekeyStore.Policy.sealedMailArrivalSeconds`). Owners on
+        /// released builds count on this value, so raising it loses mail.
         static let maxBundleAgeForSealingSeconds: TimeInterval = 7 * 24 * 60 * 60
         /// Reject future-dated bundles beyond normal clock drift so a single
         /// far-future `generatedAt` cannot freeze out genuine replacements.
