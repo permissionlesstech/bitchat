@@ -82,6 +82,7 @@ TestResult.xcresult/
 *.xcresult/
 build.log
 *.log
+bitchat/Resources/Localizations.zlib
 
 # Local configs & secrets
 Local.xcconfig
