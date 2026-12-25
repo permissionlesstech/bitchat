@@ -502,7 +502,9 @@ extension EncryptedHistoryStore {
     }
 
     func resolveOrCreateKey() -> SymmetricKey? {
-        SealedFileStore.loadOrCreateKey(
+        retryKeyScrubIfPending()
+        guard !keyScrubPending else { return nil }
+        return SealedFileStore.loadOrCreateKey(
             in: keychain,
             key: Self.encryptionKeyName,
             cached: &cachedKey,
