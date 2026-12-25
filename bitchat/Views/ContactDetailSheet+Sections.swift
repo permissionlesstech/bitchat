@@ -400,7 +400,7 @@ extension ContactDetailSheet {
                             privateConversationModel.toggleBlock(
                                 for: peerID,
                                 displayName: displayName,
-                                target: actions.blockTarget
+                                target: resolvedBlockTarget
                             )
                         } else {
                             showBlockConfirm = true
