@@ -121,6 +121,16 @@ struct NostrEvent: Codable, Sendable {
         )
     }
 
+    /// Whether the ID and the hex fields have the exact form that we expect.
+    /// Relays can accept other forms, so a mismatch does not prove a forgery.
+    /// An event that passes here but fails `isValidSignature()` is forged.
+    func hasCanonicalIDAndHex() -> Bool {
+        guard let sig,
+              NostrEventCrypto.isLowercaseHex(sig, expectedUTF8Count: 128),
+              NostrEventCrypto.isLowercaseHex(pubkey, expectedUTF8Count: 64) else { return false }
+        return calculateEventId().0 == id
+    }
+
     private func calculateEventId() -> (String, Data) {
         let computed = NostrEventCrypto.computeEventID(
             pubkey: pubkey,

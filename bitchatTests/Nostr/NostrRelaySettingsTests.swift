@@ -171,4 +171,42 @@ struct NostrRelaySettingsTests {
         ])
         #expect(!uppercasedPubkey.isValidSignature())
     }
+
+    @Test func canonicalIDAndHexTellsAForgedSignatureFromAnotherEncoding() throws {
+        let identity = try NostrIdentity.generate()
+        func signedEvent(pubkey: String, content: String) throws -> NostrEvent {
+            try NostrEvent(
+                pubkey: pubkey,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                kind: .textNote,
+                tags: [["t", "tag"]],
+                content: content
+            ).sign(with: identity.schnorrSigningKey())
+        }
+        let signed = try signedEvent(pubkey: identity.publicKeyHex, content: "canonical")
+        #expect(signed.hasCanonicalIDAndHex())
+
+        var forged = signed
+        forged.sig = String(repeating: "0", count: 128)
+        #expect(forged.hasCanonicalIDAndHex())
+        #expect(!forged.isValidSignature())
+
+        // Each ID matches its own content, so only the hex checks can refuse.
+        for sig in [nil, "", String(repeating: "0", count: 126), signed.sig?.uppercased()] {
+            var other = signed
+            other.sig = sig
+            #expect(!other.hasCanonicalIDAndHex(), "sig: \(sig ?? "nil")")
+        }
+        let uppercasePubkey = try signedEvent(pubkey: identity.publicKeyHex.uppercased(), content: "canonical")
+        #expect(!uppercasePubkey.hasCanonicalIDAndHex())
+        let shortPubkey = try signedEvent(pubkey: String(identity.publicKeyHex.dropLast(2)), content: "canonical")
+        #expect(!shortPubkey.hasCanonicalIDAndHex())
+
+        let otherID = try signedEvent(pubkey: identity.publicKeyHex, content: "other").id
+        for id in ["", signed.id.uppercased(), otherID] {
+            var other = signed
+            other.id = id
+            #expect(!other.hasCanonicalIDAndHex(), "id: \(id)")
+        }
+    }
 }

@@ -27,7 +27,6 @@ extension NostrRelayManager {
                     guard !Task.isCancelled else { break }
                     guard let self else { return }
                     var verifiedEvents: [(subId: String, event: NostrEvent, expectedResetEpoch: UInt64)] = []
-                    var quarantined = false
                     for frame in frameBatch {
                         guard !Task.isCancelled else { break }
                         guard let parsed = ParsedInbound(frame.message) else { continue }
@@ -66,13 +65,20 @@ extension NostrRelayManager {
                                         "⚠️ Dropped invalid Nostr event id=\(event.id.prefix(16))… sub=\(subId) relay=\(poolKey.url)",
                                         category: .nostr
                                     )
+                                    guard event.hasCanonicalIDAndHex() else { continue }
+                                    // A ban cancels this task. Deliver first: these
+                                    // events already count as seen for every relay.
+                                    if !verifiedEvents.isEmpty {
+                                        let batchToDeliver = verifiedEvents
+                                        verifiedEvents.removeAll(keepingCapacity: true)
+                                        await self.deliverVerifiedInboundEvents(batchToDeliver, from: poolKey)
+                                    }
                                     if await self.recordInvalidSignatureStrike(
                                         for: poolKey,
                                         connectionID: connectionID,
                                         expectedResetEpoch: pipelineEpoch
                                     ) {
-                                        quarantined = true
-                                        break
+                                        return
                                     }
                                 }
                                 continue
@@ -114,7 +120,6 @@ extension NostrRelayManager {
                             )
                         }
                     }
-                    if quarantined { break }
                     if !Task.isCancelled && !verifiedEvents.isEmpty {
                         await self.deliverVerifiedInboundEvents(verifiedEvents, from: poolKey)
                     }
