@@ -740,29 +740,36 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     /// Flushes buffered link traffic and drops our central-role connections
-    /// after the local cryptographic identity changed.
+    /// after the local cryptographic identity changed. The main thread starts
+    /// identity reloads, so this does not wait for `bleQueue`: CoreBluetooth
+    /// can block it for seconds. The queue is serial, so the reset still runs
+    /// before the forced announce of the new identity is written.
     func resetForIdentityRotation() {
-        bleQueue.sync {
-            pendingPeripheralWrites.removeAll()
-            pendingNotifications.removeAll()
-            pendingWriteBuffers.removeAll()
-            for state in linkStateStore.peripheralStates {
-                centralManager?.cancelPeripheralConnection(state.peripheral)
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingPeripheralWrites.removeAll()
+            self.pendingNotifications.removeAll()
+            self.pendingWriteBuffers.removeAll()
+            self.subscriptionAnnounceLimiter.removeAll()
+            // Reset the radio before the cancels: the reset also drops the
+            // peripheral handles that a cancel keeps until its disconnect.
+            self.radio.reset()
+            for state in self.linkStateStore.peripheralStates {
+                self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
             }
+            self.linkStateStore.clearPeripherals()
             // Central-role peripheral connections were cancelled above, while
             // remote centrals subscribed to our still-published characteristic
             // stay physically subscribed across key rotation and must remain
             // reachable for the forced rotation announce and subsequent traffic.
-            linkStateStore.resetForIdentityRotation(
-                preservingSubscribedCentrals: Self.shouldPreserveSubscribedCentralsOnIdentityReload(
-                    hasPublishedCharacteristic: characteristic != nil,
-                    isPanicSuspended: isPanicSuspended
-                )
-            )
-            radio.reset()
-            subscriptionAnnounceLimiter.removeAll()
-            if !isPanicSuspended {
-                radio.startScanning()
+            if !Self.shouldPreserveSubscribedCentralsOnIdentityReload(
+                hasPublishedCharacteristic: self.characteristic != nil,
+                isPanicSuspended: self.isPanicSuspended
+            ) {
+                self.linkStateStore.clearCentrals()
+            }
+            if !self.isPanicSuspended {
+                self.radio.startScanning()
             }
         }
     }

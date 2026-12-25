@@ -415,12 +415,4 @@ final class BLELinkStateStore: @unchecked Sendable {
             $0.subscribedCentrals.removeAll()
         }
     }
-
-    func resetForIdentityRotation(preservingSubscribedCentrals: Bool) {
-        assertOwned()
-        peripherals.removeAll()
-        if !preservingSubscribedCentrals {
-            subscribedCentrals.removeAll()
-        }
-    }
 }

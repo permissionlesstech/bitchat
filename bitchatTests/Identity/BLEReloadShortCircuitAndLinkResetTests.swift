@@ -325,6 +325,46 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         #expect(alice.linkLayer.peripheralManager == nil)
     }
 
+    /// The main actor starts a reload after a restore, and CoreBluetooth can
+    /// block the Bluetooth queue for seconds.
+    @Test("A key change returns while the Bluetooth queue is blocked, and the link reset runs when the queue is free")
+    func keyChangeDoesNotWaitForABlockedBluetoothQueue() {
+        let keychain = MockKeychain()
+        let ble = BLEService(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            identityManager: MockIdentityManager(keychain),
+            initializeBluetoothManagers: false,
+            engineScheduler: BLEEngineManualScheduler()
+        )
+        let blocked = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        ble.bleQueue.async {
+            _ = ble.linkLayer.pendingPeripheralWrites.enqueue(
+                data: Data([0xDE, 0xAD]),
+                for: "PERIPH-OLD-1",
+                priority: .high,
+                capBytes: 4096
+            )
+            blocked.signal()
+            release.wait()
+        }
+        blocked.wait()
+
+        let newKey = Curve25519.KeyAgreement.PrivateKey()
+        _ = keychain.saveIdentityKey(newKey.rawRepresentation, forKey: "noiseStaticKey")
+        let reloaded = DispatchSemaphore(value: 0)
+        Thread {
+            ble.reloadIdentityFromKeychain()
+            reloaded.signal()
+        }.start()
+        #expect(reloaded.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        release.signal()
+
+        #expect(ble.noiseStaticPublicKeyData() == newKey.publicKey.rawRepresentation)
+        #expect(ble.bleQueue.sync { ble.linkLayer.pendingPeripheralWrites.isEmpty })
+    }
+
     @Test("PrivateConversationModel drives identity change detection and reload through Transport seam without BLEService downcast or CryptoKit import")
     func privateConversationModelUsesTransportProtocolSeamWithoutBLEServiceDowncast() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
