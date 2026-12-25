@@ -5,8 +5,8 @@ import Testing
 @Suite("Arti Live FFI Smoke & TorManager Lifecycle", .serialized)
 struct ArtiFFISmokeTests {
     @Test func liveArtiFFIIdleSymbolsAndSummaryDecodingSmokeTest() {
-        // Exercises all 7 real C FFI symbols linked from `arti.xcframework`
-        // strictly in idle state (no disk I/O, no Tokio runtime, no network).
+        // Exercises every C FFI symbol linked from `arti.xcframework` strictly
+        // in idle state (no disk I/O, no Tokio runtime, no network).
         #expect(ArtiRuntime.live.isRunning() == 0)
         #expect(ArtiRuntime.live.bootstrapProgress() == 0)
         #expect(ArtiRuntime.live.bootstrapSummary() == "")
@@ -15,6 +15,8 @@ struct ArtiFFISmokeTests {
         #expect(ArtiRuntime.live.stop() == -1)
         // Empty `data_dir` returns -2 before claiming IS_RUNNING or spawning Tokio.
         #expect(ArtiRuntime.live.start("", UInt16(TorProxyDefaults.port)) == -2)
+        #expect(ArtiRuntime.live.startAuthenticated?("", 0, "secret") == -2)
+        #expect(ArtiRuntime.live.boundPort() == 0)
         #expect(ArtiRuntime.live.isRunning() == 0)
         #expect(ArtiRuntime.live.bootstrapProgress() == 0)
 
