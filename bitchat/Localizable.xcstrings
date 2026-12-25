@@ -147346,6 +147346,750 @@
         }
       }
     },
+    "crew.sos.confirm_message": {
+      "comment": "Warning in the SOS confirmation alert; placeholder is the group name",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ይህ ወዲያውኑ በ #%@ ውስጥ ላሉ ሁሉ የአደጋ ጊዜ SOS ማንቂያ ያሰራጫል፤ አካባቢ ማጋራት ከበራ የእርስዎን GPS ፒን ይጨምራል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سيؤدي هذا فورًا إلى بث تنبيه طوارئ SOS إلى جميع من في #%@، بما في ذلك موقعك عبر GPS إذا كانت مشاركة الموقع مفعّلة."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu, #%@ qrupundakı hər kəsə dərhal fövqəladə SOS xəbərdarlığı yayır; məkan paylaşımı aktivdirsə, GPS nişanınız da daxil edilir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Экстраны сігнал SOS будзе неадкладна адпраўлены ўсім у #%@ разам з вашай GPS-меткай, калі ўключана абагульванне месцазнаходжання."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Това незабавно ще изпрати спешен SOS сигнал до всички в #%@, включително GPS местоположението ви, ако споделянето му е включено."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "এটি অবিলম্বে #%@ -এর সবার কাছে জরুরি SOS সতর্কতা পাঠাবে; লোকেশন শেয়ারিং চালু থাকলে আপনার GPS পিনও যাবে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئەمە دەستبەجێ ئاگاداریی فریاکەوتنی SOS بۆ هەمووان لە #%@ بڵاو دەکاتەوە، لەگەڵ شوێنی GPSـی تۆ ئەگەر هاوبەشکردنی شوێن چالاک بێت."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tím se okamžitě odešle nouzové upozornění SOS všem v #%@, včetně vaší polohy GPS, pokud je sdílení polohy zapnuté."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dette sender straks en SOS-nødalarm til alle i #%@, inklusive din GPS-position, hvis deling af placering er slået til."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Damit wird sofort ein SOS-Alarm an alle in #%@ gesendet, einschließlich deines GPS-Pins, wenn die Standortfreigabe aktiviert ist."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Θα σταλεί αμέσως ειδοποίηση έκτακτης ανάγκης SOS σε όλους στο #%@, μαζί με τη θέση GPS σας, αν η κοινή χρήση τοποθεσίας είναι ενεργή."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This immediately broadcasts an emergency SOS alert to everyone in #%@, including your GPS pin if location sharing is enabled."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esto envía de inmediato una alerta de emergencia SOS a todas las personas de #%@, con tu ubicación GPS si la compartes."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esto envía de inmediato una alerta de emergencia SOS a todas las personas de #%@, con tu ubicación GPS si la compartes."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "این کار فوراً یک هشدار اضطراری SOS به همهٔ افراد #%@ می‌فرستد؛ اگر اشتراک‌گذاری مکان روشن باشد، موقعیت GPS شما هم ارسال می‌شود."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tämä lähettää heti SOS-hätäviestin kaikille ryhmässä #%@, mukaan lukien GPS-sijaintisi, jos sijainnin jakaminen on käytössä."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agad itong magpapadala ng emergency SOS alert sa lahat ng nasa #%@, kasama ang iyong GPS pin kung naka-on ang pagbabahagi ng lokasyon."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Une alerte SOS d’urgence sera immédiatement diffusée à tous les membres de #%@, avec votre position GPS si le partage de position est activé."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "આ તરત જ #%@ માંના દરેકને ઇમરજન્સી SOS ચેતવણી મોકલશે, અને લોકેશન શેરિંગ ચાલુ હોય તો તમારો GPS પિન પણ."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wannan zai aika saƙon gaggawa na SOS nan take ga kowa a #%@, tare da wurinka na GPS idan an kunna raba wuri."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הפעולה תשדר מיד התרעת חירום SOS לכל מי שנמצא ב־ #%@, כולל מיקום ה־GPS שלך אם שיתוף המיקום מופעל."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यह तुरंत #%@ में मौजूद सभी लोगों को आपातकालीन SOS अलर्ट भेजेगा। लोकेशन शेयरिंग चालू होने पर आपका GPS पिन भी भेजा जाएगा।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ovo odmah šalje hitno SOS upozorenje svima u #%@, uključujući vašu GPS lokaciju ako je dijeljenje lokacije uključeno."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ez azonnal SOS vészjelzést küld mindenkinek itt: #%@ . Ha a helymegosztás be van kapcsolva, a GPS-pozíciódat is tartalmazza."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ini akan langsung menyiarkan peringatan darurat SOS kepada semua orang di #%@, termasuk pin GPS Anda jika berbagi lokasi aktif."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verrà inviato subito un avviso di emergenza SOS a tutti in #%@, inclusa la tua posizione GPS se la condivisione della posizione è attiva."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#%@ の全員に緊急SOSアラートを直ちに送信します。位置情報の共有がオンの場合は、GPSピンも含まれます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ეს დაუყოვნებლივ გაუგზავნის საგანგებო SOS სიგნალს ყველას #%@ ჯგუფში, თქვენი GPS მდებარეობის ჩათვლით, თუ მდებარეობის გაზიარება ჩართულია."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бұл #%@ тобындағы барлық адамға бірден шұғыл SOS дабылын жібереді. Орынды бөлісу қосулы болса, GPS белгіңіз де жіберіледі."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "វានឹងផ្ញើការជូនដំណឹងបន្ទាន់ SOS ភ្លាមៗទៅអ្នកទាំងអស់ក្នុង #%@ រួមទាំងទីតាំង GPS របស់អ្នក ប្រសិនបើបានបើកការចែករំលែកទីតាំង។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಇದು ತಕ್ಷಣ #%@ ನಲ್ಲಿರುವ ಎಲ್ಲರಿಗೂ ತುರ್ತು SOS ಎಚ್ಚರಿಕೆ ಕಳುಹಿಸುತ್ತದೆ; ಸ್ಥಳ ಹಂಚಿಕೆ ಆನ್ ಆಗಿದ್ದರೆ ನಿಮ್ಮ GPS ಪಿನ್ ಕೂಡ ಸೇರಿರುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#%@ 의 모든 사람에게 긴급 SOS 알림을 즉시 보냅니다. 위치 공유가 켜져 있으면 GPS 위치도 포함됩니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഇത് ഉടൻ തന്നെ #%@ ലെ എല്ലാവർക്കും അടിയന്തര SOS മുന്നറിയിപ്പ് അയയ്ക്കും; ലൊക്കേഷൻ പങ്കിടൽ ഓണാണെങ്കിൽ നിങ്ങളുടെ GPS പിന്നും ഉൾപ്പെടും."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "हे लगेच #%@ मधील सर्वांना आपत्कालीन SOS सूचना पाठवेल; लोकेशन शेअरिंग चालू असल्यास तुमचा GPS पिनही पाठवला जाईल."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ini akan segera menyiarkan amaran kecemasan SOS kepada semua orang dalam #%@, termasuk pin GPS anda jika perkongsian lokasi dihidupkan."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဤသည်က #%@ ရှိ လူတိုင်းထံ အရေးပေါ် SOS သတိပေးချက်ကို ချက်ချင်း ပို့ပါမည်။ တည်နေရာမျှဝေမှု ဖွင့်ထားပါက သင့် GPS တည်နေရာလည်း ပါဝင်ပါမည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dette sender straks et SOS-nødvarsel til alle i #%@, inkludert GPS-posisjonen din hvis posisjonsdeling er slått på."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यसले तुरुन्तै #%@ मा रहेका सबैलाई आपत्कालीन SOS अलर्ट पठाउँछ; स्थान साझेदारी खुला भए तपाईंको GPS पिन पनि पठाइन्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hiermee stuur je meteen een SOS-noodmelding naar iedereen in #%@, inclusief je GPS-locatie als locatie delen aanstaat."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇਹ ਤੁਰੰਤ #%@ ਵਿੱਚ ਸਾਰਿਆਂ ਨੂੰ ਐਮਰਜੈਂਸੀ SOS ਅਲਰਟ ਭੇਜੇਗਾ; ਟਿਕਾਣਾ ਸਾਂਝਾਕਰਨ ਚਾਲੂ ਹੋਣ 'ਤੇ ਤੁਹਾਡਾ GPS ਪਿੰਨ ਵੀ ਭੇਜਿਆ ਜਾਵੇਗਾ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alarm SOS zostanie natychmiast wysłany do wszystkich w #%@, wraz z Twoją pozycją GPS, jeśli udostępnianie lokalizacji jest włączone."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دا به سمدستي په #%@ کې ټولو ته د SOS بېړنی خبرتیا ولېږي، او که د ځای شریکول فعال وي، ستاسو د GPS ځای به هم پکې وي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Isso envia imediatamente um alerta de emergência SOS para todos em #%@, incluindo sua localização GPS se o compartilhamento estiver ativado."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Isto envia de imediato um alerta de emergência SOS a todos em #%@, incluindo a sua localização GPS se a partilha estiver ativada."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se va trimite imediat o alertă de urgență SOS tuturor din #%@, inclusiv poziția ta GPS dacă partajarea locației este activată."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Экстренный сигнал SOS будет немедленно отправлен всем в #%@ вместе с вашей GPS-меткой, если включён обмен геопозицией."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "මෙය වහාම #%@ හි සිටින සැමට හදිසි SOS ඇඟවීමක් යවයි; ස්ථානය බෙදාගැනීම සක්‍රිය නම් ඔබේ GPS ස්ථානයද ඇතුළත් වේ."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ово одмах шаље хитно SOS упозорење свима у #%@, укључујући вашу GPS локацију ако је дељење локације укључено."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detta skickar genast ett SOS-nödlarm till alla i #%@, inklusive din GPS-position om platsdelning är på."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hii itatuma mara moja tahadhari ya dharura ya SOS kwa kila mtu katika #%@, pamoja na mahali ulipo kwa GPS ikiwa kushiriki mahali kumewashwa."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இது உடனடியாக #%@ இல் உள்ள அனைவருக்கும் அவசர SOS எச்சரிக்கையை அனுப்பும்; இருப்பிடப் பகிர்வு இயக்கத்தில் இருந்தால் உங்கள் GPS இருப்பிடமும் சேரும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఇది వెంటనే #%@ లోని అందరికీ అత్యవసర SOS హెచ్చరికను పంపుతుంది; లొకేషన్ షేరింగ్ ఆన్‌లో ఉంటే మీ GPS పిన్ కూడా ఉంటుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระบบจะส่งการแจ้งเตือนฉุกเฉิน SOS ถึงทุกคนใน #%@ ทันที รวมถึงตำแหน่ง GPS ของคุณหากเปิดการแชร์ตำแหน่งไว้"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu işlem #%@ grubundaki herkese hemen acil SOS uyarısı gönderir; konum paylaşımı açıksa GPS konumunuz da eklenir."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Екстрений сигнал SOS буде негайно надіслано всім у #%@ разом із вашою GPS-міткою, якщо ввімкнено поширення місцезнаходження."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "یہ فوراً #%@ میں موجود سب کو ہنگامی SOS الرٹ بھیجے گا، اور مقام کا اشتراک آن ہونے پر آپ کا GPS پن بھی شامل ہوگا۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu #%@ guruhidagi hammaga darhol favqulodda SOS signalini yuboradi; joylashuvni ulashish yoqilgan bo‘lsa, GPS belgingiz ham qo‘shiladi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thao tác này gửi ngay cảnh báo khẩn cấp SOS đến mọi người trong #%@, kèm vị trí GPS của bạn nếu đang bật chia sẻ vị trí."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "這會立即向 #%@ 中的所有人發送緊急 SOS 警報；如已開啟位置分享，亦會包括你的 GPS 位置。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这会立即向 #%@ 中的所有人发送紧急 SOS 警报；如果已开启位置共享，还会包含你的 GPS 位置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "這會立即向 #%@ 中的所有人傳送緊急 SOS 警報；如果已開啟位置分享，也會包含你的 GPS 位置。"
+          }
+        }
+      }
+    },
+    "crew.sos.confirm_title": {
+      "comment": "Title of the confirmation alert before sending an emergency SOS to the crew",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የአደጋ ጊዜ SOS ማንቂያ ይላክ?"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هل تريد إرسال تنبيه طوارئ SOS؟"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fövqəladə SOS xəbərdarlığı göndərilsin?"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Адправіць экстраны сігнал SOS?"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Изпращане на спешен SOS сигнал?"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "জরুরি SOS সতর্কতা পাঠাবেন?"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئاگاداریی فریاکەوتنی SOS بنێردرێت؟"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odeslat nouzové upozornění SOS?"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send SOS-nødalarm?"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SOS-Notruf an die Gruppe senden?"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αποστολή ειδοποίησης έκτακτης ανάγκης SOS;"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send Emergency SOS Alert?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Enviar alerta de emergencia SOS?"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Enviar alerta de emergencia SOS?"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هشدار اضطراری SOS ارسال شود؟"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lähetetäänkö SOS-hätäviesti?"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Magpadala ng emergency SOS alert?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envoyer une alerte SOS d’urgence ?"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ઇમરજન્સી SOS ચેતવણી મોકલવી છે?"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A aika saƙon gaggawa na SOS?"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לשלוח התרעת חירום SOS?"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपातकालीन SOS अलर्ट भेजें?"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Poslati hitno SOS upozorenje?"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elküldöd az SOS vészjelzést?"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kirim peringatan darurat SOS?"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inviare un avviso di emergenza SOS?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "緊急SOSアラートを送信しますか？"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გაიგზავნოს საგანგებო SOS სიგნალი?"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Шұғыл SOS дабылын жіберу керек пе?"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ផ្ញើការជូនដំណឹងបន្ទាន់ SOS?"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ತುರ್ತು SOS ಎಚ್ಚರಿಕೆ ಕಳುಹಿಸಬೇಕೇ?"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "긴급 SOS 알림을 보낼까요?"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "അടിയന്തര SOS മുന്നറിയിപ്പ് അയയ്ക്കണോ?"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपत्कालीन SOS सूचना पाठवायची?"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hantar amaran kecemasan SOS?"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အရေးပေါ် SOS သတိပေးချက် ပို့မလား။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sende SOS-nødvarsel?"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपत्कालीन SOS अलर्ट पठाउने?"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SOS-noodmelding versturen?"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਐਮਰਜੈਂਸੀ SOS ਅਲਰਟ ਭੇਜਣਾ ਹੈ?"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wysłać alarm SOS?"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د SOS بېړنی خبرتیا ولېږل شي؟"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enviar alerta de emergência SOS?"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enviar alerta de emergência SOS?"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trimiți o alertă de urgență SOS?"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отправить экстренный сигнал SOS?"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "හදිසි SOS ඇඟවීමක් යවන්නද?"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Послати хитно SOS упозорење?"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skicka SOS-nödlarm?"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tuma tahadhari ya dharura ya SOS?"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "அவசர SOS எச்சரிக்கையை அனுப்பவா?"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "అత్యవసర SOS హెచ్చరిక పంపాలా?"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ส่งการแจ้งเตือนฉุกเฉิน SOS ไหม"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Acil SOS uyarısı gönderilsin mi?"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Надіслати екстрений сигнал SOS?"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ہنگامی SOS الرٹ بھیجیں؟"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favqulodda SOS signali yuborilsinmi?"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gửi cảnh báo khẩn cấp SOS?"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要傳送緊急 SOS 警報嗎？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要发送紧急 SOS 警报吗？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要傳送緊急 SOS 警報嗎？"
+          }
+        }
+      }
+    },
     "duo.chats.empty.subtitle": {
       "comment": "Subtitle in the empty trailing detail pane of Chats on iPhone Duo",
       "localizations": {
