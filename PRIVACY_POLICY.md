@@ -121,8 +121,9 @@ If you enable Background Notifications:
 - **Retention and removal:**
   - **30-day inactivity TTL:** Gateway registrations expire automatically after **30 days** without refresh. Active devices refresh automatically every 7 days while Background Notifications remain enabled.
   - **Disabling push, Stealth Mode, or replacing identity:** Immediately calls iOS `unregisterForRemoteNotifications()`, wipes local extension state, and sends a signed `POST /v1/unregister` request to remove the `(public key, token)` mapping from the gateway (best-effort if the device is offline).
+  - **Offline retry in Everyday Mode:** If you turn off Background Notifications and the registered gateway does not confirm removal, bitchat retries the signed removal request on launch, return to the foreground, or relay reconnection while notifications remain off. Entering Stealth Mode immediately deletes the local APNs token and clears the retry. Only the one-time removal request prepared during the switch can be sent afterward.
   - **Panic wipe:** Pre-signs a `POST /v1/unregister` request before erasing keychain keys, synchronously wipes local push state and unregisters from APNs at the OS level, and dispatches the revocation asynchronously after services reset (waiting up to 15 seconds for a freshly wiped Tor runtime when Tor is enabled, strictly fail-closed without clearnet fallback, so local wipe never blocks on the network).
-  - **App uninstall or missed offline revocation:** iOS provides no uninstall callback, so a mapping that could not be unregistered immediately remains on the gateway until either Apple APNs rejects a subsequent delivery (`410` / `Unregistered` / `BadDeviceToken`, which triggers immediate server-side deletion) or the **30-day inactivity TTL** expires.
+  - **App uninstall or missed offline revocation:** iOS provides no uninstall callback, so if no removal request reaches the gateway, the mapping remains until Apple APNs rejects a subsequent delivery (`410` / `Unregistered` / `BadDeviceToken`, which triggers immediate server-side deletion) or the **30-day inactivity TTL** expires.
 
 ### Universal Invite Links (`bitchat.free`)
 
