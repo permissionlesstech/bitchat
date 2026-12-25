@@ -99,7 +99,8 @@ jobs:
           set -euo pipefail
           swift test --parallel --quiet --package-path localPackages/BitLogger
           swift test --parallel --quiet --package-path localPackages/BitFoundation
-          swift test --parallel --quiet --package-path localPackages/BitSecp256k1
+          # Release: only Release builds use the compile level that ships.
+          swift test --parallel --quiet -c release --package-path localPackages/BitSecp256k1
           swift test --parallel --quiet --package-path localPackages/BitNostrCore
           swift test --parallel --quiet --package-path localPackages/Arti
 
