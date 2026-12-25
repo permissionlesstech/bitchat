@@ -325,8 +325,8 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         #expect(alice.linkLayer.peripheralManager == nil)
     }
 
-    /// The main actor starts a reload after a restore, and CoreBluetooth can
-    /// block the Bluetooth queue for seconds.
+    /// The settings screen starts a reload on the main thread after a restore,
+    /// and CoreBluetooth can block the Bluetooth queue for 10 seconds or more.
     @Test("A key change returns while the Bluetooth queue is blocked, and the link reset runs when the queue is free")
     func keyChangeDoesNotWaitForABlockedBluetoothQueue() {
         let keychain = MockKeychain()

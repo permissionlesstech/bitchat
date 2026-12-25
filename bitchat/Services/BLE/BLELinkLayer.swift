@@ -740,10 +740,11 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     /// Flushes buffered link traffic and drops our central-role connections
-    /// after the local cryptographic identity changed. The main thread starts
-    /// identity reloads, so this does not wait for `bleQueue`: CoreBluetooth
-    /// can block it for seconds. The queue is serial, so the reset still runs
-    /// before the forced announce of the new identity is written.
+    /// after the local cryptographic identity changed. The settings screen
+    /// starts a reload on the main thread, so this does not wait for
+    /// `bleQueue`: CoreBluetooth can block it for 10 seconds or more. The queue
+    /// is serial, so the reset still runs before the forced announce of the
+    /// new identity is written.
     func resetForIdentityRotation() {
         bleQueue.async { [weak self] in
             guard let self else { return }
