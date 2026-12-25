@@ -148,7 +148,8 @@ struct ChatMessageFormatterTests {
             sender: "system",
             content: "joined #u4pru",
             timestamp: Date(),
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         let sysHeader = formatter.formatMessageHeader(sysMsg, colorScheme: .dark, theme: .matrix)
         #expect(String(sysHeader.characters) == "system")

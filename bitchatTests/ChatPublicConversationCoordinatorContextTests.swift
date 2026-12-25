@@ -248,7 +248,8 @@ private func makePublicMessage(
     sender: String = "alice",
     content: String = "hello world",
     timestamp: Date = Date(),
-    senderPeerID: PeerID? = PeerID(str: "aabbccddeeff0011")
+    senderPeerID: PeerID? = PeerID(str: "aabbccddeeff0011"),
+    isSystemNotice: Bool = false
 ) -> BitchatMessage {
     BitchatMessage(
         id: id,
@@ -257,7 +258,8 @@ private func makePublicMessage(
         timestamp: timestamp,
         isRelay: false,
         isPrivate: false,
-        senderPeerID: senderPeerID
+        senderPeerID: senderPeerID,
+        isSystemNotice: isSystemNotice
     )
 }
 
@@ -937,7 +939,7 @@ struct ChatPublicConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func handlePublicMessage_remoteSystemSenderReactionSpoofIsRateLimitedAndFiltered() {
+    func handlePublicMessage_systemNoticeWithSenderIDIsRateLimitedAndFilteredAsText() {
         let context = MockChatPublicConversationContext()
         let pipeline = PublicMessagePipeline()
         context.publicPipeline = pipeline
@@ -956,7 +958,7 @@ struct ChatPublicConversationCoordinatorContextTests {
         let clockStart = ContinuousClock.now
         context.rateLimitNow = clockStart
 
-        // 1. Remote peers announcing nickname "system" get a non-nil contentKey and hit contentBuckets on the 4th peer.
+        // 1. Notices that carry a sender ID get a non-nil contentKey and hit contentBuckets on the 4th sender.
         for i in 0..<4 {
             let peerID = PeerID(str: String(format: "cc%014x", i + 1))
             let accepted = coordinator.handlePublicMessage(makePublicMessage(
@@ -964,7 +966,8 @@ struct ChatPublicConversationCoordinatorContextTests {
                 sender: "system",
                 content: "[react:7831339C:👍]",
                 timestamp: baseDate,
-                senderPeerID: peerID
+                senderPeerID: peerID,
+                isSystemNotice: true
             ))
             #expect(accepted == (i < 3))
         }
@@ -972,7 +975,7 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(context.rateLimitChecks.allSatisfy { $0.contentKey != nil })
         #expect(!context.spamFilter.wasHidden(messageID: "sys-rate-3"))
 
-        // 2. Spaced past MessageRateLimiter refill, SpamFilter still treats "system" reaction payloads as text.
+        // 2. Spaced past MessageRateLimiter refill, SpamFilter still treats a notice's reaction payload as text.
         for i in 0..<4 {
             let offsetSeconds = 10 * (i + 1)
             context.rateLimitNow = clockStart.advanced(by: .seconds(offsetSeconds))
@@ -982,13 +985,14 @@ struct ChatPublicConversationCoordinatorContextTests {
                 sender: "system",
                 content: "[react:AABBCCDD:🔥]",
                 timestamp: baseDate.addingTimeInterval(TimeInterval(offsetSeconds)),
-                senderPeerID: peerID
+                senderPeerID: peerID,
+                isSystemNotice: true
             ))
             #expect(accepted == (i < 3))
         }
         #expect(context.spamFilter.wasHidden(messageID: "sys-spam-3"))
 
-        // 3. Same-sender rapid duplicates from a "system" peer still collapse in PublicMessagePipeline.
+        // 3. Same-sender rapid duplicates of a notice still collapse in PublicMessagePipeline.
         let dupPeer = PeerID(str: "ee00000000000001")
         let dupTime = baseDate.addingTimeInterval(60)
         context.rateLimitNow = clockStart.advanced(by: .seconds(60))
@@ -997,14 +1001,16 @@ struct ChatPublicConversationCoordinatorContextTests {
             sender: "system",
             content: "[react:11223344:🎉]",
             timestamp: dupTime,
-            senderPeerID: dupPeer
+            senderPeerID: dupPeer,
+            isSystemNotice: true
         )))
         #expect(coordinator.handlePublicMessage(makePublicMessage(
             id: "sys-dup-1",
             sender: "system",
             content: "[react:11223344:🎉]",
             timestamp: dupTime.addingTimeInterval(0.2),
-            senderPeerID: dupPeer
+            senderPeerID: dupPeer,
+            isSystemNotice: true
         )))
 
         pipeline.flushIfNeeded()

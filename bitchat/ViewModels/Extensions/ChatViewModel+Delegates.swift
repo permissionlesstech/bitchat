@@ -511,7 +511,8 @@ extension ChatViewModel {
             sender: "system",
             content: content,
             timestamp: Date(),
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         appendGeohashMessageIfAbsent(systemMessage, toGeohash: geohash)
     }

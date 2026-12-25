@@ -19,13 +19,20 @@ private typealias Policy = MessageListScrollPolicy
 
 private let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 
-private func message(_ index: Int, sender: String = "alice", content: String? = nil, at timestamp: Double? = nil) -> BitchatMessage {
+private func message(
+    _ index: Int,
+    sender: String = "alice",
+    content: String? = nil,
+    at timestamp: Double? = nil,
+    isSystemNotice: Bool = false
+) -> BitchatMessage {
     BitchatMessage(
         id: "m\(index)",
         sender: sender,
         content: content ?? "message \(index)",
         timestamp: baseDate.addingTimeInterval(timestamp ?? Double(index)),
-        isRelay: false
+        isRelay: false,
+        isSystemNotice: isSystemNotice
     )
 }
 
@@ -82,7 +89,7 @@ struct MessageListScrollPolicyTests {
     func appended_countsOnlyMessagesAfterTheMarkedNewest() {
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: timeline(0..<6), windowCount: 300)
         var messages = timeline(0..<9)
-        messages.append(message(9, sender: "system"))
+        messages.append(message(9, sender: "system", isSystemNotice: true))
         messages.append(message(10, content: "   "))
 
         let appended = Policy.appended(since: mark, in: messages)
@@ -485,10 +492,10 @@ struct MessageListScrollPolicyTests {
             message(0, sender: "alice"),
             message(1, sender: "alice"), // consumed reaction
             message(2, sender: "alice", content: "   "),
-            message(3, sender: "system"),
+            message(3, sender: "system", isSystemNotice: true),
             message(4, sender: "me"),
             message(5, sender: "alice"),
-            message(6, sender: "system"),
+            message(6, sender: "system", isSystemNotice: true),
             message(7, sender: "alice")
         ]
 

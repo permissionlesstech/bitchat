@@ -1109,7 +1109,7 @@ extension ChatViewModel {
         if let mappedHex = nostrKeyMapping[peerID] {
             candidates.append(displayNameForNostrPubkey(mappedHex))
         }
-        for message in privateMessages(for: peerID) where message.senderPeerID != myPeerID && message.sender != "system" {
+        for message in privateMessages(for: peerID) where message.senderPeerID != myPeerID && !message.isSystemNotice {
             candidates.append(message.sender)
         }
 
@@ -1207,7 +1207,7 @@ extension ChatViewModel {
             guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
                   let fp = resolvePeerFingerprint(for: peerID) else { continue }
             let rawSender = conversation.messages.last(where: {
-                $0.senderPeerID != myPeerID && $0.sender != "system"
+                $0.senderPeerID != myPeerID && !$0.isSystemNotice
             })?.sender.trimmedOrNilIfEmpty
                 ?? unifiedPeerService.getPeer(by: peerID)?.nickname.trimmedOrNilIfEmpty
                 ?? meshService.peerNickname(peerID: peerID)?.trimmedOrNilIfEmpty

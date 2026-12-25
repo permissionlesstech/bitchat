@@ -45,7 +45,7 @@ enum MessageGroupingPolicy {
         currentIsSelf: Bool,
         maxInterval: TimeInterval = groupIntervalSeconds
     ) -> Bool {
-        guard previous.sender != "system", current.sender != "system" else {
+        guard !previous.isSystemNotice, !current.isSystemNotice else {
             return false
         }
         guard previous.isBridged == current.isBridged,
