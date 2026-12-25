@@ -53,6 +53,7 @@ struct ArtiRuntime: Sendable {
     var bootstrapSummary: @Sendable () -> String
     var probeSocks: @Sendable (Int) async -> Bool
     var dataDirectoryURL: @Sendable () -> URL?
+    var legacyCTorDirectoryURLs: @Sendable () -> [URL] = { [] }
     var bootstrapTimeout: TimeInterval
     var socksProbeTimeout: TimeInterval
     var pollIntervalNanoseconds: UInt64
@@ -97,6 +98,9 @@ struct ArtiRuntime: Sendable {
             } catch {
                 return nil
             }
+        },
+        legacyCTorDirectoryURLs: {
+            TorManager.defaultLegacyCTorDirectoryURLs()
         },
         bootstrapTimeout: TorManager.defaultBootstrapTimeout,
         socksProbeTimeout: 80.0,
@@ -1161,10 +1165,68 @@ public final class TorManager: ObservableObject {
         return !stillRunning && removed
     }
 
+    /// Legacy 1.x C-Tor data and cache directories superseded by Arti.
+    public nonisolated static func defaultLegacyCTorDirectoryURLs(
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        var urls: [URL] = []
+        if let appSupport = try? fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        ) {
+            urls.append(appSupport.appendingPathComponent("bitchat/tor", isDirectory: true))
+        }
+        #if os(iOS)
+        let hasPrivateCacheContainer = true
+        #else
+        let hasPrivateCacheContainer = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+        #endif
+        if hasPrivateCacheContainer,
+           let caches = try? fileManager.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        ) {
+            urls.append(caches.appendingPathComponent("tor", isDirectory: true))
+        }
+        return urls
+    }
+
+    /// Removes orphaned legacy C-Tor directories (`Application Support/bitchat/tor`
+    /// and `Library/Caches/tor`) left over from 1.x installs.
+    @discardableResult
+    public nonisolated static func removeLegacyCTorDirectories(
+        at urls: [URL] = defaultLegacyCTorDirectoryURLs(),
+        fileManager: FileManager = .default
+    ) -> Bool {
+        var allRemoved = true
+        for url in urls {
+            guard fileManager.fileExists(atPath: url.path) else { continue }
+            do {
+                try fileManager.removeItem(at: url)
+                SecureLogger.info("TorManager: removed legacy C-Tor directory (\(url.lastPathComponent))", category: .tor)
+            } catch {
+                allRemoved = false
+                SecureLogger.error("TorManager: failed to remove legacy C-Tor directory (\(url.lastPathComponent)): \(error)", category: .tor)
+            }
+        }
+        return allRemoved
+    }
+
     @discardableResult
     private func removeDataDirectoryOnDisk(remediation: StorageRemediation = .clearAll) -> Bool {
-        guard let dir = dataDirectoryURL() else { return true }
-        return removeArtiDirectory(at: remediation.targetDirectory(in: dir))
+        var removed = true
+        if let dir = dataDirectoryURL() {
+            removed = removeArtiDirectory(at: remediation.targetDirectory(in: dir))
+        }
+        if remediation == .clearAll {
+            let legacyRemoved = Self.removeLegacyCTorDirectories(at: runtime.legacyCTorDirectoryURLs())
+            removed = removed && legacyRemoved
+        }
+        return removed
     }
 
     nonisolated private func restartArti(
@@ -1539,6 +1601,7 @@ private actor ArtiLifecycleExecutor {
                 }
                 removeArtiDirectory(at: remediationBeforeStart.targetDirectory(in: dirURL))
             }
+            _ = TorManager.removeLegacyCTorDirectories(at: runtime.legacyCTorDirectoryURLs())
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
             var excludedDir = dirURL
             var backupValues = URLResourceValues()

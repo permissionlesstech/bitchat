@@ -1,7 +1,6 @@
 import BitLogger
-import Combine
 import Foundation
-import os
+import Synchronization
 import Tor
 
 extension NostrRelayManager {
@@ -87,157 +86,6 @@ extension NostrRelayManager {
         }
     }
 
-    func parkEOSECallbackUntilTorReady(id: String, allowsEOSEGrace: Bool, callback: @escaping () -> Void) {
-        eoseTrackerEpoch += 1
-        let epoch = eoseTrackerEpoch
-        pendingEOSECallbacks[id] = ParkedEOSECallback(epoch: epoch, allowsEOSEGrace: allowsEOSEGrace, callback: callback)
-        let generation = connectionGeneration
-        dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard generation == self.connectionGeneration,
-                      let parked = self.pendingEOSECallbacks[id],
-                      parked.epoch == epoch else { return }
-                self.pendingEOSECallbacks.removeValue(forKey: id)
-                SecureLogger.warning("Unblocking Tor-parked EOSE callback for \(id) after fallback timeout", category: .nostr)
-                parked.callback()
-            }
-        }
-    }
-
-    /// Re-arm parked EOSE fallback timers after `disconnect()` advances
-    /// `connectionGeneration` during a Tor restart so callers keep their
-    /// 10s fallback if the restarted bootstrap stalls.
-    func rearmPendingEOSECallbacks() {
-        guard !pendingEOSECallbacks.isEmpty else { return }
-        let parked = pendingEOSECallbacks
-        for id in parked.keys.sorted() {
-            guard let entry = parked[id] else { continue }
-            parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: entry.allowsEOSEGrace, callback: entry.callback)
-        }
-    }
-
-    /// Fire and clear all EOSE callbacks that are parked waiting for Tor.
-    /// Callers treat EOSE as "initial fetch finished"; firing with no data is
-    /// safe and prevents indefinite hangs when Tor cannot bootstrap.
-    func unblockPendingEOSECallbacks(reason: String) {
-        guard !pendingEOSECallbacks.isEmpty else { return }
-        let callbacks = pendingEOSECallbacks
-        pendingEOSECallbacks.removeAll()
-        SecureLogger.warning("Unblocking \(callbacks.count) pending EOSE callback(s) without data (\(reason))", category: .nostr)
-        for (_, parked) in callbacks {
-            parked.callback()
-        }
-    }
-
-    func subscriptionStateExists(id: String, requestState: SubscriptionRequestState) -> Bool {
-        guard !requestState.relayURLs.isEmpty else { return true }
-        let activeURLs = requestState.relayURLs.filter {
-            !isPermanentlyFailed(RelayPoolKey(url: $0, context: requestState.isolationContext))
-        }
-        guard !activeURLs.isEmpty else { return true }
-        return activeURLs.allSatisfy { url in
-            let poolKey = RelayPoolKey(url: url, context: requestState.isolationContext)
-            return pendingSubscriptions[poolKey]?[id]?.messageString == requestState.messageString ||
-                subscriptions[poolKey]?.contains(id) == true
-        }
-    }
-
-    func queuePendingSubscription(id: String, messageString: String, for poolKey: RelayPoolKey) {
-        var map = pendingSubscriptions[poolKey] ?? [:]
-        pendingSubscriptionSequence &+= 1
-        map[id] = PendingSubscription(
-            messageString: messageString,
-            queuedAt: dependencies.now(),
-            sequence: pendingSubscriptionSequence
-        )
-        var evictedCount = 0
-        while map.count > TransportConfig.nostrPendingSubscriptionsPerRelayCap,
-              let oldest = map.min(by: { $0.value.sequence < $1.value.sequence }) {
-            map.removeValue(forKey: oldest.key)
-            evictedCount += 1
-        }
-        if evictedCount > 0 {
-            SecureLogger.warning(
-                "📋 Evicted \(evictedCount) pending sub(s) over cap for \(poolKey.pipelineKey)",
-                category: .nostr
-            )
-        }
-        pendingSubscriptions[poolKey] = map
-    }
-
-    func sweepStalePendingSubscriptions() {
-        let now = dependencies.now()
-        for (poolKey, map) in pendingSubscriptions {
-            let fresh = map.filter {
-                now.timeIntervalSince($0.value.queuedAt) <= TransportConfig.nostrPendingSubscriptionTTLSeconds
-            }
-            guard fresh.count != map.count else { continue }
-            SecureLogger.warning(
-                "📋 Swept \(map.count - fresh.count) stale pending sub(s) for \(poolKey.pipelineKey)",
-                category: .nostr
-            )
-            pendingSubscriptions[poolKey] = fresh.isEmpty ? nil : fresh
-        }
-    }
-
-    func startEOSETracking(
-        id: String,
-        relayURLs: Set<String>,
-        allowsEOSEGrace: Bool,
-        keepsTargetsUntilFirstSend: Bool,
-        callback: @escaping () -> Void
-    ) {
-        eoseTrackerEpoch += 1
-        let epoch = eoseTrackerEpoch
-        var tracker = NostrRelayEOSETracker(
-            relayURLs: relayURLs,
-            epoch: epoch,
-            allowsGrace: allowsEOSEGrace,
-            callback: callback
-        )
-        tracker.keepsTargetsUntilFirstSend = keepsTargetsUntilFirstSend
-        eoseTrackers[id] = tracker
-        dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard let tracker = self.eoseTrackers[id], tracker.epoch == epoch else { return }
-                self.eoseTrackers.removeValue(forKey: id)
-                tracker.callback()
-            }
-        }
-    }
-
-    func promoteAllPendingEOSECallbacks() {
-        let ids = Array(pendingEOSECallbacks.keys)
-        for id in ids {
-            startPendingEOSETrackingIfNeeded(id: id)
-        }
-    }
-
-    func startPendingEOSETrackingIfNeeded(id: String) {
-        guard eoseTrackers[id] == nil,
-              let parked = pendingEOSECallbacks.removeValue(forKey: id),
-              let requestState = subscriptionRequestState[id]
-        else {
-            return
-        }
-
-        let activeURLs = Set(requestState.relayURLs.filter {
-            !isPermanentlyFailed(RelayPoolKey(url: $0, context: requestState.isolationContext))
-        })
-        if activeURLs.isEmpty {
-            parked.callback()
-        } else {
-            startEOSETracking(
-                id: id,
-                relayURLs: activeURLs,
-                allowsEOSEGrace: parked.allowsEOSEGrace,
-                keepsTargetsUntilFirstSend: true,
-                callback: parked.callback
-            )
-        }
-    }
 
     func connectToRelayPool(_ poolKey: RelayPoolKey) {
         guard dependencies.activationAllowed() else { return }
@@ -282,7 +130,7 @@ extension NostrRelayManager {
         task.resume()
 
         let connectionID = ObjectIdentifier(task)
-        ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
+        inboundRouter.registerActiveConnection(connectionID, for: poolKey.pipelineKey)
         receiveMessage(from: task, poolKey: poolKey, connectionID: connectionID)
 
         let connectGeneration = connectionGeneration
@@ -306,11 +154,15 @@ extension NostrRelayManager {
                 )
             case .pong(nil):
                 SecureLogger.debug("✅ Connected to Nostr relay: \(poolKey.pipelineKey)", category: .nostr)
+                self.ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
                 self.updateRelayStatus(poolKey, isConnected: true)
                 self.flushPendingSubscriptions(for: poolKey)
                 self.scheduleKeepalivePing(for: poolKey, connection: task, generation: connectGeneration)
             case .pong(let error?):
-                SecureLogger.error("❌ Failed to connect to Nostr relay \(poolKey.pipelineKey): \(error.localizedDescription)", category: .nostr)
+                SecureLogger.error(
+                    "❌ Failed to connect to Nostr relay \(poolKey.pipelineKey): \(Self.diagnosticDescription(for: error, viaTor: self.shouldUseTor))",
+                    category: .nostr
+                )
                 self.handleDisconnection(
                     poolKey: poolKey,
                     error: error,
@@ -318,6 +170,16 @@ extension NostrRelayManager {
                 )
             }
         }
+    }
+
+    nonisolated static func diagnosticDescription(for error: Error, viaTor: Bool) -> String {
+        let ns = error as NSError
+        if viaTor && ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadURL {
+            // CFNetwork maps Tor SOCKS5 connect failures (e.g. RFC 1928 status 5:
+            // connection refused / exit blocked) to NSURLErrorBadURL (-1000).
+            return "Tor SOCKS5 connection refused or blocked (CFNetwork NSURLErrorBadURL -1000)"
+        }
+        return error.localizedDescription
     }
 
     nonisolated static let defaultConnectPingTimeoutSeconds: TimeInterval = 20.0
@@ -349,27 +211,28 @@ extension NostrRelayManager {
         timeoutSeconds: TimeInterval,
         onCompletion: @escaping @MainActor @Sendable (BoundedPingOutcome) -> Void
     ) -> Task<Void, Never>? {
-        let settled = OSAllocatedUnfairLock(initialState: false)
-        let timeoutTask: Task<Void, Never>? = timeoutSeconds > 0
-            ? Task { @MainActor in
-                try? await Task.sleep(for: .seconds(timeoutSeconds))
-                guard !Task.isCancelled else { return }
-                let shouldHandle = settled.withLock { alreadySettled -> Bool in
+        final class PingLatch: Sendable {
+            private let settled = Mutex(false)
+
+            func claim() -> Bool {
+                settled.withLock { alreadySettled in
                     guard !alreadySettled else { return false }
                     alreadySettled = true
                     return true
                 }
-                guard shouldHandle else { return }
+            }
+        }
+        let latch = PingLatch()
+        let timeoutTask: Task<Void, Never>? = timeoutSeconds > 0
+            ? Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                guard !Task.isCancelled else { return }
+                guard latch.claim() else { return }
                 onCompletion(.timedOut)
             }
             : nil
         connection.sendPing { error in
-            let shouldHandle = settled.withLock { alreadySettled -> Bool in
-                guard !alreadySettled else { return false }
-                alreadySettled = true
-                return true
-            }
-            guard shouldHandle else { return }
+            guard latch.claim() else { return }
             timeoutTask?.cancel()
             Task { @MainActor in
                 onCompletion(.pong(error))
@@ -508,7 +371,10 @@ extension NostrRelayManager {
                     connection: connection
                 )
             case .pong(let error?):
-                SecureLogger.debug("💔 Relay keepalive ping failed for \(poolKey.pipelineKey): \(error.localizedDescription)", category: .nostr)
+                SecureLogger.debug(
+                    "💔 Relay keepalive ping failed for \(poolKey.pipelineKey): \(Self.diagnosticDescription(for: error, viaTor: self.shouldUseTor))",
+                    category: .nostr
+                )
                 self.handleDisconnection(
                     poolKey: poolKey,
                     error: error,
@@ -531,174 +397,6 @@ extension NostrRelayManager {
         )
     }
 
-    func flushPendingSubscriptions(for poolKey: RelayPoolKey) {
-        guard let connection = connections[poolKey] else { return }
-        var toSend = (pendingSubscriptions[poolKey] ?? [:]).mapValues(\.messageString)
-        for (id, state) in subscriptionRequestState
-        where state.isolationContext == poolKey.context
-            && state.relayURLs.contains(poolKey.url)
-            && toSend[id] == nil {
-            toSend[id] = state.messageString
-        }
-        for (id, messageString) in toSend {
-            if self.subscriptions[poolKey]?.contains(id) == true {
-                markEOSESubscribed(id: id, poolKey: poolKey)
-                continue
-            }
-            startPendingEOSETrackingIfNeeded(id: id)
-            subscriptions[poolKey, default: []].insert(id)
-            pendingSubscriptions[poolKey]?.removeValue(forKey: id)
-            markEOSESubscribed(id: id, poolKey: poolKey)
-            let sendGeneration = connectionGeneration
-            connection.send(.string(messageString)) { [weak self, weak connection] error in
-                Task { @MainActor [weak self, weak connection] in
-                    guard let self,
-                          self.connectionGeneration == sendGeneration,
-                          let connection,
-                          self.connections[poolKey] === connection else { return }
-                    if let error = error {
-                        SecureLogger.error("❌ Failed to send pending subscription to \(poolKey.pipelineKey): \(error)", category: .nostr)
-                        self.subscriptions[poolKey]?.remove(id)
-                        if self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
-                            self.queuePendingSubscription(id: id, messageString: messageString, for: poolKey)
-                        }
-                        if self.subscriptionRequestState[id]?.isolationContext == poolKey.context,
-                           var tracker = self.eoseTrackers[id] {
-                            tracker.markSendFailed(relayURL: poolKey.url)
-                            if tracker.isComplete {
-                                self.eoseTrackers.removeValue(forKey: id)
-                                tracker.callback()
-                            } else {
-                                self.eoseTrackers[id] = tracker
-                            }
-                        }
-                    } else if self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
-                        self.eoseTrackers[id]?.hasSentREQ = true
-                    }
-                }
-            }
-        }
-    }
-
-    nonisolated func receiveMessage(
-        from task: NostrRelayConnectionProtocol,
-        poolKey: RelayPoolKey,
-        connectionID: ObjectIdentifier
-    ) {
-        let pipelineKey = poolKey.pipelineKey
-        task.receive { [weak self] result in
-            guard let self = self else { return }
-
-            switch result {
-            case .success(let message):
-                if self.inboundRouter.yield(InboundFrame(message: message), to: pipelineKey, from: connectionID) {
-                    self.receiveMessage(from: task, poolKey: poolKey, connectionID: connectionID)
-                }
-
-            case .failure(let error):
-                Task { @MainActor in
-                    self.handleDisconnection(poolKey: poolKey, error: error, connection: task)
-                }
-            }
-        }
-    }
-
-    func deliverVerifiedInboundEvents(
-        _ batch: [(subId: String, event: NostrEvent, expectedResetEpoch: UInt64)],
-        from poolKey: RelayPoolKey
-    ) {
-        if !batch.isEmpty, invalidSignatureStrikes[poolKey] != nil {
-            maybeResetInvalidSignatureEscalationForHealthyConnection(for: poolKey, now: dependencies.now())
-        }
-        for item in batch {
-            deliverVerifiedInboundEvent(
-                subscriptionID: item.subId,
-                event: item.event,
-                from: poolKey,
-                expectedResetEpoch: item.expectedResetEpoch
-            )
-        }
-    }
-
-    func deliverVerifiedInboundEvent(
-        subscriptionID subId: String,
-        event: NostrEvent,
-        from poolKey: RelayPoolKey,
-        expectedResetEpoch: UInt64
-    ) {
-        guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
-        if let expectedContext = subscriptionRequestState[subId]?.isolationContext,
-           expectedContext != poolKey.context {
-            SecureLogger.warning(
-                "⚠️ Dropped cross-pool Nostr event id=\(event.id.prefix(16))… sub=\(subId) expected=\(expectedContext.rawValue) got=\(poolKey.context.rawValue)",
-                category: .nostr
-            )
-            return
-        }
-        if event.kind != 1059 {
-            inboundEventLogCount += 1
-            if inboundEventLogCount == 1 || inboundEventLogCount.isMultiple(of: TransportConfig.nostrInboundEventLogInterval) {
-                SecureLogger.debug("📥 Event #\(inboundEventLogCount) kind=\(event.kind) id=\(event.id.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
-            }
-        }
-        if let handler = self.messageHandlers[subId] {
-            handler(event)
-        } else {
-            SecureLogger.warning("⚠️ No handler for subscription \(subId)", category: .nostr)
-        }
-    }
-
-    func handleParsedMessage(
-        _ parsed: ParsedInbound,
-        from poolKey: RelayPoolKey,
-        expectedResetEpoch: UInt64
-    ) {
-        guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
-        switch parsed {
-        case .event:
-            assertionFailure("inbound EVENT bypassed the verified pipeline")
-        case .eose(let subId):
-            if let expectedContext = subscriptionRequestState[subId]?.isolationContext,
-               expectedContext != poolKey.context {
-                return
-            }
-            if var tracker = eoseTrackers[subId] {
-                tracker.recordEOSE(from: poolKey.url)
-                if tracker.isComplete {
-                    eoseTrackers.removeValue(forKey: subId)
-                    tracker.callback()
-                } else {
-                    let shouldScheduleGrace = tracker.consumeGraceSchedule()
-                    let epoch = tracker.epoch
-                    eoseTrackers[subId] = tracker
-                    if shouldScheduleGrace {
-                        dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEGraceSeconds) { [weak self] in
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                guard let current = self.eoseTrackers[subId], current.epoch == epoch else { return }
-                                self.eoseTrackers.removeValue(forKey: subId)
-                                current.callback()
-                            }
-                        }
-                    }
-                }
-            }
-        case .ok(let eventId, let success, let reason):
-            resolveConfirmedSend(eventID: eventId, poolKey: poolKey, accepted: success)
-            resolveFireAndForgetOK(eventID: eventId, poolKey: poolKey, accepted: success)
-            if success {
-                _ = Self.removePendingGiftWrap(id: eventId)
-                SecureLogger.debug("✅ Accepted id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
-            } else {
-                let isGiftWrap = Self.removePendingGiftWrap(id: eventId)
-                if isGiftWrap {
-                    SecureLogger.warning("📮 Rejected id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey) reason=\(reason)", category: .nostr)
-                } else {
-                    SecureLogger.error("📮 Rejected id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey) reason=\(reason)", category: .nostr)
-                }
-            }
-        }
-    }
 
     func encodeEventMessage(_ event: NostrEvent) -> String? {
         let req = NostrRequest.event(event)
@@ -792,50 +490,6 @@ extension NostrRelayManager {
         }
     }
 
-    func settleEOSETrackers(droppingPoolKey poolKey: RelayPoolKey) {
-        for (id, var tracker) in eoseTrackers where tracker.tracks(relayURL: poolKey.url) {
-            if let expectedContext = subscriptionRequestState[id]?.isolationContext,
-               expectedContext != poolKey.context {
-                continue
-            }
-            tracker.dropRelay(poolKey.url)
-            if tracker.isComplete {
-                eoseTrackers.removeValue(forKey: id)
-                tracker.callback()
-            } else {
-                eoseTrackers[id] = tracker
-            }
-        }
-    }
-
-    /// Whether any of `relayUrls` currently holds a live connection (optionally
-    /// scoped to `isolationContext`).
-    func isAnyRelayConnected(
-        among relayUrls: [String],
-        isolationContext: TorURLSession.IsolationContext? = nil
-    ) -> Bool {
-        let normalizedSet = Set(relayUrls.map { NostrRelayURL.normalized($0) ?? $0 })
-        if let isolationContext {
-            for url in normalizedSet {
-                if let index = relayIndexByKey[RelayPoolKey(url: url, context: isolationContext)],
-                   relayStates[index].isConnected {
-                    return true
-                }
-            }
-            return false
-        }
-        return relayStates.contains { $0.isConnected && normalizedSet.contains($0.url) }
-    }
-
-    func markEOSESubscribed(id: String, poolKey: RelayPoolKey) {
-        if let expectedContext = subscriptionRequestState[id]?.isolationContext,
-           expectedContext != poolKey.context {
-            return
-        }
-        guard var tracker = eoseTrackers[id],
-              tracker.markSubscribed(relayURL: poolKey.url) else { return }
-        eoseTrackers[id] = tracker
-    }
 
     func handleDisconnection(
         poolKey: RelayPoolKey,
@@ -1163,197 +817,4 @@ extension NostrRelayManager {
         connect()
     }
 
-    // MARK: - Forged-Signature Strike Tracking & Cooldown
-
-    nonisolated static func invalidSignatureCooldownSeconds(forEscalation escalation: Int) -> TimeInterval {
-        let ladder = TransportConfig.nostrInvalidSignatureCooldownLadderSeconds
-        guard !ladder.isEmpty else { return 60.0 }
-        let index = min(max(escalation - 1, 0), ladder.count - 1)
-        return ladder[index]
-    }
-
-    func isStrikeCooldownActive(_ poolKey: RelayPoolKey) -> Bool {
-        guard let cooldownUntil = invalidSignatureStrikes[poolKey]?.cooldownUntil else { return false }
-        let now = dependencies.now()
-        if now >= cooldownUntil {
-            invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
-            return false
-        }
-        let maxCooldown = TransportConfig.nostrInvalidSignatureCooldownLadderSeconds.last ?? 300.0
-        if cooldownUntil.timeIntervalSince(now) > maxCooldown {
-            let clamped = now.addingTimeInterval(maxCooldown)
-            invalidSignatureStrikes[poolKey]?.cooldownUntil = clamped
-            if let index = relayIndexByKey[poolKey] {
-                relayStates[index].nextReconnectTime = clamped
-            }
-        }
-        return true
-    }
-
-    func maybeResetInvalidSignatureEscalationForHealthyConnection(for poolKey: RelayPoolKey, now: Date) {
-        guard var state = invalidSignatureStrikes[poolKey] else { return }
-        let window = TransportConfig.nostrInvalidSignatureStrikeWindowSeconds
-        state.strikeTimestamps.removeAll { ts in
-            let age = now.timeIntervalSince(ts)
-            return age < 0 || age >= window
-        }
-        if let connectedAt = state.connectedAt {
-            let uptime = now.timeIntervalSince(connectedAt)
-            if uptime < 0 {
-                state.connectedAt = now
-            } else if state.strikeTimestamps.isEmpty,
-                      uptime >= TransportConfig.nostrInvalidSignatureHealthyResetSeconds {
-                state.escalationCount = 0
-            }
-        }
-        if state.strikeTimestamps.isEmpty && state.escalationCount == 0 && state.cooldownUntil == nil {
-            invalidSignatureStrikes.removeValue(forKey: poolKey)
-        } else {
-            invalidSignatureStrikes[poolKey] = state
-        }
-    }
-
-    /// Records a Schnorr signature verification failure for `poolKey`.
-    /// Returns `true` when the relay pool exceeded the rolling strike threshold
-    /// and has been disconnected into cooldown so the inbound consumer stops
-    /// processing remaining frames immediately.
-    func recordInvalidSignatureStrike(
-        for poolKey: RelayPoolKey,
-        connectionID: ObjectIdentifier,
-        expectedResetEpoch: UInt64
-    ) -> Bool {
-        guard inboundRouter.currentResetEpoch() == expectedResetEpoch,
-              let activeConnection = connections[poolKey],
-              ObjectIdentifier(activeConnection) == connectionID else {
-            return false
-        }
-        let now = dependencies.now()
-        let window = TransportConfig.nostrInvalidSignatureStrikeWindowSeconds
-        var state = invalidSignatureStrikes[poolKey] ?? InvalidSignatureStrikeState()
-        if state.connectedAt == nil,
-           let index = relayIndexByKey[poolKey],
-           relayStates[index].isConnected {
-            state.connectedAt = now
-        }
-        state.strikeTimestamps.removeAll { ts in
-            let age = now.timeIntervalSince(ts)
-            return age < 0 || age >= window
-        }
-        if state.strikeTimestamps.isEmpty, let connectedAt = state.connectedAt {
-            let uptime = now.timeIntervalSince(connectedAt)
-            if uptime < 0 {
-                state.connectedAt = now
-            } else if uptime >= TransportConfig.nostrInvalidSignatureHealthyResetSeconds {
-                state.escalationCount = 0
-            }
-        }
-        state.strikeTimestamps.append(now)
-        if state.strikeTimestamps.count < TransportConfig.nostrInvalidSignatureStrikeThreshold {
-            invalidSignatureStrikes[poolKey] = state
-            return false
-        }
-
-        state.strikeTimestamps.removeAll(keepingCapacity: false)
-        state.connectedAt = nil
-        state.escalationCount += 1
-        let cooldown = Self.invalidSignatureCooldownSeconds(forEscalation: state.escalationCount)
-        let cooldownUntil = now.addingTimeInterval(cooldown)
-        state.cooldownUntil = cooldownUntil
-        invalidSignatureStrikes[poolKey] = state
-
-        quarantineRelayPoolForForgedSignatures(
-            poolKey: poolKey,
-            connection: activeConnection,
-            cooldown: cooldown,
-            cooldownUntil: cooldownUntil,
-            escalation: state.escalationCount,
-            now: now
-        )
-        return true
-    }
-
-    private func quarantineRelayPoolForForgedSignatures(
-        poolKey: RelayPoolKey,
-        connection: NostrRelayConnectionProtocol,
-        cooldown: TimeInterval,
-        cooldownUntil: Date,
-        escalation: Int,
-        now: Date
-    ) {
-        guard connections[poolKey] === connection else { return }
-        SecureLogger.warning(
-            "🚫 Quarantining Nostr relay \(poolKey.pipelineKey) after \(TransportConfig.nostrInvalidSignatureStrikeThreshold) invalid signatures in \(Int(TransportConfig.nostrInvalidSignatureStrikeWindowSeconds))s (ban #\(escalation), cooldown \(Int(cooldown))s)",
-            category: .nostr
-        )
-        let removedConnection = removeConnection(for: poolKey)
-        removedConnection?.cancel(with: .policyViolation, reason: nil)
-        let quarantinedWriteKeys = inFlightFireAndForgetWrites.keys.filter { $0.poolKey == poolKey }
-        for key in quarantinedWriteKeys {
-            inFlightFireAndForgetWrites.removeValue(forKey: key)
-        }
-        syncActiveGeohashContexts()
-        idleTeardownTokens.removeValue(forKey: poolKey)
-        cancelConnectTimeoutTask(for: poolKey)
-        cancelKeepaliveTask(for: poolKey)
-        teardownRelayInboundPipeline(for: poolKey, dropBuffered: true, cancelTask: true)
-        subscriptions.removeValue(forKey: poolKey)
-        let awaitingConfirmation = confirmedSends.compactMap { eventID, state in
-            (state.awaitingPools.contains(poolKey) || state.awaitingConnectPools.contains(poolKey)) ? eventID : nil
-        }
-        for eventID in awaitingConfirmation {
-            resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
-        }
-        if let index = relayIndexByKey[poolKey] {
-            relayStates[index].isConnected = false
-            relayStates[index].lastError = RelaySecurityError.forgedSignatureFlood
-            relayStates[index].lastDisconnectedAt = now
-            relayStates[index].nextReconnectTime = cooldownUntil
-        }
-        updateConnectionStatus()
-        settleEOSETrackers(droppingPoolKey: poolKey)
-
-        guard dependencies.activationAllowed(), relayIndexByKey[poolKey] != nil else { return }
-        scheduleStrikeCooldownReconnect(for: poolKey, cooldown: cooldown, cooldownUntil: cooldownUntil)
-    }
-
-    private func scheduleStrikeCooldownReconnect(
-        for poolKey: RelayPoolKey,
-        cooldown: TimeInterval,
-        cooldownUntil: Date
-    ) {
-        let gen = connectionGeneration
-        dependencies.scheduleAfter(cooldown) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      gen == self.connectionGeneration,
-                      self.dependencies.activationAllowed(),
-                      let index = self.relayIndexByKey[poolKey],
-                      self.invalidSignatureStrikes[poolKey]?.cooldownUntil == cooldownUntil,
-                      !self.relayStates[index].isConnected,
-                      self.connections[poolKey] == nil else {
-                    return
-                }
-                self.invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
-                self.relayStates[index].nextReconnectTime = nil
-                self.relayStates[index].lastError = nil
-                self.connectToRelayPool(poolKey)
-            }
-        }
-    }
-
-    // MARK: - Failure classification
-    func isPermanentlyFailed(_ poolKey: RelayPoolKey) -> Bool {
-        if isStrikeCooldownActive(poolKey) {
-            return true
-        }
-        guard let index = relayIndexByKey[poolKey] else { return false }
-        let r = relayStates[index]
-        return backoffPolicy.isPermanentlyFailed(
-            reconnectAttempts: r.reconnectAttempts,
-            lastError: r.lastError,
-            lastDisconnectedAt: r.lastDisconnectedAt,
-            now: dependencies.now(),
-            viaTor: shouldUseTor
-        )
-    }
 }
