@@ -23,6 +23,11 @@
 		E0A1B2C3D4E5F6012345678E /* relays/online_relays_gps.csv in Resources */ = {isa = PBXBuildFile; fileRef = E0A1B2C3D4E5F6012345678A /* relays/online_relays_gps.csv */; };
 		F1A2B3C40000000000000003 /* bitchatNotificationServiceExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F1A2B3C40000000000000002 /* bitchatNotificationServiceExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F1A2B3C4000000000000000D /* BitSecp256k1 in Frameworks */ = {isa = PBXBuildFile; productRef = F1A2B3C4000000000000000C /* BitSecp256k1 */; };
+		C11B00000000000000000003 /* bitchatClip.app in Embed App Clips */ = {isa = PBXBuildFile; fileRef = C11B00000000000000000002 /* bitchatClip.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C11B00000000000000000011 /* BitFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = C11B00000000000000000010 /* BitFoundation */; };
+		C11B00000000000000000013 /* BitLogger in Frameworks */ = {isa = PBXBuildFile; productRef = C11B00000000000000000012 /* BitLogger */; };
+		C11B00000000000000000015 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = C11B00000000000000000014 /* BitNostrCore */; };
+		C11B00000000000000000017 /* BitSecp256k1 in Frameworks */ = {isa = PBXBuildFile; productRef = C11B00000000000000000016 /* BitSecp256k1 */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -54,6 +59,13 @@
 			remoteGlobalIDString = F1A2B3C40000000000000001;
 			remoteInfo = bitchatNotificationServiceExtension;
 		};
+		C11B00000000000000000004 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 475D96681D0EA0AE57A4E06E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C11B00000000000000000001;
+			remoteInfo = bitchatClip;
+		};
 		FF470234EF8C6BB8865B80B5 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 475D96681D0EA0AE57A4E06E /* Project object */;
@@ -74,6 +86,15 @@
 			);
 			name = "Embed Foundation Extensions";
 		};
+		C11B00000000000000000018 /* Embed App Clips */ = {
+			isa = PBXCopyFilesBuildPhase;
+			dstPath = AppClips;
+			dstSubfolder = Wrapper;
+			files = (
+				C11B00000000000000000003 /* bitchatClip.app in Embed App Clips */,
+			);
+			name = "Embed App Clips";
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -85,6 +106,7 @@
 		E0A1B2C3D4E5F6012345678A /* relays/online_relays_gps.csv */ = {isa = PBXFileReference; lastKnownFileType = text; path = relays/online_relays_gps.csv; sourceTree = "<group>"; };
 		E7B1C2D30000000000000002 /* bitchatUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = bitchatUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F1A2B3C40000000000000002 /* bitchatNotificationServiceExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = bitchatNotificationServiceExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C11B00000000000000000002 /* bitchatClip.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = bitchatClip.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -154,6 +176,35 @@
 			);
 			target = F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */;
 		};
+		C11B00000000000000000007 /* Exceptions for "bitchatClip" folder in "bitchatClip" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = C11B00000000000000000001 /* bitchatClip */;
+		};
+		C11B00000000000000000008 /* Exceptions for "bitchat" folder in "bitchatClip" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Models/NoisePayload.swift,
+				Models/RequestSyncPacket.swift,
+				Noise/NoiseProtocol.swift,
+				Noise/NoiseRateLimiter.swift,
+				Noise/NoiseSecurityConstants.swift,
+				Noise/NoiseSession.swift,
+				Noise/NoiseSessionManager.swift,
+				Protocols/BitchatProtocol.swift,
+				Protocols/MeshMessageIdentity.swift,
+				Services/AppClipHandoff.swift,
+				Services/BLE/BLEFragmentAssemblyBuffer.swift,
+				Services/BLE/BLEInboundWriteBuffer.swift,
+				Services/NotificationStreamAssembler.swift,
+				Services/TransportConfig.swift,
+				Sync/GCSFilter.swift,
+				Sync/SyncTypeFlags.swift,
+			);
+			target = C11B00000000000000000001 /* bitchatClip */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -162,6 +213,7 @@
 			exceptions = (
 				A6E32D1B2E762EA70032EA8A /* Exceptions for "bitchat" folder in "bitchatShareExtension" target */,
 				F1A2B3C40000000000000008 /* Exceptions for "bitchat" folder in "bitchatNotificationServiceExtension" target */,
+				C11B00000000000000000008 /* Exceptions for "bitchat" folder in "bitchatClip" target */,
 				A6E32D1C2E762EA70032EA8A /* Exceptions for "bitchat" folder in "bitchat_iOS" target */,
 				A6E32D1D2E762EA70032EA8A /* Exceptions for "bitchat" folder in "bitchat_macOS" target */,
 			);
@@ -203,6 +255,14 @@
 			path = bitchatNotificationServiceExtension;
 			sourceTree = "<group>";
 		};
+		C11B00000000000000000006 /* bitchatClip */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				C11B00000000000000000007 /* Exceptions for "bitchatClip" folder in "bitchatClip" target */,
+			);
+			path = bitchatClip;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -238,6 +298,15 @@
 				B2C3D4E50000000000000007 /* BitNostrCore in Frameworks */,
 			);
 		};
+		C11B0000000000000000000B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+				C11B00000000000000000011 /* BitFoundation in Frameworks */,
+				C11B00000000000000000013 /* BitLogger in Frameworks */,
+				C11B00000000000000000015 /* BitNostrCore in Frameworks */,
+				C11B00000000000000000017 /* BitSecp256k1 in Frameworks */,
+			);
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -248,6 +317,7 @@
 				E0A1B2C3D4E5F6012345678A /* relays/online_relays_gps.csv */,
 				A6E32D212E762EAB0032EA8A /* bitchatShareExtension */,
 				F1A2B3C40000000000000006 /* bitchatNotificationServiceExtension */,
+				C11B00000000000000000006 /* bitchatClip */,
 				A6E32D412E762EAE0032EA8A /* bitchatTests */,
 				E7B1C2D30000000000000005 /* bitchatUITests */,
 				A6E367C92E76469E0032EA8A /* Configs */,
@@ -263,6 +333,7 @@
 				8F3A7C058C2C8E1A06C8CF8B /* bitchat.app */,
 				61F92EBA29C47C0FCC482F1F /* bitchatShareExtension.appex */,
 				F1A2B3C40000000000000002 /* bitchatNotificationServiceExtension.appex */,
+				C11B00000000000000000002 /* bitchatClip.app */,
 				C0DB1DE27F0AAB5092663E8E /* bitchatTests_iOS.xctest */,
 				03C57F452B55FD0FD8F51421 /* bitchatTests_macOS.xctest */,
 				E7B1C2D30000000000000002 /* bitchatUITests.xctest */,
@@ -372,12 +443,14 @@
 				C6F1E2A34B5C6D7E8F901234 /* Compress Localizations */,
 				B5A5CC493FFB3D8966548140 /* Frameworks */,
 				B6C356449BAE4E0F650565D1 /* Embed Foundation Extensions */,
+				C11B00000000000000000018 /* Embed App Clips */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				6EB655BA5DB11909C1DEC460 /* PBXTargetDependency */,
 				F1A2B3C40000000000000005 /* PBXTargetDependency */,
+				C11B00000000000000000005 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				A6E32C972E762EA70032EA8A /* bitchat */,
@@ -436,6 +509,30 @@
 			productName = bitchatNotificationServiceExtension;
 			productReference = F1A2B3C40000000000000002 /* bitchatNotificationServiceExtension.appex */;
 			productType = "com.apple.product-type.app-extension";
+		};
+		C11B00000000000000000001 /* bitchatClip */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C11B0000000000000000000D /* Build configuration list for PBXNativeTarget "bitchatClip" */;
+			buildPhases = (
+				C11B00000000000000000009 /* Sources */,
+				C11B0000000000000000000A /* Resources */,
+				C11B0000000000000000000B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			fileSystemSynchronizedGroups = (
+				C11B00000000000000000006 /* bitchatClip */,
+			);
+			name = bitchatClip;
+			packageProductDependencies = (
+				C11B00000000000000000010 /* BitFoundation */,
+				C11B00000000000000000012 /* BitLogger */,
+				C11B00000000000000000014 /* BitNostrCore */,
+				C11B00000000000000000016 /* BitSecp256k1 */,
+			);
+			productName = bitchatClip;
+			productReference = C11B00000000000000000002 /* bitchatClip.app */;
+			productType = "com.apple.product-type.application.on-demand-install-capable";
 		};
 /* End PBXNativeTarget section */
 
@@ -533,6 +630,7 @@
 			targets = (
 				57CA17A36A2532A6CFF367BB /* bitchatShareExtension */,
 				F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */,
+				C11B00000000000000000001 /* bitchatClip */,
 				6CB97DF2EA57234CB3E563B8 /* bitchatTests_iOS */,
 				47FF23248747DD7CB666CB91 /* bitchatTests_macOS */,
 				E7B1C2D30000000000000001 /* bitchatUITests */,
@@ -576,6 +674,11 @@
 			);
 		};
 		F1A2B3C4000000000000000A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		C11B0000000000000000000A /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			files = (
 			);
@@ -653,6 +756,11 @@
 			files = (
 			);
 		};
+		C11B00000000000000000009 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -680,6 +788,11 @@
 			isa = PBXTargetDependency;
 			target = F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */;
 			targetProxy = F1A2B3C40000000000000004 /* PBXContainerItemProxy */;
+		};
+		C11B00000000000000000005 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C11B00000000000000000001 /* bitchatClip */;
+			targetProxy = C11B00000000000000000004 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1245,6 +1358,70 @@
 			};
 			name = Release;
 		};
+		C11B0000000000000000000E /* Debug configuration for PBXNativeTarget "bitchatClip" */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A6E367C92E76469E0032EA8A /* Configs */;
+			baseConfigurationReferenceRelativePath = Debug.xcconfig;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGNING_REQUIRED = YES;
+				CODE_SIGN_ENTITLEMENTS = bitchatClip/bitchatClip.entitlements;
+				CODE_SIGN_STYLE = "$(CODE_SIGN_STYLE)";
+				ENABLE_PREVIEWS = NO;
+				INFOPLIST_FILE = bitchatClip/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = bitchat;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(IPHONEOS_DEPLOYMENT_TARGET)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER).Clip";
+				PRODUCT_NAME = bitchatClip;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = "$(SWIFT_VERSION)";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		C11B0000000000000000000F /* Release configuration for PBXNativeTarget "bitchatClip" */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A6E367C92E76469E0032EA8A /* Configs */;
+			baseConfigurationReferenceRelativePath = Release.xcconfig;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGNING_REQUIRED = YES;
+				CODE_SIGN_ENTITLEMENTS = bitchatClip/bitchatClip.entitlements;
+				CODE_SIGN_STYLE = "$(CODE_SIGN_STYLE)";
+				ENABLE_PREVIEWS = NO;
+				INFOPLIST_FILE = bitchatClip/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = bitchat;
+				IPHONEOS_DEPLOYMENT_TARGET = "$(IPHONEOS_DEPLOYMENT_TARGET)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER).Clip";
+				PRODUCT_NAME = bitchatClip;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = "$(SWIFT_VERSION)";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1309,6 +1486,14 @@
 			buildConfigurations = (
 				F1A2B3C4000000000000000E /* Debug configuration for PBXNativeTarget "bitchatNotificationServiceExtension" */,
 				F1A2B3C4000000000000000F /* Release configuration for PBXNativeTarget "bitchatNotificationServiceExtension" */,
+			);
+			defaultConfigurationName = Debug;
+		};
+		C11B0000000000000000000D /* Build configuration list for PBXNativeTarget "bitchatClip" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C11B0000000000000000000E /* Debug configuration for PBXNativeTarget "bitchatClip" */,
+				C11B0000000000000000000F /* Release configuration for PBXNativeTarget "bitchatClip" */,
 			);
 			defaultConfigurationName = Debug;
 		};
@@ -1389,6 +1574,26 @@
 			productName = BitNostrCore;
 		};
 		F1A2B3C4000000000000000C /* BitSecp256k1 */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */;
+			productName = BitSecp256k1;
+		};
+		C11B00000000000000000010 /* BitFoundation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A6BCF9462F80953E001CF9B9 /* XCLocalSwiftPackageReference "localPackages/BitFoundation" */;
+			productName = BitFoundation;
+		};
+		C11B00000000000000000012 /* BitLogger */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A6E3E56E2E77036A0032EA8A /* XCLocalSwiftPackageReference "localPackages/BitLogger" */;
+			productName = BitLogger;
+		};
+		C11B00000000000000000014 /* BitNostrCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */;
+			productName = BitNostrCore;
+		};
+		C11B00000000000000000016 /* BitSecp256k1 */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */;
 			productName = BitSecp256k1;

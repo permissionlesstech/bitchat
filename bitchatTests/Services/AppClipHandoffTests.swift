@@ -1,0 +1,211 @@
+//
+// AppClipHandoffTests.swift
+// bitchatTests
+//
+// Verifies NearbyMeshInvite URL parsing/sizing, ChaCha20-Poly1305 sealed
+// App Clip handoff storage, fresh-install import (without clobbering existing
+// full-app keys or tripping 1.x legacy Stealth migration), and panic/reinstall
+// keychain cleanup coverage for `chat.bitchat.clip`.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import BitSecp256k1
+import CryptoKit
+import Foundation
+import Security
+import Testing
+@testable import bitchat
+
+struct AppClipHandoffTests {
+    @Test
+    func nearbyMeshInviteBareURLFitsAppClipCodeAndNTAG213() throws {
+        let bare = NearbyMeshInvite.bareUniversalURL
+        #expect(bare.absoluteString == "https://bitchat.free/nearby")
+        #expect(bare.absoluteString.count == 27)
+        #expect(NearbyMeshInvite.parse(url: bare) == NearbyMeshInvite(inviterPeerID: nil))
+    }
+
+    @Test
+    func nearbyMeshInviteParsesPeerHintFromQueryAndFragment() throws {
+        let peerID = PeerID(str: "0123456789abcdef")
+        let invite = NearbyMeshInvite(inviterPeerID: peerID)
+        #expect(invite.universalURL.absoluteString == "https://bitchat.free/nearby?p=0123456789abcdef")
+        #expect(invite.universalURL.absoluteString.count == 46)
+        #expect(NearbyMeshInvite.parse(url: invite.universalURL) == invite)
+        #expect(NearbyMeshInvite.parse(url: invite.customSchemeURL) == invite)
+
+        let wwwURL = try #require(URL(string: "https://www.bitchat.free/nearby/#p=0123456789ABCDEF"))
+        #expect(NearbyMeshInvite.parse(url: wwwURL) == invite)
+
+        // Malformed hint is ignored safely instead of crashing or injecting bad IDs.
+        let malformedHint = try #require(URL(string: "https://bitchat.free/nearby?p=not-hex"))
+        #expect(NearbyMeshInvite.parse(url: malformedHint) == NearbyMeshInvite(inviterPeerID: nil))
+
+        // Cleartext HTTP is rejected.
+        let insecure = try #require(URL(string: "http://bitchat.free/nearby"))
+        #expect(NearbyMeshInvite.parse(url: insecure) == nil)
+    }
+
+    @Test
+    func handoffStoreSealsOpensConsumesAndRejectsTampering() throws {
+        let suiteName = "bitchat.tests.appclip.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keyStore = InMemoryAppClipHandoffKeyStore(scope: suiteName)
+        let store = AppClipHandoffStore(defaults: defaults, keyStore: keyStore)
+
+        let noiseKey = Curve25519.KeyAgreement.PrivateKey()
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let peerNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let peerSigning = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let nostrKey = try BitSecp256k1.SchnorrPrivateKey().dataRepresentation
+
+        let payload = AppClipHandoffPayload(
+            nickname: "bob",
+            noiseStaticPrivateKey: noiseKey.rawRepresentation,
+            ed25519SigningPrivateKey: signingKey.rawRepresentation,
+            nostrPrivateKey: nostrKey,
+            peers: [
+                AppClipHandoffPeer(
+                    noisePublicKey: peerNoise,
+                    signingPublicKey: peerSigning,
+                    nickname: "alice",
+                    nostrNpub: nil,
+                    isVerified: true
+                )
+            ],
+            messages: [
+                AppClipHandoffMessage(
+                    id: "msg-1",
+                    senderNickname: "alice",
+                    senderPeerIDHex: String(peerNoise.sha256Fingerprint().prefix(16)),
+                    recipientPeerIDHex: nil,
+                    content: "welcome to the mesh",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                    isFromSelf: false
+                )
+            ],
+            lastActivePeerIDHex: nil
+        )
+
+        try store.stage(payload)
+        let loaded = try #require(store.pending())
+        #expect(loaded == payload)
+
+        // Tampering with ciphertext causes validation failure and shreds envelope + key.
+        var tampered = try #require(defaults.data(forKey: AppClipHandoffStore.storageKey))
+        tampered[tampered.count - 1] ^= 0xFF
+        defaults.set(tampered, forKey: AppClipHandoffStore.storageKey)
+        #expect(store.pending() == nil)
+        #expect(defaults.data(forKey: AppClipHandoffStore.storageKey) == nil)
+        #expect(keyStore.loadKey() == nil)
+    }
+
+    @Test
+    func importerTransfersIdentityOnFreshInstallAndPreservesExistingFullAppIdentity() throws {
+        let suiteName = "bitchat.tests.appclip.import.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Simulate fresh 2.x launch order: legacy migration runs first and marks complete.
+        PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: defaults)
+        #expect(PrivacyModeSettings.currentMode(in: defaults) == .everyday)
+
+        let keyStore = InMemoryAppClipHandoffKeyStore(scope: suiteName)
+        let store = AppClipHandoffStore(defaults: defaults, keyStore: keyStore)
+        let keychain = PreviewKeychainManager()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+
+        let clipNoise = Curve25519.KeyAgreement.PrivateKey()
+        let clipSigning = Curve25519.Signing.PrivateKey()
+        let clipNostr = try BitSecp256k1.SchnorrPrivateKey().dataRepresentation
+
+        let payload = AppClipHandoffPayload(
+            nickname: "clip-bob",
+            noiseStaticPrivateKey: clipNoise.rawRepresentation,
+            ed25519SigningPrivateKey: clipSigning.rawRepresentation,
+            nostrPrivateKey: clipNostr
+        )
+        try store.stage(payload)
+
+        let imported = try #require(
+            AppClipHandoffImporter.importIfFreshInstall(
+                store: store,
+                keychain: keychain,
+                idBridge: idBridge,
+                defaults: defaults
+            )
+        )
+        #expect(imported.nickname == "clip-bob")
+        #expect(keychain.getIdentityKey(forKey: "noiseStaticKey") == clipNoise.rawRepresentation)
+        #expect(keychain.getIdentityKey(forKey: "ed25519SigningKey") == clipSigning.rawRepresentation)
+        #expect((try? idBridge.getCurrentNostrIdentity()?.privateKey) == clipNostr)
+        #expect(defaults.string(forKey: "bitchat.nickname") == "clip-bob")
+        #expect(defaults.bool(forKey: OnboardingState.completedKey) == true)
+        #expect(PrivacyModeSettings.currentMode(in: defaults) == .everyday)
+        #expect(store.pending() == nil)
+
+        // A subsequent App Clip handoff MUST NOT overwrite an existing full-app identity.
+        let secondNoise = Curve25519.KeyAgreement.PrivateKey()
+        let secondSigning = Curve25519.Signing.PrivateKey()
+        try store.stage(
+            AppClipHandoffPayload(
+                nickname: "intruder",
+                noiseStaticPrivateKey: secondNoise.rawRepresentation,
+                ed25519SigningPrivateKey: secondSigning.rawRepresentation
+            )
+        )
+        let ignored = AppClipHandoffImporter.importIfFreshInstall(
+            store: store,
+            keychain: keychain,
+            idBridge: idBridge,
+            defaults: defaults
+        )
+        #expect(ignored == nil)
+        #expect(keychain.getIdentityKey(forKey: "noiseStaticKey") == clipNoise.rawRepresentation)
+        #expect(store.pending() == nil)
+    }
+
+    @Test
+    func keychainCleanupCoversClipAccessGroup() {
+        var deletedGroups: [String] = []
+        let ok = KeychainManager.deleteApplicationOwnedAccessGroups(
+            appGroup: "group.chat.bitchat",
+            pushAccessGroup: "L3N5LHJD5Y.chat.bitchat.push",
+            shareAccessGroup: "L3N5LHJD5Y.chat.bitchat.share",
+            clipAccessGroup: "L3N5LHJD5Y.chat.bitchat.Clip"
+        ) { group in
+            deletedGroups.append(group)
+            return errSecSuccess
+        }
+        #expect(ok == true)
+        #expect(deletedGroups.contains("L3N5LHJD5Y.chat.bitchat.Clip"))
+    }
+
+    @Test
+    func reinstallSharedContentCleanupPreservesPendingAppClipHandoff() throws {
+        let suiteName = "bitchat.tests.appclip.reinstall.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keyStore = InMemoryAppClipHandoffKeyStore(scope: suiteName)
+        let store = AppClipHandoffStore(defaults: defaults, keyStore: keyStore)
+        let noiseKey = Curve25519.KeyAgreement.PrivateKey()
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let payload = AppClipHandoffPayload(
+            nickname: "clip-reinstall",
+            noiseStaticPrivateKey: noiseKey.rawRepresentation,
+            ed25519SigningPrivateKey: signingKey.rawRepresentation
+        )
+        try store.stage(payload)
+
+        #if os(iOS)
+        KeychainManager.clearSharedContentForReinstall(in: defaults)
+        #endif
+        #expect(store.pending() == payload)
+    }
+}

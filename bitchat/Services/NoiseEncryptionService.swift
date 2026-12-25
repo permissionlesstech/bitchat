@@ -1005,16 +1005,3 @@ final class NoiseEncryptionService: @unchecked Sendable {
         stopRekeyTimer()
     }
 }
-
-// MARK: - Errors
-
-enum NoiseEncryptionError: Error {
-    case handshakeRequired
-    case sessionNotEstablished
-    /// Manager keys are established or restored, but BLE has not installed
-    /// generation-bound transport state. No receive nonce was consumed.
-    case transportGenerationNotReady
-    /// Envelope references a prekey ID we don't hold (never ours, already
-    /// deleted after its grace window, or wiped in a panic).
-    case unknownPrekey
-}

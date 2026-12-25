@@ -64,6 +64,16 @@ bitchat is a decentralized peer-to-peer mesh and Nostr client with no central co
 
 ## 8. Privacy Manifests & App Store Nutrition Labels
 
-- Bundled `PrivacyInfo.xcprivacy` manifests are included in all three executable targets (`bitchat`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`).
+- Bundled `PrivacyInfo.xcprivacy` manifests are included in all four executable targets (`bitchat`, `bitchatClip`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`).
 - No analytics, advertising, or tracking SDKs exist in the app (`NSPrivacyTracking = false`).
 - The main app manifest declares `NSPrivacyCollectedDataTypeDeviceID` (APNs token) and `NSPrivacyCollectedDataTypeUserID` (Nostr public key) under *App Functionality*, *Data Not Linked to You*, reflecting the strictly opt-in content-blind push gateway (`https://bitchat-push.fly.dev`).
+- `bitchatClip` declares zero collected data types (`NSPrivacyCollectedDataTypes = []`) and only UserDefaults reasons `CA92.1` and `1C8F.1` (for the shared App Group handoff).
+
+---
+
+## 9. App Clip (`chat.bitchat.Clip`)
+
+- **Purpose:** Instant, account-free foreground Bluetooth LE mesh onboarding (`https://bitchat.free/nearby`, optional `?p=<16-hex-peer-id>`). Users pick a display nickname, join the nearby Bluetooth mesh chat, exchange end-to-end encrypted Noise XX 1:1 DMs with nearby peers, and optionally upgrade via `SKOverlay` (`Get App`).
+- **No background modes or network calls:** `bitchatClip` operates strictly over foreground CoreBluetooth (`CBCentralManager` / `CBPeripheralManager` with no state restoration identifiers and no `UIBackgroundModes`). It never bundles Tor, Nostr relays, push notifications, or Cashu.
+- **Seamless upgrade handoff:** The Clip stages a ChaCha20-Poly1305-sealed snapshot (identity keys, nickname, verified peers, and recent BLE messages) in the shared App Group (`group.chat.bitchat`) under a Keychain sealing key. On first full-app launch, `chat.bitchat` imports the session once (without overwriting any existing full-app identity) and immediately deletes the staged envelope and sealing key.
+- **Testing:** Invoke via `https://bitchat.free/nearby` (or `bitchat://nearby`) using a Local Experience or App Store Connect App Clip Experience on two physical devices with Bluetooth enabled. No login or credentials are required.

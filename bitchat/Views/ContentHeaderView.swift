@@ -256,6 +256,16 @@ struct ContentHeaderView: View {
 
                     if !usesVerticalChromeRail,
                        case .mesh = locationChannelsModel.selectedChannel {
+                        TopBarIconButton(
+                            systemImage: "qrcode",
+                            accessibilityLabel: String(localized: "nearby_invite.title", defaultValue: "Invite Nearby", comment: "Accessibility label for the Nearby App Clip QR button"),
+                            color: palette.secondary,
+                            action: {
+                                appChromeModel.isNearbyInviteSheetPresented = true
+                            }
+                        )
+                        .accessibilityIdentifier("bitchat.header.invite_nearby")
+
                         let hasNotices = meshHasNotices || unseenMeshNoticesCount > 0
                         TopBarIconButton(
                             systemImage: hasNotices ? "pin.fill" : "pin",
@@ -315,6 +325,9 @@ struct ContentHeaderView: View {
                 senderNickname: appChromeModel.nickname,
                 board: appChromeModel.boardManager
             )
+        }
+        .sheet(isPresented: $chrome.isNearbyInviteSheetPresented) {
+            NearbyInviteSheet()
         }
         .onAppear {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
