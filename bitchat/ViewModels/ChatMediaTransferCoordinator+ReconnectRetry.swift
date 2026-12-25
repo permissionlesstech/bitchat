@@ -10,6 +10,7 @@ struct PrivateMediaReconnectRetryRecord {
     var createdAt: Date
     var retryCount: Int
     var activeTransferID: String?
+    var hasCompletedLocalTransmission: Bool
     var retryAfterCompletion: Bool
     var idleOutcome: PrivateMediaReconnectRetryIdleOutcome
     var deferredTerminalFailureReason: String?
@@ -168,6 +169,7 @@ extension ChatMediaTransferCoordinator {
             existing.receiptSessionGeneration = receiptSessionGeneration
             existing.createdAt = now()
             existing.activeTransferID = activeTransferID
+            existing.hasCompletedLocalTransmission = false
             existing.retryAfterCompletion = false
             existing.idleOutcome = .none
             existing.deferredTerminalFailureReason = nil
@@ -197,6 +199,7 @@ extension ChatMediaTransferCoordinator {
                 createdAt: now(),
                 retryCount: 0,
                 activeTransferID: activeTransferID,
+                hasCompletedLocalTransmission: false,
                 retryAfterCompletion: false,
                 idleOutcome: .none,
                 deferredTerminalFailureReason: nil,
@@ -542,6 +545,8 @@ extension ChatMediaTransferCoordinator {
         guard reconnectRetryRecords.removeValue(forKey: messageID) != nil else {
             return
         }
+        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
+        reprobedInitialCapabilityMessageIDs.remove(messageID)
         context?.updateMessageDeliveryStatus(
             messageID,
             status: .failed(reason: reason)

@@ -22,6 +22,7 @@ struct PendingPrivateChatClear {
     let localPeerID: PeerID
     let nickname: String
     let outgoingMedia: [BitchatMessage]
+    let cancelledSendFailureReasons: [String: String]
 }
 
 extension ChatViewModel {
@@ -124,11 +125,14 @@ extension ChatViewModel {
         // Send ownership is canceled at command time even when another clear
         // transaction is ahead in the queue. UI and files remain untouched
         // until this request's receiver journal commit succeeds.
+        var cancelledSendFailureReasons: [String: String] = [:]
         for message in outgoingMedia {
-            mediaTransferCoordinator
+            if let reason = mediaTransferCoordinator
                 .cancelMediaTransferForConversationClear(
                     messageID: message.id
-                )
+                ) {
+                cancelledSendFailureReasons[message.id] = reason
+            }
         }
 
         queuedPrivateChatClears.append(PendingPrivateChatClear(
@@ -142,7 +146,8 @@ extension ChatViewModel {
             ),
             localPeerID: localPeerID,
             nickname: currentNickname,
-            outgoingMedia: outgoingMedia
+            outgoingMedia: outgoingMedia,
+            cancelledSendFailureReasons: cancelledSendFailureReasons
         ))
         startNextPrivateChatClearIfNeeded()
     }
@@ -255,6 +260,20 @@ extension ChatViewModel {
         }
 
         @MainActor
+        func markSurvivingCancelledSendsFailed() {
+            guard !request.cancelledSendFailureReasons.isEmpty else { return }
+            for message in outgoingMedia {
+                guard let reason = request.cancelledSendFailureReasons[message.id] else {
+                    continue
+                }
+                _ = deliveryCoordinator.updateMessageDeliveryStatus(
+                    message.id,
+                    status: .failed(reason: reason)
+                )
+            }
+        }
+
+        @MainActor
         func continueClear(
             persisted: Bool,
             durableStableIDs: Set<String>
@@ -268,6 +287,7 @@ extension ChatViewModel {
                     "Refusing to clear private chat without durable media tombstones peer=\(peerID.id.prefix(8))…",
                     category: .session
                 )
+                markSurvivingCancelledSendsFailed()
                 notifyPrivateMediaDeletionRefused(peerID: peerID)
                 completion()
                 return
@@ -337,7 +357,6 @@ extension ChatViewModel {
                     }
                 }
             }
-
             // Stable payload cleanup belongs entirely to the durable receiver
             // journal. Legacy/raw incoming payloads have no durable identity,
             // so once their bubbles are gone the transport's gated cleanup
@@ -350,6 +369,7 @@ extension ChatViewModel {
                     messageIDs.contains($0.id)
                 }
             }
+            markSurvivingCancelledSendsFailed()
             cleanupLegacyIncomingMediaPayloads(for: capturedIncomingMedia)
             cleanupRemoteEncryptedMediaPayloads(for: messagesToClear)
             completion()

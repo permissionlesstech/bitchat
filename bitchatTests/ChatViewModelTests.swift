@@ -2002,6 +2002,7 @@ struct ChatViewModelPrivateMediaDeletionTests {
         let peerID = PeerID(str: String(repeating: "2", count: 64))
         let incomingID = "media-\(String(repeating: "c", count: 32))"
         let outgoingID = "media-\(String(repeating: "7", count: 32))"
+        let sentOutgoingID = "media-\(String(repeating: "6", count: 32))"
         viewModel.seedPrivateChat([
             privateMediaMessage(
                 id: incomingID,
@@ -2015,7 +2016,16 @@ struct ChatViewModelPrivateMediaDeletionTests {
                 sender: viewModel.nickname,
                 senderPeerID: transport.myPeerID,
                 recipient: "Peer",
-                filename: "outgoing.jpg"
+                filename: "outgoing.jpg",
+                deliveryStatus: .sending
+            ),
+            privateMediaMessage(
+                id: sentOutgoingID,
+                sender: viewModel.nickname,
+                senderPeerID: transport.myPeerID,
+                recipient: "Peer",
+                filename: "sent-outgoing.jpg",
+                deliveryStatus: .sent
             ),
             BitchatMessage(
                 id: "ordinary-message",
@@ -2032,6 +2042,8 @@ struct ChatViewModelPrivateMediaDeletionTests {
             transferId: "failed-clear-outgoing",
             messageID: outgoingID
         )
+        let incomingStatusBeforeClear = viewModel.privateChats[peerID]?
+            .first { $0.id == incomingID }?.deliveryStatus
 
         viewModel.clearPrivateChat(peerID)
 
@@ -2040,9 +2052,15 @@ struct ChatViewModelPrivateMediaDeletionTests {
         )
         let messages = viewModel.privateChats[peerID] ?? []
         #expect(
-            messages.prefix(3).map(\.id)
-                == [incomingID, outgoingID, "ordinary-message"]
+            messages.prefix(4).map(\.id)
+                == [incomingID, outgoingID, sentOutgoingID, "ordinary-message"]
         )
+        #expect(
+            messages.first { $0.id == outgoingID }?.deliveryStatus
+                == .failed(reason: viewModel.mediaTransferCoordinator.privateMediaNotDeliveredReason)
+        )
+        #expect(messages.first { $0.id == sentOutgoingID }?.deliveryStatus == .sent)
+        #expect(messages.first { $0.id == incomingID }?.deliveryStatus == incomingStatusBeforeClear)
         // The refused /clear is surfaced in the affected chat.
         #expect(messages.last?.sender == "system")
         #expect(
@@ -2051,6 +2069,39 @@ struct ChatViewModelPrivateMediaDeletionTests {
         )
         #expect(transport.cancelledTransfers == ["failed-clear-outgoing"])
         #expect(viewModel.messageIDToTransferId[outgoingID] == nil)
+    }
+
+    @Test @MainActor
+    func clearPrivateChatMarksSurvivingOutgoingAliasCopyFailedAfterCancellingSend() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let firstPeerID = PeerID(str: String(repeating: "2", count: 64))
+        let aliasPeerID = PeerID(str: String(repeating: "3", count: 64))
+        let outgoingID = "media-\(String(repeating: "a", count: 32))"
+        let mirroredOutgoing = privateMediaMessage(
+            id: outgoingID,
+            sender: viewModel.nickname,
+            senderPeerID: transport.myPeerID,
+            recipient: "Peer",
+            filename: "mirrored-outgoing.jpg",
+            deliveryStatus: .sending
+        )
+        viewModel.seedPrivateChat([mirroredOutgoing], for: firstPeerID)
+        viewModel.seedPrivateChat([mirroredOutgoing], for: aliasPeerID)
+        viewModel.registerTransfer(
+            transferId: "mirrored-clear-outgoing",
+            messageID: outgoingID
+        )
+
+        viewModel.clearPrivateChat(firstPeerID)
+
+        #expect((viewModel.privateChats[firstPeerID] ?? []).isEmpty)
+        #expect(transport.cancelledTransfers == ["mirrored-clear-outgoing"])
+        let surviving = viewModel.privateChats[aliasPeerID]
+        #expect(surviving?.map(\.id) == [outgoingID])
+        #expect(
+            surviving?.first?.deliveryStatus
+                == .failed(reason: viewModel.mediaTransferCoordinator.privateMediaNotDeliveredReason)
+        )
     }
 
     @Test @MainActor
@@ -2720,7 +2771,8 @@ struct ChatViewModelPrivateMediaDeletionTests {
         sender: String,
         senderPeerID: PeerID,
         recipient: String,
-        filename: String
+        filename: String,
+        deliveryStatus: DeliveryStatus? = nil
     ) -> BitchatMessage {
         BitchatMessage(
             id: id,
@@ -2730,7 +2782,8 @@ struct ChatViewModelPrivateMediaDeletionTests {
             isRelay: false,
             isPrivate: true,
             recipientNickname: recipient,
-            senderPeerID: senderPeerID
+            senderPeerID: senderPeerID,
+            deliveryStatus: deliveryStatus
         )
     }
 }
