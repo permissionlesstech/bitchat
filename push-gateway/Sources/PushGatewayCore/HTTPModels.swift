@@ -139,6 +139,7 @@ public struct HTTPResponse: Equatable, Sendable {
         case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
+        case 409: return "Conflict"
         case 413: return "Payload Too Large"
         case 429: return "Too Many Requests"
         case 502: return "Bad Gateway"

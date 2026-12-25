@@ -56,6 +56,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
     internal let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))?
     private let onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)?
     private let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)?
+    private let verifyDeviceTokenWithAPNs: Bool
 
     internal let guardLock = NSLock()
     internal var seenNIP98EventIDs: [String: Date] = [:]
@@ -100,6 +101,15 @@ public final class PushGatewayRouter: @unchecked Sendable {
         return false
     }
 
+    /// The device token check is on unless `REGISTER_VERIFY_DEVICE_TOKEN` switches it off.
+    public static func defaultVerifyDeviceTokenWithAPNs(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let raw = environment["REGISTER_VERIFY_DEVICE_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !(raw == "0" || raw == "false" || raw == "no")
+    }
+
     public init(
         store: RegistrationStore,
         apns: APNSClient,
@@ -126,7 +136,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
         healthGlobalRatePerMinute: Int? = nil,
         maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
         onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = nil,
-        onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil
+        onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil,
+        verifyDeviceTokenWithAPNs: Bool = false
     ) {
         self.store = store
         self.apns = apns
@@ -158,6 +169,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.maxRateBuckets = max(1, maxRateBuckets)
         self.onRegisterReplicated = onRegisterReplicated
         self.onUnregisterReplicated = onUnregisterReplicated
+        self.verifyDeviceTokenWithAPNs = verifyDeviceTokenWithAPNs
     }
 
     internal func isAuthorizedInternalSyncHeader(path: String, headers: [String: String]) -> Bool {
@@ -268,7 +280,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
             guard routeScope != .internalOnly else {
                 return HTTPResponse(statusCode: 404, json: ["error": "Not found"])
             }
-            return handleRegister(request, now: now)
+            return await handleRegister(request, now: now)
 
         case ("POST", "/v1/unregister"):
             guard routeScope != .internalOnly else {
@@ -483,7 +495,40 @@ public final class PushGatewayRouter: @unchecked Sendable {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "macos" ? "macos" : "ios"
     }
 
-    private func handleRegister(_ request: HTTPRequest, now: Date) -> HTTPResponse {
+    /// Asks APNs about a device token with one silent push, the only check APNs offers.
+    /// A device token is otherwise just hex of the right length, which costs nothing to
+    /// make up. Only the answer "this token is not valid" counts as a rejection: when
+    /// APNs cannot be reached or fails in another way, the registration goes ahead as it
+    /// did before the check existed, so an APNs outage does not stop sign-ups.
+    private func apnsRejectsToken(of device: DeviceRegistration, now: Date) async -> Bool {
+        let result = try? await apns.sendWakeup(
+            deviceToken: device.token,
+            bundleID: device.bundleID,
+            sandbox: device.sandbox,
+            silentOnly: true,
+            eventID: "registration-check",
+            now: now
+        )
+        if case .invalidToken? = result {
+            return true
+        }
+        return false
+    }
+
+    /// Drops a stored registration whose device token APNs no longer accepts, as a
+    /// failed wake-up does. A pair that was never stored leaves no tombstone behind.
+    private func removeRejectedRegistration(pubkeyHex: String, token: String, now: Date) {
+        let isStored = store.devices(forPubkeyHex: pubkeyHex, now: now)
+            .contains { $0.token.caseInsensitiveCompare(token) == .orderedSame }
+        guard isStored else { return }
+        let removed = store.unregister(pubkeyHex: pubkeyHex, token: token, now: now)
+        onUnregisterReplicated?(pubkeyHex, token, now)
+        if removed {
+            onSubscriptionsChanged()
+        }
+    }
+
+    private func handleRegister(_ request: HTTPRequest, now: Date) async -> HTTPResponse {
         guard allowPreAuthRequest(request, now: now) else {
             return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
         }
@@ -555,13 +600,36 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 return HTTPResponse(statusCode: 429, json: ["error": "New registration rate limit exceeded."])
             }
         }
+        let lastUnregister = store.lastUnregister(ofPubkeyHex: authPubkey, token: cleanToken) ?? .distantPast
+        if verifyDeviceTokenWithAPNs {
+            if await apnsRejectsToken(of: device, now: now) {
+                if !isExistingPubkey {
+                    refundNewPubkeyGlobalToken()
+                }
+                removeRejectedRegistration(pubkeyHex: authPubkey, token: cleanToken, now: now)
+                return HTTPResponse(statusCode: 400, json: ["error": "APNs does not accept this device token."])
+            }
+            // A cancelled check says nothing about the token, and the client is gone.
+            guard !Task.isCancelled else {
+                if !isExistingPubkey {
+                    refundNewPubkeyGlobalToken()
+                }
+                return HTTPResponse(statusCode: 503, json: ["error": "The registration was cancelled."])
+            }
+        }
         let isNew: Bool
         let storedDevice: DeviceRegistration
-        switch store.registerChecked(pubkeyHex: authPubkey, device: device, now: now) {
+        switch store.registerChecked(pubkeyHex: authPubkey, device: device, now: now, lastKnownUnregister: lastUnregister) {
         case .capacityReached:
             return HTTPResponse(statusCode: 503, json: ["error": "Gateway registration capacity reached."])
         case .tokenLimitReached:
             return HTTPResponse(statusCode: 429, json: ["error": "Device token registration limit reached."])
+        case .unregisteredSince:
+            // The user turned push off while the gateway waited for APNs.
+            if !isExistingPubkey {
+                refundNewPubkeyGlobalToken()
+            }
+            return HTTPResponse(statusCode: 409, json: ["error": "The device was unregistered in the meantime."])
         case .registered(let registeredAsNew, let effectiveDevice):
             isNew = registeredAsNew
             storedDevice = effectiveDevice
