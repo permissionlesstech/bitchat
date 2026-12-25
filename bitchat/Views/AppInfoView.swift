@@ -79,6 +79,7 @@ struct AppInfoView: View {
     @State var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State var customRelays = NostrRelaySettings.customRelays()
+    @State var publishesCustomRelays = NostrRelaySettings.shouldPublishCustomRelaysInDMList()
     @State var relayInput = ""
     @State var relayError: String?
     /// Sticky across opens: first-ever open lands on Info (the gentler

@@ -28513,6 +28513,750 @@
         }
       }
     },
+    "app_info.settings.relays.publish.subtitle": {
+      "comment": "Subtitle for the toggle that publishes hand-added relays in the public Nostr DM relay list, stating who can see them",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ያከሏቸውን ሪሌዮች በNostr ቁልፍዎ ስር ያትማል፤ ስለዚህ ሌሎች የNostr መተግበሪያዎች የግል መልዕክቶችን ወደዚያ መላክ ይችላሉ። ማንኛውም ሰው ሊያያቸው ይችላል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ينشر المرحّلات التي أضفتها تحت مفتاح Nostr الخاص بك، لتتمكن تطبيقات Nostr الأخرى من إيصال الرسائل الخاصة إليها. يمكن لأي شخص رؤيتها."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Əlavə etdiyiniz releyləri Nostr açarınız altında dərc edir ki, digər Nostr tətbiqləri şəxsi mesajları ora çatdıra bilsin. Onları hər kəs görə bilər."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публікуе дададзеныя вамі рэтранслятары пад вашым ключом Nostr, каб іншыя праграмы Nostr маглі дастаўляць туды асабістыя паведамленні. Іх можа бачыць кожны."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публикува добавените от вас релета под вашия Nostr ключ, за да могат други Nostr приложения да доставят лични съобщения там. Всеки може да ги види."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "আপনার যোগ করা রিলেগুলো আপনার Nostr কী-এর অধীনে প্রকাশ করে, যাতে অন্য Nostr অ্যাপ সেখানে ব্যক্তিগত বার্তা পৌঁছাতে পারে। যে কেউ এগুলো দেখতে পারে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئەو گوازەرەوانەی زیادت کردوون لەژێر کلیلی Nostrی تۆدا بڵاو دەکاتەوە، بۆ ئەوەی ئەپەکانی تری Nostr بتوانن پەیامی تایبەت بگەیەننە ئەوێ. هەموو کەسێک دەتوانێت بیانبینێت."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zveřejní relaye, které jste přidali, pod vaším klíčem Nostr, aby tam jiné aplikace Nostr mohly doručovat soukromé zprávy. Uvidí je kdokoli."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offentliggør de relays, du har tilføjet, under din Nostr-nøgle, så andre Nostr-apps kan levere private beskeder dertil. Alle kan se dem."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veröffentlicht die von dir hinzugefügten Relays unter deinem Nostr-Schlüssel, damit andere Nostr-Apps private Nachrichten dorthin zustellen können. Jeder kann sie sehen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δημοσιεύει τους αναμεταδότες που προσθέσατε κάτω από το κλειδί σας Nostr, ώστε άλλες εφαρμογές Nostr να παραδίδουν εκεί προσωπικά μηνύματα. Μπορεί να τους δει οποιοσδήποτε."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publishes the relays you added under your Nostr key, so other Nostr apps can deliver private messages there. Anyone can see them."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publica los relays que has añadido bajo tu clave de Nostr, para que otras apps de Nostr puedan entregar allí mensajes privados. Cualquiera puede verlos."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publica los relays que agregaste bajo tu clave de Nostr, para que otras apps de Nostr puedan entregar ahí mensajes privados. Cualquiera puede verlos."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "رله‌هایی را که افزوده‌اید زیر کلید Nostr شما منتشر می‌کند تا برنامه‌های دیگر Nostr بتوانند پیام‌های خصوصی را به آنجا برسانند. همه می‌توانند آن‌ها را ببینند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Julkaisee lisäämäsi välityspalvelimet Nostr-avaimesi alla, jotta muut Nostr-sovellukset voivat toimittaa yksityisviestejä niihin. Kuka tahansa voi nähdä ne."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inilalathala ang mga relay na idinagdag mo sa ilalim ng iyong Nostr key, para makapaghatid doon ng pribadong mensahe ang ibang Nostr app. Makikita ito ng kahit sino."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publie les relais que tu as ajoutés sous ta clé Nostr, pour que d'autres apps Nostr puissent y remettre des messages privés. Tout le monde peut les voir."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "તમે ઉમેરેલા રિલે તમારી Nostr કી હેઠળ પ્રકાશિત કરે છે, જેથી અન્ય Nostr ઍપ ત્યાં ખાનગી મેસેજ પહોંચાડી શકે. કોઈ પણ તેમને જોઈ શકે છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yana wallafa relay da ka ƙara a ƙarƙashin maɓallin Nostr ɗinka, domin sauran manhajojin Nostr su iya kai saƙonnin sirri can. Kowa zai iya ganinsu."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מפרסם את הממסרים שהוספת תחת מפתח ה-Nostr שלך, כדי שאפליקציות Nostr אחרות יוכלו למסור אליהם הודעות פרטיות. כל אחד יכול לראות אותם."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपके जोड़े रिले आपकी Nostr कुंजी के तहत प्रकाशित करता है, ताकि दूसरे Nostr ऐप वहाँ निजी संदेश पहुँचा सकें। इन्हें कोई भी देख सकता है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Objavljuje releje koje ste dodali pod vašim Nostr ključem kako bi druge Nostr aplikacije mogle tamo dostavljati privatne poruke. Svatko ih može vidjeti."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Közzéteszi az általad hozzáadott reléket a Nostr-kulcsod alatt, hogy más Nostr-alkalmazások oda kézbesíthessék a privát üzeneteket. Bárki láthatja őket."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memublikasikan relay yang kamu tambahkan di bawah kunci Nostr-mu, agar aplikasi Nostr lain bisa mengirim pesan pribadi ke sana. Siapa pun bisa melihatnya."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pubblica i relay che hai aggiunto sotto la tua chiave Nostr, così altre app Nostr possono recapitarvi messaggi privati. Chiunque può vederli."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "追加したリレーをあなたのNostr鍵とともに公開し、ほかのNostrアプリがそこへプライベートメッセージを届けられるようにします。誰でも見ることができます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "აქვეყნებს თქვენს დამატებულ რელეებს თქვენი Nostr-გასაღებით, რათა Nostr-ის სხვა აპებმა პირადი შეტყობინებები იქ მიიტანონ. მათი ნახვა ნებისმიერს შეუძლია."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сіз қосқан релелерді Nostr кілтіңізбен жариялайды, сонда басқа Nostr қолданбалары жеке хабарламаларды сонда жеткізе алады. Оларды кез келген адам көре алады."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ផ្សាយម៉ាស៊ីនបញ្ជូនបន្តដែលអ្នកបានបន្ថែមក្រោមសោ Nostr របស់អ្នក ដើម្បីឱ្យកម្មវិធី Nostr ផ្សេងទៀតអាចបញ្ជូនសារឯកជនទៅទីនោះ។ នរណាក៏អាចមើលឃើញបាន។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ನೀವು ಸೇರಿಸಿದ ರಿಲೇಗಳನ್ನು ನಿಮ್ಮ Nostr ಕೀ ಅಡಿಯಲ್ಲಿ ಪ್ರಕಟಿಸುತ್ತದೆ, ಇದರಿಂದ ಇತರ Nostr ಆ್ಯಪ್‌ಗಳು ಅಲ್ಲಿಗೆ ಖಾಸಗಿ ಸಂದೇಶಗಳನ್ನು ತಲುಪಿಸಬಹುದು. ಯಾರು ಬೇಕಾದರೂ ಅವುಗಳನ್ನು ನೋಡಬಹುದು."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "추가한 릴레이를 내 Nostr 키로 공개하여 다른 Nostr 앱이 그곳으로 비공개 메시지를 전달할 수 있게 합니다. 누구나 볼 수 있습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "നിങ്ങൾ ചേർത്ത റിലേകൾ നിങ്ങളുടെ Nostr കീയുടെ കീഴിൽ പ്രസിദ്ധീകരിക്കുന്നു; അതിനാൽ മറ്റ് Nostr ആപ്പുകൾക്ക് അവിടേക്ക് സ്വകാര്യ സന്ദേശങ്ങൾ എത്തിക്കാനാകും. ആർക്കും അവ കാണാം."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तुम्ही जोडलेले रिले तुमच्या Nostr की अंतर्गत प्रकाशित करते, जेणेकरून इतर Nostr ॲप्स तिथे खाजगी संदेश पोहोचवू शकतील. ते कोणीही पाहू शकते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menerbitkan relay yang anda tambah di bawah kunci Nostr anda, supaya aplikasi Nostr lain boleh menghantar pesan peribadi ke sana. Sesiapa sahaja boleh melihatnya."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သင်ထည့်ထားသော ရီလေးများကို သင့် Nostr ကီးအောက်တွင် ထုတ်ပြန်ပေးသဖြင့် အခြား Nostr အက်ပ်များက သီးသန့်မက်ဆေ့ချ်များကို ထိုနေရာသို့ ပို့ပေးနိုင်သည်။ မည်သူမဆို မြင်နိုင်သည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publiserer reléene du har lagt til, under Nostr-nøkkelen din, slik at andre Nostr-apper kan levere private meldinger dit. Alle kan se dem."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तिमीले थपेका रिले तिम्रो Nostr कुञ्जीअन्तर्गत प्रकाशित गर्छ, ताकि अरू Nostr एपले त्यहाँ निजी सन्देश पुर्‍याउन सकून्। जसले पनि ती देख्न सक्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publiceert de relays die je hebt toegevoegd onder je Nostr-sleutel, zodat andere Nostr-apps daar privéberichten kunnen afleveren. Iedereen kan ze zien."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਤੁਹਾਡੇ ਸ਼ਾਮਲ ਕੀਤੇ ਰੀਲੇਅ ਤੁਹਾਡੀ Nostr ਕੁੰਜੀ ਹੇਠ ਪ੍ਰਕਾਸ਼ਿਤ ਕਰਦਾ ਹੈ, ਤਾਂ ਜੋ ਹੋਰ Nostr ਐਪਾਂ ਉੱਥੇ ਨਿੱਜੀ ਸੁਨੇਹੇ ਪਹੁੰਚਾ ਸਕਣ। ਕੋਈ ਵੀ ਇਨ੍ਹਾਂ ਨੂੰ ਦੇਖ ਸਕਦਾ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publikuje dodane przez ciebie relay pod twoim kluczem Nostr, aby inne aplikacje Nostr mogły dostarczać tam wiadomości prywatne. Każdy może je zobaczyć."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هغه ریلې‌ګانې چې تاسو اضافه کړې دي ستاسو د Nostr کیلي لاندې خپروي، څو نور Nostr اپونه وکولای شي خصوصي پیغامونه هلته ورسوي. هر څوک یې لیدلی شي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publica os relays que você adicionou sob a sua chave Nostr, para que outros apps Nostr possam entregar mensagens privadas neles. Qualquer pessoa pode vê-los."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publica os relés que adicionaste sob a tua chave Nostr, para que outras apps Nostr possam entregar aí mensagens privadas. Qualquer pessoa pode vê-los."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publică releele pe care le-ai adăugat sub cheia ta Nostr, pentru ca alte aplicații Nostr să poată livra acolo mesaje private. Oricine le poate vedea."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публикует добавленные вами реле под вашим ключом Nostr, чтобы другие приложения Nostr могли доставлять туда приватные сообщения. Их может увидеть любой."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ඔබ එක් කළ රිලේ ඔබේ Nostr යතුර යටතේ ප්‍රකාශයට පත් කරයි, එවිට වෙනත් Nostr යෙදුම්වලට එහි පෞද්ගලික පණිවිඩ ලබා දිය හැක. ඕනෑම කෙනෙකුට ඒවා දැකිය හැක."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Објављује релеје које сте додали под вашим Nostr кључем, да би друге Nostr апликације могле тамо да достављају приватне поруке. Свако може да их види."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publicerar reläerna du har lagt till under din Nostr-nyckel, så att andra Nostr-appar kan leverera privata meddelanden dit. Vem som helst kan se dem."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Huchapisha relay ulizoongeza chini ya ufunguo wako wa Nostr, ili programu nyingine za Nostr ziweze kufikisha ujumbe wa faragha huko. Mtu yeyote anaweza kuziona."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "நீங்கள் சேர்த்த ரிலேகளை உங்கள் Nostr விசையின் கீழ் வெளியிடுகிறது; இதனால் பிற Nostr செயலிகள் அங்கு தனிப்பட்ட செய்திகளை வழங்க முடியும். யார் வேண்டுமானாலும் அவற்றைப் பார்க்கலாம்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మీరు జోడించిన రిలేలను మీ Nostr కీ కింద ప్రచురిస్తుంది, తద్వారా ఇతర Nostr యాప్‌లు అక్కడికి ప్రైవేట్ సందేశాలను చేరవేయగలవు. ఎవరైనా వాటిని చూడవచ్చు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เผยแพร่รีเลย์ที่คุณเพิ่มภายใต้คีย์ Nostr ของคุณ เพื่อให้แอป Nostr อื่นส่งข้อความส่วนตัวไปที่นั่นได้ ใครก็เห็นได้"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eklediğiniz röleleri Nostr anahtarınız altında yayımlar; böylece diğer Nostr uygulamaları özel mesajları oraya iletebilir. Bunları herkes görebilir."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публікує додані вами релеї під вашим ключем Nostr, щоб інші застосунки Nostr могли доставляти туди приватні повідомлення. Їх може побачити будь-хто."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "آپ کے شامل کردہ ریلے آپ کی Nostr کلید کے تحت شائع کرتا ہے، تاکہ دوسری Nostr ایپس وہاں نجی پیغامات پہنچا سکیں۔ انہیں کوئی بھی دیکھ سکتا ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Siz qo‘shgan releylarni Nostr kalitingiz ostida e’lon qiladi, shunda boshqa Nostr ilovalari shaxsiy xabarlarni o‘sha yerga yetkaza oladi. Ularni istalgan kishi ko‘ra oladi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Công bố các relay bạn đã thêm dưới khóa Nostr của bạn, để ứng dụng Nostr khác có thể gửi tin nhắn riêng đến đó. Ai cũng có thể thấy chúng."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以你的 Nostr 金鑰發佈你加入的中繼站，讓其他 Nostr 應用程式可以將私人訊息傳送到那裏。任何人都可以看到。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以你的 Nostr 密钥发布你添加的中继，让其他 Nostr 应用可以把私密消息投递到那里。任何人都能看到。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以你的 Nostr 金鑰發布你加入的中繼，讓其他 Nostr App 可以把私密訊息投遞到那裡。任何人都看得到。"
+          }
+        }
+      }
+    },
+    "app_info.settings.relays.publish.title": {
+      "comment": "Title of the toggle that publishes hand-added relays in the public Nostr DM relay list",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የታከሉ ሪሌዮችን በይፋ አሳይ"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إظهار المرحّلات المضافة للعموم"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Əlavə edilmiş releyləri hamıya göstər"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Паказваць дададзеныя рэтранслятары ўсім"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Показвай добавените релета публично"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "যোগ করা রিলে সর্বজনীনভাবে দেখান"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "گوازەرەوە زیادکراوەکان بە گشتی پیشان بدە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zveřejnit přidané relaye"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vis tilføjede relays offentligt"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hinzugefügte Relays öffentlich zeigen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δημόσια εμφάνιση των αναμεταδοτών που προσθέσατε"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Added Relays Publicly"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar públicamente los relays añadidos"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar públicamente los relays agregados"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "نمایش عمومی رله‌های افزوده‌شده"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Näytä lisätyt välityspalvelimet julkisesti"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ipakita sa publiko ang mga idinagdag na relay"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Afficher publiquement les relais ajoutés"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ઉમેરેલા રિલે જાહેરમાં બતાવો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nuna Relay da Ka Ƙara a Fili"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הצג בפומבי ממסרים שהוספת"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जोड़े गए रिले सार्वजनिक रूप से दिखाएँ"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Javno prikaži dodane releje"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hozzáadott relék nyilvános megjelenítése"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tampilkan relay tambahan ke publik"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostra pubblicamente i relay aggiunti"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "追加したリレーを公開"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "დამატებული რელეების საჯაროდ ჩვენება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Қосылған релелерді көпшілікке көрсету"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បង្ហាញម៉ាស៊ីនបញ្ជូនបន្តដែលបានបន្ថែមជាសាធារណៈ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸೇರಿಸಿದ ರಿಲೇಗಳನ್ನು ಸಾರ್ವಜನಿಕವಾಗಿ ತೋರಿಸಿ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "추가한 릴레이 공개"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ചേർത്ത റിലേകൾ പരസ്യമായി കാണിക്കുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जोडलेले रिले सार्वजनिकपणे दाखवा"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tunjukkan relay tambahan secara umum"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ထည့်ထားသော ရီလေးများကို အများမြင်အောင် ပြမည်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vis tillagte reléer offentlig"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "थपिएका रिले सार्वजनिक रूपमा देखाउ"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toegevoegde relays openbaar tonen"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸ਼ਾਮਲ ਕੀਤੇ ਰੀਲੇਅ ਜਨਤਕ ਤੌਰ 'ਤੇ ਦਿਖਾਓ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pokazuj dodane relay publicznie"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اضافه شوې ریلې‌ګانې په عامه توګه وښایه"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar publicamente os relays adicionados"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar publicamente os relés adicionados"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Afișează public releele adăugate"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Показывать добавленные реле всем"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "එක් කළ රිලේ ප්‍රසිද්ධියේ පෙන්වන්න"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Јавно прикажи додате релеје"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visa tillagda reläer offentligt"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Onyesha Hadharani Relay Ulizoongeza"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "சேர்த்த ரிலேகளைப் பொதுவில் காட்டு"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "జోడించిన రిలేలను బహిరంగంగా చూపించు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แสดงรีเลย์ที่เพิ่มต่อสาธารณะ"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eklenen röleleri herkese göster"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Показувати додані релеї всім"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "شامل کردہ ریلے عوامی طور پر دکھائیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qo‘shilgan releylarni hammaga ko‘rsatish"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hiển thị công khai relay đã thêm"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開顯示已加入的中繼站"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公开显示已添加的中继"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開顯示已加入的中繼"
+          }
+        }
+      }
+    },
     "app_info.settings.relays.remove": {
       "comment": "Accessibility label for the button that removes an added relay",
       "extractionState": "manual",

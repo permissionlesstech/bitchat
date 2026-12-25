@@ -66,6 +66,8 @@ extension AppInfoView {
             static let relayPlaceholder = String(localized: "app_info.settings.relays.placeholder", defaultValue: "wss://relay.example.com", comment: "Placeholder text in the field for adding a relay address")
             static let relayAdd = String(localized: "app_info.settings.relays.add", defaultValue: "Add", comment: "Button that adds the typed relay address to the list")
             static let relayRemove = String(localized: "app_info.settings.relays.remove", defaultValue: "Remove relay", comment: "Accessibility label for the button that removes an added relay")
+            static let relaysPublishTitle = String(localized: "app_info.settings.relays.publish.title", defaultValue: "Show Added Relays Publicly", comment: "Title of the toggle that publishes hand-added relays in the public Nostr DM relay list")
+            static let relaysPublishSubtitle = String(localized: "app_info.settings.relays.publish.subtitle", defaultValue: "Publishes the relays you added under your Nostr key, so other Nostr apps can deliver private messages there. Anyone can see them.", comment: "Subtitle for the toggle that publishes hand-added relays in the public Nostr DM relay list, stating who can see them")
 
             static func relayError(_ failure: NostrRelaySettings.AddFailure) -> String {
                 switch failure {
