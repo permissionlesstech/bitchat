@@ -377,4 +377,32 @@ struct NIP44v2Tests {
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
     }
+
+    @Test func roundTripsPaddingBoundariesAndRejectsInvalidInputs() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+
+        for size in [1, 32, 33, 64, 256, 2048] {
+            let text = String(repeating: "x", count: size)
+            let encrypted = try NIP44v2.encrypt(plaintext: text, conversationKey: convKey)
+            #expect(try NIP44v2.decrypt(payload: encrypted, conversationKey: convKey) == text)
+        }
+
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.encrypt(plaintext: "", conversationKey: convKey)
+        }
+        #expect(throws: NIP44v2.Error.invalidKeyLength) {
+            _ = try NIP44v2.encrypt(plaintext: "a", conversationKey: Data(repeating: 1, count: 16))
+        }
+        #expect(throws: NIP44v2.Error.invalidNonceLength) {
+            _ = try NIP44v2.encrypt(plaintext: "a", conversationKey: convKey, nonce: Data(repeating: 1, count: 12))
+        }
+        #expect(throws: NIP44v2.Error.invalidPayload) {
+            _ = try NIP44v2.decrypt(payload: "#notice", conversationKey: convKey)
+        }
+    }
 }

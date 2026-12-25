@@ -36,6 +36,58 @@ struct BitNostrCoreTests {
         #expect(decrypted == "hello bitnostrcore")
     }
 
+    @Test("NIP44v2 HKDF-Expand, padding boundaries, and error validation")
+    func nip44PaddingAndValidation() throws {
+        let prk = Data(repeating: 0x0b, count: 32)
+        let info = Data("info".utf8)
+        #expect(NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: 0).isEmpty)
+
+        let okm76 = NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: 76)
+        let keys = try NIP44v2.messageKeys(conversationKey: prk, nonce: Data(repeating: 0x22, count: 32))
+        let okmNonce = NIP44v2.hkdfExpandSHA256(prk: prk, info: Data(repeating: 0x22, count: 32), outputByteCount: 76)
+        #expect(okm76.count == 76)
+        #expect(keys.chachaKey + keys.chachaNonce + keys.hmacKey == okmNonce)
+
+        for length in [1, 32, 33, 256, 513] {
+            let raw = Data((0..<length).map { UInt8(truncatingIfNeeded: $0 &+ 1) })
+            let padded = try NIP44v2.pad(raw)
+            let unpadded = try NIP44v2.unpad(padded)
+            #expect(unpadded == raw)
+        }
+
+        // Non-zero trailing padding byte must be rejected.
+        var tamperedPadding = try NIP44v2.pad(Data("abc".utf8))
+        tamperedPadding[tamperedPadding.count - 1] = 0x01
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.unpad(tamperedPadding)
+        }
+
+        // Round-trip across multi-chunk payload and verify invalid UTF-8 rejection.
+        let convKey = Data(repeating: 0x5A, count: 32)
+        let nonce = Data(repeating: 0x13, count: 32)
+        for length in [1, 32, 33, 256, 2048] {
+            let body = String(repeating: "a", count: length)
+            let sealed = try NIP44v2.encrypt(plaintext: body, conversationKey: convKey, nonce: nonce)
+            #expect(try NIP44v2.decrypt(payload: sealed, conversationKey: convKey) == body)
+        }
+
+        // Invalid UTF-8 bytes encrypted with a valid MAC must fail with invalidUTF8.
+        let invalidUTF8 = Data([0xFF, 0xFE, 0xFD])
+        let paddedInvalidUTF8 = try NIP44v2.pad(invalidUTF8)
+        let msgKeys = try NIP44v2.messageKeys(conversationKey: convKey, nonce: nonce)
+        let ct = NIP44v2.chacha20XOR(data: paddedInvalidUTF8, key: msgKeys.chachaKey, nonce: msgKeys.chachaNonce)
+        var macInput = HMAC<SHA256>(key: SymmetricKey(data: msgKeys.hmacKey))
+        macInput.update(data: nonce)
+        macInput.update(data: ct)
+        var frame = Data([NIP44v2.version])
+        frame.append(nonce)
+        frame.append(ct)
+        frame.append(contentsOf: macInput.finalize())
+        #expect(throws: NIP44v2.Error.invalidUTF8) {
+            _ = try NIP44v2.decrypt(payload: frame.base64EncodedString(), conversationKey: convKey)
+        }
+    }
+
     @Test("XChaCha20Poly1305Compat seal and open roundtrip")
     func xchachaRoundtrip() throws {
         let key = Data(repeating: 0x42, count: 32)
