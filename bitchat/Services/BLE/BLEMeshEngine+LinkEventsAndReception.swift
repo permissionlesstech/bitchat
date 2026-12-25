@@ -919,10 +919,16 @@ extension BLEMeshEngine {
             guard handleLeave(packet, from: senderID) else { return }
 
         case .none:
-            // Drop unrecognized wire types instead of blindly relaying up to
-            // the default 128 KiB payload limit with no authentication.
-            SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
-            return
+            // Other clients allocate types this build does not know. Relay a
+            // packet only when the claimed sender's announce key signed it,
+            // under the normal broadcast relay limits. Unsigned packets and
+            // failed signatures stay dropped so an unauthenticated frame
+            // cannot be amplified up to the 128 KiB unknown-type cap (#1924).
+            let auth = verifyKnownPeerSignature(for: packet, peerID: senderID)
+            guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
+                SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
+                return
+            }
         }
 
         // Per-peer protocol version: originated source routes only use hops

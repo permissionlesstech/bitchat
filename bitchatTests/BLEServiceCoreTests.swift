@@ -1847,6 +1847,63 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func unsignedAndBadSignatureUnknownTypesAreNotRelayed() async throws {
+        let scheduler = BLEEngineManualScheduler()
+        let ble = makeService(engineScheduler: scheduler)
+        let alice = makeNoiseService()
+        let mallory = makeNoiseService()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+
+        let unsigned = makeLeavePacket(type: 0x50, sender: alicePeerID, marker: "unsigned")
+        ble._test_handlePacket(
+            unsigned,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+        await ble._test_drainAllPipelines()
+        scheduler.advance(by: 1)
+        #expect(outbound.count(ofRawType: 0x50) == 0)
+
+        let badSignature = try #require(
+            mallory.signPacket(makeLeavePacket(type: 0x50, sender: alicePeerID, marker: "bad-signature"))
+        )
+        ble._test_handlePacket(
+            badSignature,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+        await ble._test_drainAllPipelines()
+        scheduler.advance(by: 1)
+        #expect(outbound.count(ofRawType: 0x50) == 0)
+    }
+
+    @Test
+    func signedUnknownTypeFromKnownPeerIsRelayed() async throws {
+        let ble = makeService()
+        let alice = makeNoiseService()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+
+        let signed = try #require(
+            alice.signPacket(makeLeavePacket(type: 0x50, sender: alicePeerID, marker: "signed"))
+        )
+        ble._test_handlePacket(
+            signed,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+
+        let relayed = await TestHelpers.waitUntil(
+            { outbound.count(ofRawType: 0x50) == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayed)
+    }
+
+    @Test
     func full64HexNoiseSessionQueriesAndTriggerReuseEstablished16HexSession() async throws {
         let alice = makeService()
         let bob = makeService()
@@ -1924,8 +1981,12 @@ private final class OutboundPacketTap: @unchecked Sendable {
     }
 
     func count(ofType type: MessageType) -> Int {
+        count(ofRawType: type.rawValue)
+    }
+
+    func count(ofRawType type: UInt8) -> Int {
         lock.lock(); defer { lock.unlock() }
-        return packets.filter { $0.type == type.rawValue }.count
+        return packets.filter { $0.type == type }.count
     }
 
     func snapshot() -> [BitchatPacket] {
@@ -2072,9 +2133,9 @@ private func makePublicPacket(content: String, sender: PeerID, timestamp: UInt64
     )
 }
 
-private func makeLeavePacket(sender: PeerID, marker: String) -> BitchatPacket {
+private func makeLeavePacket(type: UInt8 = MessageType.leave.rawValue, sender: PeerID, marker: String) -> BitchatPacket {
     BitchatPacket(
-        type: MessageType.leave.rawValue,
+        type: type,
         senderID: Data(hexString: sender.id) ?? Data(),
         recipientID: nil,
         timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
