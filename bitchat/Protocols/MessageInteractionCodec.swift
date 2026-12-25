@@ -110,7 +110,7 @@ enum MessageInteractionCodec {
             )
         }
 
-        let body = parseReply(from: content)?.body ?? content
+        let body = (parseReply(from: content)?.body ?? content).trimmingCharacters(in: .whitespacesAndNewlines)
         let formattedBody: String
         if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: body) {
             if remoteMedia.isAudio {
@@ -135,9 +135,8 @@ enum MessageInteractionCodec {
                     .replacingOccurrences(of: "\r\n", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
                     .replacingOccurrences(of: "\r", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                formattedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                formattedBody = body
             }
         }
 
@@ -253,8 +252,9 @@ enum MessageInteractionCodec {
 
     /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
     static func parseReply(from content: String) -> ParsedReplyContent? {
+        // Swift reads CRLF as one character, which is not equal to "\n".
         guard content.hasPrefix("> @"),
-              let newlineIndex = content.firstIndex(of: "\n") else {
+              let newlineIndex = content.firstIndex(where: { $0 == "\n" || $0 == "\r\n" }) else {
             return nil
         }
         let header = content[content.index(content.startIndex, offsetBy: 3)..<newlineIndex]
@@ -542,9 +542,10 @@ enum MessageInteractionCodec {
     ) -> Bool {
         // Plain single-line message fast path (no reply header, no media marker, no newlines,
         // and no Cashu bearer token that `formattedPreview` redacts to "Cashu ecash").
-        let firstByte = content.utf8.first
-        let isPlainSingleLine = firstByte != 0x3E /* '>' */
-            && firstByte != 0x5B /* '[' */
+        // Skips the same leading whitespace that `formattedPreview` trims.
+        let first = content.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        let isPlainSingleLine = first != ">"
+            && first != "["
             && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
             && !NotificationServiceProcessor.mightContainCashuBearerToken(content)
         if isPlainSingleLine {
@@ -570,7 +571,7 @@ enum MessageInteractionCodec {
     /// The name of a received `[file] <uuid>_<name>` message (see `BLEIncomingFileStore`),
     /// without the storage UUID, so search does not match fragments of it.
     private static func receivedFileName(in content: String) -> String? {
-        let body = parseReply(from: content)?.body ?? content
+        let body = (parseReply(from: content)?.body ?? content).trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = MimeType.Category.file.messagePrefix
         guard body.hasPrefix(prefix) else { return nil }
         let storedName = body.dropFirst(prefix.count)
