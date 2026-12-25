@@ -15,7 +15,7 @@ import Testing
 /// Deterministic in-memory Cashu mint for unit-testing full BDHKE / NUT-03 / NUT-07 flows without network.
 private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable {
     let keysetID = "00ad268c4d1f5826"
-    let unit = "sat"
+    let unit: String
     var isOffline = false
     var inputFeePPK = 0
     var dropNextSwapResponse = false
@@ -47,7 +47,8 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     private var pendingSecrets: Set<String> = []
     private var issuedSignaturesByB: [String: (CashuBlindedMessage, CashuBlindSignature)] = [:]
 
-    init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]) throws {
+    init(amounts: [Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024], unit: String = "sat") throws {
+        self.unit = unit
         for amount in amounts {
             let key = try BitSecp256k1.SchnorrPrivateKey()
             let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
@@ -2589,6 +2590,22 @@ struct CashuWalletTests {
         #expect(rows.last?.id == "unclaimed-send")
     }
 
+    @Test @MainActor func walletHistoryLabelsShowSignedAmountsInBaseUnits() {
+        for (unit, expected) in [("usd", "usd ¢"), ("eur", "eur ¢"), ("sat", "sat"), ("xyz", "xyz")] {
+            func label(_ direction: CashuWalletTransaction.Direction, _ state: CashuWalletTransaction.State, _ amount: Int) -> String {
+                let tx = Self.historyEntry(id: "tx", direction: direction, state: state, amount: amount, unit: unit)
+                return CashuWalletSheetView.historyRowLabel(for: tx)
+            }
+
+            #expect(label(.sent, .pendingRecipient, 10) == "-10 \(expected) · mint.example.com")
+            #expect(label(.sent, .failed, 10) == "-10 \(expected) · mint.example.com")
+            #expect(label(.reclaimed, .confirmed, 9) == "+9 \(expected) · mint.example.com")
+            for state in [CashuWalletTransaction.State.confirmed, .pendingOffline, .failed] {
+                #expect(label(.received, state, 8) == "+8 \(expected) · mint.example.com")
+            }
+        }
+    }
+
     @Test @MainActor func walletHistoryRowsSayWhenAnEntryIsNotPlainMoneyInOrOut() {
         func status(
             _ direction: CashuWalletTransaction.Direction,
@@ -2899,6 +2916,143 @@ struct CashuWalletTests {
         #expect(store.transactions.filter { $0.direction == .sent }.count == 1)
     }
 
+    @Test(arguments: [false, true]) @MainActor
+    func walletSheetCopiesConfirmedUSD(withSats: Bool) async throws {
+        let mint = try MockCashuMint(unit: "usd")
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let incoming = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: "https://mint.example.com", unit: "usd", memo: nil, proofs: [try mint.mintProof(amount: 8)])
+        )
+        _ = try await store.claimToken(incoming, attemptOnlineSwap: true, allowUntrustedMint: true)
+        try #require(store.spendableBalance(unit: "usd") == 8)
+        if withSats {
+            store.proofs.append(StoredCashuProof(
+                mintURL: "https://sat.example.com", unit: "sat", proof: try mint.mintProof(amount: 8),
+                status: .unspent, dleqVerifiedOffline: false, addedAt: Date(), sentTokenID: nil
+            ))
+        }
+        mint.isOffline = true
+
+        let sheet = CashuWalletSheetView.ActionCoordinator()
+        var copied: String?
+        sheet.copyToClipboard = { copied = $0 }
+        sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
+        #expect(sheet.showsUnitPicker)
+        #expect(sheet.sendUnit == nil)
+        sheet.selectSendUnit("usd")
+        sheet.sendAmountInput = "8"
+        sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
+        let finished = await TestHelpers.waitUntil { !sheet.isBusy }
+        try #require(finished)
+        #expect(sheet.errorBanner == nil)
+        let token = try #require(copied)
+        let decoded = try #require(CashuProtocol.decodeTokens(from: token).first)
+        #expect(decoded.unit == "usd")
+        #expect(decoded.totalAmount == 8)
+        #expect(store.spendableBalance(unit: "usd") == 0)
+        #expect(store.spendableBalance(unit: "sat") == (withSats ? 8 : 0))
+
+        guard withSats else { return }
+        sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
+        #expect(sheet.sendUnit == nil)
+        sheet.selectSendUnit("sat")
+        sheet.sendAmountInput = "9"
+        copied = nil
+        sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
+        let failed = await TestHelpers.waitUntil { !sheet.isBusy }
+        try #require(failed)
+        #expect(sheet.errorBanner != nil)
+        #expect(copied == nil)
+        #expect(sheet.generatedToken?.amount == 8)
+        #expect(sheet.generatedToken?.unit == "usd")
+        sheet.copyGeneratedToken()
+        #expect(copied == token)
+    }
+
+    @Test @MainActor func walletSheetRequiresFreshChoiceWhenFundsBecomeLocked() throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        func entry(_ unit: String, _ status: StoredProofStatus) throws -> StoredCashuProof {
+            StoredCashuProof(
+                mintURL: "https://mint.example.com", unit: unit, proof: try mint.mintProof(amount: 8),
+                status: status, dleqVerifiedOffline: false, addedAt: Date(), sentTokenID: nil
+            )
+        }
+        let usd = try entry("usd", .unspent)
+        store.proofs = [try entry("sat", .unspent), try entry("eur", .pendingClaim), usd]
+        store.reservedProofIDs.insert(usd.id)
+        let sheet = CashuWalletSheetView.ActionCoordinator()
+        let available = CashuWalletSheetView.spendableBalancesByUnit(from: store)
+        #expect(available == ["sat": 8])
+        sheet.updateSendUnits(available)
+        #expect(!sheet.showsUnitPicker)
+        #expect(sheet.sendUnit == "sat")
+        sheet.sendAmountInput = "8"
+
+        store.reservedProofIDs.remove(usd.id)
+        sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
+        #expect(sheet.sendUnit == nil)
+        #expect(sheet.sendAmountInput.isEmpty)
+        sheet.selectSendUnit("sat")
+        sheet.sendAmountInput = "8"
+        sheet.selectSendUnit("usd")
+        #expect(sheet.sendAmountInput.isEmpty)
+
+        // The balance can change between the last render and tapping Create.
+        sheet.sendAmountInput = "8"
+        store.reservedProofIDs.insert(usd.id)
+        var copied = false
+        sheet.copyToClipboard = { _ in copied = true }
+        sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
+        #expect(!sheet.isBusy)
+        #expect(sheet.sendUnit == nil)
+        #expect(sheet.sendAmountInput.isEmpty)
+        #expect(!copied)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+        store.reservedProofIDs.remove(usd.id)
+        sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
+        #expect(sheet.sendUnit == nil)
+    }
+
+    @Test @MainActor func walletSheetSplitsAndReclaimsInSelectedUnitAfterFees() async throws {
+        let mint = try MockCashuMint(unit: "eur")
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let incoming = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: "https://mint.example.com", unit: "eur", memo: nil, proofs: [try mint.mintProof(amount: 16)])
+        )
+        _ = try await store.claimToken(incoming, attemptOnlineSwap: true, allowUntrustedMint: true)
+        mint.inputFeePPK = 100
+
+        let sheet = CashuWalletSheetView.ActionCoordinator()
+        var copied: String?
+        sheet.copyToClipboard = { copied = $0 }
+        sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
+        sheet.selectSendUnit("eur")
+        sheet.sendAmountInput = "10"
+        sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
+        sheet.updateSendUnits([:])
+        let sent = await TestHelpers.waitUntil { !sheet.isBusy }
+        try #require(sent)
+        let token = try #require(copied)
+        let decoded = try #require(CashuProtocol.decodeTokens(from: token).first)
+        #expect(decoded.unit == "eur")
+        #expect(decoded.totalAmount == 10)
+        #expect(store.spendableBalance(unit: "eur") == 5)
+
+        let tx = try #require(store.transactions.first { $0.direction == .sent })
+        sheet.reclaimTransaction(tx, wallet: store)
+        let reclaimed = await TestHelpers.waitUntil { !sheet.isBusy }
+        try #require(reclaimed)
+        #expect(sheet.statusBanner == "+9 eur ¢")
+        #expect(store.spendableBalance(unit: "eur") == 14)
+    }
+
     @Test @MainActor func walletSheetSendCompletesWhenPresented() async throws {
         let mint = try MockCashuMint()
         let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
@@ -2932,7 +3086,7 @@ struct CashuWalletTests {
         #expect(copiedTokens.isEmpty)
         #expect(dismissCount == 1)
         #expect(!coordinator.isPresented)
-        #expect(coordinator.generatedToken == sentTokens.first)
+        #expect(coordinator.generatedToken?.value == sentTokens.first)
         #expect(coordinator.sendAmountInput.isEmpty)
         #expect(coordinator.sendMemoInput.isEmpty)
     }
@@ -2973,7 +3127,8 @@ struct CashuWalletTests {
         #expect(coordinator.isBusy)
 
         coordinator.claimInputToken(wallet: store)
-        coordinator.reclaimTransaction("missing-tx-id", wallet: store)
+        let missing = Self.historyEntry(id: "missing-tx-id", direction: .sent, state: .pendingRecipient)
+        coordinator.reclaimTransaction(missing, wallet: store)
         #expect(coordinator.isBusy)
         #expect(coordinator.receiveTokenInput == incomingToken)
         #expect(coordinator.errorBanner == nil)
@@ -3048,13 +3203,15 @@ struct CashuWalletTests {
     private static func historyEntry(
         id: String,
         direction: CashuWalletTransaction.Direction,
-        state: CashuWalletTransaction.State
+        state: CashuWalletTransaction.State,
+        amount: Int = 1,
+        unit: String = "sat"
     ) -> CashuWalletTransaction {
         CashuWalletTransaction(
             id: id,
             direction: direction,
-            amount: 1,
-            unit: "sat",
+            amount: amount,
+            unit: unit,
             mintURL: "https://mint.example.com",
             memo: nil,
             peerNickname: nil,
