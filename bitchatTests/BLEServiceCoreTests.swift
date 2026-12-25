@@ -9,6 +9,7 @@ import Testing
 import Foundation
 import os
 import CoreBluetooth
+import CryptoKit
 import BitFoundation
 @testable import bitchat
 
@@ -1912,6 +1913,114 @@ struct BLEServiceCoreTests {
         #expect(handshakePackets.count == 1)
         #expect(handshakePackets.first?.recipientID == Data(hexString: carol.myPeerID.id))
     }
+
+    @Test
+    func beforeFirstUnlock_reloadsPersistedIdentityOnUnlockAndForceAnnounces() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let staticKey = Curve25519.KeyAgreement.PrivateKey()
+            let signingKey = Curve25519.Signing.PrivateKey()
+            #expect(keychain.saveIdentityKey(staticKey.rawRepresentation, forKey: "noiseStaticKey"))
+            #expect(keychain.saveIdentityKey(signingKey.rawRepresentation, forKey: "ed25519SigningKey"))
+            let persistedPeerID = PeerID(publicKey: staticKey.publicKey.rawRepresentation)
+
+            keychain.simulatedReadError = .deviceLocked
+            let ble = makeService(keychain: keychain)
+            defer {
+                keychain.simulatedReadError = nil
+                keychain.simulatedReadErrorKeys = nil
+                BridgeCourierService.shared.wipe()
+            }
+
+            #expect(ble.hasEphemeralStaticIdentityKey)
+            #expect(ble.hasEphemeralSigningKey)
+            #expect(ble.myPeerID != persistedPeerID)
+
+            let outbound = OutboundPacketTap()
+            ble._test_onOutboundPacket = outbound.record
+
+            keychain.simulatedReadError = nil
+            NotificationCenter.default.post(
+                name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+                object: nil
+            )
+            await ble._test_drainAllPipelines()
+
+            #expect(!ble.hasEphemeralStaticIdentityKey)
+            #expect(!ble.hasEphemeralSigningKey)
+            #expect(ble.myPeerID == persistedPeerID)
+            #expect(ble.noiseStaticPublicKeyData() == staticKey.publicKey.rawRepresentation)
+            #expect(ble.noiseSigningPublicKeyData() == signingKey.publicKey.rawRepresentation)
+
+            let announced = await TestHelpers.waitUntil(
+                { outbound.count(ofType: .announce) == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(announced)
+            #expect(outbound.snapshot().first?.senderID == Data(hexString: persistedPeerID.id))
+
+            // Partial BFU fallback (only signing key locked at launch) also latches and emits
+            // `.noiseSessionCleared` for established Noise sessions wiped on recovery.
+            keychain.simulatedReadError = .deviceLocked
+            keychain.simulatedReadErrorKeys = ["ed25519SigningKey"]
+            let partialBLE = makeService(keychain: keychain)
+            let eventCapture = TransportEventCaptureDelegate()
+            partialBLE.eventDelegate = eventCapture
+            #expect(!partialBLE.hasEphemeralStaticIdentityKey)
+            #expect(partialBLE.hasEphemeralSigningKey)
+
+            let bob = makeService()
+            let msg1 = try partialBLE._test_noiseInitiateHandshake(with: bob.myPeerID)
+            let msg2 = try #require(
+                try bob._test_noiseProcessHandshakeMessage(from: partialBLE.myPeerID, message: msg1)
+            )
+            let msg3 = try #require(
+                try partialBLE._test_noiseProcessHandshakeMessage(from: bob.myPeerID, message: msg2)
+            )
+            _ = try bob._test_noiseProcessHandshakeMessage(from: partialBLE.myPeerID, message: msg3)
+            #expect(partialBLE.noiseSessionPublicKeyData(for: bob.myPeerID) == bob.noiseStaticPublicKeyData())
+            let carol = makeService()
+            _ = try partialBLE._test_noiseInitiateHandshake(with: carol.myPeerID)
+
+            keychain.simulatedReadError = nil
+            keychain.simulatedReadErrorKeys = nil
+            partialBLE.appDidBecomeActive()
+            await partialBLE._test_drainAllPipelines()
+            #expect(!partialBLE.hasEphemeralSigningKey)
+            #expect(partialBLE.noiseSigningPublicKeyData() == signingKey.publicKey.rawRepresentation)
+            #expect(partialBLE.noiseSessionPublicKeyData(for: bob.myPeerID) == nil)
+            let sessionClearDelivered = await TestHelpers.waitUntil(
+                {
+                    eventCapture.clearedSessionPeers.contains(bob.myPeerID)
+                        && eventCapture.clearedSessionPeers.contains(carol.myPeerID)
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(sessionClearDelivered)
+
+            // First-install BFU (`.itemNotFound` + `.deviceLocked` save failure) defers without
+            // churning ephemeral identities while locked, then persists durable keys once unlocked.
+            let freshInstallKeychain = MockKeychain()
+            freshInstallKeychain.simulatedSaveError = .deviceLocked
+            let freshInstallBLE = makeService(keychain: freshInstallKeychain)
+            #expect(freshInstallBLE.hasEphemeralStaticIdentityKey)
+            #expect(freshInstallBLE.hasEphemeralSigningKey)
+            let initialEphemeralPeerID = freshInstallBLE.myPeerID
+
+            freshInstallBLE.appDidBecomeActive()
+            await freshInstallBLE._test_drainAllPipelines()
+            #expect(freshInstallBLE.myPeerID == initialEphemeralPeerID)
+            #expect(freshInstallBLE.hasEphemeralStaticIdentityKey)
+
+            freshInstallKeychain.simulatedSaveError = nil
+            freshInstallBLE.appDidBecomeActive()
+            await freshInstallBLE._test_drainAllPipelines()
+            #expect(!freshInstallBLE.hasEphemeralStaticIdentityKey)
+            #expect(!freshInstallBLE.hasEphemeralSigningKey)
+            #expect(freshInstallKeychain.getIdentityKey(forKey: "noiseStaticKey") != nil)
+            #expect(freshInstallKeychain.getIdentityKey(forKey: "ed25519SigningKey") != nil)
+        }
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.
@@ -2044,9 +2153,9 @@ private func makeNoiseService() -> NoiseEncryptionService {
 }
 
 private func makeService(
+    keychain: KeychainManagerProtocol = MockKeychain(),
     engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
 ) -> BLEService {
-    let keychain = MockKeychain()
     let identityManager = MockIdentityManager(keychain)
     let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
     return BLEService(
@@ -2121,10 +2230,17 @@ private final class PublicCaptureDelegate: TransportEventDelegate, @unchecked Se
 @MainActor
 private final class TransportEventCaptureDelegate: TransportEventDelegate {
     private(set) var messageIDs: [String] = []
+    private(set) var clearedSessionPeers: [PeerID] = []
 
     func didReceiveTransportEvent(_ event: TransportEvent) {
-        guard case .messageReceived(let message) = event else { return }
-        messageIDs.append(message.id)
+        switch event {
+        case .messageReceived(let message):
+            messageIDs.append(message.id)
+        case .noiseSessionCleared(let peerID):
+            clearedSessionPeers.append(peerID)
+        default:
+            break
+        }
     }
 }
 
