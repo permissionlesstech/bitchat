@@ -333,6 +333,9 @@ final class NotificationService: @unchecked Sendable {
         isStealthModeProvider()
     }
 
+    /// The user's switch for the nearby-peer alert. Injected like the two above.
+    private let nearbyAlertsEnabledProvider: () -> Bool
+
     private let isRunningTestsProvider: () -> Bool
     private let dependencies: Dependencies
     private let postGeneration: NotificationPostGeneration
@@ -353,6 +356,7 @@ final class NotificationService: @unchecked Sendable {
         self.nearbyGeneration = nearbyGeneration
         self.hidePreviewsProvider = { NotificationPrivacySettings.hideMessagePreviews }
         self.isStealthModeProvider = { PrivacyModeSettings.currentMode() == .stealth }
+        self.nearbyAlertsEnabledProvider = { NotificationPrivacySettings.nearbyAlertsEnabled() }
         self.isRunningTestsProvider = { TestEnvironment.isRunningTests }
         self.dependencies = TestEnvironment.isRunningTests
             ? .noop
@@ -368,6 +372,7 @@ final class NotificationService: @unchecked Sendable {
         nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration(),
         hidePreviewsProvider: @escaping () -> Bool = { NotificationPrivacySettings.hideMessagePreviews },
         isStealthModeProvider: @escaping () -> Bool = { PrivacyModeSettings.currentMode() == .stealth },
+        nearbyAlertsEnabledProvider: @escaping () -> Bool = { NotificationPrivacySettings.nearbyAlertsEnabled() },
         nowProvider: @escaping () -> Date = Date.init,
         soundThrottleSeconds: TimeInterval = NotificationService.defaultSoundThrottleSeconds
     ) {
@@ -377,6 +382,7 @@ final class NotificationService: @unchecked Sendable {
         self.nearbyGeneration = nearbyGeneration
         self.hidePreviewsProvider = hidePreviewsProvider
         self.isStealthModeProvider = isStealthModeProvider
+        self.nearbyAlertsEnabledProvider = nearbyAlertsEnabledProvider
         self.nowProvider = nowProvider
         self.soundThrottleSeconds = soundThrottleSeconds
     }
@@ -395,10 +401,11 @@ final class NotificationService: @unchecked Sendable {
         dependencies.removeAllDelivered()
     }
 
-    /// Stealth-mode hook: fences any in-flight `"network-available"` post and
-    /// removes pending/delivered alerts by fixed identifier (also covering legacy
-    /// 1.x nearby alerts that predated `nearbyThreadID`).
-    func clearNearbyNotificationsForStealth() {
+    /// Hook for Stealth Mode and for the nearby alerts switch: fences any
+    /// in-flight `"network-available"` post and removes pending/delivered alerts
+    /// by fixed identifier (also covering legacy 1.x nearby alerts that predated
+    /// `nearbyThreadID`).
+    func clearNearbyNotifications() {
         guard !isRunningTests else { return }
         // Invalidate first so an in-flight nearby post removes itself after `add`.
         nearbyGeneration.invalidate()
@@ -674,8 +681,8 @@ final class NotificationService: @unchecked Sendable {
     func sendNetworkAvailableNotification(peerCount: Int) {
         // Suppress unsolicited proximity alerts in Stealth Mode so a nearby BLE
         // advertiser cannot light up a locked screen with "bitchat" without
-        // sending a message.
-        guard !isStealthMode else { return }
+        // sending a message. In Everyday Mode the user can turn the alert off.
+        guard !isStealthMode, nearbyAlertsEnabledProvider() else { return }
 
         let title = String(localized: "notification.nearby.title", defaultValue: "👥 bitchatters nearby!", comment: "Title of the local notification when mesh peers come into range")
         let body = peerCount == 1

@@ -77,6 +77,8 @@ struct AppInfoView: View {
     #endif
     let pttPreferences: PTTPreferences
     @State var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+    @AppStorage(NotificationPrivacySettings.nearbyAlertsKey, store: TestEnvironment.appUserDefaults)
+    var nearbyAlertsEnabled = true
     @State var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State var customRelays = NostrRelaySettings.customRelays()
     @State var relayInput = ""

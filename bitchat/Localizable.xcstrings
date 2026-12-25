@@ -21447,6 +21447,748 @@
         }
       }
     },
+    "app_info.settings.nearby_alerts.subtitle": {
+      "comment": "Subtitle explaining the switch for the alert shown when mesh peers come into range",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat የሚጠቀሙ ሰዎች በአቅራቢያ ሲኖሩ ያሳውቅዎታል። የመልዕክት ማሳወቂያዎችን አይነካም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يُعلمك عند وجود مستخدمي bitchat بالقرب منك. لا يؤثر ذلك في إشعارات الرسائل."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yaxınlıqda bitchat istifadəçiləri olduqda sizə xəbər verir. Mesaj bildirişlərinə təsir etmir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Паведамляе, калі побач ёсць карыстальнікі bitchat. На апавяшчэнні пра паведамленні не ўплывае."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Известява ви, когато наблизо има потребители на bitchat. Не засяга известията за съобщения."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "কাছাকাছি bitchat ব্যবহারকারী থাকলে আপনাকে জানায়। বার্তার বিজ্ঞপ্তিতে কোনো প্রভাব পড়ে না।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئاگادارت دەکاتەوە کاتێک بەکارهێنەرانی bitchat لە دەوروبەرت بن. کار ناکاتە سەر ئاگادارکردنەوەی پەیامەکان."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upozorní vás, když jsou v okolí uživatelé bitchat. Oznámení o zprávách to neovlivní."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Giver dig besked, når der er bitchat-brugere i nærheden. Påvirker ikke notifikationer om beskeder."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Informiert dich, wenn bitchat-Nutzer in der Nähe sind. Mitteilungen zu Nachrichten sind davon nicht betroffen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Σας ενημερώνει όταν υπάρχουν κοντά σας χρήστες του bitchat. Δεν επηρεάζει τις ειδοποιήσεις μηνυμάτων."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tells you when people using bitchat are nearby. Message alerts are not affected."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Te avisa cuando hay personas que usan bitchat cerca. No afecta a las notificaciones de mensajes."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Te avisa cuando hay personas que usan bitchat cerca. No afecta las notificaciones de mensajes."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "وقتی کاربران bitchat نزدیک شما هستند، به شما خبر می‌دهد. بر اعلان‌های پیام اثری ندارد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ilmoittaa, kun lähellä on bitchatin käyttäjiä. Ei vaikuta viestien ilmoituksiin."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inaabisuhan ka kapag may mga gumagamit ng bitchat sa malapit. Hindi apektado ang mga abiso sa mensahe."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous prévient lorsque des utilisateurs de bitchat sont à proximité. Les notifications de messages ne sont pas concernées."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "નજીકમાં bitchat વાપરતા લોકો હોય ત્યારે તમને જણાવે છે. મેસેજની સૂચનાઓ પર કોઈ અસર થતી નથી."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yana sanar da kai idan akwai masu amfani da bitchat a kusa. Ba ya shafar sanarwar saƙonni."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מודיע לך כשיש משתמשי bitchat בקרבת מקום. לא משפיע על התראות על הודעות."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आस-पास bitchat इस्तेमाल करने वाले लोग होने पर आपको बताता है। संदेशों की सूचनाओं पर कोई असर नहीं पड़ता।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Javlja vam kad su u blizini bitchat korisnici. Ne utječe na obavijesti o porukama."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Szól, ha bitchat felhasználók vannak a közelben. Az üzenetek értesítéseit nem érinti."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memberi tahu Anda saat ada pengguna bitchat di sekitar. Notifikasi pesan tidak terpengaruh."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ti avvisa quando ci sono utenti bitchat nelle vicinanze. Non influisce sulle notifiche dei messaggi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat を使っている人が近くにいるとお知らせします。メッセージの通知には影響しません。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გატყობინებთ, როცა ახლოს bitchat-ის მომხმარებლები არიან. მიმოწერის შეტყობინებებზე გავლენას არ ახდენს."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Маңайда bitchat қолданушылары болғанда сізге айтады. Хабарламалар туралы хабарландыруларға әсер етпейді."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ជូនដំណឹងអ្នកនៅពេលមានអ្នកប្រើ bitchat នៅក្បែរ។ មិនប៉ះពាល់ដល់ការជូនដំណឹងអំពីសារឡើយ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸಮೀಪದಲ್ಲಿ bitchat ಬಳಕೆದಾರರಿದ್ದಾಗ ನಿಮಗೆ ತಿಳಿಸುತ್ತದೆ. ಸಂದೇಶಗಳ ಸೂಚನೆಗಳ ಮೇಲೆ ಪರಿಣಾಮ ಬೀರುವುದಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "주변에 bitchat 사용자가 있으면 알려 줍니다. 메시지 알림에는 영향을 주지 않습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "സമീപത്ത് bitchat ഉപയോക്താക്കൾ ഉള്ളപ്പോൾ നിങ്ങളെ അറിയിക്കുന്നു. സന്ദേശങ്ങളുടെ നോട്ടിഫിക്കേഷനുകളെ ഇത് ബാധിക്കില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जवळपास bitchat वापरकर्ते असल्यास तुम्हाला कळवते. संदेशांच्या सूचनांवर परिणाम होत नाही."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memaklumkan anda apabila ada pengguna bitchat berdekatan. Pemberitahuan mesej tidak terjejas."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အနီးအနားတွင် bitchat သုံးသူများ ရှိသည့်အခါ သင့်ကို အသိပေးသည်။ မက်ဆေ့ချ် အသိပေးချက်များကို မထိခိုက်ပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sier fra når det er bitchat-brukere i nærheten. Påvirker ikke varsler om meldinger."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नजिकै bitchat प्रयोग गर्ने मानिसहरू हुँदा तपाईंलाई जानकारी दिन्छ। सन्देशका सूचनाहरूमा असर पर्दैन।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laat je weten wanneer er bitchat-gebruikers in de buurt zijn. Meldingen van berichten blijven gelijk."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਨੇੜੇ bitchat ਵਰਤੋਂਕਾਰ ਹੋਣ 'ਤੇ ਤੁਹਾਨੂੰ ਦੱਸਦਾ ਹੈ। ਸੁਨੇਹਿਆਂ ਦੀਆਂ ਸੂਚਨਾਵਾਂ 'ਤੇ ਕੋਈ ਅਸਰ ਨਹੀਂ ਪੈਂਦਾ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Informuje, gdy w pobliżu są użytkownicy bitchat. Nie wpływa na powiadomienia o wiadomościach."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "کله چې نږدې د bitchat کاروونکي وي، تاسو خبروي. د پیغامونو پر خبرتیاوو اغېز نه کوي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avisa você quando há pessoas usando o bitchat por perto. Não afeta as notificações de mensagens."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avisa-te quando há pessoas a usar o bitchat por perto. Não afeta as notificações de mensagens."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Te anunță când în apropiere sunt utilizatori bitchat. Nu afectează notificările pentru mesaje."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сообщает, когда рядом есть пользователи bitchat. На уведомления о сообщениях не влияет."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "අසල bitchat පරිශීලකයන් සිටින විට ඔබට දන්වයි. පණිවිඩ දැනුම්දීම්වලට බලපාන්නේ නැත."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Јавља вам када су у близини bitchat корисници. Не утиче на обавештења о порукама."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meddelar dig när det finns bitchat-användare i närheten. Påverkar inte notiser om meddelanden."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hukuarifu kunapokuwa na watumiaji wa bitchat karibu nawe. Haiathiri arifa za ujumbe."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "அருகில் bitchat பயனர்கள் இருக்கும்போது உங்களுக்குத் தெரிவிக்கும். செய்தி அறிவிப்புகளைப் பாதிக்காது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "సమీపంలో bitchat వాడేవారు ఉన్నప్పుడు మీకు తెలియజేస్తుంది. సందేశాల నోటిఫికేషన్‌లపై ప్రభావం ఉండదు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แจ้งให้คุณทราบเมื่อมีผู้ใช้ bitchat อยู่ใกล้ๆ ไม่มีผลต่อการแจ้งเตือนข้อความ"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yakınlarda bitchat kullananlar olduğunda size haber verir. Mesaj bildirimlerini etkilemez."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Інформує, коли поруч є користувачі bitchat. На сповіщення про повідомлення не впливає."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "قریب میں bitchat استعمال کرنے والے لوگ ہوں تو آپ کو بتاتا ہے۔ پیغامات کی اطلاعات پر کوئی اثر نہیں پڑتا۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yaqin atrofda bitchat foydalanuvchilari bo‘lganda sizga xabar beradi. Xabarlar bildirishnomalariga ta’sir qilmaydi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Báo cho bạn khi có người dùng bitchat ở gần. Không ảnh hưởng đến thông báo tin nhắn."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附近有 bitchat 用戶時通知你。不影響訊息通知。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附近有 bitchat 用户时通知你。不影响消息通知。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附近有 bitchat 使用者時通知你。不影響訊息通知。"
+          }
+        }
+      }
+    },
+    "app_info.settings.nearby_alerts.title": {
+      "comment": "Title of the setting that turns the alert about nearby mesh peers on or off",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የአቅራቢያ ማሳወቂያዎች"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إشعارات القريبين منك"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yaxınlıq bildirişləri"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Апавяшчэнні пра людзей побач"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Известия за хора наблизо"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "কাছাকাছি মানুষের বিজ্ঞপ্তি"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئاگادارکردنەوەکانی دەوروبەر"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oznámení o lidech v okolí"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifikationer om folk i nærheden"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mitteilungen über Personen in der Nähe"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ειδοποιήσεις για άτομα κοντά σας"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nearby Alerts"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificaciones de personas cerca"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificaciones de personas cerca"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اعلان‌های افراد نزدیک"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ilmoitukset lähellä olevista"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mga Abiso sa Malapit"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications de proximité"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "નજીકના લોકોની સૂચનાઓ"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sanarwar Mutanen Kusa"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "התראות על אנשים בקרבת מקום"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आस-पास के लोगों की सूचनाएँ"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obavijesti o osobama u blizini"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Értesítések a közelben lévőkről"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifikasi Orang di Sekitar"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifiche di persone vicine"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "近くの人の通知"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "შეტყობინებები ახლომყოფ ადამიანებზე"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Маңайдағылар туралы хабарландырулар"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការជូនដំណឹងអំពីអ្នកនៅក្បែរ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸಮೀಪದಲ್ಲಿರುವವರ ಸೂಚನೆಗಳು"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "주변 사람 알림"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "സമീപത്തുള്ളവരുടെ നോട്ടിഫിക്കേഷനുകൾ"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जवळपासच्या लोकांच्या सूचना"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pemberitahuan Orang Berdekatan"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အနီးအနားရှိသူများ အသိပေးချက်များ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Varsler om folk i nærheten"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नजिकैका मानिसहरूका सूचनाहरू"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meldingen over mensen dichtbij"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਨੇੜਲੇ ਲੋਕਾਂ ਦੀਆਂ ਸੂਚਨਾਵਾਂ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Powiadomienia o osobach w pobliżu"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د نږدې کسانو خبرتیاوې"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificações de pessoas por perto"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificações de pessoas por perto"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificări despre persoane din apropiere"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Уведомления о людях рядом"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "අසල සිටින අය පිළිබඳ දැනුම්දීම්"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Обавештења о људима у близини"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notiser om personer i närheten"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arifa za Walio Karibu Nawe"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "அருகிலுள்ளவர்கள் பற்றிய அறிவிப்புகள்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "సమీపంలోని వారి నోటిఫికేషన్‌లు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การแจ้งเตือนคนใกล้เคียง"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yakındaki Kişi Bildirimleri"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сповіщення про людей поруч"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "قریبی لوگوں کی اطلاعات"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yaqin atrofdagilar bildirishnomalari"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thông báo người ở gần"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附近用戶通知"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附近用户通知"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附近使用者通知"
+          }
+        }
+      }
+    },
     "app_info.settings.notifications.title": {
       "comment": "Section header for background push notifications",
       "localizations": {
