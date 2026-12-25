@@ -165,9 +165,9 @@ struct MeshTopologyTrackerTests {
         let b = try hex("0202020202020202")
         let c = try hex("0303030303030303")
 
-        let staleDate = Date().addingTimeInterval(-120) // past 60s freshness
+        let staleInstant = ContinuousClock.now.advanced(by: .seconds(-120)) // past 60s freshness
         tracker.updateNeighbors(for: a, neighbors: [b])
-        tracker.updateNeighbors(for: b, neighbors: [a, c], at: staleDate)
+        tracker.updateNeighbors(for: b, neighbors: [a, c], at: staleInstant)
         tracker.updateNeighbors(for: c, neighbors: [b])
 
         #expect(tracker.computeRoute(from: a, to: c) == nil)
@@ -176,6 +176,21 @@ struct MeshTopologyTrackerTests {
         tracker.updateNeighbors(for: b, neighbors: [a, c])
         let route = try #require(tracker.computeRoute(from: a, to: c))
         #expect(route == [b])
+    }
+
+    @Test func routeFreshnessIsMeasuredFromTheGivenInstant() throws {
+        let tracker = MeshTopologyTracker()
+        let a = try hex("0101010101010101")
+        let b = try hex("0202020202020202")
+        let c = try hex("0303030303030303")
+
+        let t0 = ContinuousClock.now
+        tracker.updateNeighbors(for: a, neighbors: [b], at: t0)
+        tracker.updateNeighbors(for: b, neighbors: [a, c], at: t0)
+        tracker.updateNeighbors(for: c, neighbors: [b], at: t0)
+
+        #expect(tracker.computeRoute(from: a, to: c, now: t0.advanced(by: .seconds(59))) == [b])
+        #expect(tracker.computeRoute(from: a, to: c, now: t0.advanced(by: .seconds(61))) == nil)
     }
 
     @Test func versionGateBlocksV1AndUnknownHops() throws {
@@ -231,7 +246,7 @@ struct MeshTopologyTrackerTests {
         tracker.updateNeighbors(for: a, neighbors: [b])
         tracker.updateNeighbors(for: b, neighbors: [a, c])
         tracker.updateNeighbors(for: c, neighbors: [b])
-        let old = Date().addingTimeInterval(-120)
+        let old = ContinuousClock.now.advanced(by: .seconds(-120))
         tracker.recordObservedVersion(2, for: b, at: old)
         tracker.recordObservedVersion(2, for: c, at: old)
 
@@ -247,7 +262,7 @@ struct MeshTopologyTrackerTests {
         let b = try hex("0202020202020202")
         let c = try hex("0303030303030303")
         let d = try hex("0404040404040404")
-        let t0 = Date(timeIntervalSince1970: 1_000)
+        let t0 = ContinuousClock.now
 
         tracker.updateNeighbors(for: a, neighbors: [b], at: t0)
         tracker.updateNeighbors(for: b, neighbors: [a, c], at: t0)
@@ -257,7 +272,7 @@ struct MeshTopologyTrackerTests {
         tracker.recordObservedVersion(2, for: c, at: t0)
 
         // While all 3 tracked nodes are fresh, a 4th peer is rejected instead of evicting active peers.
-        let t1 = t0.addingTimeInterval(10)
+        let t1 = t0.advanced(by: .seconds(10))
         tracker.updateNeighbors(for: d, neighbors: [c], at: t1)
         tracker.recordObservedVersion(2, for: d, at: t1)
         #expect(tracker.adjacencySnapshot().count == 3)
@@ -269,7 +284,7 @@ struct MeshTopologyTrackerTests {
         #expect(tracker.adjacencySnapshot()[c] == Set([b, d]))
 
         // Once the older entries expire (>60s), inserting a new peer prunes stale entries first.
-        let t2 = t0.addingTimeInterval(65)
+        let t2 = t0.advanced(by: .seconds(65))
         tracker.updateNeighbors(for: d, neighbors: [c], at: t2)
         #expect(tracker.adjacencySnapshot()[d] == Set([c]))
         #expect(tracker.adjacencySnapshot()[a] == nil)
@@ -282,24 +297,24 @@ struct MeshTopologyTrackerTests {
         let b = try hex("0202020202020202")
         let unclaimed1 = try hex("0a0a0a0a0a0a0a0a")
         let unclaimed2 = try hex("0b0b0b0b0b0b0b0b")
-        let t0 = Date(timeIntervalSince1970: 2_000)
+        let t0 = ContinuousClock.now
 
         // Fill observedVersions with 2 unclaimed peers (no topology claims).
         tracker.recordObservedVersion(2, for: unclaimed1, at: t0)
-        tracker.recordObservedVersion(2, for: unclaimed2, at: t0.addingTimeInterval(1))
+        tracker.recordObservedVersion(2, for: unclaimed2, at: t0.advanced(by: .seconds(1)))
 
         // Add confirmed claims for A <-> B.
-        tracker.updateNeighbors(for: a, neighbors: [b], at: t0.addingTimeInterval(2))
-        tracker.updateNeighbors(for: b, neighbors: [a], at: t0.addingTimeInterval(2))
+        tracker.updateNeighbors(for: a, neighbors: [b], at: t0.advanced(by: .seconds(2)))
+        tracker.updateNeighbors(for: b, neighbors: [a], at: t0.advanced(by: .seconds(2)))
 
         // Claimed peer B can displace the oldest unclaimed entry so v2 routing activates.
-        tracker.recordObservedVersion(2, for: b, at: t0.addingTimeInterval(3))
-        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.addingTimeInterval(3)) == [])
+        tracker.recordObservedVersion(2, for: b, at: t0.advanced(by: .seconds(3)))
+        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.advanced(by: .seconds(3))) == [])
 
         // Another unclaimed peer cannot evict claimed peer B.
         let unclaimed3 = try hex("0c0c0c0c0c0c0c0c")
-        tracker.recordObservedVersion(2, for: unclaimed3, at: t0.addingTimeInterval(4))
-        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.addingTimeInterval(4)) == [])
+        tracker.recordObservedVersion(2, for: unclaimed3, at: t0.advanced(by: .seconds(4)))
+        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.advanced(by: .seconds(4))) == [])
     }
 
     @Test func localNodeUpdateReclaimsSlotWhenCapacityIsFullOfFreshRemotePeers() throws {
@@ -308,16 +323,16 @@ struct MeshTopologyTrackerTests {
         let neighbor = try hex("0101010101010101")
         let remote1 = try hex("0202020202020202")
         let remote2 = try hex("0303030303030303")
-        let t0 = Date(timeIntervalSince1970: 3_000)
+        let t0 = ContinuousClock.now
 
         // Fill capacity with fresh remote peers; direct neighbor is oldest.
         tracker.updateNeighbors(for: neighbor, neighbors: [local], at: t0)
-        tracker.updateNeighbors(for: remote1, neighbors: [remote2], at: t0.addingTimeInterval(1))
-        tracker.updateNeighbors(for: remote2, neighbors: [remote1], at: t0.addingTimeInterval(2))
+        tracker.updateNeighbors(for: remote1, neighbors: [remote2], at: t0.advanced(by: .seconds(1)))
+        tracker.updateNeighbors(for: remote2, neighbors: [remote1], at: t0.advanced(by: .seconds(2)))
 
         // Local node insertion succeeds while staying within capacity, and evicts
         // the oldest non-neighbor remote peer rather than our connected neighbor.
-        let t1 = t0.addingTimeInterval(3)
+        let t1 = t0.advanced(by: .seconds(3))
         tracker.updateNeighbors(for: local, neighbors: [neighbor], isLocal: true, at: t1)
         let snapshot = tracker.adjacencySnapshot()
         #expect(snapshot.count == 3)
