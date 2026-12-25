@@ -229,6 +229,14 @@ struct CourierStoreTests {
             return FileManager.default.fileExists(atPath: fileURL.path)
         }
 
+        func enterStealth(notify: Bool = true) {
+            // setMode(.stealth) also purges the process-wide read receipt queue.
+            defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            PrivacyModeSettings.setPersistPrivateHistory(
+                false, in: defaults, notificationCenter: notify ? notificationCenter : NotificationCenter()
+            )
+        }
+
         func makeStore(
             now: @escaping () -> Date = { CourierStoreTests.baseDate },
             lockable: Bool = false,
@@ -537,44 +545,21 @@ struct CourierStoreTests {
 
     // MARK: - Stealth and RAM-only persistence
 
-    @MainActor @Test func defaultStoreHonorsStealthModeAndScrubsDisk() async {
-        await SharedStateTestGate.shared.withExclusiveAccess {
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("courier-stealth-std-\(UUID().uuidString)", isDirectory: true)
-            let fileURL = dir.appendingPathComponent("envelopes.json")
-            let defaults = TestEnvironment.appUserDefaults
-            let previousMode = defaults.object(forKey: PrivacyModeSettings.modeKey)
-            let previousPersist = defaults.object(forKey: PrivacyModeSettings.persistHistoryKey)
-            defer {
-                if let previousMode { defaults.set(previousMode, forKey: PrivacyModeSettings.modeKey) }
-                else { defaults.removeObject(forKey: PrivacyModeSettings.modeKey) }
-                if let previousPersist { defaults.set(previousPersist, forKey: PrivacyModeSettings.persistHistoryKey) }
-                else { defaults.removeObject(forKey: PrivacyModeSettings.persistHistoryKey) }
-                NotificationCenter.default.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
-                try? FileManager.default.removeItem(at: dir)
-            }
+    @MainActor @Test func switchingToStealthScrubsDiskAndKeepsSessionMail() async {
+        let h = DiskStoreHarness()
+        defer { h.cleanup() }
+        let recipientA = Data(repeating: 0xE5, count: 32), recipientB = Data(repeating: 0xE6, count: 32)
+        let envelopeA = makeEnvelope(recipientKey: recipientA), envelopeB = makeEnvelope(recipientKey: recipientB)
+        let store = h.makeStore()
+        #expect(store.deposit(envelopeA, from: depositorA))
+        #expect(await h.waitForFile(exists: true))
 
-            PrivacyModeSettings.setMode(.everyday, in: defaults)
-            let recipientA = Data(repeating: 0xE5, count: 32), recipientB = Data(repeating: 0xE6, count: 32)
-            let envelopeA = makeEnvelope(recipientKey: recipientA), envelopeB = makeEnvelope(recipientKey: recipientB)
-            let store = CourierStore(persistsToDisk: true, fileURL: fileURL, now: { Self.baseDate })
-            #expect(store.deposit(envelopeA, from: depositorA))
-            #expect(await TestHelpers.waitUntil {
-                AppSupportFileStore.drainPendingWrites()
-                return FileManager.default.fileExists(atPath: fileURL.path)
-            })
-
-            PrivacyModeSettings.setMode(.stealth, in: defaults)
-            #expect(await TestHelpers.waitUntil {
-                AppSupportFileStore.drainPendingWrites()
-                return !FileManager.default.fileExists(atPath: fileURL.path)
-            })
-            #expect(store.deposit(envelopeB, from: depositorB))
-            AppSupportFileStore.drainPendingWrites()
-            #expect(!FileManager.default.fileExists(atPath: fileURL.path))
-            #expect(store.takeEnvelopes(for: recipientA) == [envelopeA])
-            #expect(store.takeEnvelopes(for: recipientB) == [envelopeB])
-        }
+        h.enterStealth()
+        #expect(await h.waitForFile(exists: false))
+        #expect(store.deposit(envelopeB, from: depositorB))
+        #expect(!h.fileExists)
+        #expect(store.takeEnvelopes(for: recipientA) == [envelopeA])
+        #expect(store.takeEnvelopes(for: recipientB) == [envelopeB])
     }
 
     @MainActor @Test func stealthAndRamOnlyLaunchScrubLeftoverFileAndStayOffDisk() async {
@@ -583,7 +568,7 @@ struct CourierStoreTests {
         let oldRecipient = Data(repeating: 0xE7, count: 32), ramRecipient = Data(repeating: 0xE8, count: 32)
 
         for applyNonPersisting in [
-            { PrivacyModeSettings.setMode(.stealth, in: h.defaults, notificationCenter: NotificationCenter()) },
+            { h.enterStealth(notify: false) },
             {
                 PrivacyModeSettings.setMode(.everyday, in: h.defaults, notificationCenter: NotificationCenter())
                 PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: NotificationCenter())
@@ -607,7 +592,7 @@ struct CourierStoreTests {
         }
 
         try? FileManager.default.removeItem(at: h.rootDir)
-        PrivacyModeSettings.setMode(.stealth, in: h.defaults, notificationCenter: NotificationCenter())
+        h.enterStealth(notify: false)
         #expect(h.makeStore().deposit(makeEnvelope(recipientKey: ramRecipient), from: depositorA))
         #expect(!FileManager.default.fileExists(atPath: h.fileURL.deletingLastPathComponent().path))
     }
@@ -670,7 +655,7 @@ struct CourierStoreTests {
 
         // Block unlink while bouncing Everyday -> Stealth -> Everyday before unlock.
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: h.rootDir.path)
-        PrivacyModeSettings.setMode(.stealth, in: h.defaults, notificationCenter: h.notificationCenter)
+        h.enterStealth()
         PrivacyModeSettings.setMode(.everyday, in: h.defaults, notificationCenter: h.notificationCenter)
         await TestHelpers.waitForMainQueueTurn()
         #expect(store.isEmpty)
