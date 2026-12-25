@@ -334,14 +334,13 @@ final class BLERadioController: @unchecked Sendable {
     @discardableResult
     func handleDiscovery(
         _ peripheral: CBPeripheral,
-        advertisementData: [String: Any],
-        rssi: NSNumber
+        advertisedName: String,
+        isConnectable: Bool,
+        rssi: Int
     ) -> Bool {
         guard delegate?.radioIsPanicSuspended() == false, let central else { return false }
         let now = Date()
         let peripheralID = peripheral.identifier.uuidString
-        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? (peripheralID.prefix(6) + "…")
-        let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? true
         let isBackground = (delegate?.radioIsAppActive() ?? true) == false
 
         // Skip peripherals recently confirmed to be non-BitChat overflow-area
@@ -377,8 +376,8 @@ final class BLERadioController: @unchecked Sendable {
         let candidate = BLEConnectionCandidate(
             peripheral: peripheral,
             peripheralID: peripheralID,
-            rssi: rssi.intValue,
-            name: String(advertisedName),
+            rssi: rssi,
+            name: advertisedName,
             isConnectable: isConnectable,
             discoveredAt: now
         )
