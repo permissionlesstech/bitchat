@@ -14,6 +14,7 @@
 //
 
 import Foundation
+import os
 import Testing
 @testable import Tor
 @testable import bitchat
@@ -44,41 +45,35 @@ struct ProductionCrashRegressionTests {
             }
         }
 
-        let settledCount = await withTaskGroup(of: Int.self, returning: Int.self) { group in
-            for i in 0..<40 {
-                let req = request
-                group.addTask {
-                    do {
-                        if i.isMultiple(of: 2) {
-                            _ = try await BoundedHTTPDataReader.fetch(
-                                request: req,
-                                using: torSession,
-                                context: .directory,
-                                maximumBytes: 1024
-                            )
-                        } else {
-                            _ = try await BoundedHTTPDataReader.fetchResponse(
-                                request: req,
-                                using: torSession,
-                                context: .push,
-                                maximumBytes: 1024
-                            )
-                        }
-                        return 1
-                    } catch {
-                        return 1
-                    }
+        // A task group would wait for a stuck reader even after its deadline expired.
+        let pending = OSAllocatedUnfairLock(initialState: Set(0..<40))
+        let readers = (0..<40).map { i in
+            Task.detached { [request] in
+                defer { pending.withLock { _ = $0.remove(i) } }
+                // Connection errors and cancellations are expected. Every reader must settle.
+                if i.isMultiple(of: 2) {
+                    _ = try? await BoundedHTTPDataReader.fetch(
+                        request: request,
+                        using: torSession,
+                        context: .directory,
+                        maximumBytes: 1024
+                    )
+                } else {
+                    _ = try? await BoundedHTTPDataReader.fetchResponse(
+                        request: request,
+                        using: torSession,
+                        context: .push,
+                        maximumBytes: 1024
+                    )
                 }
             }
-            var total = 0
-            for await value in group {
-                total += value
-            }
-            return total
         }
+        defer { readers.forEach { $0.cancel() } }
 
         await mutator.value
-        #expect(settledCount == 40)
+        let settled = await TestHelpers.waitUntil { pending.withLock { $0.isEmpty } }
+        let missing = pending.withLock { $0.sorted() }
+        #expect(settled, "Unsettled reader indices: \(missing)")
     }
 
     @Test("BoundedHTTPDataReader requireTorProxy fails closed in direct mode")
