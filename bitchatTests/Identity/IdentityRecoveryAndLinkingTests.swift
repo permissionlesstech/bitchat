@@ -302,6 +302,22 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(keychain.getIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey) == nil)
     }
 
+    @Test @MainActor func linkingAgainFromALinkCodeLiftsTheUnlinkBlock() throws {
+        let clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let keychain = PreviewKeychainManager()
+        let secondary = DeviceLinkingService(keychain: keychain, now: { clock })
+        #expect(secondary.recordImplicitLinkedDeviceIfNeeded())
+        secondary.removeLinkedDevice(id: try #require(secondary.linkedDevices.first).id)
+        #expect(!secondary.recordImplicitLinkedDeviceIfNeeded())
+
+        // The secondary scans a new code, as `IdentitySyncSheetView` does.
+        secondary.addLinkedDevice(LinkedDeviceRecord(id: "source", name: "Mac", platform: "macOS", linkedAt: clock))
+        #expect(keychain.getIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey) == nil)
+
+        _ = try secondary.createLinkOffer(payload: makeTestPayload(), sourceDeviceName: "Phone", sourcePlatform: "iOS")
+        #expect(secondary.recordImplicitLinkedDeviceIfNeeded())
+    }
+
     @Test @MainActor func unreadableUnlinkMarkerStillBlocksRelink() throws {
         let keychain = MockKeychain()
         let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })

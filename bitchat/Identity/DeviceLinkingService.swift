@@ -309,6 +309,9 @@ final class DeviceLinkingService {
     }
 
     func addLinkedDevice(_ record: LinkedDeviceRecord) {
+        // A deliberate pairing lifts the block set by an earlier unlink. Implicit
+        // links only get here when no block is set.
+        clearImplicitRelinkBlock()
         pendingOffers.removeAll { $0.id == record.id }
         if !linkedDevices.contains(where: { $0.id == record.id }) {
             linkedDevices.append(record)
@@ -328,8 +331,6 @@ final class DeviceLinkingService {
         let currentDate = now()
         pruneExpiredPendingOffers(at: currentDate)
         if let index = pendingOffers.firstIndex(where: { $0.id == id }) {
-            // A deliberate pairing lifts the block set by an earlier unlink.
-            clearImplicitRelinkBlock()
             let pending = pendingOffers.remove(at: index)
             addLinkedDevice(LinkedDeviceRecord(
                 id: pending.id,
@@ -342,7 +343,6 @@ final class DeviceLinkingService {
         guard let deviceName, let platform else {
             return linkedDevices.contains(where: { $0.id == id })
         }
-        clearImplicitRelinkBlock()
         addLinkedDevice(LinkedDeviceRecord(
             id: id,
             name: deviceName,
