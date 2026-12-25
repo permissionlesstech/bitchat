@@ -352,8 +352,7 @@ struct ObservableStoresAndViewDITests {
             conversations: viewModel.conversations,
             locationChannelsModel: locationChannelsModel,
             peerIdentityStore: peerIdentityStore,
-            locationPresenceStore: locationPresenceStore,
-            favoritesProvider: { [:] }
+            locationPresenceStore: locationPresenceStore
         )
 
         privateConversationModel.openConversation(for: peerID)
@@ -383,6 +382,33 @@ struct ObservableStoresAndViewDITests {
         locationPresenceStore.markTeleported(String(repeating: "a", count: 64))
         await drainMainQueue()
         #expect(meshInvalidations.value == 0)
+    }
+
+    @Test("PeerListModel and PrivateConversationModel read favorites from the injected ChatViewModel service by default")
+    func modelsDefaultToChatViewModelFavoritesService() {
+        let viewModel = makeViewModel()
+        let locationChannelsModel = LocationChannelsModel(manager: viewModel.locationManager)
+        let peerListModel = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let noiseKey = withUnsafeBytes(of: (UUID().uuid, UUID().uuid)) { Data($0) }
+        let nickname = "isolated-friend"
+
+        #expect(viewModel.favoritesService !== FavoritesPersistenceService.shared)
+        #expect(viewModel.favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: nickname))
+        peerListModel.refreshNow()
+
+        #expect(peerListModel.inboxRows.contains { $0.displayName == nickname })
+        #expect(
+            privateConversationModel.contactProfileSummary(for: PeerID(hexData: noiseKey)).displayName == nickname
+        )
     }
 
     // MARK: - Isolated View Dependency Injection

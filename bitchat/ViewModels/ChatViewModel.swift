@@ -363,6 +363,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     @ObservationIgnored let peerIdentityStore: PeerIdentityStore
     @ObservationIgnored let locationPresenceStore: LocationPresenceStore
     @ObservationIgnored let locationManager: LocationChannelManager
+    @ObservationIgnored let favoritesService: FavoritesPersistenceService
 
     @ObservationIgnored var nostrRelayManager: NostrRelayManager?
     @ObservationIgnored var geohashNostrTransportStorage: NostrTransport?
@@ -833,6 +834,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         self.peerIdentityStore = peerIdentityStore
         self.locationPresenceStore = locationPresenceStore
         self.locationManager = locationManager
+        self.favoritesService = favoritesService
         self.meshService = transport
         self.commandProcessor = services.commandProcessor
         self.messageRouter = services.messageRouter
