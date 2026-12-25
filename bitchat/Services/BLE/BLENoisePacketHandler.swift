@@ -61,6 +61,9 @@ struct BLENoisePacketHandlerEnvironment {
         _ payload: Data,
         _ timestamp: Date
     ) -> Void
+    /// Reports the link that delivered an early packet, once that packet
+    /// decrypts on its retry.
+    let didDecryptDeferredPacket: (_ link: BLEIngressLinkID, _ peerID: PeerID) -> Void
 }
 
 /// Orchestrates the Noise session domain for inbound packets: handshake
@@ -69,6 +72,7 @@ struct BLENoisePacketHandlerEnvironment {
 final class BLENoisePacketHandler {
     private struct DeferredCiphertext: @unchecked Sendable {
         let packet: BitchatPacket
+        let ingressLink: BLEIngressLinkID?
         let receivedAt: Date
     }
 
@@ -200,9 +204,15 @@ final class BLENoisePacketHandler {
         )
     }
 
+    /// Returns true when the packet decrypted. An early packet returns false
+    /// and reports `ingressLink` after its retry (`didDecryptDeferredPacket`).
     @discardableResult
-    func handleEncrypted(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        handleEncrypted(packet, from: peerID, isDeferredRetry: false)
+    func handleEncrypted(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        ingressLink: BLEIngressLinkID? = nil
+    ) -> Bool {
+        handleEncrypted(packet, from: peerID, ingressLink: ingressLink, isDeferredRetry: false)
     }
 
     /// Called by the transport's serialized authentication callback after it
@@ -221,10 +231,10 @@ final class BLENoisePacketHandler {
         }
     }
 
-    @discardableResult
     private func handleEncrypted(
         _ packet: BitchatPacket,
         from peerID: PeerID,
+        ingressLink: BLEIngressLinkID?,
         isDeferredRetry: Bool
     ) -> Bool {
         let env = environment
@@ -286,7 +296,7 @@ final class BLENoisePacketHandler {
             // The manager promoted or restored keys before BLE's serialized
             // callback installed generation-bound transport state. The
             // manager rejected this before decrypting, so replay is safe.
-            deferCiphertext(packet, from: peerID)
+            deferCiphertext(packet, from: peerID, ingressLink: ingressLink)
             return false
         } catch NoiseEncryptionError.sessionNotEstablished {
             if isDeferredRetry {
@@ -300,7 +310,7 @@ final class BLENoisePacketHandler {
             // An initiator may already have sent message 3 followed by this
             // ciphertext, with BLE delivering the ciphertext first.
             if env.isAwaitingResponderHandshakeCompletion(peerID) {
-                deferCiphertext(packet, from: peerID)
+                deferCiphertext(packet, from: peerID, ingressLink: ingressLink)
                 return false
             }
             // Otherwise trigger a handshake so future messages can decrypt.
@@ -324,7 +334,7 @@ final class BLENoisePacketHandler {
             // ciphertext can fail against those retained receive keys first.
             if env.isAwaitingResponderHandshakeCompletion(peerID) {
                 if isDeferrableEarlyHandshakeFailure(error) {
-                    deferCiphertext(packet, from: peerID)
+                    deferCiphertext(packet, from: peerID, ingressLink: ingressLink)
                 } else {
                     SecureLogger.warning(
                         "Dropping invalid Noise ciphertext from \(peerID.id.prefix(8))… while responder handshake is completing: \(error)",
@@ -391,7 +401,11 @@ final class BLENoisePacketHandler {
         return error is CryptoKitError
     }
 
-    private func deferCiphertext(_ packet: BitchatPacket, from peerID: PeerID) {
+    private func deferCiphertext(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        ingressLink: BLEIngressLinkID?
+    ) {
         guard NoiseSecurityValidator.validatePrivateFileCiphertextSize(
             packet.payload
         ) else {
@@ -403,7 +417,7 @@ final class BLENoisePacketHandler {
         }
 
         let now = environment.now()
-        let entry = DeferredCiphertext(packet: packet, receivedAt: now)
+        let entry = DeferredCiphertext(packet: packet, ingressLink: ingressLink, receivedAt: now)
         let accepted = deferredState.withLock { state -> Bool in
             state.purgeExpired(now: now, lifetime: Self.deferredLifetime)
 
@@ -459,7 +473,15 @@ final class BLENoisePacketHandler {
             category: .noise
         )
         for item in deferred {
-            handleEncrypted(item.packet, from: peerID, isDeferredRetry: true)
+            let didDecrypt = handleEncrypted(
+                item.packet,
+                from: peerID,
+                ingressLink: item.ingressLink,
+                isDeferredRetry: true
+            )
+            if didDecrypt, let link = item.ingressLink {
+                env.didDecryptDeferredPacket(link, peerID)
+            }
         }
     }
 }
