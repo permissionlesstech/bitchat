@@ -989,13 +989,13 @@ struct PrivateConversationModelTests {
                 .appendingPathComponent("priv-conv-prekeys-\(UUID().uuidString)", isDirectory: true)
             let prekeyFileURL = prekeyDir.appendingPathComponent("bundles.json")
             defer { try? FileManager.default.removeItem(at: prekeyDir) }
-            let prekeyStore = PrekeyBundleStore(fileURL: prekeyFileURL)
-            ble.prekeyBundleStore = prekeyStore
-
             let suite = "priv-conv-restore-nostr-profile-\(UUID().uuidString)"
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
+            let prekeyStore = PrekeyBundleStore(fileURL: prekeyFileURL, defaults: storage)
+            ble.prekeyBundleStore = prekeyStore
+
 
             _ = try idBridge.importNostrIdentity(identityA)
             let initialNoiseKey = try #require(keychain.getIdentityKey(forKey: "noiseStaticKey"))
@@ -1174,7 +1174,7 @@ struct PrivateConversationModelTests {
             #expect(!prekeyStore.hasUsableBundle(for: peerNoiseKey))
             #expect(prekeyStore.assignPrekey(messageID: "msg-b", recipientNoiseKey: peerNoiseKey) == nil)
             #expect(!FileManager.default.fileExists(atPath: prekeyFileURL.path))
-            let reloadedPrekeys = PrekeyBundleStore(fileURL: prekeyFileURL)
+            let reloadedPrekeys = PrekeyBundleStore(fileURL: prekeyFileURL, defaults: storage)
             #expect(!reloadedPrekeys.hasUsableBundle(for: peerNoiseKey))
 
             #expect(storage.string(forKey: DMRelayListPublisher.digestKey) == nil)
