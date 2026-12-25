@@ -39,6 +39,7 @@ final class PushWakeupService {
     static let shared = PushWakeupService()
 
     private static let apnsTokenKeychainAccount = "apnsDeviceToken"
+    private static let submissionKey = "pushRegistrationScope.v1"
     nonisolated private static let maxResponseBytes = 32 * 1024
 
     struct PanicRevocationPlan: Sendable {
@@ -87,6 +88,7 @@ final class PushWakeupService {
         var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
         var performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))?
         var currentNostrIdentity: @Sendable () -> NostrIdentity?
+        var existingNostrIdentity: @Sendable () -> NostrIdentity?
         var requestSystemPushRegistration: @MainActor @Sendable () -> Void
         var unregisterSystemPushRegistration: @MainActor @Sendable () -> Void
         var favorites: @MainActor @Sendable () -> [Data: FavoritesPersistenceService.FavoriteRelationship]
@@ -104,6 +106,7 @@ final class PushWakeupService {
             performRequest: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse),
             performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))? = nil,
             currentNostrIdentity: @escaping @Sendable () -> NostrIdentity?,
+            existingNostrIdentity: (@Sendable () -> NostrIdentity?)? = nil,
             requestSystemPushRegistration: @escaping @MainActor @Sendable () -> Void,
             unregisterSystemPushRegistration: @escaping @MainActor @Sendable () -> Void = {},
             favorites: @escaping @MainActor @Sendable () -> [Data: FavoritesPersistenceService.FavoriteRelationship] = {
@@ -135,6 +138,7 @@ final class PushWakeupService {
             self.performRequest = performRequest
             self.performPanicRevocationRequest = performPanicRevocationRequest
             self.currentNostrIdentity = currentNostrIdentity
+            self.existingNostrIdentity = existingNostrIdentity ?? currentNostrIdentity
             self.requestSystemPushRegistration = requestSystemPushRegistration
             self.unregisterSystemPushRegistration = unregisterSystemPushRegistration
             self.favorites = favorites
@@ -236,6 +240,9 @@ final class PushWakeupService {
             currentNostrIdentity: {
                 try? NostrIdentityBridge.shared.getCurrentNostrIdentity()
             },
+            existingNostrIdentity: {
+                try? NostrIdentityBridge.shared.getCurrentNostrIdentity(createIfMissing: false)
+            },
             requestSystemPushRegistration: {
                 #if os(iOS)
                 UIApplication.shared.registerForRemoteNotifications()
@@ -278,6 +285,10 @@ final class PushWakeupService {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored private var wipeGeneration: UInt64 = 0
+    // A delayed removal must not clear a newer handoff, even for the same tuple.
+    @ObservationIgnored private var submissionGeneration: UInt64 = 0
+    // Set while `configure` waits for the old gateway. That call registers the stored token itself afterwards.
+    @ObservationIgnored private var switchingGatewayGeneration: UInt64?
     @ObservationIgnored private var inFlightRegistrationGeneration: UInt64?
     @ObservationIgnored nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
@@ -380,23 +391,71 @@ final class PushWakeupService {
         return "Nostr " + Data(json.utf8).base64EncodedString()
     }
 
+    // One device-only record for the last transport handoff, not proof of delivery.
+    // Use the canonical validated URL, preserving case-sensitive paths. Neither
+    // identifier is copied into preferences or sent as part of this local MAC.
+    private static func submissionScope(_ identity: NostrIdentity, token: String, gateway: URL) -> Data {
+        let input = "bitchat-push-submission-v1\0\(identity.publicKeyHex)\0\(token)\0\(gateway.absoluteString)"
+        return Data(HMAC<SHA256>.authenticationCode(for: Data(input.utf8), using: SymmetricKey(data: identity.privateKey)))
+    }
+
+    private func matchesSubmission(_ identity: NostrIdentity, token: String, gateway: URL) -> Bool {
+        switch keychain.getIdentityKeyWithResult(forKey: Self.submissionKey) {
+        case .success(let scope):
+            return scope == Self.submissionScope(identity, token: token, gateway: gateway)
+        case .itemNotFound:
+            // Legacy clients recorded a successful gateway and time but not the
+            // tuple. Never fall back on a mismatch, a read failure or opt-in alone.
+            guard PushWakeupSettings.hasLegacyRegistration(in: defaults) else { return false }
+            let url = Self.normalizedGatewayURL(PushWakeupSettings.registeredGatewayURL(in: defaults))
+            return CashuMintClient.validatedMintBaseURL(url, allowOnion: true) == gateway
+        default:
+            return false
+        }
+    }
+
+    private func forgetRegistration() {
+        PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+        PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
+        _ = keychain.deleteIdentityKey(forKey: Self.submissionKey)
+    }
+
     // MARK: - APNs Token Lifecycle
 
     func updateDeviceToken(_ tokenData: Data) {
         guard !dependencies.isStealthMode() else { return }
         let hex = tokenData.hexEncodedString()
         guard !hex.isEmpty else { return }
-        let previousHex = loadStoredDeviceTokenHex()
-        if keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) {
-            hasDeviceToken = true
-            if PushWakeupSettings.isEnabled(in: defaults) {
-                Task {
-                    if let previousHex, previousHex.caseInsensitiveCompare(hex) != .orderedSame {
-                        await unregisterFromGateway(tokenHexOverride: previousHex)
-                    }
-                    await syncRegistrationWithGateway()
-                }
+        let previousHex: String?
+        switch keychain.getIdentityKeyWithResult(forKey: Self.apnsTokenKeychainAccount) {
+        case .success(let data):
+            previousHex = String(data: data, encoding: .utf8)
+        case .itemNotFound:
+            previousHex = nil
+        default:
+            // An unreadable token is not a rotation. Keep the token and its
+            // registration evidence together until the next APNs callback.
+            return
+        }
+        let previousGateway = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        guard keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) else { return }
+        hasDeviceToken = true
+        let rotated = previousHex != hex
+        let isSwitchingGateway = switchingGatewayGeneration == wipeGeneration
+        if rotated {
+            // A new generation would stop the switch before it saves the new gateway.
+            if !isSwitchingGateway { wipeGeneration &+= 1 }
+            forgetRegistration()
+        }
+        guard !isSwitchingGateway, PushWakeupSettings.isEnabled(in: defaults) else { return }
+        let gen = wipeGeneration
+        Task {
+            guard wipeGeneration == gen else { return }
+            if rotated, let previousHex {
+                await unregisterFromGateway(gatewayURL: previousGateway.isEmpty ? nil : previousGateway, tokenHexOverride: previousHex)
+                guard wipeGeneration == gen else { return }
             }
+            await syncRegistrationWithGateway()
         }
     }
 
@@ -418,9 +477,11 @@ final class PushWakeupService {
         let previousRegistered = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let previousConfigured = PushWakeupSettings.gatewayURL(in: defaults)
         let unregisterTarget = !previousRegistered.isEmpty ? previousRegistered : previousConfigured
+        // Fence in-flight work even when the previous gateway never acknowledged registration.
+        wipeGeneration &+= 1
+        let gen = wipeGeneration
 
         if !enabled || dependencies.isStealthMode() {
-            wipeGeneration &+= 1
             PushWakeupSettings.setEnabled(false, in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
             PushNotificationExtensionBridge.clearAll(
@@ -429,6 +490,7 @@ final class PushWakeupService {
             dependencies.unregisterSystemPushRegistration()
             if !unregisterTarget.isEmpty {
                 await unregisterFromGateway(gatewayURL: unregisterTarget)
+                guard wipeGeneration == gen else { return }
             }
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
@@ -440,8 +502,10 @@ final class PushWakeupService {
         // gateway first so it stops sending notifications and cannot duplicate alerts.
         if !previousRegistered.isEmpty,
            Self.normalizedGatewayURL(previousRegistered).lowercased() != normalizedNew.lowercased() {
-            wipeGeneration &+= 1
+            switchingGatewayGeneration = gen
             await unregisterFromGateway(gatewayURL: previousRegistered)
+            guard wipeGeneration == gen else { return }
+            switchingGatewayGeneration = nil
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         }
@@ -502,8 +566,7 @@ final class PushWakeupService {
         }()
 
         PushWakeupSettings.setEnabled(false, in: defaults)
-        PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
-        PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+        forgetRegistration()
         PushNotificationExtensionBridge.clearAll(preserveEphemeralPrivacyMode: true)
         if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
             SharedContentStore(defaults: sharedDefaults).setEphemeralPrivacyMode(true)
@@ -539,17 +602,10 @@ final class PushWakeupService {
             ? previousRegistered
             : PushWakeupSettings.effectiveGatewayURL(in: defaults)
 
-        if let previousIdentity,
-           previousIdentity.publicKeyHex != currentIdentity?.publicKeyHex,
-           hadPushRegistration,
-           !unregisterTarget.isEmpty {
-            await unregisterFromGateway(
-                gatewayURL: unregisterTarget,
-                identity: previousIdentity
-            )
-            if wipeGeneration == gen {
-                PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
-                PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
+        if previousIdentity == nil || previousIdentity?.publicKeyHex != currentIdentity?.publicKeyHex {
+            forgetRegistration()
+            if let previousIdentity, hadPushRegistration, !unregisterTarget.isEmpty {
+                await unregisterFromGateway(gatewayURL: unregisterTarget, identity: previousIdentity)
             }
         }
 
@@ -563,24 +619,16 @@ final class PushWakeupService {
     /// Builds a pre-signed `/v1/unregister` HTTP request BEFORE panic wipe deletes
     /// the Nostr identity and APNs token from Keychain, holding no private key material.
     func preparePanicRevocation() -> PanicRevocationPlan? {
-        let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
-        guard !registered.isEmpty || PushWakeupSettings.isEnabled(in: defaults) else {
-            return nil
-        }
-        guard let tokenHex = loadStoredDeviceTokenHex(),
-              let identity = dependencies.currentNostrIdentity() else {
-            return nil
-        }
-        let candidate = !registered.isEmpty ? registered : PushWakeupSettings.effectiveGatewayURL(in: defaults)
-        let rawGateway = Self.normalizedGatewayURL(candidate)
         let torEnabled = dependencies.isTorEnabled()
-        // Never prepare or transmit a post-panic revocation over clearnet: if Tor
-        // was disabled, wipe local state immediately without revealing the wiped
-        // pubkey + APNs device token over a direct clearnet socket.
-        guard torEnabled,
-              let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: true) else {
-            return nil
-        }
+        let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        guard torEnabled, !dependencies.isStealthMode(),
+              !registered.isEmpty || PushWakeupSettings.isEnabled(in: defaults),
+              let tokenHex = loadStoredDeviceTokenHex() else { return nil }
+        let rawGateway = Self.normalizedGatewayURL(PushWakeupSettings.effectiveGatewayURL(in: defaults))
+        guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: true),
+              let identity = dependencies.existingNostrIdentity(),
+              matchesSubmission(identity, token: tokenHex, gateway: baseURL) else { return nil }
+
         struct UnregisterBody: Encodable {
             let token: String
             let pubkey: String
@@ -612,6 +660,7 @@ final class PushWakeupService {
     func wipeLocalStateForPanic() {
         wipeGeneration &+= 1
         PushWakeupSettings.reset(in: defaults)
+        _ = keychain.deleteIdentityKey(forKey: Self.submissionKey)
         PushNotificationExtensionBridge.clearAll(
             preserveEphemeralPrivacyMode: !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
         )
@@ -832,7 +881,7 @@ final class PushWakeupService {
             return
         }
         let gen = wipeGeneration
-        if state == .registering || inFlightRegistrationGeneration == gen {
+        if state == .registering || inFlightRegistrationGeneration == gen || switchingGatewayGeneration == gen {
             return
         }
         let now = dependencies.now()
@@ -949,6 +998,7 @@ final class PushWakeupService {
         let hostLabel = baseURL.host ?? rawGateway
         SecureLogger.info("PushWakeup: registering with \(hostLabel) (tor=\(torEnabled), sandbox=\(isSandbox))", category: .push)
 
+        let scope = Self.submissionScope(identity, token: tokenHex, gateway: baseURL)
         let maxAttempts = torEnabled ? 3 : 1
         var lastErrorDescription = "Registration failed."
 
@@ -979,6 +1029,13 @@ final class PushWakeupService {
                 request.setValue(auth, forHTTPHeaderField: "Authorization")
                 request.httpBody = bodyData
 
+                // Persist before handoff: the gateway may accept a request even if
+                // its reply never arrives. Do not send an untrackable registration.
+                guard case .success = keychain.saveIdentityKeyWithResult(scope, forKey: Self.submissionKey) else {
+                    state = .failed("Registration failed.")
+                    return
+                }
+                submissionGeneration &+= 1
                 let (respData, response) = try await dependencies.performRequest(request)
                 guard isRegistrationStillValid(generation: gen) else { return }
                 if (200..<300).contains(response.statusCode) {
@@ -1013,6 +1070,7 @@ final class PushWakeupService {
         tokenHexOverride: String? = nil
     ) async {
         let gen = wipeGeneration
+        let submitted = submissionGeneration
         guard let tokenHex = tokenHexOverride ?? loadStoredDeviceTokenHex(),
               let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
             return
@@ -1060,7 +1118,10 @@ final class PushWakeupService {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         request.httpBody = bodyData
-        _ = try? await dependencies.performRequest(request)
+        guard let (_, response) = try? await dependencies.performRequest(request),
+              (200..<300).contains(response.statusCode), wipeGeneration == gen, submissionGeneration == submitted,
+              matchesSubmission(identity, token: tokenHex, gateway: baseURL) else { return }
+        forgetRegistration()
     }
 
     // MARK: - Background Silent Push & BGAppRefresh Fetch Orchestration
