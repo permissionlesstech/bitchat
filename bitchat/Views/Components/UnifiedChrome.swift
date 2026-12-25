@@ -265,13 +265,11 @@ struct AppTopBar<Leading: View, Trailing: View>: View {
             let baseLeadingInset: CGFloat = theme.usesGlassChrome ? (24 + outerLeading) : 14
             let baseTrailingInset: CGFloat = theme.usesGlassChrome ? (24 + outerTrailing) : 14
             let contentOffsetY: CGFloat = theme.usesGlassChrome ? 11 : 9
-            let extraLeading = TopCornerClearance.contentPadding(
-                forCornerRadius: cornerClearance.leading,
+            let extraLeading = cornerClearance.leadingPadding(
                 contentTopOffset: contentOffsetY,
                 baseInset: baseLeadingInset
             )
-            let extraTrailing = TopCornerClearance.contentPadding(
-                forCornerRadius: cornerClearance.trailing,
+            let extraTrailing = cornerClearance.trailingPadding(
                 contentTopOffset: contentOffsetY,
                 baseInset: baseTrailingInset
             )
@@ -437,15 +435,13 @@ struct CompactRailTitleHeader: View {
     @ThemedPalette private var palette
 
     var body: some View {
-        let extraLeading = TopCornerClearance.contentPadding(
-            forCornerRadius: cornerClearance.leading,
+        let extraLeading = cornerClearance.leadingPadding(
             contentTopOffset: 14,
-            baseInset: 12
+            baseInset: 16
         )
-        let extraTrailing = TopCornerClearance.contentPadding(
-            forCornerRadius: cornerClearance.trailing,
+        let extraTrailing = cornerClearance.trailingPadding(
             contentTopOffset: 14,
-            baseInset: 12
+            baseInset: 16
         )
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)

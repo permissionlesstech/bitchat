@@ -17,22 +17,132 @@ import SwiftUI
 /// radius barely exceeds `safeAreaInsets.top` (e.g. 47.33pt vs 47pt), exact
 /// circular-arc intrusion keeps the bar at full width instead of stripping
 /// ~70–83pt from both sides.
-struct TopCornerClearance: Equatable {
-    static let zero = TopCornerClearance(leading: 0, trailing: 0)
+struct TopCornerClearance: Equatable, Sendable {
+    fileprivate struct CornerArc: Equatable, Sendable {
+        static let zero = CornerArc(radius: 0, safeTop: 0, safeSideInset: 0)
 
-    let leading: CGFloat
-    let trailing: CGFloat
+        let radius: CGFloat
+        let safeTop: CGFloat
+        let safeSideInset: CGFloat
+
+        init(radius: CGFloat, safeTop: CGFloat = 0, safeSideInset: CGFloat = 0) {
+            let clampedRadius = max(0, radius)
+            let clampedTop = max(0, safeTop)
+            let clampedSide = max(0, safeSideInset)
+            let reachAtTop = Self.rawPadding(
+                radius: clampedRadius,
+                safeTop: clampedTop,
+                safeSideInset: clampedSide,
+                contentTopOffset: 0,
+                baseInset: 0
+            )
+            // Circular intrusion strictly decreases as y grows past `safeTop`,
+            // so a corner already cleared at `y = safeTop` has zero reach at
+            // every positive vertical offset and normalizes to `.zero`.
+            if reachAtTop > 0 {
+                self.radius = clampedRadius
+                self.safeTop = clampedTop
+                self.safeSideInset = clampedSide
+            } else {
+                self.radius = 0
+                self.safeTop = 0
+                self.safeSideInset = 0
+            }
+        }
+
+        init(corner: CGSize, safeTop: CGFloat, safeSideInset: CGFloat) {
+            // Ignore rectangular system cutouts (e.g. Duo's 84x124 status column)
+            // which are already excluded by safeAreaInsets.
+            guard corner.width > 0, corner.height > 0,
+                  abs(corner.width - corner.height) <= 1 else {
+                self = .zero
+                return
+            }
+            self.init(
+                radius: (corner.width + corner.height) / 2,
+                safeTop: safeTop,
+                safeSideInset: safeSideInset
+            )
+        }
+
+        func padding(contentTopOffset: CGFloat = 0, baseInset: CGFloat = 0) -> CGFloat {
+            Self.rawPadding(
+                radius: radius,
+                safeTop: safeTop,
+                safeSideInset: safeSideInset,
+                contentTopOffset: contentTopOffset,
+                baseInset: baseInset
+            )
+        }
+
+        private static func rawPadding(
+            radius: CGFloat,
+            safeTop: CGFloat,
+            safeSideInset: CGFloat,
+            contentTopOffset: CGFloat,
+            baseInset: CGFloat
+        ) -> CGFloat {
+            guard radius > 0 else { return 0 }
+            let effectiveY = max(0, safeTop) + max(0, contentTopOffset)
+            guard radius > effectiveY else { return 0 }
+            let dy = radius - effectiveY
+            let horizontalIntrusion = radius - sqrt(max(0, radius * radius - dy * dy))
+            let safeAreaReach = max(0, horizontalIntrusion - max(0, safeSideInset))
+            return max(0, safeAreaReach - max(0, baseInset))
+        }
+    }
+
+    static let zero = TopCornerClearance(leadingArc: .zero, trailingArc: .zero)
+
+    private let leadingArc: CornerArc
+    private let trailingArc: CornerArc
+
+    fileprivate init(leadingArc: CornerArc, trailingArc: CornerArc) {
+        self.leadingArc = leadingArc
+        self.trailingArc = trailingArc
+    }
+
+    init(leading: CGFloat, trailing: CGFloat) {
+        self.leadingArc = CornerArc(radius: leading)
+        self.trailingArc = CornerArc(radius: trailing)
+    }
+
+    /// Horizontal reach into the safe area at `y = safeTop` (`contentTopOffset = 0`).
+    var leading: CGFloat {
+        leadingArc.padding()
+    }
+
+    /// Horizontal reach into the safe area at `y = safeTop` (`contentTopOffset = 0`).
+    var trailing: CGFloat {
+        trailingArc.padding()
+    }
 
     /// Clearance for the leading column of a two-column split (only its outer
     /// leading edge touches the display bezel).
     var forLeadingPane: TopCornerClearance {
-        TopCornerClearance(leading: leading, trailing: 0)
+        TopCornerClearance(leadingArc: leadingArc, trailingArc: .zero)
     }
 
     /// Clearance for the trailing column of a two-column split (only its outer
     /// trailing edge touches the display bezel).
     var forTrailingPane: TopCornerClearance {
-        TopCornerClearance(leading: 0, trailing: trailing)
+        TopCornerClearance(leadingArc: .zero, trailingArc: trailingArc)
+    }
+
+    /// Extra leading padding for content starting `contentTopOffset` points
+    /// below the top edge of the safe area, evaluated against the physical
+    /// corner arc rather than treating post-inset `leading` reach as a circle
+    /// radius.
+    func leadingPadding(contentTopOffset: CGFloat, baseInset: CGFloat) -> CGFloat {
+        leadingArc.padding(contentTopOffset: contentTopOffset, baseInset: baseInset)
+    }
+
+    /// Extra trailing padding for content starting `contentTopOffset` points
+    /// below the top edge of the safe area, evaluated against the physical
+    /// corner arc rather than treating post-inset `trailing` reach as a circle
+    /// radius.
+    func trailingPadding(contentTopOffset: CGFloat, baseInset: CGFloat) -> CGFloat {
+        trailingArc.padding(contentTopOffset: contentTopOffset, baseInset: baseInset)
     }
 }
 
@@ -54,19 +164,19 @@ extension TopCornerClearance {
         // Pair each corner with the safe-area inset on its physical side.
         // Non-square corner regions (such as Duo's 84x124 vertical status-bar
         // column) are ignored because the safe area already excludes them.
-        let left = Self.reach(
-            of: topLeading,
+        let left = CornerArc(
+            corner: topLeading,
             safeTop: safeArea.top,
             safeSideInset: isRightToLeft ? safeArea.trailing : safeArea.leading
         )
-        let right = Self.reach(
-            of: topTrailing,
+        let right = CornerArc(
+            corner: topTrailing,
             safeTop: safeArea.top,
             safeSideInset: isRightToLeft ? safeArea.leading : safeArea.trailing
         )
         self.init(
-            leading: isRightToLeft ? right : left,
-            trailing: isRightToLeft ? left : right
+            leadingArc: isRightToLeft ? right : left,
+            trailingArc: isRightToLeft ? left : right
         )
     }
 
@@ -92,29 +202,6 @@ extension TopCornerClearance {
     }
     #endif
 
-    /// Extra horizontal padding for a bar whose content already sits
-    /// `contentInset` points inside the display edge.
-    static func padding(forReach reach: CGFloat, contentInset: CGFloat) -> CGFloat {
-        max(0, reach - contentInset)
-    }
-
-    /// Extra horizontal padding for content starting `contentTopOffset` points
-    /// below the top edge of the safe area, avoiding full-radius over-insetting
-    /// on zero-top-inset curved displays (e.g. Duo's 55pt bezel only intrudes
-    /// ~18pt at y = 14pt, not the full 55pt).
-    static func contentPadding(
-        forCornerRadius reach: CGFloat,
-        contentTopOffset: CGFloat,
-        baseInset: CGFloat
-    ) -> CGFloat {
-        guard reach > 0 else { return 0 }
-        let effectiveY = max(0, contentTopOffset)
-        guard reach > effectiveY else { return 0 }
-        let dy = reach - effectiveY
-        let arcIntrusion = reach - sqrt(max(0, reach * reach - dy * dy))
-        return max(0, arcIntrusion - max(0, baseInset))
-    }
-
     /// Computes exact horizontal intrusion of a circular display corner of
     /// radius `R` at `y = safeTop`:
     /// `intrusion = R - sqrt(R^2 - (R - safeTop)^2)` minus `safeSideInset`.
@@ -123,18 +210,7 @@ extension TopCornerClearance {
         safeTop: CGFloat,
         safeSideInset: CGFloat
     ) -> CGFloat {
-        // Ignore rectangular system cutouts (e.g. Duo's 84x124 status column)
-        // which are already excluded by safeAreaInsets.
-        guard corner.width > 0, corner.height > 0 else { return 0 }
-        guard abs(corner.width - corner.height) <= 1 else { return 0 }
-
-        let radius = (corner.width + corner.height) / 2
-        let clampedSafeTop = max(0, safeTop)
-        guard radius > clampedSafeTop else { return 0 }
-
-        let dy = radius - clampedSafeTop
-        let horizontalIntrusion = radius - sqrt(max(0, radius * radius - dy * dy))
-        return max(0, horizontalIntrusion - max(0, safeSideInset))
+        CornerArc(corner: corner, safeTop: safeTop, safeSideInset: safeSideInset).padding()
     }
 }
 
