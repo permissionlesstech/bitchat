@@ -14,9 +14,13 @@ import Synchronization
 
 extension RelayWatcher {
     internal final class RelayIngressBudget: Sendable {
+        private static let dropReportIntervalSeconds: TimeInterval = 60
+
         private struct State: Sendable {
             var queuedBytes = 0
             var droppedFrames = 0
+            var reportedDrops = 0
+            var lastDropReportAt: Date?
         }
 
         private let state = Mutex(State())
@@ -48,7 +52,21 @@ extension RelayWatcher {
             }
         }
 
-        var currentQueuedBytes: Int { state.withLock { $0.queuedBytes } }
+        /// Returns the drops since the last report, or `nil` when no report is due.
+        /// The limit keeps a burst from writing one log line per frame.
+        func takeDropReport(now: Date) -> Int? {
+            state.withLock { state in
+                guard state.droppedFrames > state.reportedDrops else { return nil }
+                if let last = state.lastDropReportAt, now.timeIntervalSince(last) < Self.dropReportIntervalSeconds {
+                    return nil
+                }
+                let count = state.droppedFrames - state.reportedDrops
+                state.reportedDrops = state.droppedFrames
+                state.lastDropReportAt = now
+                return count
+            }
+        }
+
         var totalDroppedFrames: Int { state.withLock { $0.droppedFrames } }
     }
 

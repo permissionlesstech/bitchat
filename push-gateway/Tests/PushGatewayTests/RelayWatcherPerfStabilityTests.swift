@@ -599,6 +599,101 @@ struct RelayWatcherPerfStabilityTests {
         #expect(budget.tryReserve(byteCount: 256, isControlFrame: false))
     }
 
+    @Test("RelayIngressBudget reports dropped frames at most once per 60 seconds")
+    func relayIngressBudgetLimitsDropReports() {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let budget = RelayWatcher.RelayIngressBudget(maxQueuedBytes: 1024, controlReserveBytes: 0)
+        #expect(budget.tryReserve(byteCount: 1024))
+        #expect(budget.takeDropReport(now: start) == nil)
+
+        #expect(!budget.tryReserve(byteCount: 600))
+        #expect(budget.takeDropReport(now: start) == 1)
+
+        // A dropped control frame also counts.
+        #expect(!budget.tryReserve(byteCount: 32, isControlFrame: true))
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(10)) == nil)
+        #expect(!budget.tryReserve(byteCount: 600))
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(59.9)) == nil)
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(60)) == 2)
+
+        // A new interval starts at the last report.
+        #expect(!budget.tryReserve(byteCount: 600))
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(119)) == nil)
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(120)) == 1)
+        // No new drop, so no report.
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(200)) == nil)
+        #expect(budget.totalDroppedFrames == 4)
+    }
+
+    @Test("RelayWatcher reports the first dropped frame at once and counts later drops")
+    func relayWatcherReportsDroppedFrames() throws {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: RegistrationStore(now: { start }),
+            apns: try makeTestAPNS(),
+            now: { start }
+        )
+        let budget = RelayWatcher.RelayIngressBudget(maxQueuedBytes: 1024)
+        let queue = DispatchQueue(label: "chat.bitchat.push-gateway.test.blocked-relay-in")
+        // The blocked queue keeps the first frame in the budget.
+        queue.suspend()
+        defer { queue.resume() }
+
+        let frame = #"["EVENT","gw-sub-0",""# + String(repeating: "x", count: 577) + #""]"#
+        #expect(frame.utf8.count == 600)
+        let accepted = (0..<3).map { _ in
+            watcher.enqueueInboundFrame(frame, fromRelay: "wss://busy.example", queue: queue, budget: budget)
+        }
+        #expect(accepted == [true, false, false])
+        #expect(budget.totalDroppedFrames == 2)
+        // The watcher logged the first drop at `start`, so only the second drop is left.
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(10)) == nil)
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(61)) == 1)
+    }
+
+    @Test("RelayWatcher bounds the queued frame count when a relay floods empty or tiny frames")
+    func relayWatcherBoundsQueuedTinyFrames() throws {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: RegistrationStore(now: { start }),
+            apns: try makeTestAPNS(),
+            now: { start }
+        )
+        let overhead = RelayWatcher.inboundFrameOverheadBytes
+        let maxBytes = 64 * 1024
+        let reserve = 4 * 1024
+        let budget = RelayWatcher.RelayIngressBudget(maxQueuedBytes: maxBytes, controlReserveBytes: reserve)
+        let queue = DispatchQueue(label: "chat.bitchat.push-gateway.test.flooded-relay-in")
+        let floodCount = 10_000
+        let flood: (String) -> Int = { frame in
+            (0..<floodCount).filter { _ in
+                watcher.enqueueInboundFrame(frame, fromRelay: "wss://flood.example", queue: queue, budget: budget)
+            }.count
+        }
+
+        // The blocked queue keeps every accepted frame in the budget.
+        queue.suspend()
+        // An empty frame has no bytes, so only the fixed charge limits it.
+        let emptyAccepted = flood("")
+        #expect(emptyAccepted == maxBytes / overhead)
+        // Control frames can also use the reserve, and they pay the same charge.
+        let eose = #"["EOSE","s"]"#
+        let controlAccepted = flood(eose)
+        #expect(controlAccepted == reserve / (eose.utf8.count + overhead))
+        #expect(emptyAccepted + controlAccepted <= (maxBytes + reserve) / overhead)
+        #expect(budget.totalDroppedFrames == 2 * floodCount - emptyAccepted - controlAccepted)
+
+        // A drained queue gives the whole charge back.
+        queue.resume()
+        queue.sync {}
+        queue.suspend()
+        #expect(flood("x") == maxBytes / (1 + overhead))
+        queue.resume()
+        queue.sync {}
+    }
+
     @Test("G7: snapshotPage binary search, incremental chunk refresh, and append-only WAL compaction")
     func g7SnapshotPagePaginationIncrementalChunksAndWAL() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
