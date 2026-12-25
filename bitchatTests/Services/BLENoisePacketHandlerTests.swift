@@ -1279,7 +1279,7 @@ struct BLENoisePacketHandlerTests {
     }
 
     @Test
-    func deferredCiphertextBudgetChargesRetainedCompressedWireBytes() throws {
+    func deferredCiphertextDropsUnusedWirePayloadAndChargesCiphertextBytes() throws {
         let recorder = Recorder()
         recorder.hasSession = true
         recorder.awaitingResponderHandshake = true
@@ -1288,20 +1288,23 @@ struct BLENoisePacketHandlerTests {
         )
         let handler = makeHandler(recorder: recorder)
 
-        // Two 400 KB payloads fit under maxDeferredBytes (~1.4 MB) by payload
-        // size alone (800 KB), but each carries a ~400 KB stored DEFLATE stream
-        // (~800 KB retained each, ~1.6 MB combined > maxDeferredBytes), so the
-        // second must be dropped when retained wire bytes are accounted for.
+        // One 800 KB ciphertext fits comfortably inside maxDeferredBytes (~1.44 MB),
+        // even when it arrived wrapped in an ~800 KB stored DEFLATE stream
+        // (retainedPayloadBytes > 1.6 MB > maxDeferredBytes), because deferral
+        // retains only (payload, timestamp) and releases wirePayload immediately.
+        // A second 800 KB ciphertext pushes buffered ciphertexts past maxDeferredBytes
+        // (1.6 MB > ~1.44 MB) and is dropped.
         let recipientID = try #require(Data(hexString: localPeerID.id))
         let packet1 = try makeCompressedEncryptedPacket(
             recipientID: recipientID,
-            payload: Data(repeating: 0xA1, count: 400_000)
+            payload: Data(repeating: 0xA1, count: 800_000)
         )
         let packet2 = try makeCompressedEncryptedPacket(
             recipientID: recipientID,
-            payload: Data(repeating: 0xB2, count: 400_000)
+            payload: Data(repeating: 0xB2, count: 800_000)
         )
-        #expect(packet1.retainedPayloadBytes > 800_000)
+        #expect(packet1.payload.count == 800_000)
+        #expect(packet1.retainedPayloadBytes > 1_600_000)
 
         handler.handleEncrypted(packet1, from: remotePeerID)
         handler.handleEncrypted(packet2, from: remotePeerID)
@@ -1312,7 +1315,7 @@ struct BLENoisePacketHandlerTests {
         )
         handler.handleSessionAuthenticated(remotePeerID)
 
-        // 2 initial failed decrypt attempts + only 1 deferred retry.
+        // 2 initial failed decrypt attempts + 1 deferred retry for packet1.
         #expect(recorder.decryptCalls.count == 3)
         #expect(recorder.deliveries.count == 1)
         #expect(recorder.decryptCalls.last?.payload == packet1.payload)
@@ -1338,16 +1341,14 @@ struct BLENoisePacketHandlerTests {
             offset += chunkLen
         }
 
+        let senderID = try #require(Data(hexString: remotePeerID.id))
         var frame = Data([2, MessageType.noiseEncrypted.rawValue, TransportConfig.messageTTLDefault])
-        var tsBE = UInt64(900_000).bigEndian
-        withUnsafeBytes(of: &tsBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+        frame.appendBigEndian(UInt64(900_000))
         frame.append(BinaryProtocol.Flags.hasRecipient | BinaryProtocol.Flags.isCompressed)
-        var lenBE = UInt32(4 + stored.count).bigEndian
-        withUnsafeBytes(of: &lenBE) { frame.append($0.bindMemory(to: UInt8.self)) }
-        frame.append(Data(hexString: remotePeerID.id) ?? Data())
+        frame.appendBigEndian(UInt32(4 + stored.count))
+        frame.append(senderID)
         frame.append(recipientID)
-        var origBE = UInt32(payload.count).bigEndian
-        withUnsafeBytes(of: &origBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+        frame.appendBigEndian(UInt32(payload.count))
         frame.append(stored)
         return try #require(BinaryProtocol.decode(frame))
     }
