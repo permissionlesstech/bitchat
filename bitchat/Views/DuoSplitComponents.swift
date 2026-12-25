@@ -126,13 +126,19 @@ struct DuoVerticalRail<Tab: Hashable>: View {
 
     @ThemedPalette private var palette
 
-    private var buttonSize: CGFloat { 40 }
+    private var buttonSize: CGFloat { DuoVerticalRailLayout.buttonSize }
 
     var body: some View {
         GeometryReader { proxy in
             let availableHeight = max(0, proxy.size.height - layout.topClearance - layout.bottomPadding)
-            let showsTabs = availableHeight >= DuoVerticalRailLayout.minimumHeightForTabs
-            let showsActions = !actions.isEmpty && availableHeight >= 56
+            let hasActions = !actions.isEmpty
+            let showsTabs = DuoVerticalRailLayout.showsTabSwitcher(
+                availableHeight: availableHeight,
+                tabCount: navItems.count,
+                hasActions: hasActions,
+                buttonSize: buttonSize
+            )
+            let showsActions = hasActions && availableHeight >= DuoVerticalRailLayout.minimumActionsCapsuleHeight
 
             VStack(spacing: 0) {
                 Color.clear
@@ -140,10 +146,17 @@ struct DuoVerticalRail<Tab: Hashable>: View {
                     .allowsHitTesting(false)
 
                 if showsActions {
-                    actionsCapsule(maxHeight: showsTabs ? max(56, availableHeight - 192) : availableHeight)
+                    actionsCapsule(
+                        maxHeight: DuoVerticalRailLayout.actionsMaxHeight(
+                            availableHeight: availableHeight,
+                            tabCount: navItems.count,
+                            showsTabs: showsTabs,
+                            buttonSize: buttonSize
+                        )
+                    )
                 }
 
-                Spacer(minLength: 10)
+                Spacer(minLength: (showsActions && showsTabs) ? DuoVerticalRailLayout.minimumCapsuleGap : 0)
 
                 if showsTabs {
                     tabSwitcherCapsule
@@ -168,7 +181,7 @@ struct DuoVerticalRail<Tab: Hashable>: View {
         .frame(width: DuoVerticalRailLayout.capsuleWidth)
         .themedVerticalRailCapsule()
 
-        if CGFloat(actions.count) * (buttonSize + 2) + 8 > maxHeight {
+        if DuoVerticalRailLayout.capsuleHeight(itemCount: actions.count, buttonSize: buttonSize) > maxHeight {
             ScrollView(.vertical, showsIndicators: false) {
                 stack
             }
