@@ -267,6 +267,7 @@ extension ChatMediaTransferCoordinator {
                 purgeImageCache(target)
                 try FileManager.default.removeItem(at: target)
                 purgeImageCache(target)
+                waveformCache.purge(url: target)
             } catch CocoaError.fileNoSuchFile {
                 continue
             } catch {

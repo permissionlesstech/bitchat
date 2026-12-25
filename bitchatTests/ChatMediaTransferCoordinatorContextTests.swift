@@ -1863,6 +1863,46 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func cleanupOutgoingLocalFile_purgesTheDecodedWaveformOfAVoiceNote() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleanup-voice-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let cache = WaveformCache()
+        let context = MockChatMediaTransferContext()
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            waveformCache: cache,
+            mediaBaseDirectory: base
+        )
+        let name = "voice.wav"
+        let url = try coordinator.applicationFilesDirectory()
+            .appendingPathComponent("voicenotes/outgoing", isDirectory: true)
+            .appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: url)
+        let loaded = await withCheckedContinuation { continuation in
+            cache.waveformAndDuration(for: url, bins: 16) { samples, _ in
+                continuation.resume(returning: !samples.isEmpty)
+            }
+        }
+        #expect(loaded)
+        #expect(cache.cachedWaveform(for: url) != nil)
+
+        coordinator.cleanupOutgoingLocalFile(forMessage: BitchatMessage(
+            id: UUID().uuidString,
+            sender: "Me",
+            content: "\(MimeType.Category.audio.messagePrefix)\(name)",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "Peer"
+        ))
+
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(cache.cachedWaveform(for: url) == nil)
+    }
+
+    @Test @MainActor
     func sendImage_invokesCustomPreparerWithoutDuplicateSourceValidation() async throws {
         let context = MockChatMediaTransferContext()
         let peerID = PeerID(str: "1122334455667788")

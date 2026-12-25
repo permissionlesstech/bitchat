@@ -801,6 +801,8 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
         do {
             try payloadRemover(payload)
+            ImageDownsampler.purge(url: payload)
+            WaveformCache.shared.purge(url: payload)
             return !fileManager.fileExists(atPath: payload.path)
         } catch {
             SecureLogger.warning("⚠️ Failed to remove explicitly deleted private media: \(error)", category: .media)

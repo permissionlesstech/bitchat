@@ -3,6 +3,16 @@ import Foundation
 import Testing
 @testable import bitchat
 
+private func warmSharedWaveform(for url: URL) async {
+    let loaded = await withCheckedContinuation { continuation in
+        WaveformCache.shared.waveformAndDuration(for: url, bins: 16) { samples, _ in
+            continuation.resume(returning: !samples.isEmpty)
+        }
+    }
+    #expect(loaded)
+    #expect(WaveformCache.shared.cachedWaveform(for: url) != nil)
+}
+
 struct BLEFileTransferHandlerTests {
     private final class Recorder {
         var localNickname = "Me"
@@ -1049,6 +1059,67 @@ struct BLEFileTransferHandlerTests {
 
         #expect(FileManager.default.fileExists(atPath: inFlight.path))
         #expect(!FileManager.default.fileExists(atPath: evictable.path))
+    }
+
+    @Test
+    func legacyIncomingDeletePurgesTheDecodedWaveform() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("legacy-waveform-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = BLEIncomingFileStore(baseDirectory: base)
+        let url = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+            .appendingPathComponent("legacy.wav")
+        try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: url)
+        defer { WaveformCache.shared.purge(url: url) }
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            await warmSharedWaveform(for: url)
+            #expect(store.removeLegacyIncomingFile(relativePath: "voicenotes/incoming/legacy.wav"))
+            #expect(WaveformCache.shared.cachedWaveform(for: url) == nil)
+        }
+    }
+
+    @Test
+    func privateMediaDeletePurgesTheDecodedPreviews() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("private-previews-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = BLEIncomingFileStore(baseDirectory: base)
+        let voice = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+            .appendingPathComponent("private.wav")
+        let image = try store.incomingDirectory(subdirectory: "images/incoming")
+            .appendingPathComponent("private.jpg")
+        defer {
+            WaveformCache.shared.purge(url: voice)
+            ImageDownsampler.purge(url: image)
+        }
+        try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: voice)
+        let imageBytes = TestImageFixtures.makeJPEG(width: 64, height: 64)
+        let pinnedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        func writeImage() throws {
+            try imageBytes.write(to: image, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: image.path)
+        }
+        try writeImage()
+        let voiceID = "media-" + String(repeating: "a", count: 32)
+        let imageID = "media-" + String(repeating: "b", count: 32)
+
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            await warmSharedWaveform(for: voice)
+            _ = try #require(ImageDownsampler.loadDownsampledImage(from: image, maxPixelSize: 64))
+
+            #expect(store.commitPrivateMediaDeletion(
+                messageIDs: [voiceID, imageID],
+                payloadRelativePaths: [
+                    voiceID: "voicenotes/incoming/private.wav",
+                    imageID: "images/incoming/private.jpg"
+                ]
+            ))
+
+            #expect(WaveformCache.shared.cachedWaveform(for: voice) == nil)
+            // Same bytes and mtime would hit a cache entry that was not purged.
+            try writeImage()
+            #expect(ImageDownsampler.cachedImage(for: image, maxPixelSize: 64) == nil)
+        }
     }
 
     @Test
