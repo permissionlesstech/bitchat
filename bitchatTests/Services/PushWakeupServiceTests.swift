@@ -453,6 +453,63 @@ struct PushWakeupServiceTests {
         ])
     }
 
+    @Test @MainActor func tokenUpdateDuringGatewaySwitchRegistersOnceWithTheNewGateway() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-switch-token-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let requestBox = RequestRecorder()
+        let newToken = Data([0xCA, 0xFE, 0xBA, 0xBE])
+        let unregisterGate = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    if req.url?.path == "/v1/unregister" {
+                        await unregisterGate.wait()
+                    }
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://old-gw.example.com")
+        let switchTask = Task { @MainActor in
+            await service.configure(enabled: true, gatewayURL: "https://new-gw.example.com")
+        }
+        await unregisterGate.waitUntilWaiting()
+
+        // iOS delivers a new token while the old gateway is slow to answer.
+        service.updateDeviceToken(newToken)
+        await TestHelpers.waitForMainQueueTurn()
+        #expect(requestBox.all.count == 2)
+        await unregisterGate.open()
+        await switchTask.value
+
+        let hosts = requestBox.all
+            .filter { $0.url?.path == "/v1/register" && Self.token(in: $0) == newToken.hexEncodedString() }
+            .compactMap { $0.url?.host }
+        #expect(hosts == ["new-gw.example.com"])
+    }
+
+    private nonisolated static func token(in request: URLRequest) -> String? {
+        guard let body = request.httpBody,
+              let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        return json["token"] as? String
+    }
+
     @Test @MainActor func replacingIdentityUnregistersPreviousIdentityBeforeRegisteringNew() async throws {
         let oldIdentity = try NostrIdentity.generate()
         let newIdentity = try NostrIdentity.generate()
