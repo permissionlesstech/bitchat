@@ -441,7 +441,7 @@ extension BLEMeshEngine {
             withRegistryBarrier: { [weak self] body in
                 self?.onEngine { body() }
             },
-            upsertVerifiedAnnounce: { [weak self] peerID, announcement, isConnected, now in
+            upsertVerifiedAnnounce: { [weak self] peerID, announcement, isConnected, now, announceTimestamp in
                 // Called from inside withRegistryBarrier; access registry directly.
                 guard let self = self else {
                     return BLEPeerAnnounceUpdate(isNewPeer: false, wasDisconnected: false, previousNickname: nil)
@@ -460,7 +460,8 @@ extension BLEMeshEngine {
                         // preserved.
                         now: now,
                         capabilities: announcement.capabilities,
-                        bridgeGeohash: announcement.bridgeGeohash
+                        bridgeGeohash: announcement.bridgeGeohash,
+                        announceTimestamp: announceTimestamp
                     )
                 }
             },

@@ -56,7 +56,7 @@ struct BLEAnnounceHandlerTests {
                 recorder.barrierCount += 1
                 body()
             },
-            upsertVerifiedAnnounce: { peerID, announcement, isConnected, now in
+            upsertVerifiedAnnounce: { peerID, announcement, isConnected, now, _ in
                 recorder.upsertCalls.append((peerID, announcement, isConnected, now))
                 return recorder.upsertResult
             },
@@ -311,6 +311,43 @@ struct BLEAnnounceHandlerTests {
         #expect(recorder.uiEventDeliveries.first?.scheduleInitialSync == true)
         #expect(recorder.reconnectLogQueries == [peerID])
         #expect(recorder.afterglowDelays.isEmpty)
+    }
+
+    /// An outdated announce must not touch the topology, the saved identity or
+    /// the gossip store, but a peer that just reconnected must still get its
+    /// connect event, initial sync and announce-back.
+    @Test
+    func outdatedAnnounceOnReconnectKeepsStoresAndStillNotifies() throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let noiseKey = Data(repeating: 0x56, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let packet = try makeAnnouncePacket(
+            noisePublicKey: noiseKey,
+            peerID: peerID,
+            timestamp: timestamp(now),
+            signature: Data(repeating: 0xEE, count: 64),
+            directNeighbors: [Data(repeating: 0x01, count: 8)]
+        )
+
+        let recorder = Recorder()
+        recorder.upsertResult = BLEPeerAnnounceUpdate(
+            isNewPeer: false,
+            wasDisconnected: true,
+            previousNickname: "Alice",
+            isOutdated: true
+        )
+        let handler = makeHandler(recorder: recorder, now: now)
+
+        let result = handler.handle(packet, from: peerID)
+
+        #expect(result?.isVerified == true)
+        #expect(recorder.topologyUpdates.isEmpty)
+        #expect(recorder.persistedIdentities.isEmpty)
+        #expect(recorder.trackedPackets.isEmpty)
+        #expect(recorder.uiEventDeliveries.count == 1)
+        #expect(recorder.uiEventDeliveries.first?.notifyPeerConnected == true)
+        #expect(recorder.uiEventDeliveries.first?.scheduleInitialSync == true)
+        #expect(recorder.announceBacks == 1)
     }
 
     @Test
@@ -711,14 +748,15 @@ struct BLEAnnounceHandlerTests {
             linkState: { _ in BLEDirectLinkState(hasPeripheral: true, hasCentral: false) },
             linkBoundToOtherPeer: { _, _ in false },
             withRegistryBarrier: { body in body() },
-            upsertVerifiedAnnounce: { peerID, announcement, isConnected, now in
+            upsertVerifiedAnnounce: { peerID, announcement, isConnected, now, announceTimestamp in
                 box.registry.upsertVerifiedAnnounce(
                     peerID: peerID,
                     nickname: announcement.nickname,
                     noisePublicKey: announcement.noisePublicKey,
                     signingPublicKey: announcement.signingPublicKey,
                     isConnected: isConnected,
-                    now: now
+                    now: now,
+                    announceTimestamp: announceTimestamp
                 )
             },
             shouldEmitReconnectLog: { _, _ in false },
@@ -826,14 +864,15 @@ struct BLEAnnounceHandlerTests {
                 linkState: { _ in BLEDirectLinkState(hasPeripheral: true, hasCentral: false) },
                 linkBoundToOtherPeer: { _, _ in false },
                 withRegistryBarrier: { body in body() },
-                upsertVerifiedAnnounce: { peerID, announcement, isConnected, now in
+                upsertVerifiedAnnounce: { peerID, announcement, isConnected, now, announceTimestamp in
                     box.registry.upsertVerifiedAnnounce(
                         peerID: peerID,
                         nickname: announcement.nickname,
                         noisePublicKey: announcement.noisePublicKey,
                         signingPublicKey: announcement.signingPublicKey,
                         isConnected: isConnected,
-                        now: now
+                        now: now,
+                        announceTimestamp: announceTimestamp
                     )
                 },
                 shouldEmitReconnectLog: { _, _ in false },
