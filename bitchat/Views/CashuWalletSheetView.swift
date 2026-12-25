@@ -305,7 +305,7 @@ struct CashuWalletSheetView: View {
                             Button {
                                 controller.selectSendUnit(balance.unit)
                             } label: {
-                                Text(verbatim: "\(balance.spendable) \(Self.unitLabel(balance.unit))")
+                                Text(verbatim: Self.unitLabel(balance.unit))
                             }
                         }
                     } label: {
