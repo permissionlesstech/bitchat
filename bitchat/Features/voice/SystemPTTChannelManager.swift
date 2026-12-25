@@ -79,6 +79,7 @@ final class SystemPTTChannelManager {
     /// capture aborts rather than finalizing and sending.
     @ObservationIgnored var onSystemTransmitCanceled: (@MainActor () -> Void)?
     #endif
+    @ObservationIgnored var isSystemCaptureOwned: (@MainActor () -> Bool)?
 
     /// Thread-safe cache of last joined channel metadata for synchronous
     /// `PTChannelRestorationDelegate` queries.
@@ -196,6 +197,8 @@ final class SystemPTTChannelManager {
     @ObservationIgnored private var delegateProxyStorage: AnyObject?
     @ObservationIgnored private var isCreatingChannelManager = false
     @ObservationIgnored private var pendingManagerCompletions: [@MainActor (Result<ChannelManagerBox, Error>) -> Void] = []
+    @ObservationIgnored private let stopSystemTransmitHandler: ((UUID) -> Void)?
+    @ObservationIgnored private let audioSessionCoordinator: AudioSessionCoordinator
     @ObservationIgnored private let channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)?
     @ObservationIgnored private var pendingSystemTransmit = false
     @ObservationIgnored private var isAudioSessionExternallyActive = false
@@ -215,6 +218,8 @@ final class SystemPTTChannelManager {
         leaveSystemChannelHandler: ((UUID) -> Void)? = nil,
         redactSystemChannelHandler: ((UUID) -> Void)? = nil,
         joinSystemChannelHandler: ((UUID, String) throws -> Void)? = nil,
+        stopSystemTransmitHandler: ((UUID) -> Void)? = nil,
+        audioSessionCoordinator: AudioSessionCoordinator = .shared,
         channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)? = nil
     ) {
         self.isRuntimeSupported = isRuntimeAvailable()
@@ -222,6 +227,8 @@ final class SystemPTTChannelManager {
         self.isStealthModeProvider = isStealthModeProvider
         self.leaveSystemChannelHandler = leaveSystemChannelHandler
         self.redactSystemChannelHandler = redactSystemChannelHandler
+        self.stopSystemTransmitHandler = stopSystemTransmitHandler
+        self.audioSessionCoordinator = audioSessionCoordinator
         self.channelManagerLoader = channelManagerLoader
     }
     #else
@@ -339,7 +346,7 @@ final class SystemPTTChannelManager {
         // Pre-configure exclusive `.playAndRecord` off the main thread while still
         // in the foreground (without activating) so iOS PushToTalk can activate the
         // session cleanly when Talk is pressed from the Lock Screen.
-        AudioSessionCoordinator.shared.schedulePrepareForExternalActivation(.capture)
+        audioSessionCoordinator.schedulePrepareForExternalActivation(.capture)
         status = .connecting
         ensureChannelManager { [weak self] result in
             guard let self, self.joinGeneration == generation else { return }
@@ -676,15 +683,23 @@ final class SystemPTTChannelManager {
     }
 
     internal func handleTransmitBegan(channelUUID: UUID) {
-        // Require activeChannel (not just a restored joinedChannelUUID) so a
-        // restored channel without a known VoiceNoteTarget never misroutes audio.
-        guard activeChannel?.channelUUID == channelUUID else { return }
+        // Require activeChannel with a pinned target (not just a restored
+        // joinedChannelUUID or nil-target channel) so an unpinned callback
+        // never enters transmitting state or misroutes audio.
+        guard let channel = activeChannel, channel.channelUUID == channelUUID else { return }
+        guard channel.target != nil else {
+            isSystemTransmitting = false
+            pendingSystemTransmit = false
+            hasStartedSystemCapture = false
+            requestSystemStopTransmitting(for: channelUUID)
+            return
+        }
         isSystemTransmitting = true
         pendingSystemTransmit = true
         beginSystemCaptureIfReady()
     }
 
-    fileprivate func handleTransmitEnded(channelUUID: UUID) {
+    internal func handleTransmitEnded(channelUUID: UUID) {
         guard activeChannel?.channelUUID == channelUUID else { return }
         isSystemTransmitting = false
         pendingSystemTransmit = false
@@ -699,7 +714,7 @@ final class SystemPTTChannelManager {
         beginSystemCaptureIfReady()
     }
 
-    fileprivate func handleAudioSessionDeactivated() async {
+    internal func handleAudioSessionDeactivated() async {
         isAudioSessionExternallyActive = false
         if hasStartedSystemCapture {
             hasStartedSystemCapture = false
@@ -707,15 +722,33 @@ final class SystemPTTChannelManager {
             isSystemTransmitting = false
             onSystemTransmitEnded?()
         }
-        await AudioSessionCoordinator.shared.handleExternalDeactivation()
+        await audioSessionCoordinator.handleExternalDeactivation()
+    }
+
+    private func requestSystemStopTransmitting(for uuid: UUID) {
+        if let stopSystemTransmitHandler {
+            stopSystemTransmitHandler(uuid)
+        } else if let manager = channelManager {
+            manager.stopTransmitting(channelUUID: uuid)
+        }
     }
 
     private func beginSystemCaptureIfReady() {
         guard pendingSystemTransmit,
               isAudioSessionExternallyActive,
               !hasStartedSystemCapture else { return }
-        hasStartedSystemCapture = true
+        let channelUUID = activeChannel?.channelUUID
         onSystemTransmitBegan?(activeChannel?.target)
+        if let isSystemCaptureOwned, !isSystemCaptureOwned() {
+            hasStartedSystemCapture = false
+            pendingSystemTransmit = false
+            isSystemTransmitting = false
+            if let channelUUID {
+                requestSystemStopTransmitting(for: channelUUID)
+            }
+            return
+        }
+        hasStartedSystemCapture = true
     }
 
     nonisolated fileprivate static func channelAvatarImage() -> UIImage? {

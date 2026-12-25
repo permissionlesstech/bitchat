@@ -91,6 +91,9 @@ final class VoiceRecordingViewModel {
     /// Brief non-modal hint shown above the composer on a quick tap (e.g., "Hold to talk").
     private(set) var briefHint: String? = nil
 
+    /// Delivery callback used when an active `.recording` hold is terminated
+    /// externally by an OS audio-session interruption rather than a UI control.
+    @ObservationIgnored var interruptedNoteHandler: ((URL, VoiceNoteTarget?) -> Void)?
     /// Supplies the capture backend per press when `targetSessionProvider` is nil.
     @ObservationIgnored var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
     /// Target-aware capture backend provider so holds bound to an explicit
@@ -148,6 +151,10 @@ final class VoiceRecordingViewModel {
                       self.state.isActive else { return }
                 self.audioLevel = level
             }
+        }
+        session.onInterrupted = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.handleSessionInterruption(generation: generation, session: session)
         }
         SecureLogger.info("PTT: mic hold began (backend: \(session.isLive ? "live" : "classic"))", category: .voice)
         activeSession = session
@@ -210,6 +217,10 @@ final class VoiceRecordingViewModel {
                 // gets a voice note instead of an error.
                 if session.isLive {
                     let fallback = VoiceNoteCaptureSession()
+                    fallback.onInterrupted = { [weak owner = self, weak fallback] in
+                        guard let owner, let fallback else { return }
+                        owner.handleSessionInterruption(generation: generation, session: fallback)
+                    }
                     activeSession = fallback
                     do {
                         try await fallback.start()
@@ -370,6 +381,52 @@ final class VoiceRecordingViewModel {
         session?.panicCancelSynchronously()
         for pending in pendingSessions {
             pending.panicCancelSynchronously()
+        }
+    }
+
+    private func handleSessionInterruption(
+        generation: UInt64,
+        session: VoiceCaptureSession
+    ) {
+        guard generation == holdGeneration, activeSession === session else { return }
+        let previousState = state
+        let wasLive = isLiveStreaming
+        let target = capturedTarget
+        let epoch = panicEpoch
+        let completion = interruptedNoteHandler
+
+        state = .idle
+        isLiveStreaming = false
+        isLockedRecording = false
+        audioLevel = 0
+        holdOwner = nil
+        activeSession = nil
+        capturedTarget = nil
+
+        guard case .recording(let startDate) = previousState else {
+            scheduleSessionShutdown(session) {
+                await session.cancel()
+            }
+            return
+        }
+
+        WalkieFeedback.micReleased(isLive: wasLive)
+
+        scheduleSessionShutdown(session) {
+            let finalDuration = self.now().timeIntervalSince(startDate)
+            guard let url = await session.finish() else { return }
+            guard epoch == self.panicEpoch else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            guard self.isValidRecording(at: url, duration: finalDuration) else {
+                return
+            }
+            if let completion {
+                completion(url, target)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
     }
 
