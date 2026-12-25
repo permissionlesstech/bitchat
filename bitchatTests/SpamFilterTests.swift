@@ -685,18 +685,18 @@ import Testing
 
     @Test func fakeReactionBloatAndTrailingTextAreStillCaught() {
         let h = Harness()
-        // Combining marks keep `emoji.count == 1 <= 4` so `parseReaction` succeeds;
-        // `SpamFilter`'s scalar cap must reject both 1500-scalar and 100-scalar bloat.
+        // Combining bloat and outside zero-width padding are rejected at the
+        // codec boundary (`parseReaction == nil`) and filtered as ordinary text.
         let hugeCombining = "[react:11111111:👍" + String(repeating: "\u{0301}", count: 1_500) + "]"
-        #expect(MessageInteractionCodec.parseReaction(from: hugeCombining) != nil)
+        #expect(MessageInteractionCodec.parseReaction(from: hugeCombining) == nil)
         #expect(h.send(hugeCombining, sender: "bloater") == .characterRate)
 
         let outsideZeroWidth = "[react:22222222:👍]" + String(repeating: "\u{200B}", count: 1_500)
-        #expect(MessageInteractionCodec.parseReaction(from: outsideZeroWidth) != nil)
+        #expect(MessageInteractionCodec.parseReaction(from: outsideZeroWidth) == nil)
         #expect(h.send(outsideZeroWidth, sender: "outside-zw") == .characterRate)
 
         let repeatCombining = "[react:33333333:👍" + String(repeating: "\u{0301}", count: 100) + "]"
-        #expect(MessageInteractionCodec.parseReaction(from: repeatCombining) != nil)
+        #expect(MessageInteractionCodec.parseReaction(from: repeatCombining) == nil)
         for i in 0..<3 {
             #expect(h.send(repeatCombining, sender: "comb\(i)") == .allowed)
         }
@@ -709,6 +709,50 @@ import Testing
             #expect(h.send(smuggled, sender: "sybil\(i)") == .allowed)
         }
         #expect(h.send(smuggled, sender: "sybil3") == .repeatedAcrossUsers)
+    }
+
+    @Test func nonEmojiChipsAndDomainTargetsAreFilteredAsTextAndLinks() {
+        for payload in ["[react:7831339C:FREE]", "[react:7831339C:SATS]", "[react:7831339C:/xyz]", "[react:7831339C:1234]"] {
+            let h = Harness()
+            let probe = BitchatMessage(
+                id: "chip-probe",
+                sender: "alice",
+                content: payload,
+                timestamp: h.now,
+                isRelay: false,
+                senderPeerID: PeerID(str: "aabbccddeeff0011")
+            )
+            #expect(!MessageInteractionCodec.isReactionControl(probe))
+            for sybil in 0..<3 {
+                #expect(h.send(payload, sender: "sybil-\(sybil)") == .allowed)
+            }
+            #expect(h.send(payload, sender: "sybil-3") == .repeatedAcrossUsers)
+        }
+
+        let linkHarness = Harness()
+        let distinctLinks = [
+            "[react:11111111:t.me]",
+            "[react:abcdefgh:x.com]",
+            "[react:freesats.org:🔥]"
+        ]
+        #expect(linkHarness.send(distinctLinks[0], sender: "linker-0") == .allowed)
+        #expect(linkHarness.send(distinctLinks[1], sender: "linker-0") == .allowed)
+        #expect(linkHarness.send(distinctLinks[2], sender: "linker-0") == .linkRate)
+
+        let urlTargetHarness = Harness()
+        for sybil in 0..<3 {
+            #expect(urlTargetHarness.send("[react:t.me/freesats123:🔥]", sender: "url-sybil-\(sybil)") == .allowed)
+        }
+        #expect(urlTargetHarness.send("[react:t.me/freesats123:🔥]", sender: "url-sybil-3") == .repeatedAcrossUsers)
+
+        // Multi-scalar ZWJ, keycap, and flag emojis remain exempt across many peers.
+        let h = Harness()
+        for emoji in ["🧑🏽‍❤️‍💋‍🧑🏾", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "👍🏽"] {
+            let payload = MessageInteractionCodec.encodeReaction(emoji: emoji, toMessageID: "7831339C-1111")
+            for peer in 0..<6 {
+                #expect(h.send(payload, sender: "peer-\(emoji)-\(peer)") == .allowed)
+            }
+        }
     }
 
     @Test func systemSenderReactionSpoofIsStillFilteredAsText() {
@@ -730,8 +774,8 @@ import Testing
             isRelay: false,
             senderPeerID: PeerID(str: "aabbccddeeff0011")
         )
-        #expect(!SpamFilter.isReactionControl(systemMessage))
-        #expect(SpamFilter.isReactionControl(userMessage))
+        #expect(!MessageInteractionCodec.isReactionControl(systemMessage))
+        #expect(MessageInteractionCodec.isReactionControl(userMessage))
 
         for i in 0..<3 {
             let spoof = BitchatMessage(
@@ -796,7 +840,7 @@ import Testing
                 isRelay: false,
                 senderPeerID: PeerID(str: "aabbccddeeff0011")
             )
-            #expect(!SpamFilter.isReactionControl(probe))
+            #expect(!MessageInteractionCodec.isReactionControl(probe))
             for sybil in 0..<3 {
                 #expect(h.send(payload, sender: "spoof-\(idx)-s\(sybil)") == .allowed)
             }
