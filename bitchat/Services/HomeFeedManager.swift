@@ -426,7 +426,8 @@ final class HomeFeedManager {
             errorMessage = String(localized: "location_notes.error.no_relays")
             return false
         }
-        guard let identity = try? dependencies.publicIdentity() else {
+        guard dependencies.isPublicHandleEnabled(),
+              let identity = try? dependencies.publicIdentity() else {
             errorMessage = String(localized: "home_feed.error.handle_required", defaultValue: "Enable your Public Handle to post globally.", comment: "Shown when attempting a global post without a persistent handle")
             return false
         }
