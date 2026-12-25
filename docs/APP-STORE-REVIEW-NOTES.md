@@ -20,8 +20,8 @@ Technical context for capabilities, permissions, and privacy controls in **bitch
 - **`remote-notification`:** Delivers opt-in content-blind APNs wake-ups (Everyday Mode only, off by default) decrypted locally inside `bitchatNotificationServiceExtension`.
 
 ## 4. Entitlements & Special Capabilities
-- **`com.apple.developer.usernotifications.filtering`:** Used strictly in `bitchatNotificationServiceExtension` to suppress unwanted or blank notifications locally after decrypting an incoming `kind 1059` Nostr gift wrap when the sender is blocked, muted, or already delivered.
-- **`com.apple.developer.push-to-talk` & `com.apple.developer.usernotifications.time-sensitive`:** Used for opt-in Push-to-Talk channels and user-initiated Offline Crew Mode SOS alerts.
+- **`com.apple.developer.usernotifications.filtering`:** Used only in `bitchatNotificationServiceExtension` to suppress a push on-device when the sender is blocked or muted, or the push is a duplicate, over 24 hours old, a receipt or control message, or cannot be decrypted (such as after push is turned off).
+- **`com.apple.developer.push-to-talk` & `com.apple.developer.usernotifications.time-sensitive`:** Used for opt-in Push-to-Talk channels, live messages from favorites, and user-initiated Offline Crew Mode SOS / urgent check-in alerts. Never time-sensitive in Stealth Mode.
 - **macOS `com.apple.security.network.server`:** Used solely for the bundled in-process Tor/Arti loopback SOCKS5 proxy (`127.0.0.1`) and direct Noise-authenticated local Wi-Fi bulk file transfers (`_bitchat-bulk._tcp`).
 
 ## 5. App Transport Security (`.onion` Exception)

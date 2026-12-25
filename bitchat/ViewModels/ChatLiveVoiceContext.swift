@@ -143,7 +143,9 @@ extension ChatViewModel: ChatLiveVoiceContext {
                 groupName: groupName,
                 message: message.content,
                 groupPeerID: groupPeerID,
-                isCatchUp: false
+                isCatchUp: false,
+                // Live voice arrives over the sender's own Noise session.
+                breaksThroughFocus: message.senderPeerID.map(isStarredContact) == true
             )
         }
     }

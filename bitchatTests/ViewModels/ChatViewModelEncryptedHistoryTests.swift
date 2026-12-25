@@ -1468,6 +1468,99 @@ struct ChatViewModelEncryptedHistoryTests {
         }
     }
 
+    @Test("Only messages from people we starred, and crew emergencies, break through Focus")
+    func onlyFavoritesAndCrewEmergenciesBreakThroughFocus() async throws {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var levels: [UNNotificationInterruptionLevel] = []
+            var deps = NotificationService.Dependencies.noop
+            deps.deliver = { levels.append($0.content.interruptionLevel) }
+            let notifService = NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: deps,
+                hidePreviewsProvider: { false },
+                isStealthModeProvider: { false }
+            )
+            let (vm, _, url, defaults, suiteName) = makeViewModel(
+                identityManager: SecureIdentityStateManager(MockKeychain()),
+                notificationService: notifService
+            )
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let friendKey = TestHelpers.generateRandomData(length: 32)
+            let strangerKey = TestHelpers.generateRandomData(length: 32)
+            let friendPubkey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+            let favorites = FavoritesPersistenceService.shared
+            favorites.addFavorite(
+                peerNoisePublicKey: friendKey,
+                peerNostrPublicKey: friendPubkey,
+                peerNickname: "friend"
+            )
+            defer { favorites.removeFavorite(peerNoisePublicKey: friendKey) }
+            let friendNostrThread = PeerID(nostr_: friendPubkey)
+            vm.registerNostrKeyMapping(friendPubkey, for: friendNostrThread)
+
+            for peerID in [PeerID(hexData: friendKey), PeerID(publicKey: friendKey), friendNostrThread] {
+                vm.notifyPrivateMessage(from: "friend", message: "hi", peerID: peerID, isCatchUp: false)
+            }
+            #expect(levels == [.timeSensitive, .timeSensitive, .timeSensitive])
+
+            levels.removeAll()
+            for peerID in [PeerID(hexData: strangerKey), PeerID(publicKey: strangerKey), PeerID(nostr_: strangerKey.hexEncodedString())] {
+                vm.notifyPrivateMessage(from: "friend", message: "hi", peerID: peerID, isCatchUp: false)
+            }
+            #expect(levels == [.active, .active, .active])
+
+            levels.removeAll()
+            let group = PeerID(str: "group_11223344556677889900aabbccddeeff")
+            for breaksThroughFocus in [true, false] {
+                vm.notifyGroupMessage(
+                    from: "friend",
+                    groupName: "Crew",
+                    message: "hi",
+                    groupPeerID: group,
+                    isCatchUp: false,
+                    breaksThroughFocus: breaksThroughFocus
+                )
+            }
+            vm.notifyGroupInvite(from: "friend", groupName: "Crew", notice: "Added", groupPeerID: group)
+            #expect(levels == [.timeSensitive, .active, .active])
+
+            // A roster can pair a favorite's fingerprint with someone else's key.
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let otherKey = TestHelpers.generateRandomData(length: 32)
+            @MainActor func isStarred(_ noiseKey: Data, _ signingKey: Data) -> Bool {
+                vm.isStarredMember(GroupMember(
+                    fingerprint: noiseKey.sha256Fingerprint(),
+                    signingKey: signingKey,
+                    nickname: "friend"
+                ))
+            }
+            #expect(!isStarred(friendKey, signingKey))
+
+            // A friend from an invite has only a pinned key before the first session.
+            let pinnedKey = TestHelpers.generateRandomData(length: 32)
+            vm.identityManager.upsertCryptographicIdentity(
+                fingerprint: friendKey.sha256Fingerprint(),
+                noisePublicKey: friendKey,
+                signingPublicKey: pinnedKey,
+                claimedNickname: nil
+            )
+            #expect(isStarred(friendKey, pinnedKey))
+            #expect(!isStarred(friendKey, otherKey))
+
+            for key in [friendKey, strangerKey] {
+                vm.identityManager.bindAuthenticatedSigningPublicKey(signingKey, fingerprint: key.sha256Fingerprint())
+            }
+            #expect(isStarred(friendKey, signingKey))
+            #expect(!isStarred(friendKey, pinnedKey))
+            #expect(!isStarred(friendKey, otherKey))
+            #expect(!isStarred(strangerKey, signingKey))
+        }
+    }
+
     @Test("RAM-only chats, disabled history, peer aliases, and unloaded timers force-redact local notifications")
     func ramOnlyLocalNotificationsRedactAcrossHistoryTimersAliasesAndLoad() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {

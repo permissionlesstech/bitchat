@@ -1222,6 +1222,97 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.object(forKey: NotificationServiceProcessor.peerNamesKey) == nil)
     }
 
+    @Test func onlyARecentPushFromAFavoriteStaysTimeSensitive() throws {
+        let friend = try NostrIdentity.generate()
+        let stranger = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+        let suiteName = "nse-focus-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: false,
+            favoritePubkeys: [friend.publicKeyHex.lowercased()],
+            in: defaults
+        )
+
+        func level(from sender: NostrIdentity, processedAt date: Date) throws -> UNNotificationInterruptionLevel {
+            // A repeated text in the same second would be dropped as a duplicate.
+            let text = "Hello \(UUID().uuidString)"
+            let wrap = try NostrProtocol.createNIP17PrivateMessage(
+                content: text,
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender
+            )
+            let content = UNMutableNotificationContent()
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            _ = NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: date
+            )
+            #expect(content.body == text)
+            return content.interruptionLevel
+        }
+
+        #expect(try level(from: friend, processedAt: now) == .timeSensitive)
+        #expect(try level(from: stranger, processedAt: now) == .active)
+        #expect(try level(from: friend, processedAt: now.addingTimeInterval(3_600)) == .active)
+
+        // A favorite's group message counts as well, but not a group invitation.
+        let peerID = PeerID(str: "0102030405060708")
+        func level(ofEmbedded embedded: String?) throws -> UNNotificationInterruptionLevel {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: #require(embedded),
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: friend,
+                rumorCreatedAt: now
+            )
+            let content = UNMutableNotificationContent()
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            let decrypted = try #require(NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            ))
+            #expect(decrypted.isGroupMessage)
+            return content.interruptionLevel
+        }
+        let payload = Data(repeating: 0xAB, count: 48)
+        #expect(try level(ofEmbedded: NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+            payload: payload, recipientPeerID: peerID, senderPeerID: peerID
+        )) == .timeSensitive)
+        #expect(try level(ofEmbedded: NostrEmbeddedBitChat.encodeGroupStateForNostr(
+            type: .groupInvite, payload: payload, recipientPeerID: peerID, senderPeerID: peerID
+        )) == .active)
+    }
+
+    /// After an app update the extension can still find a blob that the earlier
+    /// version sealed, without the list of favorites at its end.
+    @Test func metadataSealedByAnEarlierVersionStillOpens() throws {
+        let identity = try NostrIdentity.generate()
+        let blocked = [String(repeating: "b", count: 64)]
+        let sealed = try #require(NotificationServiceProcessor.sealMetadata(
+            .init(peerNames: ["aa": "Alice"], blockedPubkeys: blocked),
+            nostrPrivateKey: identity.privateKey
+        ))
+        let key = NotificationServiceProcessor.metadataSealingKey(nostrPrivateKey: identity.privateKey)
+        let plaintext = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: sealed), using: key)
+        // An empty list is only its four-byte count.
+        let earlier = try ChaChaPoly.seal(plaintext.dropLast(4), using: key).combined
+
+        let opened = try #require(NotificationServiceProcessor.openMetadata(earlier, nostrPrivateKey: identity.privateKey))
+        #expect(opened.peerNames == ["aa": "Alice"])
+        #expect(opened.blockedPubkeys == blocked)
+        #expect(opened.favoritePubkeys.isEmpty)
+    }
+
     @Test func panicClearAllFencesInFlightNSECommitAndDropsHandoffAndDeliveredIDs() throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()

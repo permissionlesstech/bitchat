@@ -511,9 +511,20 @@ final class NotificationService: @unchecked Sendable {
             body: body,
             identifier: identifier,
             userInfo: userInfo,
-            interruptionLevel: .timeSensitive,
+            interruptionLevel: .active,
             threadIdentifier: threadIdentifier
         )
+    }
+
+    /// Level for a direct or group message alert. Time-sensitive alerts break
+    /// through Focus, so only a live message that the caller vouches for (a
+    /// favorite, or an SOS from the user's own crew) gets one, and never in
+    /// Stealth Mode, where a screen that lights up can give the user away.
+    private func messageInterruptionLevel(
+        breaksThroughFocus: Bool,
+        isCatchUp: Bool
+    ) -> UNNotificationInterruptionLevel {
+        breaksThroughFocus && !isCatchUp && !isStealthMode ? .timeSensitive : .active
     }
 
     func sendPrivateMessageNotification(
@@ -522,6 +533,7 @@ final class NotificationService: @unchecked Sendable {
         peerID: PeerID,
         threadKey: String? = nil,
         isCatchUp: Bool = false,
+        breaksThroughFocus: Bool = false,
         forceRedact: Bool = false
     ) {
         let shouldRedact = hidePreviews || forceRedact
@@ -553,7 +565,10 @@ final class NotificationService: @unchecked Sendable {
             body: body,
             identifier: identifier,
             userInfo: userInfo,
-            interruptionLevel: .timeSensitive,
+            interruptionLevel: messageInterruptionLevel(
+                breaksThroughFocus: breaksThroughFocus,
+                isCatchUp: isCatchUp
+            ),
             threadIdentifier: threadIdentifier
         )
     }
@@ -564,6 +579,7 @@ final class NotificationService: @unchecked Sendable {
         message: String,
         groupPeerID: PeerID,
         isCatchUp: Bool = false,
+        breaksThroughFocus: Bool = false,
         forceRedact: Bool = false
     ) {
         let shouldRedact = hidePreviews || forceRedact
@@ -592,7 +608,10 @@ final class NotificationService: @unchecked Sendable {
             body: body,
             identifier: identifier,
             userInfo: userInfo,
-            interruptionLevel: .timeSensitive,
+            interruptionLevel: messageInterruptionLevel(
+                breaksThroughFocus: breaksThroughFocus,
+                isCatchUp: isCatchUp
+            ),
             threadIdentifier: threadIdentifier
         )
     }
@@ -625,7 +644,7 @@ final class NotificationService: @unchecked Sendable {
             body: body,
             identifier: identifier,
             userInfo: userInfo,
-            interruptionLevel: .timeSensitive,
+            interruptionLevel: .active,
             threadIdentifier: threadIdentifier
         )
     }

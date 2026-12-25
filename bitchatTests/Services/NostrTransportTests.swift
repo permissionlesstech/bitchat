@@ -1147,14 +1147,21 @@ struct NostrTransportTests {
         try #require(allSixSent)
 
         // Confirmed group send: valid hex + relay OK -> true.
+        // A message that waited in the outbox keeps the time it was sent at.
         var confirmedResults: [Bool] = []
-        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
+        let sentAt = Date(timeIntervalSince1970: TimeInterval(Int(Date().timeIntervalSince1970) - 3_600))
+        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex, sentAt: sentAt) { ok in
             confirmedResults.append(ok)
         }
         let confirmedOK = await TestHelpers.waitUntil({ confirmedResults.count == 1 }, timeout: TestConstants.settleTimeout)
         try #require(confirmedOK)
         try #require(confirmedResults.count >= 1)
         #expect(confirmedResults[0] == true)
+        let delayed = try NostrProtocol.decryptPrivateMessage(
+            giftWrap: try #require(probe.sentEvents.last),
+            recipientIdentity: recipient
+        )
+        #expect(delayed.timestamp == Int(sentAt.timeIntervalSince1970))
 
         // Confirmed group send: relay rejects -> false.
         relayAccepts = false

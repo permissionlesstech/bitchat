@@ -70,6 +70,7 @@ protocol ChatGroupContext: AnyObject {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
 
@@ -87,7 +88,17 @@ protocol ChatGroupContext: AnyObject {
     func addSystemMessage(_ content: String)
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
-    func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool)
+    /// `breaksThroughFocus` is only for a favorite, or for an SOS from a crew that
+    /// the user takes part in.
+    func notifyGroupMessage(
+        from senderName: String,
+        groupName: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp: Bool,
+        breaksThroughFocus: Bool
+    )
+    func isStarredMember(_ member: GroupMember) -> Bool
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID)
     /// Reconciles an inbound group audio marker against an already-streamed
     /// live PTT burst bubble so nearby group listeners never see a duplicate row.
@@ -110,9 +121,17 @@ extension ChatGroupContext {
         markPrivateChatUnread(peerID)
     }
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
-    func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
+    func notifyGroupMessage(
+        from senderName: String,
+        groupName: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp _: Bool,
+        breaksThroughFocus _: Bool
+    ) {
         notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
     }
+    func isStarredMember(_: GroupMember) -> Bool { false }
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID) {
         notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
     }
@@ -137,6 +156,7 @@ extension ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
@@ -166,7 +186,8 @@ extension ChatViewModel: ChatGroupContext {
         groupName: String,
         message: String,
         groupPeerID: PeerID,
-        isCatchUp: Bool
+        isCatchUp: Bool,
+        breaksThroughFocus: Bool = false
     ) {
         guard !isConversationMuted(for: groupPeerID, in: userDefaults) else { return }
         notificationService.sendGroupMessageNotification(
@@ -175,6 +196,7 @@ extension ChatViewModel: ChatGroupContext {
             message: message,
             groupPeerID: groupPeerID,
             isCatchUp: isCatchUp,
+            breaksThroughFocus: breaksThroughFocus,
             forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
         )
     }
@@ -343,6 +365,7 @@ extension ChatViewModel: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard networkActivationAllowed,
@@ -351,7 +374,7 @@ extension ChatViewModel: ChatGroupContext {
             completion(false)
             return
         }
-        nostrTransport.sendGroupPacketConfirmed(payload, toPubkeyHex: pubkeyHex, completion: completion)
+        nostrTransport.sendGroupPacketConfirmed(payload, toPubkeyHex: pubkeyHex, sentAt: sentAt, completion: completion)
     }
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {

@@ -570,6 +570,33 @@ extension ChatViewModel: ChatPrivateConversationContext {
         )
     }
 
+    /// Whether we starred the person behind a direct thread, whichever ID the
+    /// thread uses: a full Noise key, a short mesh ID or a Nostr account.
+    func isStarredContact(_ peerID: PeerID) -> Bool {
+        if let noiseKey = peerID.noiseKey {
+            return FavoritesPersistenceService.shared.isFavorite(noiseKey)
+        }
+        if peerID.isGeoDM {
+            // A location DM is a pseudonym: never tie it to a contact.
+            guard geohashForGeoDM(peerID) == nil,
+                  let pubkey = nostrKeyMapping[peerID],
+                  let noiseKey = favoriteNoiseKey(forNostrPubkey: pubkey) else { return false }
+            return FavoritesPersistenceService.shared.isFavorite(noiseKey)
+        }
+        return FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID.toShort())?.isFavorite == true
+    }
+
+    /// Whether we starred the person behind a group member. A group admin writes
+    /// the roster and could list a favorite's fingerprint with another signing
+    /// key, so the key must be the one we know for that person. Before the first
+    /// Noise session, a friend from an invite has only a pinned key.
+    func isStarredMember(_ member: GroupMember) -> Bool {
+        let knownSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: member.fingerprint)
+            ?? identityManager.signingPublicKey(forFingerprint: member.fingerprint)
+        return FavoritesPersistenceService.shared.favorite(forFingerprint: member.fingerprint)?.relationship.isFavorite == true
+            && knownSigningKey == member.signingKey
+    }
+
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         guard !isConversationMuted(for: peerID, in: userDefaults) else { return }
         let threadKey = canonicalMuteKey(for: peerID)
@@ -579,6 +606,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
             peerID: peerID,
             threadKey: threadKey,
             isCatchUp: isCatchUp,
+            breaksThroughFocus: isStarredContact(peerID),
             forceRedact: !allowsEncryptedMediaDiskCache(for: peerID)
         )
     }

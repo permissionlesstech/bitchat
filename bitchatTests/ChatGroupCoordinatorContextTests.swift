@@ -70,7 +70,7 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     // Transport
     private(set) var sentNostrInvitesByPubkey: [(payload: Data, pubkeyHex: String)] = []
-    private(set) var confirmedNostrSends: [(payload: Data, pubkeyHex: String)] = []
+    private(set) var confirmedNostrSends: [(payload: Data, pubkeyHex: String, sentAt: Date)] = []
     var confirmedNostrHandler: ((Data, String, @escaping @MainActor (Bool) -> Void) -> Void)?
 
     var meshInvites: [(Data, PeerID)] = []
@@ -102,9 +102,10 @@ private final class MockChatGroupContext: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        confirmedNostrSends.append((payload, pubkeyHex))
+        confirmedNostrSends.append((payload, pubkeyHex, sentAt))
         if let handler = confirmedNostrHandler {
             handler(payload, pubkeyHex, completion)
         } else {
@@ -148,6 +149,20 @@ private final class MockChatGroupContext: ChatGroupContext {
     }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         notifiedMessages.append((senderName, message, peerID))
+    }
+    private(set) var groupAlertsThroughFocus: [Bool] = []
+    var starredMembers: [GroupMember] = []
+    func isStarredMember(_ member: GroupMember) -> Bool { starredMembers.contains(member) }
+    func notifyGroupMessage(
+        from senderName: String,
+        groupName _: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp _: Bool,
+        breaksThroughFocus: Bool
+    ) {
+        notifiedMessages.append((senderName, message, groupPeerID))
+        groupAlertsThroughFocus.append(breaksThroughFocus)
     }
 
     func clearRecordedEffects() {
@@ -520,6 +535,98 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.notifiedMessages.isEmpty)
     }
 
+    /// Anyone can add us to a group. Their SOS counts as an emergency only once we
+    /// share our location with that crew, and an ordinary check-in never does.
+    @Test
+    func crewSOSIsAnEmergencyOnlyForACrewWeTakePartIn() throws {
+        let radar = CrewRadarStore()
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: radar)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        coordinator.handleGroupInvitePayload(
+            from: creator.peerID,
+            payload: try creatorState(epoch: joinedEpoch, members: [creator.member, member.member, me.member], key: groupKey)
+        )
+        context.selectedPrivateChatPeer = nil
+        context.clearRecordedEffects()
+
+        var count = 0
+        func receive(_ status: CrewCheckInStatus) throws {
+            count += 1
+            let payload = try GroupCrypto.sealMessage(
+                content: "check-in \(count)",
+                messageID: "grp-sos-\(count)",
+                senderNickname: member.nickname,
+                senderSigningKey: member.member.signingKey,
+                crewCheckIn: CrewCheckInPayload(status: status, batteryPercent: 50),
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: joinedEpoch,
+                key: groupKey,
+                sign: member.sign
+            )
+            coordinator.handleGroupMessagePayload(payload, timestamp: Date())
+        }
+
+        try receive(.sos)
+        radar.setLocationSharing(true, for: groupID)
+        try receive(.sos)
+        try receive(.needHelp)
+        try receive(.safe)
+        context.starredMembers = [member.member]
+        try receive(.safe)
+        #expect(context.groupAlertsThroughFocus == [false, true, true, false, true])
+    }
+
+    /// A co-admin signs an invite that names us as the creator of a group we
+    /// never saw. That alone must not let its members break through Focus.
+    @Test
+    func sosFromAGroupThatOnlyClaimsWeCreatedItDoesNotBreakThroughFocus() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: CrewRadarStore())
+        context.fingerprintsByPeerID[attacker.peerID] = attacker.fingerprint
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "trail crew",
+            epoch: joinedEpoch,
+            members: [me.member, attacker.member],
+            creatorFingerprint: me.fingerprint,
+            adminFingerprints: [me.fingerprint, attacker.fingerprint]
+        )
+        let invite = try #require(GroupStatePayload.makeSigned(
+            group: group,
+            key: groupKey,
+            signerFingerprint: attacker.fingerprint,
+            sign: attacker.sign
+        )?.encode())
+        coordinator.handleGroupInvitePayload(from: attacker.peerID, payload: invite)
+        #expect(context.groupStore.group(withID: groupID)?.creatorFingerprint == me.fingerprint)
+        context.selectedPrivateChatPeer = nil
+        context.clearRecordedEffects()
+
+        func receiveSOS(_ id: String) throws {
+            let payload = try GroupCrypto.sealMessage(
+                content: "SOS \(id)",
+                messageID: id,
+                senderNickname: attacker.nickname,
+                senderSigningKey: attacker.member.signingKey,
+                crewCheckIn: CrewCheckInPayload(status: .sos, batteryPercent: 50),
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: joinedEpoch,
+                key: groupKey,
+                sign: attacker.sign
+            )
+            coordinator.handleGroupMessagePayload(payload, timestamp: Date())
+        }
+
+        try receiveSOS("sos-1")
+        // What creating a group, inviting someone or writing in it records.
+        context.groupStore.markLocallyParticipated(groupID: groupID)
+        try receiveSOS("sos-2")
+        #expect(context.groupAlertsThroughFocus == [false, true])
+    }
+
     @Test
     func delayedGroupMessage_notifiesAsCatchUpAndReactionToggleOffSuppressesNotification() throws {
         let (context, coordinator, joined) = try makeJoinedGroup()
@@ -636,6 +743,7 @@ struct ChatGroupCoordinatorContextTests {
             notificationCenter: outboxCenter
         )
         #expect(reloadedOutbox.entries.count == 1)
+        let queuedAt = try #require(reloadedOutbox.entries.first?.createdAt)
         context.groupOutboxStore = reloadedOutbox
 
         // Relays come online -> flush confirms delivery to both members and advances `.sending` -> `.sent`.
@@ -643,6 +751,8 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.flushPendingNostrDeliveries()
 
         #expect(Set(context.confirmedNostrSends.map(\.pubkeyHex)) == [creatorNostrHex, memberNostrHex])
+        // The recipient sees when it was sent, not when the relays came back.
+        #expect(context.confirmedNostrSends.allSatisfy { $0.sentAt == queuedAt })
         #expect(reloadedOutbox.entries.isEmpty)
         #expect(context.deliveryStatusUpdates.contains { $0.messageID == echoed.id && $0.status == .sent })
 

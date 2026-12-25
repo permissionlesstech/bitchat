@@ -222,11 +222,25 @@ final class GroupMessageInbox {
                     groupName: group.name,
                     message: plaintext.content,
                     groupPeerID: groupPeerID,
-                    isCatchUp: isCatchUp
+                    isCatchUp: isCatchUp,
+                    breaksThroughFocus: isEmergency(plaintext.crewCheckIn, in: group) || context.isStarredMember(member)
                 )
             }
         }
         return true
+    }
+
+    /// An SOS or "need help" check-in from a crew that the user chose to be in.
+    /// Anyone can add the user to a group, so being a member is not enough: the
+    /// user must have created the group or share their location with it. An invite
+    /// can also name the user as the creator, so a group the user never acted in
+    /// does not count as theirs.
+    private func isEmergency(_ checkIn: CrewCheckInPayload?, in group: BitchatGroup) -> Bool {
+        guard let status = checkIn?.status, status == .sos || status == .needHelp else { return false }
+        if crewRadarStore.isSharingLocation(for: group.groupID) { return true }
+        guard let context else { return false }
+        return group.creatorFingerprint == context.myNoiseFingerprint()
+            && context.groupStore.isLocallyParticipated(groupID: group.groupID)
     }
 
     // MARK: - Membership and key recovery

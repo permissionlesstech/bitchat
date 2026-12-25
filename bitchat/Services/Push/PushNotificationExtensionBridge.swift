@@ -340,6 +340,7 @@ enum PushNotificationExtensionBridge {
         blockedPubkeys: [String]? = nil,
         mutedPubkeys: [String]? = nil,
         ephemeralPubkeys: [String]? = nil,
+        favoritePubkeys: [String]? = nil,
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
@@ -381,7 +382,7 @@ enum PushNotificationExtensionBridge {
                     || store.object(forKey: peerIDsKey) != nil
                     || store.object(forKey: blockedPubkeysKey) != nil
                     || store.object(forKey: mutedPubkeysKey) != nil
-                if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || ephemeralPubkeys != nil || hasLegacyPlaintext {
+                if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || ephemeralPubkeys != nil || favoritePubkeys != nil || hasLegacyPlaintext {
                     var metadata = NotificationServiceProcessor.loadMetadata(
                         from: store,
                         nostrPrivateKey: nostrPrivateKey
@@ -400,6 +401,9 @@ enum PushNotificationExtensionBridge {
                     }
                     if let ephemeralPubkeys {
                         metadata.ephemeralPubkeys = ephemeralPubkeys
+                    }
+                    if let favoritePubkeys {
+                        metadata.favoritePubkeys = favoritePubkeys
                     }
                     if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
                         store.set(sealed, forKey: sealedMetadataKey)
