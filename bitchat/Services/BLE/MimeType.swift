@@ -113,55 +113,57 @@ enum MimeType: CaseIterable, Hashable {
     // MARK: - Byte signature validation
     func matches(data: Data) -> Bool {
         guard !data.isEmpty else { return false }
-
         // Generic type → skip validation
         if self == .octetStream { return true }
 
-        switch self {
-        case .jpeg, .jpg:
-            return data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+        // The buffer counts from zero even when `data` is a slice, without a copy.
+        return data.withUnsafeBytes { (data: UnsafeRawBufferPointer) -> Bool in
+            switch self {
+            case .jpeg, .jpg:
+                return data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
 
-        case .png:
-            return data.count >= 8 &&
-                   data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
-                   data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
+            case .png:
+                return data.count >= 8 &&
+                       data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+                       data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
 
-        case .gif:
-            return data.count >= 6 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 &&
-                   data[3] == 0x38 && (data[4] == 0x37 || data[4] == 0x39) && data[5] == 0x61
+            case .gif:
+                return data.count >= 6 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 &&
+                       data[3] == 0x38 && (data[4] == 0x37 || data[4] == 0x39) && data[5] == 0x61
 
-        case .webp:
-            return data.count >= 12 &&
-                   data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
-                   data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50
+            case .webp:
+                return data.count >= 12 &&
+                       data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
+                       data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50
 
-        case .m4a, .mp4Audio:
-            return Self.matchesISOBMFF(data)
+            case .m4a, .mp4Audio:
+                return Self.matchesISOBMFF(data)
 
-        case .aac:
-            return Self.matchesADTSAAC(data) || Self.matchesISOBMFF(data)
+            case .aac:
+                return Self.matchesADTSAAC(data) || Self.matchesISOBMFF(data)
 
-        case .mpeg, .mp3:
-            if data.count >= 3 && data[0] == 0x49 && data[1] == 0x44 && data[2] == 0x33 {
-                return true // ID3 header
+            case .mpeg, .mp3:
+                if data.count >= 3 && data[0] == 0x49 && data[1] == 0x44 && data[2] == 0x33 {
+                    return true // ID3 header
+                }
+                return data.count >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0
+
+            case .wav, .xWav:
+                return data.count >= 12 &&
+                       data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
+                       data[8] == 0x57 && data[9] == 0x41 && data[10] == 0x56 && data[11] == 0x45
+
+            case .ogg:
+                return data.count >= 4 &&
+                       data[0] == 0x4F && data[1] == 0x67 && data[2] == 0x67 && data[3] == 0x53
+
+            case .pdf:
+                return data.count >= 4 &&
+                       data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46
+
+            default:
+                return false
             }
-            return data.count >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0
-
-        case .wav, .xWav:
-            return data.count >= 12 &&
-                   data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
-                   data[8] == 0x57 && data[9] == 0x41 && data[10] == 0x56 && data[11] == 0x45
-
-        case .ogg:
-            return data.count >= 4 &&
-                   data[0] == 0x4F && data[1] == 0x67 && data[2] == 0x67 && data[3] == 0x53
-
-        case .pdf:
-            return data.count >= 4 &&
-                   data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46
-
-        default:
-            return false
         }
     }
 
@@ -203,7 +205,7 @@ enum MimeType: CaseIterable, Hashable {
     }
 
     /// ISO Base Media File Format (`ftyp` box) used by `.m4a` and `.mp4` audio.
-    private static func matchesISOBMFF(_ data: Data) -> Bool {
+    private static func matchesISOBMFF(_ data: UnsafeRawBufferPointer) -> Bool {
         guard data.count >= 12 else { return false }
         guard data[4] == 0x66 && data[5] == 0x74 && data[6] == 0x79 && data[7] == 0x70 else {
             return false
@@ -217,7 +219,7 @@ enum MimeType: CaseIterable, Hashable {
     }
 
     /// ADTS-framed AAC: 12-bit syncword (0xFFF) with MPEG layer bits == 00 and frame length >= 7.
-    private static func matchesADTSAAC(_ data: Data) -> Bool {
+    private static func matchesADTSAAC(_ data: UnsafeRawBufferPointer) -> Bool {
         guard data.count >= 7 else { return false }
         guard data[0] == 0xFF && (data[1] & 0xF6) == 0xF0 else { return false }
         let frameLength = ((Int(data[3]) & 0x03) << 11)

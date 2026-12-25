@@ -139,7 +139,9 @@ public enum NIP44v2 {
         guard padded.count >= 2 + 32 else {
             throw Error.invalidPadding
         }
-        let unpaddedLen = (Int(padded[0]) << 8) | Int(padded[1])
+        // A slice keeps its parent's indices, so offset from its own start.
+        let base = padded.startIndex
+        let unpaddedLen = (Int(padded[base]) << 8) | Int(padded[base + 1])
         guard unpaddedLen >= minPlaintextSize, unpaddedLen <= maxPlaintextSize else {
             throw Error.invalidPadding
         }
@@ -148,10 +150,10 @@ public enum NIP44v2 {
             throw Error.invalidPadding
         }
         // Verify trailing padding bytes are zero.
-        for i in (2 + unpaddedLen)..<padded.count where padded[i] != 0 {
+        for i in (base + 2 + unpaddedLen)..<padded.endIndex where padded[i] != 0 {
             throw Error.invalidPadding
         }
-        return Data(padded[2..<(2 + unpaddedLen)])
+        return Data(padded[(base + 2)..<(base + 2 + unpaddedLen)])
     }
 
     // MARK: - Encrypt & Decrypt

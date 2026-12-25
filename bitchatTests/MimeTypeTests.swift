@@ -104,6 +104,16 @@ struct MimeTypeTests {
                 "Expected \(mime.mimeString) to match its signature")
     }
 
+    // MARK: - Slices
+
+    @Test func matchesReadsASliceFromItsOwnStart() {
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let slice = (Data([0xFF, 0xD8, 0xFF, 0x00]) + png).dropFirst(4)
+        #expect(slice.startIndex == 4)
+        #expect(MimeType.png.matches(data: slice))
+        #expect(!MimeType.jpeg.matches(data: slice))
+    }
+
     // MARK: - Negative Tests
     @Test func invalidDataDoesNotMatch() throws {
         let badData = Data(repeating: 0x00, count: 16)
