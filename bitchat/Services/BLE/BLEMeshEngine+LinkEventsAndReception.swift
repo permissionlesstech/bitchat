@@ -661,6 +661,17 @@ extension BLEMeshEngine {
            authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
             linkAuth.markAuthenticated(link, owner: claimedSenderID)
         }
+        // Another link can deliver a rotation announce first and be refused,
+        // which makes this copy a duplicate. The announce itself is already
+        // verified, so the authenticated link can complete the rotation.
+        if packet.type == MessageType.announce.rawValue,
+           packet.ttl == messageTTL,
+           let linkBoundPeerID,
+           linkBoundPeerID != claimedSenderID,
+           linkAuth.isAuthenticated(link, for: linkBoundPeerID),
+           verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
+            rebindLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
+        }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {
             // A duplicate copy of an already signature-verified direct announce
