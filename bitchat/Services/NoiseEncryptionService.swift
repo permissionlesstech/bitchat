@@ -86,6 +86,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import CryptoKit
+import Synchronization
 
 // MARK: - Noise Encryption Service
 
@@ -126,33 +127,40 @@ final class NoiseEncryptionService: @unchecked Sendable {
     private let rekeyCheckInterval: TimeInterval = 60.0 // Check every minute
     
     // Callbacks
-    private let callbackLock = NSLock()
+    private struct UncheckedBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    private struct Callbacks: @unchecked Sendable {
+        var onHandshakeRequired: ((PeerID) -> Void)?
+        var onRekeyHandshakeReady:
+            ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)?
+        var onHandshakeRecoveryRequired:
+            ((_ request: NoiseHandshakeRecoveryRequest) -> Void)?
+        var onSessionRestoredWithGeneration:
+            ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)?
+    }
+
+    private let callbacks = Mutex(Callbacks())
     private var onPeerAuthenticatedHandlers: [((PeerID, String) -> Void)] = [] // Array of handlers for peer authentication
     private var onPeerAuthenticatedWithGenerationHandlers: [((PeerID, String, UUID) -> Void)] = []
-    private var _onHandshakeRequired: ((PeerID) -> Void)?
-    private var _onRekeyHandshakeReady:
-        ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)?
-    private var _onHandshakeRecoveryRequired:
-        ((_ request: NoiseHandshakeRecoveryRequest) -> Void)?
-    private var _onSessionRestoredWithGeneration:
-        ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)?
 
     var onHandshakeRequired: ((PeerID) -> Void)? { // peerID needs handshake
-        get { callbackLock.withLock { _onHandshakeRequired } }
-        set { setCallback(\._onHandshakeRequired, to: newValue) }
+        get { callbacks.withLock { UncheckedBox(value: $0.onHandshakeRequired) }.value }
+        set { setCallback(\.onHandshakeRequired, to: newValue) }
     }
     /// Automatic rekey prepared XX message 1. The transport must claim the
     /// exact attempt at its actual BLE handoff; a crossed inbound initiation
     /// can invalidate the token before that point.
     var onRekeyHandshakeReady:
         ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)? {
-        get { callbackLock.withLock { _onRekeyHandshakeReady } }
-        set { setCallback(\._onRekeyHandshakeReady, to: newValue) }
+        get { callbacks.withLock { UncheckedBox(value: $0.onRekeyHandshakeReady) }.value }
+        set { setCallback(\.onRekeyHandshakeReady, to: newValue) }
     }
     var onHandshakeRecoveryRequired:
         ((_ request: NoiseHandshakeRecoveryRequest) -> Void)? {
-        get { callbackLock.withLock { _onHandshakeRecoveryRequired } }
-        set { setCallback(\._onHandshakeRecoveryRequired, to: newValue) }
+        get { callbacks.withLock { UncheckedBox(value: $0.onHandshakeRecoveryRequired) }.value }
+        set { setCallback(\.onHandshakeRecoveryRequired, to: newValue) }
     }
     /// An unauthenticated reconnect attempt failed or timed out and the
     /// receive-only rollback session became the active transport again.
@@ -161,18 +169,19 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// convergence retry must keep them parked until the retry concludes.
     var onSessionRestoredWithGeneration:
         ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)? {
-        get { callbackLock.withLock { _onSessionRestoredWithGeneration } }
-        set { setCallback(\._onSessionRestoredWithGeneration, to: newValue) }
+        get { callbacks.withLock { UncheckedBox(value: $0.onSessionRestoredWithGeneration) }.value }
+        set { setCallback(\.onSessionRestoredWithGeneration, to: newValue) }
     }
 
     private func setCallback<T>(
-        _ keyPath: ReferenceWritableKeyPath<NoiseEncryptionService, T>,
+        _ keyPath: WritableKeyPath<Callbacks, T>,
         to newValue: T
     ) {
-        let previous = callbackLock.withLock {
-            let old = self[keyPath: keyPath]
-            self[keyPath: keyPath] = newValue
-            return old
+        let boxedNew = UncheckedBox(value: newValue)
+        let previous = callbacks.withLock { state -> UncheckedBox<T> in
+            let old = state[keyPath: keyPath]
+            state[keyPath: keyPath] = boxedNew.value
+            return UncheckedBox(value: old)
         }
         withExtendedLifetime(previous) {}
     }

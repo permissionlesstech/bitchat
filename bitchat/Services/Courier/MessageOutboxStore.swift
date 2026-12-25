@@ -8,6 +8,7 @@
 
 import BitFoundation
 import BitLogger
+import BitNostrCore
 import CryptoKit
 import Foundation
 import Security
@@ -714,8 +715,8 @@ final class MessageOutboxStore: @unchecked Sendable {
             return .deferred(error)
         }
         do {
-            let box = try ChaChaPoly.SealedBox(combined: sealed)
-            let plaintext = try ChaChaPoly.open(box, using: key)
+            var plaintext = try SealedEnvelopeCodec.open(sealed, using: key)
+            defer { NostrEventCrypto.zeroize(&plaintext) }
             let outbox: Snapshot
             do {
                 outbox = try pages.read(plaintext, key: key, readData: readData)

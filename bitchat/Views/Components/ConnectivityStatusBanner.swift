@@ -92,11 +92,15 @@ enum ConnectivityBannerAction: Equatable {
     }
 }
 
-/// One-line banner under the header for degraded connectivity, incomplete
-/// panic wipes, or transient Tor reconnect progress.
+/// Compact banner or floating status pill for degraded connectivity, incomplete
+/// panic wipes, or transient Tor startup/reconnect progress.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
-    var onRetryTor: () -> Void = { TorManager.shared.retryBootstrap() }
+    /// Set `true` when the parent container already applies card-aligned
+    /// horizontal padding (for example inside `PlacesTabView`'s padded scroll stack).
+    var isInset: Bool = false
+    var onRetryTor: (() -> Void)? = nil
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
@@ -148,12 +152,14 @@ struct ConnectivityStatusBanner: View {
         case .torStarting:
             return String(
                 localized: "system.tor.starting",
-                comment: "Transient banner while Tor is starting"
+                defaultValue: "Starting Tor…",
+                comment: "Transient pill while Tor is starting"
             )
         case .torRestarting:
             return String(
                 localized: "system.tor.restarting",
-                comment: "Transient banner while Tor is restarting"
+                defaultValue: "Restarting Tor…",
+                comment: "Transient pill while Tor is restarting"
             )
         }
     }
@@ -174,7 +180,13 @@ struct ConnectivityStatusBanner: View {
                 }
                 .buttonStyle(.plain)
             case .retryTor:
-                Button(action: onRetryTor) {
+                Button(action: {
+                    if let onRetryTor {
+                        onRetryTor()
+                    } else {
+                        viewServices.torManager.retryBootstrap()
+                    }
+                }) {
                     label
                 }
                 .buttonStyle(.plain)
@@ -184,24 +196,52 @@ struct ConnectivityStatusBanner: View {
         }
     }
 
+    @ViewBuilder
     private var label: some View {
-        HStack(alignment: issue.isTransient ? .center : .firstTextBaseline, spacing: 6) {
+        Group {
+            if issue.isTransient {
+                transientPill
+            } else {
+                alertBanner
+            }
+        }
+        .padding(.horizontal, isInset ? 0 : 14)
+        .padding(.vertical, isInset ? 0 : 6)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var transientPill: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+                #if os(iOS)
+                .tint(palette.secondary)
+                #endif
+            Text(message)
+                .bitchatFont(size: 12, weight: .medium)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundColor(palette.primary.opacity(0.85))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .themedStatusPill()
+        .frame(maxWidth: .infinity)
+    }
+
+    private var alertBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+        return HStack(alignment: .center, spacing: 8) {
             if let iconName {
                 Image(systemName: iconName)
-                    .bitchatFont(size: 11, weight: .semibold)
-            } else {
-                ProgressView()
-                    .controlSize(.mini)
-                    #if os(iOS)
-                    .tint(palette.secondary)
-                    #endif
+                    .bitchatFont(size: 13, weight: .semibold)
             }
             Text(message)
-                .bitchatFont(size: 11)
+                .bitchatFont(size: 12, weight: .medium)
                 .fixedSize(horizontal: false, vertical: true)
             if bannerAction == .retryTor {
                 Spacer(minLength: 6)
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
                         .bitchatFont(size: 10, weight: .semibold)
                     Text(
@@ -211,40 +251,31 @@ struct ConnectivityStatusBanner: View {
                             comment: "Button label to retry connecting"
                         )
                     )
-                    .bitchatFont(size: 11, weight: .semibold)
+                    .bitchatFont(size: 12, weight: .semibold)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(palette.alertRed.opacity(0.16))
+                .clipShape(Capsule())
                 .fixedSize()
             }
         }
-        .foregroundColor(issue.isTransient ? palette.secondary : palette.alertRed)
+        .foregroundColor(palette.alertRed)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background {
-            if issue.isTransient {
-                if theme.usesGlassChrome {
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(palette.divider)
-                                .frame(height: 0.5)
-                        }
-                } else {
-                    Rectangle()
-                        .fill(palette.cardBackground)
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(palette.divider)
-                                .frame(height: 0.5)
-                        }
-                }
+            if theme.usesGlassChrome {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(shape.fill(palette.alertRed.opacity(0.12)))
             } else {
-                Rectangle()
-                    .fill(Color.red.opacity(0.12))
+                shape.fill(palette.alertRed.opacity(0.12))
             }
         }
-        .clipped()
-        .accessibilityElement(children: .combine)
+        .overlay(
+            shape.stroke(palette.alertRed.opacity(0.28), lineWidth: 1)
+        )
+        .clipShape(shape)
     }
 }
