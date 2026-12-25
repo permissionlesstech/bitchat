@@ -345,6 +345,34 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertTrue(reloaded.isNostrBlocked(pubkeyHexLowercased: pubkey))
     }
 
+    func test_nostrBlock_acceptsPaddedHexAndNpub() throws {
+        let manager = SecureIdentityStateManager(MockKeychain())
+        let identity = try NostrIdentity.generate()
+        let hex = identity.publicKeyHex.lowercased()
+
+        manager.setNostrBlocked(" \(identity.npub)\n", isBlocked: true)
+        XCTAssertEqual(manager.getBlockedNostrPubkeys(), [hex])
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: hex))
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: identity.npub))
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: " \(hex.uppercased()) "))
+
+        manager.setNostrBlocked(" \(hex) ", isBlocked: false)
+        XCTAssertTrue(manager.getBlockedNostrPubkeys().isEmpty)
+    }
+
+    func test_identityCache_normalizesNostrBlocksSavedInAnOlderForm() throws {
+        let identity = try NostrIdentity.generate()
+        let hex = identity.publicKeyHex.lowercased()
+        var saved = IdentityCache()
+        saved.blockedNostrPubkeys = [identity.npub, " \(hex) "]
+        saved.blockedNostrPubkeysByFingerprint = ["fp": identity.npub]
+
+        let loaded = try JSONDecoder().decode(IdentityCache.self, from: JSONEncoder().encode(saved))
+
+        XCTAssertEqual(loaded.blockedNostrPubkeys, [hex])
+        XCTAssertEqual(loaded.blockedNostrPubkeysByFingerprint, ["fp": hex])
+    }
+
     func test_setNostrBlocked_falseRemovesExistingKey() async {
         let manager = SecureIdentityStateManager(MockKeychain())
         let pubkey = "ABCDEF1234"

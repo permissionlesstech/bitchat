@@ -1001,12 +1001,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
-            return cache.blockedNostrPubkeys.contains(pubkeyHexLowercased.lowercased())
+            return cache.blockedNostrPubkeys.contains(IdentityCache.canonicalNostrPubkey(pubkeyHexLowercased))
         }
     }
-    
+
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
-        let key = pubkeyHexLowercased.lowercased()
+        let key = IdentityCache.canonicalNostrPubkey(pubkeyHexLowercased)
         var didChange = false
         withExclusiveAccess {
             var changed: Bool

@@ -138,13 +138,27 @@ struct IdentityCache: Codable {
     // such as `cryptographicIdentities` or the vouching fields) still load
     // instead of being discarded. Every field uses decodeIfPresent so a
     // missing key falls back to its default rather than throwing.
+    /// Lowercase hex for a hex or `npub1` key. Any other string is only
+    /// trimmed and lowercased.
+    static func canonicalNostrPubkey(_ raw: String) -> String {
+        NostrProtocol.normalizePubkeyHex(raw)
+            ?? raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         socialIdentities = try container.decodeIfPresent([String: SocialIdentity].self, forKey: .socialIdentities) ?? [:]
         verifiedFingerprints = try container.decodeIfPresent(Set<String>.self, forKey: .verifiedFingerprints) ?? []
-        blockedNostrPubkeys = try container.decodeIfPresent(Set<String>.self, forKey: .blockedNostrPubkeys) ?? []
-        blockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: String].self, forKey: .blockedNostrPubkeysByFingerprint)
-        additionalBlockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: Set<String>].self, forKey: .additionalBlockedNostrPubkeysByFingerprint)
+        // Older versions could save an `npub1` or padded key. Lookups use the
+        // canonical form, so a saved entry must use it too or never unblock.
+        blockedNostrPubkeys = Set(
+            (try container.decodeIfPresent(Set<String>.self, forKey: .blockedNostrPubkeys) ?? [])
+                .map(Self.canonicalNostrPubkey)
+        )
+        blockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: String].self, forKey: .blockedNostrPubkeysByFingerprint)?
+            .mapValues(Self.canonicalNostrPubkey)
+        additionalBlockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: Set<String>].self, forKey: .additionalBlockedNostrPubkeysByFingerprint)?
+            .mapValues { Set($0.map(Self.canonicalNostrPubkey)) }
         vouchesByVouchee = try container.decodeIfPresent([String: [VouchRecord]].self, forKey: .vouchesByVouchee)
         vouchBatchSentAt = try container.decodeIfPresent([String: Date].self, forKey: .vouchBatchSentAt)
         verifiedAt = try container.decodeIfPresent([String: Date].self, forKey: .verifiedAt)
