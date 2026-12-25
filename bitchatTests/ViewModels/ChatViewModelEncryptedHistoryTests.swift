@@ -214,31 +214,14 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(InboxMutedChats.mutedKeys(in: defaults).contains(canonical))
     }
 
-    @Test("Marking a chat read from the inbox clears its delivered notifications, marking it unread does not")
-    func inboxMarkReadClearsDeliveredNotifications() {
+    @Test("setInboxConversationUnread and deleteInboxConversation update unread state, timers, and tombstones")
+    func inboxUnreadToggleAndDeleteConversation() {
         var cleared: [Set<String>] = []
         var dependencies = NotificationService.Dependencies.noop
         dependencies.removeDeliveredForThreads = { cleared.append($0) }
         let (vm, _, url, defaults, suiteName) = makeViewModel(
             notificationService: NotificationService(isRunningTestsProvider: { false }, dependencies: dependencies)
         )
-        defer {
-            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-            defaults.removePersistentDomain(forName: suiteName)
-        }
-        let peer = PeerID(str: "aabbccddeeff0011")
-
-        vm.setInboxConversationUnread(true, for: peer, pinKey: peer.id)
-        #expect(cleared.isEmpty)
-
-        vm.setInboxConversationUnread(false, for: peer, pinKey: peer.id)
-        #expect(cleared.count == 1)
-        #expect(cleared.first?.contains(NotificationService.directThreadID(for: peer.id)) == true)
-    }
-
-    @Test("setInboxConversationUnread and deleteInboxConversation update unread state, timers, and tombstones")
-    func inboxUnreadToggleAndDeleteConversation() {
-        let (vm, _, url, defaults, suiteName) = makeViewModel()
         defer {
             try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
             defaults.removePersistentDomain(forName: suiteName)
@@ -260,8 +243,27 @@ struct ChatViewModelEncryptedHistoryTests {
 
         vm.setInboxConversationUnread(true, for: peer, pinKey: peer.id)
         #expect(vm.conversations.unreadConversations.contains(convID))
+        #expect(cleared.isEmpty)
         vm.setInboxConversationUnread(false, for: peer, pinKey: peer.id)
         #expect(!vm.conversations.unreadConversations.contains(convID))
+        #expect(cleared == [["dm-\(peer.id)", "verify-\(peer.id)"]])
+
+        // A contact's alerts can be filed under its long or short ID.
+        let noiseKey = Data(repeating: 0x5A, count: 32)
+        let contact = PeerID(hexData: noiseKey)
+        let short = contact.toShort()
+        cleared = []
+        vm.setInboxConversationUnread(false, for: contact, pinKey: contact.id)
+        #expect(cleared == [[
+            "dm-\(contact.id)", "verify-\(contact.id)",
+            "dm-\(short.id)", "verify-\(short.id)",
+            "dm-\(noiseKey.sha256Fingerprint())"
+        ]])
+
+        let group = PeerID(groupID: Data(repeating: 0x42, count: 16))
+        cleared = []
+        vm.setInboxConversationUnread(false, for: group, pinKey: group.id)
+        #expect(cleared == [["group-\(group.id)"]])
 
         vm.selectedPrivateChatPeer = peer
         vm.deleteInboxConversation(peerID: peer, pinKey: peer.id, isGroup: false)

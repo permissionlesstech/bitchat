@@ -81,18 +81,28 @@ extension ChatViewModel {
             }
         }
         if !unread {
-            var threads: Set<String> = []
-            for target in targetPeerIDs {
-                if target.isGroup {
-                    threads.insert(NotificationService.groupThreadID(for: target))
-                } else {
-                    threads.insert(NotificationService.directThreadID(for: target.id))
-                    threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: target)))
-                }
+            let threads = targetPeerIDs.reduce(into: Set<String>()) { threads, target in
+                threads.formUnion(inboxNotificationThreadIDs(for: target))
             }
             notificationService.removeDeliveredNotifications(forThreadIdentifiers: threads)
         }
         flushPersistedPrivateHistorySynchronously()
+    }
+
+    /// Every thread a chat's alerts may sit under: they can be filed under any
+    /// of the peer's IDs, not just the one the chat now uses.
+    private func inboxNotificationThreadIDs(for peerID: PeerID) -> Set<String> {
+        if peerID.isGroup {
+            return [NotificationService.groupThreadID(for: peerID)]
+        }
+        let aliases = peerUnreadAliases(for: peerID)
+        let ids = [peerID, aliases.noiseKeyPeerID, aliases.nostrPeerID].compactMap { $0 }
+        var threads: Set<String> = [NotificationService.directThreadID(for: canonicalMuteKey(for: peerID))]
+        for id in ids.flatMap({ [$0, $0.toShort()] }) {
+            threads.insert(NotificationService.directThreadID(for: id.id))
+            threads.insert(NotificationService.verificationThreadID(for: id))
+        }
+        return threads
     }
 
     /// Deletes a chat from the Chats inbox: leaves the group (for groups) or
