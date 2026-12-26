@@ -255,7 +255,7 @@ struct FriendInvite: Equatable, Sendable {
 
     /// Share sheet text using the Universal Link (`https://bitchat.free/invite#...`)
     /// so it auto-linkifies in SMS, iMessage, and other apps and opens bitchat
-    /// directly (or falls back to the App Store landing page).
+    /// directly (or falls back to the landing page offering the App Store and Google Play).
     var sharePayloadText: String {
         let link = universalURL?.absoluteString ?? deepLinkURL?.absoluteString ?? ""
         return Self.sharePayloadText(
@@ -263,8 +263,8 @@ struct FriendInvite: Equatable, Sendable {
             link: link,
             format: String(
                 localized: "friend_invite.share_payload",
-                defaultValue: "Add me (@%1$@) on bitchat to chat privately — even offline:\n%2$@\n\nGet bitchat: %3$@",
-                comment: "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL"
+                defaultValue: "Add me (@%1$@) on bitchat to chat privately — even offline:\n%2$@\n\nGet bitchat: %3$@ / %4$@",
+                comment: "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL, %4$@ is Google Play URL"
             )
         )
     }
@@ -273,7 +273,7 @@ struct FriendInvite: Equatable, Sendable {
     /// arguments of right-to-left formats (`ar`, `ckb`, `fa`, `he`, `ps`, `ur`)
     /// in BiDi isolates (`U+2068…U+2069`), which truncate `NSDataDetector` links.
     static func sharePayloadText(nickname: String, link: String, format: String) -> String {
-        String(format: format, locale: nil, nickname, link, ChannelShare.appStoreURL)
+        String(format: format, locale: nil, nickname, link, ChannelShare.appStoreURL, ChannelShare.playStoreURL)
     }
 
     /// Encodes a backwards-compatible `[FAVORITED]` notification carrying this
