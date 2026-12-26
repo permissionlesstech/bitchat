@@ -127,6 +127,21 @@ struct BLEMeshEngineTests {
         return completed.wait(timeout: .now() + timeout)
     }
 
+    /// Blocks `queue` until the caller signals the returned semaphore. The
+    /// stall has no time limit on purpose: with a limit shorter than the one in
+    /// `runOffDispatchPool`, a call that waits for `queue` returns in time, and
+    /// the test passes.
+    private func stall(_ queue: DispatchQueue) -> DispatchSemaphore {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        queue.async {
+            entered.signal()
+            release.wait()
+        }
+        #expect(entered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        return release
+    }
+
     @Test("readLinkState, snapshots, gossip hasSyncTargets, and connectivity checks never block when bleQueue is stalled")
     func readLinkStateAndSnapshotsNeverBlockOnStalledBLEQueue() {
         let service = makeService()
@@ -140,13 +155,7 @@ struct BLEMeshEngineTests {
             service.linkLayer.characteristic = publishedChar
         }
 
-        let enteredBLEQueue = DispatchSemaphore(value: 0)
-        let releaseBLEQueue = DispatchSemaphore(value: 0)
-        service.bleQueue.async {
-            enteredBLEQueue.signal()
-            _ = releaseBLEQueue.wait(timeout: .now() + 20.0)
-        }
-        #expect(enteredBLEQueue.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        let releaseBLEQueue = stall(service.bleQueue)
         defer { releaseBLEQueue.signal() }
 
         let results = Mutex((snapshotHadChar: false, hasSyncTargets: true))
@@ -174,13 +183,7 @@ struct BLEMeshEngineTests {
     @Test("startMaintenanceTimer and startServices never block when bleQueue is stalled")
     func startMaintenanceTimerAndStartServicesNeverBlockOnStalledBLEQueue() {
         let service = makeService()
-        let enteredBLEQueue = DispatchSemaphore(value: 0)
-        let releaseBLEQueue = DispatchSemaphore(value: 0)
-        service.bleQueue.async {
-            enteredBLEQueue.signal()
-            _ = releaseBLEQueue.wait(timeout: .now() + 20.0)
-        }
-        #expect(enteredBLEQueue.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+        let releaseBLEQueue = stall(service.bleQueue)
         defer { releaseBLEQueue.signal() }
 
         let status = runOffDispatchPool {
@@ -210,20 +213,8 @@ struct BLEMeshEngineTests {
 
         // 1. Normal path (no pending reload): must short-circuit without touching messageQueue or bleQueue.
         do {
-            let bleEntered = DispatchSemaphore(value: 0)
-            let bleRelease = DispatchSemaphore(value: 0)
-            let msgEntered = DispatchSemaphore(value: 0)
-            let msgRelease = DispatchSemaphore(value: 0)
-            service.bleQueue.async {
-                bleEntered.signal()
-                _ = bleRelease.wait(timeout: .now() + 20.0)
-            }
-            service.messageQueue.async {
-                msgEntered.signal()
-                _ = msgRelease.wait(timeout: .now() + 20.0)
-            }
-            #expect(bleEntered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
-            #expect(msgEntered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+            let bleRelease = stall(service.bleQueue)
+            let msgRelease = stall(service.messageQueue)
             defer {
                 bleRelease.signal()
                 msgRelease.signal()
@@ -256,13 +247,7 @@ struct BLEMeshEngineTests {
 
         keychain.simulatedReadError = nil
         do {
-            let msgEntered = DispatchSemaphore(value: 0)
-            let msgRelease = DispatchSemaphore(value: 0)
-            service.messageQueue.async {
-                msgEntered.signal()
-                _ = msgRelease.wait(timeout: .now() + 20.0)
-            }
-            #expect(msgEntered.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+            let msgRelease = stall(service.messageQueue)
             defer { msgRelease.signal() }
 
             let asyncRetryStatus = runOffDispatchPool {
