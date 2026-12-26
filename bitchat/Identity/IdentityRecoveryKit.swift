@@ -420,7 +420,8 @@ enum IdentityRecoveryKit {
         favorites providedFavorites: FavoritesPersistenceService? = nil,
         groupStore: GroupStore? = nil,
         onNicknameRestored: ((String) -> Void)? = nil,
-        onDidReplaceIdentity: ((Bool) -> Void)? = nil
+        onDidReplaceIdentity: ((Bool) -> Void)? = nil,
+        onFavoritesPersistenceBlocked: (() -> Void)? = nil
     ) throws -> NostrIdentity? {
         let favorites = providedFavorites ?? .shared
         try validateKeyMaterial(payload)
@@ -509,7 +510,7 @@ enum IdentityRecoveryKit {
             }
         }
 
-        favorites.importBackupRelationships(payload.favorites)
+        let favoritesPersisted = favorites.importBackupRelationships(payload.favorites)
 
         if let groupStore {
             groupStore.restoreFromBackupBatch(payload.groups.map { ($0.group, $0.symmetricKey) })
@@ -517,6 +518,9 @@ enum IdentityRecoveryKit {
 
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onNicknameRestored?(payload.nickname)
+        }
+        if !favoritesPersisted {
+            onFavoritesPersistenceBlocked?()
         }
         onDidReplaceIdentity?(isReplacingDifferentIdentity)
         return previousNostrIdentity
