@@ -370,6 +370,10 @@ extension ChatViewModel {
                 timestamp: timestamp
             )
 
+        case let .cashuBroadcastReceived(peerID, nickname, noiseKey, signingKey, cancel, payload):
+            guard !isPeerBlocked(peerID) else { return }
+            CashuNearby.shared.handleBroadcast(cancel: cancel, payload, from: peerID, name: nickname, noiseKey: noiseKey, signingKey: signingKey)
+
         case .peerConnected(let peerID):
             transportEventCoordinator.didConnectToPeerSynchronously(peerID)
             mediaTransferCoordinator.peerDidReconnect(peerID)
@@ -405,6 +409,7 @@ extension ChatViewModel {
 
         case .bluetoothStateUpdated(let state):
             updateBluetoothState(state)
+            CashuNearby.shared.bluetoothOff = [.poweredOff, .unauthorized, .unsupported].contains(state)
         }
     }
 

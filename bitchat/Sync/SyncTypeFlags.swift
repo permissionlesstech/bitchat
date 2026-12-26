@@ -62,6 +62,8 @@ struct SyncTypeFlags: OptionSet {
         // never in radio range collect tag blocks, turning a local presence
         // beacon into a network-wide one.
         case .announceV2: return nil
+        // A payment request is worth something only while its receiver repeats it.
+        case .cashuPaymentRequest, .cashuPaymentCancel: return nil
         // Prekey bundles gossip like board posts. The bitfield is a
         // wire-tolerant little-endian UInt64 (1-8 bytes, unknown high bits
         // ignored by `type(forBit:)`), so bits 8+ need no format change: old
@@ -113,7 +115,8 @@ struct SyncTypeFlags: OptionSet {
         case .announce, .message, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage:
             return true
         case .leave, .noiseHandshake, .noiseEncrypted, .fragment, .requestSync,
-             .courierEnvelope, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2:
+             .courierEnvelope, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2,
+             .cashuPaymentRequest, .cashuPaymentCancel:
             return false
         }
     }

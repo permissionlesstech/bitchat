@@ -43,6 +43,7 @@
 /// | noiseHandshake               | 96 B (XX with empty payloads, both platforms)                | 4 KiB              |
 /// | leave                        | ≤ 255 B: empty on iOS, nickname from Android Wi-Fi Aware     | 4 KiB              |
 /// | ping, pong                   | 9 B (iOS only)                                               | 4 KiB              |
+/// | cashuPaymentRequest, -Cancel | ~1 KB: request id + NUT-18 request naming 8 mints            | 4 KiB              |
 /// | unknown / future types       | a v1 frame (65,535 B); decoded but not relayed               | 128 KiB            |
 ///
 /// A future type that needs more than a v1 frame must be added here before it
@@ -110,7 +111,8 @@ public enum PacketPayloadLimits {
         case .fragment:
             return fragmentBytes
         case .announce, .announceV2, .leave, .boardPost, .prekeyBundle,
-             .voiceFrame, .noiseHandshake, .ping, .pong:
+             .voiceFrame, .noiseHandshake, .ping, .pong,
+             .cashuPaymentRequest, .cashuPaymentCancel:
             return controlBytes
         }
     }

@@ -46,6 +46,9 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// Connected external LoRa radio bridge (Meshtastic BLE GATT or RNode KISS)
     /// capable of long-range off-grid packet relay across separated BLE meshes.
     public static let loraBridge = PeerCapabilities(rawValue: 1 << 12)
+    /// Speaks the Cashu nearby payment messages (docs/cashu-nearby.md), including the direct
+    /// `SELECT`. Bits 20–22 were used by unreleased test builds and are not reassigned.
+    public static let cashuNearby = PeerCapabilities(rawValue: 1 << 23)
 
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.

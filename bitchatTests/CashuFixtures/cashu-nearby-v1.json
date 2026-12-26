@@ -1,0 +1,1424 @@
+{
+ "comment": "Synthetic. Written by tools/testing/generate_cashu_nearby_vectors.py in bitchat-android; do not edit by hand.",
+ "emoji": {
+  "domain": "cashu-nearby-sas-v2",
+  "commitDomain": "cashu-nearby-sas-commit-v2",
+  "list": [
+   {
+    "e": "🐶",
+    "l": "Dog"
+   },
+   {
+    "e": "🐱",
+    "l": "Cat"
+   },
+   {
+    "e": "🐭",
+    "l": "Mouse"
+   },
+   {
+    "e": "🐹",
+    "l": "Hamster"
+   },
+   {
+    "e": "🐰",
+    "l": "Rabbit"
+   },
+   {
+    "e": "🦊",
+    "l": "Fox"
+   },
+   {
+    "e": "🐻",
+    "l": "Bear"
+   },
+   {
+    "e": "🐼",
+    "l": "Panda"
+   },
+   {
+    "e": "🐨",
+    "l": "Koala"
+   },
+   {
+    "e": "🐯",
+    "l": "Tiger"
+   },
+   {
+    "e": "🦁",
+    "l": "Lion"
+   },
+   {
+    "e": "🐮",
+    "l": "Cow"
+   },
+   {
+    "e": "🐷",
+    "l": "Pig"
+   },
+   {
+    "e": "🐸",
+    "l": "Frog"
+   },
+   {
+    "e": "🐵",
+    "l": "Monkey"
+   },
+   {
+    "e": "🐔",
+    "l": "Chicken"
+   },
+   {
+    "e": "🐧",
+    "l": "Penguin"
+   },
+   {
+    "e": "🐦",
+    "l": "Bird"
+   },
+   {
+    "e": "🦆",
+    "l": "Duck"
+   },
+   {
+    "e": "🦅",
+    "l": "Eagle"
+   },
+   {
+    "e": "🦉",
+    "l": "Owl"
+   },
+   {
+    "e": "🦇",
+    "l": "Bat"
+   },
+   {
+    "e": "🐺",
+    "l": "Wolf"
+   },
+   {
+    "e": "🐗",
+    "l": "Boar"
+   },
+   {
+    "e": "🐴",
+    "l": "Horse"
+   },
+   {
+    "e": "🦄",
+    "l": "Unicorn"
+   },
+   {
+    "e": "🐝",
+    "l": "Bee"
+   },
+   {
+    "e": "🐛",
+    "l": "Caterpillar"
+   },
+   {
+    "e": "🦋",
+    "l": "Butterfly"
+   },
+   {
+    "e": "🐌",
+    "l": "Snail"
+   },
+   {
+    "e": "🐞",
+    "l": "Ladybug"
+   },
+   {
+    "e": "🐜",
+    "l": "Ant"
+   },
+   {
+    "e": "🦂",
+    "l": "Scorpion"
+   },
+   {
+    "e": "🐢",
+    "l": "Turtle"
+   },
+   {
+    "e": "🐍",
+    "l": "Snake"
+   },
+   {
+    "e": "🦎",
+    "l": "Lizard"
+   },
+   {
+    "e": "🦖",
+    "l": "Dinosaur"
+   },
+   {
+    "e": "🐙",
+    "l": "Octopus"
+   },
+   {
+    "e": "🦑",
+    "l": "Squid"
+   },
+   {
+    "e": "🦐",
+    "l": "Shrimp"
+   },
+   {
+    "e": "🦀",
+    "l": "Crab"
+   },
+   {
+    "e": "🐠",
+    "l": "Fish"
+   },
+   {
+    "e": "🐬",
+    "l": "Dolphin"
+   },
+   {
+    "e": "🐳",
+    "l": "Whale"
+   },
+   {
+    "e": "🦈",
+    "l": "Shark"
+   },
+   {
+    "e": "🐊",
+    "l": "Crocodile"
+   },
+   {
+    "e": "🐆",
+    "l": "Leopard"
+   },
+   {
+    "e": "🦓",
+    "l": "Zebra"
+   },
+   {
+    "e": "🦍",
+    "l": "Gorilla"
+   },
+   {
+    "e": "🐘",
+    "l": "Elephant"
+   },
+   {
+    "e": "🦏",
+    "l": "Rhino"
+   },
+   {
+    "e": "🐪",
+    "l": "Camel"
+   },
+   {
+    "e": "🦒",
+    "l": "Giraffe"
+   },
+   {
+    "e": "🐑",
+    "l": "Sheep"
+   },
+   {
+    "e": "🐐",
+    "l": "Goat"
+   },
+   {
+    "e": "🦌",
+    "l": "Deer"
+   },
+   {
+    "e": "🦔",
+    "l": "Hedgehog"
+   },
+   {
+    "e": "🐉",
+    "l": "Dragon"
+   },
+   {
+    "e": "🦃",
+    "l": "Turkey"
+   },
+   {
+    "e": "🍎",
+    "l": "Apple"
+   },
+   {
+    "e": "🍐",
+    "l": "Pear"
+   },
+   {
+    "e": "🍊",
+    "l": "Orange"
+   },
+   {
+    "e": "🍋",
+    "l": "Lemon"
+   },
+   {
+    "e": "🍌",
+    "l": "Banana"
+   },
+   {
+    "e": "🍉",
+    "l": "Watermelon"
+   },
+   {
+    "e": "🍇",
+    "l": "Grapes"
+   },
+   {
+    "e": "🍓",
+    "l": "Strawberry"
+   },
+   {
+    "e": "🍒",
+    "l": "Cherries"
+   },
+   {
+    "e": "🍍",
+    "l": "Pineapple"
+   },
+   {
+    "e": "🥝",
+    "l": "Kiwi"
+   },
+   {
+    "e": "🥥",
+    "l": "Coconut"
+   },
+   {
+    "e": "🥑",
+    "l": "Avocado"
+   },
+   {
+    "e": "🍆",
+    "l": "Eggplant"
+   },
+   {
+    "e": "🥔",
+    "l": "Potato"
+   },
+   {
+    "e": "🥕",
+    "l": "Carrot"
+   },
+   {
+    "e": "🌽",
+    "l": "Corn"
+   },
+   {
+    "e": "🥒",
+    "l": "Cucumber"
+   },
+   {
+    "e": "🥦",
+    "l": "Broccoli"
+   },
+   {
+    "e": "🍄",
+    "l": "Mushroom"
+   },
+   {
+    "e": "🥜",
+    "l": "Peanuts"
+   },
+   {
+    "e": "🍞",
+    "l": "Bread"
+   },
+   {
+    "e": "🥐",
+    "l": "Croissant"
+   },
+   {
+    "e": "🥖",
+    "l": "Baguette"
+   },
+   {
+    "e": "🥨",
+    "l": "Pretzel"
+   },
+   {
+    "e": "🥞",
+    "l": "Pancakes"
+   },
+   {
+    "e": "🧀",
+    "l": "Cheese"
+   },
+   {
+    "e": "🍗",
+    "l": "Drumstick"
+   },
+   {
+    "e": "🥓",
+    "l": "Bacon"
+   },
+   {
+    "e": "🍔",
+    "l": "Burger"
+   },
+   {
+    "e": "🍟",
+    "l": "Fries"
+   },
+   {
+    "e": "🍕",
+    "l": "Pizza"
+   },
+   {
+    "e": "🌭",
+    "l": "Hotdog"
+   },
+   {
+    "e": "🥪",
+    "l": "Sandwich"
+   },
+   {
+    "e": "🌮",
+    "l": "Taco"
+   },
+   {
+    "e": "🌯",
+    "l": "Burrito"
+   },
+   {
+    "e": "🥚",
+    "l": "Egg"
+   },
+   {
+    "e": "🥗",
+    "l": "Salad"
+   },
+   {
+    "e": "🍿",
+    "l": "Popcorn"
+   },
+   {
+    "e": "🍝",
+    "l": "Spaghetti"
+   },
+   {
+    "e": "🍜",
+    "l": "Noodles"
+   },
+   {
+    "e": "🍣",
+    "l": "Sushi"
+   },
+   {
+    "e": "🍦",
+    "l": "Ice cream"
+   },
+   {
+    "e": "🍩",
+    "l": "Donut"
+   },
+   {
+    "e": "🍪",
+    "l": "Cookie"
+   },
+   {
+    "e": "🎂",
+    "l": "Cake"
+   },
+   {
+    "e": "🥧",
+    "l": "Pie"
+   },
+   {
+    "e": "🍫",
+    "l": "Chocolate"
+   },
+   {
+    "e": "🍬",
+    "l": "Candy"
+   },
+   {
+    "e": "🍭",
+    "l": "Lollipop"
+   },
+   {
+    "e": "🍯",
+    "l": "Honey"
+   },
+   {
+    "e": "☕",
+    "l": "Coffee"
+   },
+   {
+    "e": "🥛",
+    "l": "Milk"
+   },
+   {
+    "e": "🍺",
+    "l": "Beer"
+   },
+   {
+    "e": "🍷",
+    "l": "Wine"
+   },
+   {
+    "e": "🥟",
+    "l": "Dumpling"
+   },
+   {
+    "e": "🌞",
+    "l": "Sun"
+   },
+   {
+    "e": "🌙",
+    "l": "Moon"
+   },
+   {
+    "e": "⭐",
+    "l": "Star"
+   },
+   {
+    "e": "⚡",
+    "l": "Lightning"
+   },
+   {
+    "e": "🔥",
+    "l": "Fire"
+   },
+   {
+    "e": "💧",
+    "l": "Drop"
+   },
+   {
+    "e": "🌊",
+    "l": "Wave"
+   },
+   {
+    "e": "🌈",
+    "l": "Rainbow"
+   },
+   {
+    "e": "☔",
+    "l": "Umbrella"
+   },
+   {
+    "e": "⛄",
+    "l": "Snowman"
+   },
+   {
+    "e": "🌵",
+    "l": "Cactus"
+   },
+   {
+    "e": "🌳",
+    "l": "Tree"
+   },
+   {
+    "e": "🌴",
+    "l": "Palm"
+   },
+   {
+    "e": "🍀",
+    "l": "Clover"
+   },
+   {
+    "e": "🍁",
+    "l": "Leaf"
+   },
+   {
+    "e": "🌻",
+    "l": "Sunflower"
+   },
+   {
+    "e": "🌹",
+    "l": "Rose"
+   },
+   {
+    "e": "🌷",
+    "l": "Tulip"
+   },
+   {
+    "e": "🌸",
+    "l": "Blossom"
+   },
+   {
+    "e": "🌍",
+    "l": "Globe"
+   },
+   {
+    "e": "🌋",
+    "l": "Volcano"
+   },
+   {
+    "e": "🗻",
+    "l": "Mountain"
+   },
+   {
+    "e": "⛅",
+    "l": "Cloud"
+   },
+   {
+    "e": "🌀",
+    "l": "Spiral"
+   },
+   {
+    "e": "🎄",
+    "l": "Christmas tree"
+   },
+   {
+    "e": "⚽",
+    "l": "Soccer"
+   },
+   {
+    "e": "🏀",
+    "l": "Basketball"
+   },
+   {
+    "e": "🏈",
+    "l": "Football"
+   },
+   {
+    "e": "⚾",
+    "l": "Baseball"
+   },
+   {
+    "e": "🎾",
+    "l": "Tennis"
+   },
+   {
+    "e": "🏐",
+    "l": "Volleyball"
+   },
+   {
+    "e": "🎱",
+    "l": "Billiards"
+   },
+   {
+    "e": "🏓",
+    "l": "Ping pong"
+   },
+   {
+    "e": "🥊",
+    "l": "Boxing"
+   },
+   {
+    "e": "⛳",
+    "l": "Golf"
+   },
+   {
+    "e": "🎣",
+    "l": "Fishing"
+   },
+   {
+    "e": "🎿",
+    "l": "Ski"
+   },
+   {
+    "e": "🛷",
+    "l": "Sled"
+   },
+   {
+    "e": "🏆",
+    "l": "Trophy"
+   },
+   {
+    "e": "🥇",
+    "l": "Medal"
+   },
+   {
+    "e": "🎲",
+    "l": "Dice"
+   },
+   {
+    "e": "🎮",
+    "l": "Controller"
+   },
+   {
+    "e": "🎳",
+    "l": "Bowling"
+   },
+   {
+    "e": "🎸",
+    "l": "Guitar"
+   },
+   {
+    "e": "🎹",
+    "l": "Piano"
+   },
+   {
+    "e": "🎺",
+    "l": "Trumpet"
+   },
+   {
+    "e": "🎻",
+    "l": "Violin"
+   },
+   {
+    "e": "🥁",
+    "l": "Drum"
+   },
+   {
+    "e": "🎷",
+    "l": "Saxophone"
+   },
+   {
+    "e": "🎤",
+    "l": "Microphone"
+   },
+   {
+    "e": "🎧",
+    "l": "Headphones"
+   },
+   {
+    "e": "🎨",
+    "l": "Paint"
+   },
+   {
+    "e": "🎬",
+    "l": "Movie"
+   },
+   {
+    "e": "🎪",
+    "l": "Circus"
+   },
+   {
+    "e": "🎈",
+    "l": "Balloon"
+   },
+   {
+    "e": "🎉",
+    "l": "Party"
+   },
+   {
+    "e": "🎁",
+    "l": "Gift"
+   },
+   {
+    "e": "🎃",
+    "l": "Pumpkin"
+   },
+   {
+    "e": "👑",
+    "l": "Crown"
+   },
+   {
+    "e": "🎩",
+    "l": "Top hat"
+   },
+   {
+    "e": "👓",
+    "l": "Glasses"
+   },
+   {
+    "e": "👟",
+    "l": "Sneaker"
+   },
+   {
+    "e": "👢",
+    "l": "Boot"
+   },
+   {
+    "e": "👜",
+    "l": "Handbag"
+   },
+   {
+    "e": "🎒",
+    "l": "Backpack"
+   },
+   {
+    "e": "💍",
+    "l": "Ring"
+   },
+   {
+    "e": "💎",
+    "l": "Gem"
+   },
+   {
+    "e": "🔑",
+    "l": "Key"
+   },
+   {
+    "e": "🔒",
+    "l": "Lock"
+   },
+   {
+    "e": "🔔",
+    "l": "Bell"
+   },
+   {
+    "e": "🔦",
+    "l": "Flashlight"
+   },
+   {
+    "e": "💡",
+    "l": "Light bulb"
+   },
+   {
+    "e": "📷",
+    "l": "Camera"
+   },
+   {
+    "e": "💻",
+    "l": "Laptop"
+   },
+   {
+    "e": "⌚",
+    "l": "Watch"
+   },
+   {
+    "e": "⏰",
+    "l": "Alarm clock"
+   },
+   {
+    "e": "⌛",
+    "l": "Hourglass"
+   },
+   {
+    "e": "📚",
+    "l": "Books"
+   },
+   {
+    "e": "📌",
+    "l": "Pin"
+   },
+   {
+    "e": "📎",
+    "l": "Paperclip"
+   },
+   {
+    "e": "📦",
+    "l": "Box"
+   },
+   {
+    "e": "📮",
+    "l": "Mailbox"
+   },
+   {
+    "e": "🔨",
+    "l": "Hammer"
+   },
+   {
+    "e": "🔧",
+    "l": "Wrench"
+   },
+   {
+    "e": "🔬",
+    "l": "Microscope"
+   },
+   {
+    "e": "🔭",
+    "l": "Telescope"
+   },
+   {
+    "e": "📡",
+    "l": "Satellite dish"
+   },
+   {
+    "e": "🚪",
+    "l": "Door"
+   },
+   {
+    "e": "🛁",
+    "l": "Bathtub"
+   },
+   {
+    "e": "🚿",
+    "l": "Shower"
+   },
+   {
+    "e": "🏮",
+    "l": "Lantern"
+   },
+   {
+    "e": "⚓",
+    "l": "Anchor"
+   },
+   {
+    "e": "🗿",
+    "l": "Statue"
+   },
+   {
+    "e": "🏰",
+    "l": "Castle"
+   },
+   {
+    "e": "🏠",
+    "l": "House"
+   },
+   {
+    "e": "⛺",
+    "l": "Tent"
+   },
+   {
+    "e": "🎡",
+    "l": "Ferris wheel"
+   },
+   {
+    "e": "🎢",
+    "l": "Roller coaster"
+   },
+   {
+    "e": "🎠",
+    "l": "Carousel"
+   },
+   {
+    "e": "⛲",
+    "l": "Fountain"
+   },
+   {
+    "e": "🗼",
+    "l": "Tower"
+   },
+   {
+    "e": "🌉",
+    "l": "Bridge"
+   },
+   {
+    "e": "🚗",
+    "l": "Car"
+   },
+   {
+    "e": "🚕",
+    "l": "Taxi"
+   },
+   {
+    "e": "🚌",
+    "l": "Bus"
+   },
+   {
+    "e": "🚑",
+    "l": "Ambulance"
+   },
+   {
+    "e": "🚒",
+    "l": "Fire engine"
+   },
+   {
+    "e": "🚜",
+    "l": "Tractor"
+   },
+   {
+    "e": "🚲",
+    "l": "Bicycle"
+   },
+   {
+    "e": "🛴",
+    "l": "Scooter"
+   },
+   {
+    "e": "🚂",
+    "l": "Train"
+   },
+   {
+    "e": "🚁",
+    "l": "Helicopter"
+   },
+   {
+    "e": "🚀",
+    "l": "Rocket"
+   },
+   {
+    "e": "🛸",
+    "l": "UFO"
+   },
+   {
+    "e": "⛵",
+    "l": "Sailboat"
+   },
+   {
+    "e": "🛶",
+    "l": "Canoe"
+   },
+   {
+    "e": "🚢",
+    "l": "Ship"
+   },
+   {
+    "e": "🚦",
+    "l": "Traffic light"
+   },
+   {
+    "e": "🚧",
+    "l": "Barrier"
+   },
+   {
+    "e": "🔮",
+    "l": "Crystal ball"
+   },
+   {
+    "e": "🏹",
+    "l": "Bow and arrow"
+   },
+   {
+    "e": "👻",
+    "l": "Ghost"
+   },
+   {
+    "e": "👽",
+    "l": "Alien"
+   },
+   {
+    "e": "🤖",
+    "l": "Robot"
+   },
+   {
+    "e": "🧦",
+    "l": "Socks"
+   },
+   {
+    "e": "🧣",
+    "l": "Scarf"
+   },
+   {
+    "e": "🧤",
+    "l": "Gloves"
+   },
+   {
+    "e": "🧥",
+    "l": "Coat"
+   },
+   {
+    "e": "👕",
+    "l": "Shirt"
+   },
+   {
+    "e": "👖",
+    "l": "Jeans"
+   },
+   {
+    "e": "👗",
+    "l": "Dress"
+   },
+   {
+    "e": "💄",
+    "l": "Lipstick"
+   },
+   {
+    "e": "🎫",
+    "l": "Ticket"
+   },
+   {
+    "e": "🔋",
+    "l": "Battery"
+   },
+   {
+    "e": "🔌",
+    "l": "Plug"
+   },
+   {
+    "e": "💾",
+    "l": "Floppy disk"
+   },
+   {
+    "e": "💿",
+    "l": "Disc"
+   },
+   {
+    "e": "📺",
+    "l": "Television"
+   },
+   {
+    "e": "📻",
+    "l": "Radio"
+   },
+   {
+    "e": "🛒",
+    "l": "Cart"
+   },
+   {
+    "e": "🎵",
+    "l": "Music"
+   }
+  ],
+  "vectors": [
+   {
+    "handshakeHash": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "id": "req-1",
+    "payerNonce": "1111111111111111111111111111111111111111111111111111111111111111",
+    "receiverNonce": "2222222222222222222222222222222222222222222222222222222222222222",
+    "commit": "72f238a55abec8dc7ad850e0b44e4bca3cd01466866c5d2bfebf7495242b405c",
+    "indexes": [
+     160,
+     196,
+     15,
+     135
+    ],
+    "labels": [
+     "Trumpet",
+     "Mailbox",
+     "Chicken",
+     "Volcano"
+    ]
+   },
+   {
+    "handshakeHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "id": "0f1e2d3c4b5a6978",
+    "payerNonce": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "receiverNonce": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "commit": "b2b4e979f0e342bf4bb8370028f08730fb80df270e94d16d3b7dc74a1cc8d8ed",
+    "indexes": [
+     7,
+     159,
+     177,
+     151
+    ],
+    "labels": [
+     "Panda",
+     "Piano",
+     "Boot",
+     "Ski"
+    ]
+   }
+  ]
+ },
+ "requests": [
+  {
+   "name": "any amount, any mint, as the wallet sends it",
+   "fields": {
+    "id": "635f9461",
+    "unit": "sat",
+    "noiseKey": "78194dc84bcbb8984d0e78f76920b016eb2664473e00a7fee0ebc61458167a3a",
+    "signingKey": "ac591c8555fcc4f65973359b9f66f9fd301d2de850363f79b9fc993f293300bc"
+   },
+   "creq": "creqAo2FpaDYzNWY5NDYxYXVjc2F0YXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw"
+  },
+  {
+   "name": "fixed amount, single use, one mint",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "amount": 2100,
+    "unit": "sat",
+    "singleUse": true,
+    "mints": [
+     "https://testnut.cashu.space"
+    ],
+    "noiseKey": "78194dc84bcbb8984d0e78f76920b016eb2664473e00a7fee0ebc61458167a3a",
+    "signingKey": "ac591c8555fcc4f65973359b9f66f9fd301d2de850363f79b9fc993f293300bc"
+   },
+   "creq": "creqApmFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw"
+  },
+  {
+   "name": "two mints and a description",
+   "fields": {
+    "id": "req-123",
+    "amount": 70000,
+    "unit": "sat",
+    "mints": [
+     "https://testnut.cashu.space",
+     "https://mint.example.com"
+    ],
+    "description": "Espresso",
+    "noiseKey": "78194dc84bcbb8984d0e78f76920b016eb2664473e00a7fee0ebc61458167a3a",
+    "signingKey": "ac591c8555fcc4f65973359b9f66f9fd301d2de850363f79b9fc993f293300bc"
+   },
+   "creq": "creqApmFpZ3JlcS0xMjNhYRoAARFwYXVjc2F0YW2CeBtodHRwczovL3Rlc3RudXQuY2FzaHUuc3BhY2V4GGh0dHBzOi8vbWludC5leGFtcGxlLmNvbWFkaEVzcHJlc3NvYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw"
+  }
+ ],
+ "requestsTolerated": [
+  {
+   "name": "members this version does not know are ignored",
+   "id": "0f1e2d3c4b5a6978",
+   "amount": 2100,
+   "creq": "creqAqGFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiY2NhdHSjYWt4QjAyYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFmgWthbmRyb2lkLXJrcGJteBkD_2J6eoIBYXg"
+  }
+ ],
+ "requestRejects": [
+  {
+   "name": "not a request",
+   "creq": "cashuBo2Ft"
+  },
+  {
+   "name": "not CBOR",
+   "creq": "creqA____"
+  },
+  {
+   "name": "trailing bytes",
+   "creq": "creqAomFpYXhhdIAA"
+  },
+  {
+   "name": "nested deeper than 16",
+   "creq": "creqAgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgQA"
+  },
+  {
+   "name": "array longer than its bytes",
+   "creq": "creqAm39_f39_f39_"
+  }
+ ],
+ "requestsWithoutTransport": [
+  {
+   "name": "no bitchat transport",
+   "creq": "creqAo2FpYXhhdWNzYXRhdIGiYXRlbm9zdHJhYWpucHJvZmlsZTF4"
+  },
+  {
+   "name": "noise key is not 32 bytes of hex",
+   "creq": "creqApmFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXg-NzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2FhZ4GCYXN4QGFjNTkxYzg1NTVmY2M0ZjY1OTczMzU5YjlmNjZmOWZkMzAxZDJkZTg1MDM2M2Y3OWI5ZmM5OTNmMjkzMzAwYmM"
+  }
+ ],
+ "messages": [
+  {
+   "name": "request broadcast",
+   "type": "request",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "creq": "creqApmFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw"
+   },
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977"
+  },
+  {
+   "name": "request broadcast with expiry",
+   "type": "request",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "creq": "creqApmFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw",
+    "expires": 1900000000
+   },
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977030800000000713fb300"
+  },
+  {
+   "name": "cancel broadcast",
+   "type": "cancel",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978"
+   },
+   "hex": "011030663165326433633462356136393738"
+  },
+  {
+   "name": "select",
+   "type": "select",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "direct": false
+   },
+   "hex": "011030663165326433633462356136393738"
+  },
+  {
+   "name": "select with the emoji commitment",
+   "type": "select",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "direct": false,
+    "sas": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+   },
+   "hex": "0110306631653264336334623561363937380220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  {
+   "name": "select without a broadcast (bitchat extension)",
+   "type": "select",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "direct": true
+   },
+   "hex": "011030663165326433633462356136393738e00101"
+  },
+  {
+   "name": "offer",
+   "type": "offer",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "creq": "creqApmFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw"
+   },
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977"
+  },
+  {
+   "name": "offer with the receiver's nonce",
+   "type": "offer",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "creq": "creqApmFpcDBmMWUyZDNjNGI1YTY5NzhhYRkINGF1Y3NhdGFz9WFtgXgbaHR0cHM6Ly90ZXN0bnV0LmNhc2h1LnNwYWNlYXSBo2F0Z2JpdGNoYXRhYXhANzgxOTRkYzg0YmNiYjg5ODRkMGU3OGY3NjkyMGIwMTZlYjI2NjQ0NzNlMDBhN2ZlZTBlYmM2MTQ1ODE2N2EzYWFngYJhc3hAYWM1OTFjODU1NWZjYzRmNjU5NzMzNTliOWY2NmY5ZmQzMDFkMmRlODUwMzYzZjc5YjlmYzk5M2YyOTMzMDBiYw",
+    "sas": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+   },
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d44426959770320a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  {
+   "name": "token",
+   "type": "token",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "token": "cashuBo2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Fto2Ft"
+   },
+   "hex": "0110306631653264336334623561363937380204b66361736875426f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f324674"
+  },
+  {
+   "name": "receipt accepted",
+   "type": "receipt",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "accepted",
+    "amount": 2079
+   },
+   "hex": "0110306631653264336334623561363937380201010308000000000000081f"
+  },
+  {
+   "name": "receipt rejected, not claimed",
+   "type": "receipt",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "rejected",
+    "reason": 5
+   },
+   "hex": "011030663165326433633462356136393738020102050105"
+  },
+  {
+   "name": "receipt rejected, a reason from a newer peer reads as 0",
+   "type": "receipt",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "rejected",
+    "reason": 0
+   },
+   "hex": "01103066316532643363346235613639373802010205017f"
+  },
+  {
+   "name": "receipt rejected without a reason",
+   "type": "receipt",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "rejected"
+   },
+   "hex": "011030663165326433633462356136393738020102"
+  },
+  {
+   "name": "verify started",
+   "type": "verify",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "started"
+   },
+   "hex": "011030663165326433633462356136393738020101"
+  },
+  {
+   "name": "verify started with the payer's nonce",
+   "type": "verify",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "started",
+    "sas": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+   },
+   "hex": "0110306631653264336334623561363937380201010320a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  {
+   "name": "verify matched",
+   "type": "verify",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "matched"
+   },
+   "hex": "011030663165326433633462356136393738020102"
+  },
+  {
+   "name": "verify stopped",
+   "type": "verify",
+   "fields": {
+    "id": "0f1e2d3c4b5a6978",
+    "status": "stopped"
+   },
+   "hex": "011030663165326433633462356136393738020103"
+  }
+ ],
+ "messageRejects": [
+  {
+   "name": "empty",
+   "type": "select",
+   "hex": ""
+  },
+  {
+   "name": "no request id",
+   "type": "offer",
+   "hex": "02012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977"
+  },
+  {
+   "name": "empty request id",
+   "type": "select",
+   "hex": "0100"
+  },
+  {
+   "name": "unknown member",
+   "type": "select",
+   "hex": "011030663165326433633462356136393738090101"
+  },
+  {
+   "name": "unknown member",
+   "type": "offer",
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977090101"
+  },
+  {
+   "name": "unknown member",
+   "type": "request",
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977090101"
+  },
+  {
+   "name": "length runs past the end",
+   "type": "token",
+   "hex": "01103066316532643363346235613639373802ffff6361736875426f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f3246746f324674"
+  },
+  {
+   "name": "no token",
+   "type": "token",
+   "hex": "011030663165326433633462356136393738"
+  },
+  {
+   "name": "expiry is not 8 bytes",
+   "type": "request",
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d4442695977030101"
+  },
+  {
+   "name": "unknown status",
+   "type": "receipt",
+   "hex": "011030663165326433633462356136393738020109"
+  },
+  {
+   "name": "amount of zero",
+   "type": "receipt",
+   "hex": "01103066316532643363346235613639373802010103080000000000000000"
+  },
+  {
+   "name": "retired free-text member",
+   "type": "receipt",
+   "hex": "01103066316532643363346235613639373802010204026869"
+  },
+  {
+   "name": "unknown status",
+   "type": "verify",
+   "hex": "011030663165326433633462356136393738020104"
+  },
+  {
+   "name": "no status",
+   "type": "verify",
+   "hex": "011030663165326433633462356136393738"
+  },
+  {
+   "name": "commitment is not 32 bytes",
+   "type": "select",
+   "hex": "011030663165326433633462356136393738021fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbe"
+  },
+  {
+   "name": "two commitments",
+   "type": "select",
+   "hex": "0110306631653264336334623561363937380220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf0220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  {
+   "name": "nonce is not 32 bytes",
+   "type": "offer",
+   "hex": "01103066316532643363346235613639373802012b6372657141706d46706344426d4d5755795a444e6a4e474931595459354e7a686859526b494e47463159334e686447467a39574674675867626148523063484d364c7939305a584e30626e56304c6d4e68633268314c6e4e7759574e6c595853426f3246305a324a7064474e6f59585268595868414e7a67784f54526b597a6730596d4e69596a67354f44526b4d4755334f4759334e6a6b794d4749774d545a6c596a49324e6a51304e7a4e6c4d4442684e325a6c5a54426c596d4d324d5451314f4445324e32457a5957466e67594a686333684159574d314f54466a4f4455314e575a6a597a526d4e6a55354e7a4d7a4e546c694f5759324e6d59355a6d517a4d44466b4d6d526c4f4455774d7a597a5a6a6335596a6c6d597a6b354d3259794f544d7a4d44426959770321a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00"
+  },
+  {
+   "name": "nonce is not 32 bytes",
+   "type": "verify",
+   "hex": "0110306631653264336334623561363937380201010310a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+  },
+  {
+   "name": "nonce on matched",
+   "type": "verify",
+   "hex": "0110306631653264336334623561363937380201020320a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  {
+   "name": "nonce on stopped",
+   "type": "verify",
+   "hex": "0110306631653264336334623561363937380201030320a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  {
+   "name": "unknown member",
+   "type": "cancel",
+   "hex": "011030663165326433633462356136393738020101"
+  }
+ ]
+}

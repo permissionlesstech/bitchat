@@ -57,6 +57,11 @@ public enum MessageType: UInt8 {
     /// `docs/PEER-ID-ROTATION.md`.
     case announceV2 = 0x2C
 
+    // Cashu nearby payments (docs/cashu-nearby.md), shared with the Cashu wallet app:
+    // signed broadcasts, relayed but never gossip-synced.
+    case cashuPaymentRequest = 0x30 // "Pay me": a NUT-18 request with the bitchat transport
+    case cashuPaymentCancel = 0x31  // Withdraws a payment request
+
     public var description: String {
         switch self {
         case .announce: return "announce"
@@ -76,6 +81,8 @@ public enum MessageType: UInt8 {
         case .pong: return "pong"
         case .nostrCarrier: return "nostrCarrier"
         case .voiceFrame: return "voiceFrame"
+        case .cashuPaymentRequest: return "cashuPaymentRequest"
+        case .cashuPaymentCancel: return "cashuPaymentCancel"
         }
     }
 }

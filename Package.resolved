@@ -1,0 +1,15 @@
+{
+  "originHash" : "c7442c9294d85d09349b3ed5e128998f75b1699797b6cc98f01a9738eccbfad7",
+  "pins" : [
+    {
+      "identity" : "cdk-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/cashubtc/cdk-swift",
+      "state" : {
+        "revision" : "b6ff62cd656164c897a4064a9b7b20e546b7ee5a",
+        "version" : "0.18.3"
+      }
+    }
+  ],
+  "version" : 3
+}

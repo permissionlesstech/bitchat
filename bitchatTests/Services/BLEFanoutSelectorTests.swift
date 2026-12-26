@@ -278,7 +278,8 @@ struct BLEFanoutSelectorTests {
 
     /// Voice frames and gateway/bridge carriers are never gossip-synced, so
     /// a link left out of the subset would lose them for good.
-    @Test(arguments: [MessageType.voiceFrame.rawValue, MessageType.nostrCarrier.rawValue])
+    @Test(arguments: [MessageType.voiceFrame.rawValue, MessageType.nostrCarrier.rawValue,
+                      MessageType.cashuPaymentRequest.rawValue, MessageType.cashuPaymentCancel.rawValue])
     func unsyncedLiveTypesAreNotSubsettedInDenseTopologies(packetType: UInt8) {
         let peripherals = (1...8).map { "p\($0)" }
         let centrals = (1...8).map { "c\($0)" }

@@ -100,7 +100,7 @@ enum LoRaRelayPolicy {
             maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .announce, .announceV2, .leave, .requestSync, .noiseHandshake,
              .fragment, .fileTransfer, .prekeyBundle, .ping, .pong,
-             .nostrCarrier, .voiceFrame:
+             .nostrCarrier, .voiceFrame, .cashuPaymentRequest, .cashuPaymentCancel:
             return nil
         }
 

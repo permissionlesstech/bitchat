@@ -20,7 +20,8 @@ let package = Package(
         .package(path: "localPackages/BitFoundation"),
         .package(path: "localPackages/BitLogger"),
         .package(path: "localPackages/BitNostrCore"),
-        .package(path: "localPackages/BitSecp256k1")
+        .package(path: "localPackages/BitSecp256k1"),
+        .package(url: "https://github.com/cashubtc/cdk-swift", exact: "0.18.3")
     ],
     targets: [
         .executableTarget(
@@ -28,6 +29,7 @@ let package = Package(
             dependencies: [
                 .product(name: "BitSecp256k1", package: "BitSecp256k1"),
                 .product(name: "BitNostrCore", package: "BitNostrCore"),
+                .product(name: "Cdk", package: "cdk-swift"),
                 .product(name: "BitFoundation", package: "BitFoundation"),
                 .product(name: "BitLogger", package: "BitLogger"),
                 .product(name: "Tor", package: "Arti")
@@ -78,7 +80,8 @@ let package = Package(
                 // Frozen envelopes produced by the released iOS (733098bb)
                 // and Android (b7f0b33d) private-DM implementations; prove
                 // receive compatibility independently of the local generator.
-                .process("Nostr/Fixtures")
+                .process("Nostr/Fixtures"),
+                .process("CashuFixtures")
             ]
         )
     ],

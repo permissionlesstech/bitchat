@@ -935,6 +935,37 @@ extension BLEMeshEngine {
         }
     }
 
+    /// Sends a Cashu nearby payload 1:1 over the Noise session, queueing behind a
+    /// handshake when none is established yet.
+    func sendCashuPayload(_ type: NoisePayloadType, _ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: type, data: payload).encode(), to: peerID.toShort())
+    }
+
+    func noiseHandshakeHash(for peerID: PeerID) -> Data? {
+        noiseService.getHandshakeHash(peerID)
+    }
+
+    func signingPublicKey(of peerID: PeerID) -> Data? {
+        peerRegistry.info(for: peerID.toShort())?.signingPublicKey
+    }
+
+    /// Broadcasts a signed Cashu payment request or cancel. The Cashu wallet app
+    /// expects the explicit broadcast recipient.
+    func broadcastCashu(_ type: MessageType, payload: Data) {
+        let cancel = type == .cashuPaymentCancel
+        messageQueue.async { [weak self] in
+            guard let self, !self.isPanicSuspended,
+                  let signedPacket = self.buildSignedBroadcastPacket(
+                    type: cancel ? .cashuPaymentCancel : .cashuPaymentRequest,
+                    payload: payload,
+                    recipientID: Data(repeating: 0xFF, count: 8),
+                    logLabel: "cashu broadcast"
+                  ) else { return }
+            self.markSelfBroadcastProcessed(signedPacket)
+            self.broadcastPacket(signedPacket)
+        }
+    }
+
     func sendVerifyChallenge(to peerID: PeerID, noiseKeyHex: String, nonceA: Data) {
         let payload = VerificationService.shared.buildVerifyChallenge(noiseKeyHex: noiseKeyHex, nonceA: nonceA)
         sendNoisePayload(payload, to: peerID)

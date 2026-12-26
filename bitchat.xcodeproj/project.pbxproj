@@ -13,6 +13,8 @@
 		B2C3D4E50000000000000005 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E50000000000000002 /* BitNostrCore */; };
 		B2C3D4E50000000000000006 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E50000000000000003 /* BitNostrCore */; };
 		B2C3D4E50000000000000007 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E50000000000000004 /* BitNostrCore */; };
+		CD1C0000000000000000B001 /* Cdk in Frameworks */ = {isa = PBXBuildFile; productRef = CD1C0000000000000000C001 /* Cdk */; };
+		CD1C0000000000000000B002 /* Cdk in Frameworks */ = {isa = PBXBuildFile; productRef = CD1C0000000000000000C002 /* Cdk */; };
 		A6BCF9482F80953E001CF9B9 /* BitFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A6BCF9472F80953E001CF9B9 /* BitFoundation */; };
 		A6BCF94A2F809550001CF9B9 /* BitFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A6BCF9492F809550001CF9B9 /* BitFoundation */; };
 		A6E3E5702E77036A0032EA8A /* BitLogger in Frameworks */ = {isa = PBXBuildFile; productRef = A6E3E56F2E77036A0032EA8A /* BitLogger */; };
@@ -215,6 +217,7 @@
 				A6E3E5722E7703760032EA8A /* BitLogger in Frameworks */,
 				3EE336D150427F736F32B56C /* BitSecp256k1 in Frameworks */,
 				B2C3D4E50000000000000005 /* BitNostrCore in Frameworks */,
+				CD1C0000000000000000B001 /* Cdk in Frameworks */,
 				A6E3EA812E7706A80032EA8A /* Tor in Frameworks */,
 				A6BCF94A2F809550001CF9B9 /* BitFoundation in Frameworks */,
 			);
@@ -225,6 +228,7 @@
 				A6E3E5702E77036A0032EA8A /* BitLogger in Frameworks */,
 				885BBED78092484A5B069461 /* BitSecp256k1 in Frameworks */,
 				B2C3D4E50000000000000006 /* BitNostrCore in Frameworks */,
+				CD1C0000000000000000B002 /* Cdk in Frameworks */,
 				A6E3EA7F2E7706720032EA8A /* Tor in Frameworks */,
 				A6BCF9482F80953E001CF9B9 /* BitFoundation in Frameworks */,
 			);
@@ -301,6 +305,7 @@
 			packageProductDependencies = (
 				B1D9136AA0083366353BFA2F /* BitSecp256k1 */,
 				B2C3D4E50000000000000002 /* BitNostrCore */,
+				CD1C0000000000000000C001 /* Cdk */,
 				A6E3E5712E7703760032EA8A /* BitLogger */,
 				A6E3EA802E7706A80032EA8A /* Tor */,
 				A6BCF9492F809550001CF9B9 /* BitFoundation */,
@@ -389,6 +394,7 @@
 			packageProductDependencies = (
 				4EB6BA1B8464F1EA38F4E286 /* BitSecp256k1 */,
 				B2C3D4E50000000000000003 /* BitNostrCore */,
+				CD1C0000000000000000C002 /* Cdk */,
 				A6E3E56F2E77036A0032EA8A /* BitLogger */,
 				A6E3EA7E2E7706720032EA8A /* Tor */,
 				A6BCF9472F80953E001CF9B9 /* BitFoundation */,
@@ -526,6 +532,7 @@
 			packageReferences = (
 				B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */,
 				B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */,
+				CD1C0000000000000000A001 /* XCRemoteSwiftPackageReference "cdk-swift" */,
 				A6E3E56E2E77036A0032EA8A /* XCLocalSwiftPackageReference "localPackages/BitLogger" */,
 				A6E3EA7D2E7706720032EA8A /* XCLocalSwiftPackageReference "localPackages/Arti" */,
 				A6BCF9462F80953E001CF9B9 /* XCLocalSwiftPackageReference "localPackages/BitFoundation" */,
@@ -1340,6 +1347,17 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		CD1C0000000000000000A001 /* XCRemoteSwiftPackageReference "cdk-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/cashubtc/cdk-swift";
+			requirement = {
+				kind = exactVersion;
+				version = 0.18.3;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		4EB6BA1B8464F1EA38F4E286 /* BitSecp256k1 */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -1395,6 +1413,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */;
 			productName = BitSecp256k1;
+		};
+		CD1C0000000000000000C001 /* Cdk */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = CD1C0000000000000000A001 /* XCRemoteSwiftPackageReference "cdk-swift" */;
+			productName = Cdk;
+		};
+		CD1C0000000000000000C002 /* Cdk */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = CD1C0000000000000000A001 /* XCRemoteSwiftPackageReference "cdk-swift" */;
+			productName = Cdk;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

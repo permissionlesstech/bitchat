@@ -418,39 +418,18 @@ private struct CashuPaymentChipBody: View {
         Task {
             defer { isClaiming = false }
             do {
-                let outcome = try await wallet.claimToken(
-                    token,
-                    attemptOnlineSwap: true,
-                    allowUntrustedMint: allowUntrustedMint
+                // The user confirmed the mint in the alert: it joins the wallet's mints.
+                if allowUntrustedMint, let mint = CashuWallet.tokenMint(token) { try await CashuWallet.shared.addMint(mint) }
+                // shortcut: a claim needs the mint; a token tapped offline stays in the chat to claim later.
+                let amount = try await CashuWallet.shared.receiveToken(token)
+                claimStatusText = String(
+                    format: String(localized: "cashu.chip.claimed_amount", defaultValue: "Claimed %lld %@", comment: "Confirmation after claiming Cashu ecash online"),
+                    locale: .current,
+                    amount,
+                    "sat"
                 )
-                switch outcome {
-                case .claimedOnline(let amount, let unit, _):
-                    claimStatusText = String(
-                        format: String(localized: "cashu.chip.claimed_amount", defaultValue: "Claimed %lld %@", comment: "Confirmation after claiming Cashu ecash online"),
-                        locale: .current,
-                        amount,
-                        unit
-                    )
-                case .savedOfflinePendingSwap(let amount, let unit, _, let verified):
-                    claimStatusText = verified
-                        ? String(
-                            format: String(localized: "cashu.chip.saved_offline_verified", defaultValue: "Saved %lld %@ offline (DLEQ ✓)", comment: "Confirmation when Cashu ecash is saved offline with DLEQ verification"),
-                            locale: .current,
-                            amount,
-                            unit
-                        )
-                        : String(
-                            format: String(localized: "cashu.chip.saved_offline", defaultValue: "Saved %lld %@ offline (pending swap)", comment: "Confirmation when Cashu ecash is saved offline awaiting online swap"),
-                            locale: .current,
-                            amount,
-                            unit
-                        )
-                case .alreadyClaimed:
-                    claimStatusText = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
-                }
-            } catch CashuWalletError.untrustedMint(let mintURL) {
-                let untrusted = wallet.untrustedMintURLs(in: token)
-                activeAlert = .untrustedMint(untrusted.isEmpty ? [mintURL] : untrusted)
+            } catch let unknown as CashuUnknownMint {
+                activeAlert = .untrustedMint([unknown.mint])
             } catch {
                 claimErrorText = error.localizedDescription
             }

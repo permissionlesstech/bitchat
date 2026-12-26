@@ -251,6 +251,7 @@ extension ChatViewModelBootstrapper {
         }
         viewModel.commandProcessor.contextProvider = viewModel
         viewModel.commandProcessor.meshService = viewModel.meshService
+        viewModel.cashuStart()
         viewModel.participantTracker.configure(context: viewModel)
     }
 

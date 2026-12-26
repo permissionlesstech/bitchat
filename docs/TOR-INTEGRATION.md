@@ -25,6 +25,7 @@ Every app-initiated HTTP/WebSocket call site routes through `TorURLSession`:
 3. **`BlossomMediaService`** — Blossom media uploads and downloads (with tap-to-load in `BlossomMediaAttachmentView` to prevent zero-click media fetches).
 4. **`CashuMintClient`** — Cashu ecash mint API requests.
 5. **`PushWakeupService`** — silent push relay webhook registration (disabled in Stealth Mode; panic-wipe unregister uses an ephemeral session only when Tor was already off).
+6. **`CashuWallet`** — the wallet's mint requests. The wallet library (cdk) opens its own connections, so `CashuTorBridge` gives it a loopback HTTP CONNECT proxy that hands each connection to Tor's SOCKS port (`TorURLSession.proxyConfiguration(for:)`, isolation context `cashu`) and refuses while Tor is not up; mint probes use `TorURLSession` itself. Not covered: the WebSocket the library opens to its mint while a Lightning payment stays pending (`docs/cashu-nearby.md`).
 
 Non-`URLSession` OS-level network surfaces:
 - **Apple Maps reverse geocoding (`CLGeocoder` in `LocationStateManager`)** — resolves human-readable place names for GPS/bookmarked geohashes. **Suppressed in Stealth Mode** so coordinates never leave the device via Apple clearnet services.
