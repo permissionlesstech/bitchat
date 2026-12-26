@@ -16,7 +16,7 @@ import Foundation
 /// person can type under location channels after installing.
 enum ChannelShare {
     /// Website used in out-of-app invites. The recipient may be on iOS or Android.
-    static let downloadURL = "https://bitchat.free"
+    static let downloadURL = "https://\(FriendInvite.universalHost)"
 
     /// Neighborhood (6) and finer imply a small cell — sharing that over SMS
     /// discloses location interest to the carrier and both handsets.
