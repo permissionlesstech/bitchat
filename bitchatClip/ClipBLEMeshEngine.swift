@@ -300,8 +300,13 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
 
     private func initiateHandshakeIfNeeded(with peerID: PeerID) {
         let shortPeer = peerID.toShort()
-        if let session = noiseManager.getSession(for: shortPeer), session.isEstablished() {
-            return
+        if let session = noiseManager.getSession(for: shortPeer) {
+            switch session.getState() {
+            case .established, .handshaking:
+                return
+            case .uninitialized:
+                break
+            }
         }
         do {
             let handshakeData = try noiseManager.initiateHandshake(with: shortPeer)

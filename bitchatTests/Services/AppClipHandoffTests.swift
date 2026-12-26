@@ -102,7 +102,11 @@ struct AppClipHandoffTests {
         defaults.set(tampered, forKey: AppClipHandoffStore.storageKey)
         #expect(store.pending() == nil)
         #expect(defaults.data(forKey: AppClipHandoffStore.storageKey) == nil)
-        #expect(keyStore.loadKey() == nil)
+        if case .notFound = keyStore.loadKeyWithResult() {
+            // expected
+        } else {
+            Issue.record("Expected key to be deleted after tampering")
+        }
     }
 
     @Test
@@ -301,5 +305,57 @@ struct AppClipHandoffTests {
         """.utf8)
         let legacyDecoded = try JSONDecoder().decode(AppClipHandoffMessage.self, from: legacyJSON)
         #expect(legacyDecoded.isDelivered == false)
+    }
+
+    @Test
+    func pendingRetainsEnvelopeAndKeyWhenKeychainTemporarilyUnavailable() throws {
+        final class ToggleableKeyStore: AppClipHandoffKeyStore {
+            var key: SymmetricKey?
+            var isLocked = false
+            var deleteCallCount = 0
+
+            func loadKeyWithResult() -> AppClipHandoffKeyReadResult {
+                if isLocked { return .temporarilyUnavailable }
+                guard let key else { return .notFound }
+                return .found(key)
+            }
+
+            @discardableResult
+            func saveKey(_ key: SymmetricKey) -> Bool {
+                self.key = key
+                return true
+            }
+
+            func deleteKey() {
+                deleteCallCount += 1
+                key = nil
+            }
+        }
+
+        let suiteName = "bitchat.tests.appclip.locked.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keyStore = ToggleableKeyStore()
+        let store = AppClipHandoffStore(defaults: defaults, keyStore: keyStore)
+        let noiseKey = Curve25519.KeyAgreement.PrivateKey()
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let payload = AppClipHandoffPayload(
+            nickname: "clip-locked",
+            noiseStaticPrivateKey: noiseKey.rawRepresentation,
+            ed25519SigningPrivateKey: signingKey.rawRepresentation
+        )
+        try store.stage(payload)
+
+        // While Keychain is transiently unavailable (e.g. before first unlock),
+        // pending() must fail closed without discarding the envelope or key.
+        keyStore.isLocked = true
+        #expect(store.pending() == nil)
+        #expect(defaults.data(forKey: AppClipHandoffStore.storageKey) != nil)
+        #expect(keyStore.deleteCallCount == 0)
+
+        // Once unlocked, the retained handoff opens cleanly.
+        keyStore.isLocked = false
+        #expect(store.pending() == payload)
     }
 }

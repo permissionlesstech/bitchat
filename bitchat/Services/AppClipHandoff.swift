@@ -308,8 +308,14 @@ struct AppClipHandoffPayload: Codable, Equatable, Sendable {
     }
 }
 
+enum AppClipHandoffKeyReadResult {
+    case found(SymmetricKey)
+    case notFound
+    case temporarilyUnavailable
+}
+
 protocol AppClipHandoffKeyStore: AnyObject {
-    func loadKey() -> SymmetricKey?
+    func loadKeyWithResult() -> AppClipHandoffKeyReadResult
     @discardableResult func saveKey(_ key: SymmetricKey) -> Bool
     func deleteKey()
 }
@@ -322,10 +328,10 @@ final class InMemoryAppClipHandoffKeyStore: AppClipHandoffKeyStore, Sendable {
         self.scope = scope
     }
 
-    func loadKey() -> SymmetricKey? {
+    func loadKeyWithResult() -> AppClipHandoffKeyReadResult {
         let data = Self.storage.withLock { $0[scope] }
-        guard let data, data.count == 32 else { return nil }
-        return SymmetricKey(data: data)
+        guard let data, data.count == 32 else { return .notFound }
+        return .found(SymmetricKey(data: data))
     }
 
     @discardableResult
@@ -422,11 +428,12 @@ final class SystemAppClipHandoffKeyStore: AppClipHandoffKeyStore {
         return "\(prefix)\(mainBundleID).Clip"
     }
 
-    func loadKey() -> SymmetricKey? {
+    func loadKeyWithResult() -> AppClipHandoffKeyReadResult {
         if forceInMemory {
-            return fallback.loadKey()
+            return fallback.loadKeyWithResult()
         }
         let mainID = Self.resolveMainBundleID()
+        var sawTransientFailure = false
         for bundleID in Array(Set([mainID, Self.defaultMainBundleID])).sorted() {
             let service = "\(bundleID).appClipHandoff"
             var query: [String: Any] = [
@@ -452,19 +459,23 @@ final class SystemAppClipHandoffKeyStore: AppClipHandoffKeyStore {
                 status = SecItemCopyMatching(query as CFDictionary, &result)
             }
             if status == errSecSuccess, let data = result as? Data, data.count == 32 {
-                return SymmetricKey(data: data)
+                return .found(SymmetricKey(data: data))
+            }
+            if status == errSecMissingEntitlement {
+                return fallback.loadKeyWithResult()
             }
             if status != errSecItemNotFound {
+                sawTransientFailure = true
                 SecureLogger.warning(
-                    "AppClipHandoff key read failed (service=\(service), OSStatus=\(status))",
+                    "AppClipHandoff key read temporarily unavailable (service=\(service), OSStatus=\(status))",
                     category: .security
                 )
             }
-            if status == errSecMissingEntitlement {
-                return fallback.loadKey()
-            }
         }
-        return fallback.loadKey()
+        if case .found(let key) = fallback.loadKeyWithResult() {
+            return .found(key)
+        }
+        return sawTransientFailure ? .temporarilyUnavailable : .notFound
     }
 
     @discardableResult
@@ -633,9 +644,22 @@ final class AppClipHandoffStore {
         }
     }
 
+    private enum OpenEnvelopeResult {
+        case opened(AppClipHandoffPayload)
+        case temporarilyUnavailable
+        case invalidOrMissingKey
+    }
+
     func pending(now: Date = Date()) -> AppClipHandoffPayload? {
         guard let combined = defaults.data(forKey: Self.storageKey) else { return nil }
-        guard let payload = openStoredPayload(combined) else {
+        let payload: AppClipHandoffPayload
+        switch openStoredPayload(combined) {
+        case .opened(let decoded):
+            payload = decoded
+        case .temporarilyUnavailable:
+            SecureLogger.info("AppClipHandoff key temporarily unavailable; retaining envelope for retry", category: .security)
+            return nil
+        case .invalidOrMissingKey:
             SecureLogger.warning("AppClipHandoff envelope found (\(combined.count) B) but could not be opened; discarding", category: .security)
             discardAll()
             return nil
@@ -655,19 +679,32 @@ final class AppClipHandoffStore {
         keyStore.deleteKey()
     }
 
-    private func openStoredPayload(_ combined: Data) -> AppClipHandoffPayload? {
-        guard combined.count <= AppClipHandoffPayload.maxEnvelopeBytes,
-              let key = keyStore.loadKey(),
-              let box = try? ChaChaPoly.SealedBox(combined: combined),
+    private func openStoredPayload(_ combined: Data) -> OpenEnvelopeResult {
+        guard combined.count <= AppClipHandoffPayload.maxEnvelopeBytes else {
+            return .invalidOrMissingKey
+        }
+        let key: SymmetricKey
+        switch keyStore.loadKeyWithResult() {
+        case .found(let loaded):
+            key = loaded
+        case .temporarilyUnavailable:
+            return .temporarilyUnavailable
+        case .notFound:
+            return .invalidOrMissingKey
+        }
+        guard let box = try? ChaChaPoly.SealedBox(combined: combined),
               var plaintext = try? ChaChaPoly.open(
                   box,
                   using: key,
                   authenticating: Self.envelopeAAD
               ) else {
-            return nil
+            return .invalidOrMissingKey
         }
         defer { Self.zeroizeData(&plaintext) }
-        return try? decoder.decode(AppClipHandoffPayload.self, from: plaintext)
+        guard let decoded = try? decoder.decode(AppClipHandoffPayload.self, from: plaintext) else {
+            return .invalidOrMissingKey
+        }
+        return .opened(decoded)
     }
 
     fileprivate static func zeroizeData(_ data: inout Data) {
