@@ -450,7 +450,8 @@ jobs:
               PushExtensionsMediaFixTests \
               SharedContentHandoffTests \
               KeychainTransientReadSafetyTests \
-              BLEServiceCoreTests; do
+              BLEServiceCoreTests \
+              BLEMeshEngineTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")
             done
           fi

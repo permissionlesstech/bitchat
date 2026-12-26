@@ -6,7 +6,7 @@ import Synchronization
 /// Narrow environment for `BLEFileTransferHandler`.
 ///
 /// All queue hops (collections registry reads/writes, main-actor UI
-/// notification) live inside the closures supplied by `BLEService`, keeping
+/// notification) live inside the closures supplied by `BLEMeshEngine`, keeping
 /// the handler queue-agnostic and synchronously testable.
 struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     /// Local peer identity at the time the transfer is handled.

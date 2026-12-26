@@ -291,7 +291,8 @@ extension BLEMeshEngine {
     ) {
         // Hop like sendMessage: the Transport-facing wrappers call this from
         // the main actor (router sends, favorite notifications), and the send
-        // path sync-waits on bleQueue for link state.
+        // path can sync-wait on bleQueue to learn whether a link accepted the
+        // packet.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
             messageQueue.async { [weak self] in
                 self?.sendPrivateMessage(content, to: recipientID, messageID: messageID, expiresAt: expiresAt)
@@ -492,6 +493,11 @@ extension BLEMeshEngine {
     /// panic path clears their state wholesale either way). Each turn
     /// executes `handleLinkEvent(_:)` on `messageQueue` and applies the
     /// returned `[BLELinkEffect]` commands to `linkLayer`.
+    ///
+    /// Per-link frame order is preserved end to end (bleQueue and the
+    /// engine are both serial), so an announce that binds a link is
+    /// attributed before the directed frames that ride behind it. The
+    /// same-batch spoof protection depends on this order.
     func emitLinkEvent(_ event: BLELinkEvent) {
         switch event {
         case .frameDecoded:
@@ -517,7 +523,7 @@ extension BLEMeshEngine {
     /// identity retirement, survivor repair, and peer-disconnect bookkeeping
     /// for every event the link layer reports. Collects synchronous downward
     /// commands emitted during the turn and returns them as `[BLELinkEffect]`.
-    @discardableResult
+    /// The caller must apply them: a dropped list is a lost radio command.
     func handleLinkEvent(_ event: BLELinkEvent) -> [BLELinkEffect] {
         assertLinkIdentityEngineOwned()
         return withEffectCollection {

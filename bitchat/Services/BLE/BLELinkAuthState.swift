@@ -12,7 +12,7 @@ import Foundation
 /// selection.
 ///
 /// Engine-owned (option-B boundary, docs/BLE-ARCHITECTURE-V3.md),
-/// alongside the link bindings it qualifies: BLEService debug-traps any
+/// alongside the link bindings it qualifies: BLEMeshEngine debug-traps any
 /// access off the engine queue.
 struct BLELinkAuthState {
     private var authenticatedOwners: [BLEIngressLinkID: PeerID] = [:]

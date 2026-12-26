@@ -536,7 +536,8 @@ extension BLEMeshEngine {
         logLabel: String
     ) {
         // Hop like sendMessage: callers are often on the main actor, and the
-        // send path sync-waits on bleQueue for link state.
+        // send path can sync-wait on bleQueue to learn whether a link
+        // accepted the packet.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
             messageQueue.async { [weak self] in
                 self?.sendOrQueueNoisePayload(

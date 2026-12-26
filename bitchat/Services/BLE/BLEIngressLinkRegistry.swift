@@ -161,7 +161,7 @@ struct BLEIngressLinkRegistry {
             // a spoof or a legitimate peer-ID rotation on a connection that
             // outlived the old ID. Attribute it to the claimed sender and let
             // it through: announces are self-authenticating, and only a
-            // signature-verified announce may rebind the link (BLEService).
+            // signature-verified announce may rebind the link (BLEMeshEngine).
             if isDirectAnnounce(packet, directAnnounceTTL: directAnnounceTTL) {
                 return .success(BLEIngressPacketContext(
                     receivedFromPeerID: claimedSenderID,
