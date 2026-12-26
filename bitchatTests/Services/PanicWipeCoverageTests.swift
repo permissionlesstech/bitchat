@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import BitFoundation
 import Combine
 import Foundation
@@ -906,3 +909,182 @@ final class PanicWipeCoverageTests: XCTestCase {
         }
     }
 }
+
+#if os(macOS)
+@MainActor
+final class MacClipboardControllerTests: XCTestCase {
+    private final class FakeMacPasteboard: MacClipboardPasteboard {
+        var changeCount = 0
+        var preparedOptions: [NSPasteboard.ContentsOptions] = []
+        var strings: [NSPasteboard.PasteboardType: String] = [:]
+        var data: [NSPasteboard.PasteboardType: Data] = [:]
+        var clearCount = 0
+
+        func prepareForNewContents(with options: NSPasteboard.ContentsOptions) -> Int {
+            preparedOptions.append(options)
+            changeCount += 1
+            strings.removeAll()
+            data.removeAll()
+            return changeCount
+        }
+
+        func setString(_ string: String, forType dataType: NSPasteboard.PasteboardType) -> Bool {
+            strings[dataType] = string
+            return true
+        }
+
+        func setData(_ value: Data?, forType dataType: NSPasteboard.PasteboardType) -> Bool {
+            data[dataType] = value
+            return true
+        }
+
+        func clearContents() -> Int {
+            changeCount += 1
+            clearCount += 1
+            strings.removeAll()
+            data.removeAll()
+            return changeCount
+        }
+
+        func simulateExternalCopy(_ text: String) {
+            changeCount += 1
+            strings = [.string: text]
+            data.removeAll()
+        }
+    }
+
+    @MainActor
+    private final class Harness {
+        let pasteboard = FakeMacPasteboard()
+        let wakeCenter = NotificationCenter()
+        let appCenter = NotificationCenter()
+        var currentTime = ContinuousClock.now
+        var scheduled: [(delay: TimeInterval, workItem: DispatchWorkItem)] = []
+        lazy var controller = MacClipboardController(
+            pasteboard: pasteboard,
+            expirationInterval: ClipboardHelper.expirationInterval,
+            now: { [unowned self] in self.currentTime },
+            wakeCenter: wakeCenter,
+            appCenter: appCenter,
+            scheduleAfter: { [weak self] delay, workItem in
+                self?.scheduled.append((delay, workItem))
+            }
+        )
+
+        func fire(_ index: Int) {
+            let item = scheduled[index].workItem
+            guard !item.isCancelled else { return }
+            item.perform()
+        }
+    }
+
+    func test_copy_marksLocalConcealedAndExpiresAfter120Seconds() {
+        let harness = Harness()
+        let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+        let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+        harness.controller.copy("cashuA-secret-token")
+
+        XCTAssertEqual(harness.pasteboard.preparedOptions, [.currentHostOnly])
+        XCTAssertEqual(harness.pasteboard.strings[.string], "cashuA-secret-token")
+        XCTAssertEqual(harness.pasteboard.data[transientType], Data())
+        XCTAssertEqual(harness.pasteboard.data[concealedType], Data())
+        XCTAssertEqual(harness.scheduled.count, 1)
+        XCTAssertEqual(harness.scheduled[0].delay, 120)
+
+        harness.fire(0)
+
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+        XCTAssertNil(harness.pasteboard.strings[.string])
+        XCTAssertTrue(harness.pasteboard.data.isEmpty)
+    }
+
+    func test_copy_preservesSubsequentExternalCopyOnExpiry() {
+        let harness = Harness()
+
+        harness.controller.copy("identity-backup-code")
+        harness.pasteboard.simulateExternalCopy("user-copied-from-browser")
+        harness.fire(0)
+
+        XCTAssertEqual(harness.pasteboard.clearCount, 0)
+        XCTAssertEqual(harness.pasteboard.strings[.string], "user-copied-from-browser")
+    }
+
+    func test_copy_secondCopyCancelsFirstTimer() {
+        let harness = Harness()
+
+        harness.controller.copy("first-secret")
+        harness.controller.copy("second-secret")
+
+        XCTAssertEqual(harness.scheduled.count, 2)
+        XCTAssertTrue(harness.scheduled[0].workItem.isCancelled)
+        XCTAssertFalse(harness.scheduled[1].workItem.isCancelled)
+
+        harness.fire(0)
+        XCTAssertEqual(harness.pasteboard.clearCount, 0)
+        XCTAssertEqual(harness.pasteboard.strings[.string], "second-secret")
+
+        harness.fire(1)
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+        XCTAssertNil(harness.pasteboard.strings[.string])
+    }
+
+    func test_clearForPanic_cancelsPendingTimerAndClearsUnconditionally() {
+        let harness = Harness()
+
+        harness.controller.copy("cashuA-token")
+        harness.pasteboard.simulateExternalCopy("newer-clipboard-entry")
+        harness.controller.clearForPanic()
+
+        XCTAssertTrue(harness.scheduled[0].workItem.isCancelled)
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+        XCTAssertNil(harness.pasteboard.strings[.string])
+    }
+
+    func test_didWake_expiresAfterFullSleepAndReschedulesAfterPartialSleep() {
+        let harness = Harness()
+
+        harness.controller.copy("cashuA-sleep-token")
+        harness.currentTime = harness.currentTime.advanced(by: .seconds(120))
+        harness.wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+        XCTAssertTrue(harness.scheduled[0].workItem.isCancelled)
+        XCTAssertEqual(harness.scheduled.count, 1)
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+        XCTAssertNil(harness.pasteboard.strings[.string])
+
+        harness.controller.copy("cashuA-partial-sleep")
+        harness.currentTime = harness.currentTime.advanced(by: .seconds(50))
+        harness.wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+        XCTAssertEqual(harness.scheduled.count, 3)
+        XCTAssertTrue(harness.scheduled[1].workItem.isCancelled)
+        XCTAssertFalse(harness.scheduled[2].workItem.isCancelled)
+        XCTAssertEqual(harness.scheduled[2].delay, 70, accuracy: 0.001)
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+
+        harness.fire(2)
+        XCTAssertEqual(harness.pasteboard.clearCount, 2)
+        XCTAssertNil(harness.pasteboard.strings[.string])
+    }
+
+    func test_willTerminate_clearsMatchingCopyAndPreservesExternalCopy() {
+        let harness = Harness()
+
+        harness.controller.copy("quit-secret")
+        harness.appCenter.post(name: NSApplication.willTerminateNotification, object: nil)
+
+        XCTAssertTrue(harness.scheduled[0].workItem.isCancelled)
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+        XCTAssertNil(harness.pasteboard.strings[.string])
+
+        harness.controller.copy("quit-secret-2")
+        harness.pasteboard.simulateExternalCopy("copied-outside-app")
+        harness.appCenter.post(name: NSApplication.willTerminateNotification, object: nil)
+
+        XCTAssertTrue(harness.scheduled[1].workItem.isCancelled)
+        XCTAssertEqual(harness.pasteboard.clearCount, 1)
+        XCTAssertEqual(harness.pasteboard.strings[.string], "copied-outside-app")
+    }
+}
+#endif
