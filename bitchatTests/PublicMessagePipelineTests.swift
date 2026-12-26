@@ -325,4 +325,26 @@ struct PublicMessagePipelineTests {
             }
         }
     }
+
+    @Test @MainActor
+    func flush_allowsSameSenderDistinctRepliesToLongNicknameWithinDedupWindow() {
+        let pipeline = PublicMessagePipeline()
+        let delegate = TestPipelineDelegate()
+        pipeline.delegate = delegate
+
+        let longNick = String(repeating: "a", count: TransportConfig.contentKeyPrefixLength + 20)
+        let now = Date()
+        let first = "> @\(longNick): original message\nFirst reply"
+        let second = "> @\(longNick): original message\nSecond reply"
+        let duplicate = "> @\(longNick.uppercased()):   original   message\n  first   reply  "
+
+        pipeline.enqueue(makeMessage(id: "r1", content: first, timestamp: now), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "r2", content: second, timestamp: now.addingTimeInterval(0.2)), to: .mesh)
+        pipeline.flushIfNeeded()
+
+        pipeline.enqueue(makeMessage(id: "r1-dup", content: duplicate, timestamp: now.addingTimeInterval(0.4)), to: .mesh)
+        pipeline.flushIfNeeded()
+
+        #expect(delegate.messages(in: .mesh).map(\.id) == ["r1", "r2"])
+    }
 }
