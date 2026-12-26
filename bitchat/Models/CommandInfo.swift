@@ -38,7 +38,10 @@ enum CommandInfo: String, Identifiable {
         case .group:
             return "<" + String(localized: "content.input.group_placeholder") + ">"
         case .pay:
-            return "<" + String(localized: "content.input.token_placeholder") + ">"
+            // `/pay` takes a sat amount (sent from the pocket wallet) or a
+            // pasted token, so the placeholder has to offer both.
+            return "<" + String(localized: "cashu.wallet.amount_placeholder")
+                + "|" + String(localized: "content.input.token_placeholder") + ">"
         case .clear, .help, .who:
             return nil
         }
