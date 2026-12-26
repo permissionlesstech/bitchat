@@ -106,6 +106,7 @@ struct PlaceThreadSheet: View {
                             authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
                             authorTrust: webOfTrust.trust(forNostrPubkey: rootNote.pubkey),
                             isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
+                            opensThreadOnCardTap: false,
                             onTapAuthor: {
                                 selectedAuthorProfile = FeedAuthorProfileTarget(
                                     pubkeyHex: rootNote.pubkey,
