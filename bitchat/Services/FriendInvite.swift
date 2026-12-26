@@ -264,7 +264,7 @@ struct FriendInvite: Equatable, Sendable {
             format: String(
                 localized: "friend_invite.share_payload",
                 defaultValue: "Add me (@%1$@) on bitchat to chat privately — even offline:\n%2$@\n\nGet bitchat: %3$@",
-                comment: "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL"
+                comment: "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is the website URL"
             )
         )
     }
@@ -273,7 +273,7 @@ struct FriendInvite: Equatable, Sendable {
     /// arguments of right-to-left formats (`ar`, `ckb`, `fa`, `he`, `ps`, `ur`)
     /// in BiDi isolates (`U+2068…U+2069`), which truncate `NSDataDetector` links.
     static func sharePayloadText(nickname: String, link: String, format: String) -> String {
-        String(format: format, locale: nil, nickname, link, ChannelShare.appStoreURL)
+        String(format: format, locale: nil, nickname, link, ChannelShare.downloadURL)
     }
 
     /// Encodes a backwards-compatible `[FAVORITED]` notification carrying this

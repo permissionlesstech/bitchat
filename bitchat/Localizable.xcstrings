@@ -52311,7 +52311,7 @@
       }
     },
     "channel.share.payload": {
-      "comment": "Plain-text share payload for a location channel; %1$@ is the geohash, %2$@ is the App Store URL",
+      "comment": "Plain-text share payload for a location channel; %1$@ is the geohash, %2$@ is the website URL",
       "extractionState": "manual",
       "localizations": {
         "am": {
@@ -162491,7 +162491,7 @@
       }
     },
     "friend_invite.share_payload": {
-      "comment": "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL",
+      "comment": "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is the website URL",
       "extractionState": "manual",
       "localizations": {
         "am": {
