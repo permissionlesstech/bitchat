@@ -201,6 +201,11 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     ]
     private static let invalidFilenameCharacters =
         CharacterSet(charactersIn: "<>:\"|?*\0").union(.controlCharacters)
+    private static let trailingTrimCharacters =
+        CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
+    /// Caps the sanitized basename so `<uuid>_<sanitized>` stays within a
+    /// 117-byte constructed filename budget (80 sanitized + 37-byte UUID prefix).
+    private static let maxSanitizedFileNameUTF8Bytes = 80
     /// Name prefix of in-flight live voice captures (progressively written by
     /// `ChatLiveVoiceCoordinator`). Quota eviction skips them by pattern —
     /// deleting one mid-stream unlinks the inode under an open `FileHandle`
@@ -1095,26 +1100,55 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             .precomposedStringWithCanonicalMapping
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
-
-        candidate = candidate.components(separatedBy: Self.invalidFilenameCharacters).joined(separator: "_").trimmed
+            .components(separatedBy: Self.invalidFilenameCharacters)
+            .joined(separator: "_")
+            .trimmed
         if candidate.isEmpty { candidate = defaultName }
         if candidate.hasPrefix(".") { candidate = "_" + candidate }
 
-        // Reserve room for the 37-character "<uuid>_" prefix within a 120-char cap.
-        let maxSanitizedLength = 80
-        if candidate.count > maxSanitizedLength {
-            let ext = (candidate as NSString).pathExtension
-            let base = (candidate as NSString).deletingPathExtension
-            candidate = ext.isEmpty
-                ? String(candidate.prefix(maxSanitizedLength))
-                : String(base.prefix(max(10, maxSanitizedLength - ext.count - 1))) + "." + ext
+        // Trim trailing dots before reading the extension so "photo.jpg." keeps
+        // ".jpg" instead of becoming "photo.jpg.jpg".
+        let trimmedCandidate = Self.trimTrailingWhitespaceAndDots(candidate)
+        if !trimmedCandidate.isEmpty {
+            candidate = trimmedCandidate
         }
 
-        if let fallbackExtension, (candidate as NSString).pathExtension.isEmpty {
-            candidate += ".\(fallbackExtension)"
+        let maxUTF8Bytes = Self.maxSanitizedFileNameUTF8Bytes
+        let rawExt = (candidate as NSString).pathExtension
+        let rawStem = (candidate as NSString).deletingPathExtension
+
+        let selectedExt: String?
+        let sourceStem: String
+        if !rawExt.isEmpty, rawExt.utf8.count + 1 < maxUTF8Bytes {
+            selectedExt = rawExt
+            sourceStem = rawStem
+        } else {
+            selectedExt = fallbackExtension.flatMap { !$0.isEmpty && $0.utf8.count + 1 < maxUTF8Bytes ? $0 : nil }
+            sourceStem = rawExt.isEmpty ? candidate : rawStem
         }
 
-        return candidate.isEmpty ? defaultName : candidate
+        let baseBudget = selectedExt.map { maxUTF8Bytes - ($0.utf8.count + 1) } ?? maxUTF8Bytes
+        let stem = Self.trimTrailingWhitespaceAndDots(
+            Self.trimTrailingWhitespaceAndDots(sourceStem).truncatedToUTF8Bytes(baseBudget)
+        )
+        if !stem.isEmpty {
+            return selectedExt.map { "\(stem).\($0)" } ?? stem
+        }
+
+        let fallbackStem = Self.trimTrailingWhitespaceAndDots(
+            Self.trimTrailingWhitespaceAndDots(defaultName).truncatedToUTF8Bytes(baseBudget)
+        )
+        guard !fallbackStem.isEmpty else { return "file" }
+        return selectedExt.map { "\(fallbackStem).\($0)" } ?? fallbackStem
+    }
+
+    private static func trimTrailingWhitespaceAndDots(_ value: String) -> String {
+        var result = value
+        while let last = result.last,
+              last.unicodeScalars.allSatisfy({ trailingTrimCharacters.contains($0) }) {
+            result.removeLast()
+        }
+        return result
     }
 
     private func uniqueFileURL(in directory: URL, sanitizedName: String) -> URL {

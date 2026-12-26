@@ -1098,4 +1098,121 @@ struct MediaRetentionTests {
         // unsandboxed macOS dev builds never touch shared user `$TMPDIR` files.
         #expect(ChatViewModel.sweepStaleTemporaryFiles(hasPrivateContainer: false) == 0)
     }
+
+    @Test
+    func saveClampsMultibyteFileNamesByUTF8BytesWithinFilesystemLimit() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BLEIncomingFileStore(baseDirectory: root)
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xD9])
+
+        let cases: [(preferredName: String, subdirectory: String, fallbackExt: String?, prefix: String, expectedSanitized: String)] = [
+            // 80 four-byte emojis + ".jpg" = 324 UTF-8 bytes; retains 19 complete emojis + ".jpg" (80 bytes).
+            (String(repeating: "😀", count: 80) + ".jpg", "images/incoming", "jpg", "image", String(repeating: "😀", count: 19) + ".jpg"),
+            // 10 flag emojis (multi-scalar graphemes, 8 UTF-8 bytes each; ZWJ is stripped by .controlCharacters) + ".jpg" = 84 bytes; retains 9 complete flags + ".jpg" (76 bytes).
+            (String(repeating: "🇺🇸", count: 10), "images/incoming", "jpg", "image", String(repeating: "🇺🇸", count: 9) + ".jpg"),
+            // 80 Japanese characters = 240 UTF-8 bytes; retains 25 characters + ".pdf" (79 bytes).
+            (String(repeating: "あ", count: 80), "files/incoming", "pdf", "file", String(repeating: "あ", count: 25) + ".pdf"),
+            // 80 ASCII characters with fallback "jpg" retains 76 ASCII bytes + ".jpg" (80 bytes).
+            (String(repeating: "a", count: 80), "images/incoming", "jpg", "image", String(repeating: "a", count: 76) + ".jpg")
+        ]
+
+        for testCase in cases {
+            let saved = try #require(store.save(
+                data: payload,
+                preferredName: testCase.preferredName,
+                subdirectory: testCase.subdirectory,
+                fallbackExtension: testCase.fallbackExt,
+                defaultPrefix: testCase.prefix
+            ))
+            #expect(try Data(contentsOf: saved) == payload)
+            #expect(saved.lastPathComponent.utf8.count == 37 + testCase.expectedSanitized.utf8.count)
+            #expect(saved.lastPathComponent.utf8.count <= 117)
+            #expect(!saved.lastPathComponent.hasPrefix("blocked_"))
+            #expect(BitchatMessage.isSafeMediaFilename(saved.lastPathComponent))
+
+            let sanitizedPart = String(saved.lastPathComponent.dropFirst(37))
+            #expect(sanitizedPart == testCase.expectedSanitized)
+            #expect(sanitizedPart.utf8.count <= 80)
+            #expect(!sanitizedPart.hasPrefix("."))
+        }
+    }
+
+    @Test
+    func saveClampsOversizedExtensionsAndTrimsWhitespaceAndDots() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = BLEIncomingFileStore(baseDirectory: root, dateProvider: { fixedDate })
+        let payload = Data([0x01, 0x02, 0x03])
+
+        func saveSanitized(
+            _ preferredName: String?,
+            subdirectory: String = "images/incoming",
+            fallbackExtension: String? = nil,
+            defaultPrefix: String = "image"
+        ) throws -> (url: URL, sanitized: String) {
+            let saved = try #require(store.save(
+                data: payload,
+                preferredName: preferredName,
+                subdirectory: subdirectory,
+                fallbackExtension: fallbackExtension,
+                defaultPrefix: defaultPrefix
+            ))
+            #expect(try Data(contentsOf: saved) == payload)
+            #expect(!saved.lastPathComponent.hasPrefix("blocked_"))
+            #expect(saved.lastPathComponent.utf8.count <= 117)
+            #expect(BitchatMessage.isSafeMediaFilename(saved.lastPathComponent))
+            let sanitized = String(saved.lastPathComponent.dropFirst(37))
+            #expect(!sanitized.isEmpty)
+            #expect(sanitized.utf8.count <= 80)
+            #expect(!sanitized.hasPrefix("."))
+            #expect(sanitized.trimmed == sanitized)
+            return (saved, sanitized)
+        }
+
+        // Pure ASCII oversized extension hits ENAMETOOLONG via the legacy max(10, ...) floor.
+        #expect(try saveSanitized("a." + String(repeating: "x", count: 250), subdirectory: "files/incoming", fallbackExtension: nil, defaultPrefix: "file").sanitized == "a")
+        #expect(try saveSanitized("a." + String(repeating: "x", count: 250), subdirectory: "files/incoming", fallbackExtension: "jpg", defaultPrefix: "file").sanitized == "a.jpg")
+
+        // Trailing dots are trimmed before extension detection so "photo.jpg." keeps ".jpg" and "a." becomes "a.jpg".
+        #expect(try saveSanitized("photo.jpg.", fallbackExtension: "jpg").sanitized == "photo.jpg")
+        #expect(try saveSanitized("a.", fallbackExtension: "jpg").sanitized == "a.jpg")
+
+        // Oversized multibyte extension drops extension and appends MIME fallback extension.
+        #expect(try saveSanitized("😀." + String(repeating: "あ", count: 40), subdirectory: "files/incoming", fallbackExtension: "bin", defaultPrefix: "file").sanitized == "😀.bin")
+
+        // Single combining-mark cluster exceeding 80 bytes falls back to defaultName + extension.
+        let hugeCluster = try saveSanitized("a" + String(repeating: "\u{0301}", count: 50), fallbackExtension: "jpg")
+        #expect(hugeCluster.sanitized.hasPrefix("image_"))
+        #expect(hugeCluster.sanitized.hasSuffix(".jpg"))
+
+        // 78-byte NFC cluster + 4-byte fitting extension (82 bytes) preserves ".jpg" and ".m4a" on fallback.
+        let imageCluster = try saveSanitized("a" + String(repeating: "\u{0301}", count: 39) + ".jpg", fallbackExtension: "png")
+        #expect(imageCluster.sanitized.hasPrefix("image_"))
+        #expect(imageCluster.sanitized.hasSuffix(".jpg"))
+
+        let voiceCluster = try saveSanitized("a" + String(repeating: "\u{0301}", count: 39) + ".m4a", subdirectory: "voicenotes/incoming", fallbackExtension: "m4a", defaultPrefix: "audio")
+        #expect(voiceCluster.sanitized.hasPrefix("audio_"))
+        #expect(voiceCluster.sanitized.hasSuffix(".m4a"))
+
+        // Trailing whitespace and dots are trimmed before measuring and after truncation.
+        #expect(try saveSanitized("photo" + String(repeating: " ", count: 75) + "." + String(repeating: "x", count: 80), fallbackExtension: nil).sanitized == "photo")
+        #expect(try saveSanitized("photo" + String(repeating: " ", count: 75) + "." + String(repeating: "x", count: 80), fallbackExtension: "jpg").sanitized == "photo.jpg")
+        #expect(try saveSanitized("a." + String(repeating: " ", count: 80) + "x", fallbackExtension: nil).sanitized == "a")
+        #expect(try saveSanitized("a." + String(repeating: " ", count: 80) + "x", fallbackExtension: "jpg").sanitized == "a.jpg")
+        #expect(try saveSanitized("a." + String(repeating: " ", count: 80) + ".x", fallbackExtension: nil).sanitized == "a.x")
+        #expect(try saveSanitized("a" + String(repeating: "b", count: 79) + "." + String(repeating: "x", count: 79), fallbackExtension: nil).sanitized == "a" + String(repeating: "b", count: 79))
+        #expect(try saveSanitized("a" + String(repeating: "b", count: 79) + "." + String(repeating: "x", count: 79), fallbackExtension: "jpg").sanitized == "a" + String(repeating: "b", count: 75) + ".jpg")
+        #expect(try saveSanitized("a" + String(repeating: " ", count: 76) + ".jpg", fallbackExtension: nil).sanitized == "a.jpg")
+        #expect(try saveSanitized("photo" + String(repeating: " ", count: 73) + ".jpg", fallbackExtension: nil).sanitized == "photo.jpg")
+
+        // Dot-prefixed names stay bounded without leading or exposed trailing dots.
+        #expect(try saveSanitized("." + String(repeating: "x", count: 100), subdirectory: "files/incoming", fallbackExtension: nil, defaultPrefix: "file").sanitized == "_")
+        #expect(try saveSanitized("." + String(repeating: "x", count: 100), subdirectory: "files/incoming", fallbackExtension: "jpg", defaultPrefix: "file").sanitized == "_.jpg")
+        #expect(try saveSanitized("..", subdirectory: "files/incoming", fallbackExtension: nil, defaultPrefix: "file").sanitized == "_")
+        #expect(try saveSanitized("..", subdirectory: "files/incoming", fallbackExtension: "jpg", defaultPrefix: "file").sanitized == "_.jpg")
+        #expect(try saveSanitized("..." + String(repeating: "x", count: 100), subdirectory: "files/incoming", fallbackExtension: nil, defaultPrefix: "file").sanitized == "_")
+        #expect(try saveSanitized("..." + String(repeating: "x", count: 100), subdirectory: "files/incoming", fallbackExtension: "jpg", defaultPrefix: "file").sanitized == "_.jpg")
+    }
 }
