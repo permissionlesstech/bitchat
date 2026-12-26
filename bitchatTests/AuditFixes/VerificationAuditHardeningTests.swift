@@ -417,6 +417,104 @@ struct VerificationAuditHardeningTests {
         #expect(!FileManager.default.fileExists(atPath: savedURL.path))
     }
 
+    @Test("BLEIncomingFileStore.purgeManagedMediaForPrivacyMode deletes persisted receipt ledger and legacy directory")
+    func bleIncomingFileStorePrivacyPurgeRemovesPersistedReceiptLedger() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ble-media-ledger-purge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let store = BLEIncomingFileStore(baseDirectory: baseDir)
+        let savedURL = try #require(store.save(
+            data: Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46]),
+            preferredName: "secret.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        let deletedURL = try #require(store.save(
+            data: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            preferredName: "deleted.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        let acceptedID = "media-00112233445566778899aabbccddeeff"
+        let deletedID = "media-ffeeddccbbaa99887766554433221100"
+        #expect(store.commitPrivateMediaFile(messageID: acceptedID, storedURL: savedURL))
+        #expect(store.commitPrivateMediaFile(messageID: deletedID, storedURL: deletedURL))
+        #expect(store.commitPrivateMediaDeletion(messageIDs: [deletedID], payloadRelativePaths: [:]))
+
+        let filesDir = baseDir.appendingPathComponent("files", isDirectory: true)
+        let ledgerURL = filesDir.appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+        let legacyReceiptsDir = filesDir.appendingPathComponent(".private-media-receipts", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyReceiptsDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: legacyReceiptsDir.appendingPathComponent("\(acceptedID).json"))
+
+        #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+        #expect(FileManager.default.fileExists(atPath: legacyReceiptsDir.path))
+
+        let removed = store.purgeManagedMediaForPrivacyMode()
+        #expect(removed == 3)
+        #expect(!FileManager.default.fileExists(atPath: savedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+        #expect(!FileManager.default.fileExists(atPath: legacyReceiptsDir.path))
+
+        let reloaded = BLEIncomingFileStore(baseDirectory: baseDir)
+        #expect(store.privateMediaReceiptState(messageID: acceptedID) == .absent)
+        #expect(store.privateMediaReceiptState(messageID: deletedID) == .absent)
+        #expect(reloaded.privateMediaReceiptState(messageID: acceptedID) == .absent)
+        #expect(reloaded.privateMediaReceiptState(messageID: deletedID) == .absent)
+    }
+
+    @Test("BLEIncomingFileStore.purgeManagedMediaForPrivacyMode deletes ledger while keeping protected and live capture files")
+    func bleIncomingFileStorePrivacyPurgeRemovesLedgerWhileKeepingProtectedFiles() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ble-media-ledger-protected-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let store = BLEIncomingFileStore(baseDirectory: baseDir)
+        let pendingURL = try #require(store.save(
+            data: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            preferredName: "pending.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        let messageID = "media-11223344556677889900aabbccddeeff"
+        #expect(store.commitPrivateMediaFile(messageID: messageID, storedURL: pendingURL))
+        store.beginPendingDelivery(at: pendingURL)
+        var pendingFinished = false
+        defer {
+            if !pendingFinished {
+                store.finishPendingDelivery(at: pendingURL)
+            }
+        }
+
+        let voiceIncomingDir = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+        let liveCaptureURL = voiceIncomingDir.appendingPathComponent("\(BLEIncomingFileStore.liveCapturePrefix)active.aac")
+        try Data([0x01, 0x02]).write(to: liveCaptureURL)
+
+        let ledgerURL = baseDir
+            .appendingPathComponent("files", isDirectory: true)
+            .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+        #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+
+        let removed = store.purgeManagedMediaForPrivacyMode()
+        #expect(removed == 1)
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+        #expect(FileManager.default.fileExists(atPath: pendingURL.path))
+        #expect(FileManager.default.fileExists(atPath: liveCaptureURL.path))
+        #expect(store.privateMediaReceiptState(messageID: messageID) == .accepted(pendingURL))
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+        #expect(BLEIncomingFileStore(baseDirectory: baseDir).privateMediaReceiptState(messageID: messageID) == .absent)
+
+        store.finishPendingDelivery(at: pendingURL)
+        pendingFinished = true
+        #expect(store.purgeManagedMediaForPrivacyMode() == 1)
+        #expect(!FileManager.default.fileExists(atPath: pendingURL.path))
+        #expect(store.privateMediaReceiptState(messageID: messageID) == .absent)
+    }
+
     // MARK: - H-APP-9: BLEInboundWriteBuffer Offset-0 Reset, Stall Timeout & Sparse Cap
 
     @Test("H-APP-9: BLEInboundWriteBuffer resets on offset 0 after failed longer write and caps sparse gaps")
