@@ -236,7 +236,8 @@ jobs:
 
       - name: Run Push Gateway test suite
         if: matrix.target == 'macos'
-        run: swift test --package-path push-gateway
+        # One test at a time, see the `push-gateway-linux` job.
+        run: swift test --package-path push-gateway --no-parallel
 
       - name: Build iOS (device, no signing)
         if: matrix.target == 'ios-device'
@@ -506,4 +507,6 @@ jobs:
       - name: Install SQLite development headers
         run: apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
       - name: Build and test push-gateway on Linux
-        run: swift test --package-path push-gateway
+        # One test at a time. If all tests start together on the few threads of a
+        # CI runner, they block each other until their time limits end.
+        run: swift test --package-path push-gateway --no-parallel
