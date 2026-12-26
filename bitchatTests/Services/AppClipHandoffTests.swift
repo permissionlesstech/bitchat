@@ -270,4 +270,36 @@ struct AppClipHandoffTests {
         #expect(restored.messages.count < 200)
         #expect(restored.messages.last?.id == "m-199")
     }
+
+    @Test
+    func handoffMessagePreservesDeliveryStatusAndDecodesLegacyEnvelopes() throws {
+        let delivered = AppClipHandoffMessage(
+            id: "dm-1",
+            senderNickname: "bob",
+            senderPeerIDHex: "aaaaaaaaaaaaaaaa",
+            recipientPeerIDHex: "bbbbbbbbbbbbbbbb",
+            content: "hello privately",
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            isFromSelf: true,
+            isDelivered: true
+        )
+        let encoded = try JSONEncoder().encode(delivered)
+        let decoded = try JSONDecoder().decode(AppClipHandoffMessage.self, from: encoded)
+        #expect(decoded.isDelivered == true)
+
+        // Legacy payload JSON without `isDelivered` decodes cleanly as false.
+        let legacyJSON = Data("""
+        {
+            "id": "dm-legacy",
+            "senderNickname": "bob",
+            "senderPeerIDHex": "aaaaaaaaaaaaaaaa",
+            "recipientPeerIDHex": "bbbbbbbbbbbbbbbb",
+            "content": "legacy",
+            "timestamp": 1700000000,
+            "isFromSelf": true
+        }
+        """.utf8)
+        let legacyDecoded = try JSONDecoder().decode(AppClipHandoffMessage.self, from: legacyJSON)
+        #expect(legacyDecoded.isDelivered == false)
+    }
 }

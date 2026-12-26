@@ -57,12 +57,10 @@ struct NearbyMeshInvite: Equatable, Sendable {
 
     /// Minimal 27-character URL without query parameters — ideal for printed
     /// Apple App Clip Codes, venue posters, and NTAG213 NFC stickers.
-    // periphery:ignore - bare venue URL used by NearbyInviteSheet and AppClipHandoffTests
     static var bareUniversalURL: URL {
         NearbyMeshInvite(inviterPeerID: nil).universalURL
     }
 
-    // periphery:ignore - custom scheme counterpart for bitchat://nearby
     var customSchemeURL: URL {
         var components = URLComponents()
         components.scheme = "bitchat"
@@ -126,9 +124,7 @@ enum AppClipHandoffError: Error, Equatable, Sendable {
     case unsupportedVersion
     case invalidKeyMaterial
     case expired
-    // periphery:ignore - thrown by AppClipHandoffStore.stage in bitchatClip
     case envelopeTooLarge
-    // periphery:ignore - thrown by AppClipHandoffStore.stage in bitchatClip
     case encodingFailed
 }
 
@@ -153,18 +149,48 @@ struct AppClipHandoffMessage: Codable, Equatable, Sendable, Identifiable {
     let content: String
     let timestamp: Date
     let isFromSelf: Bool
+    let isDelivered: Bool
+
+    init(
+        id: String,
+        senderNickname: String,
+        senderPeerIDHex: String,
+        recipientPeerIDHex: String?,
+        content: String,
+        timestamp: Date,
+        isFromSelf: Bool,
+        isDelivered: Bool = false
+    ) {
+        self.id = id
+        self.senderNickname = senderNickname
+        self.senderPeerIDHex = senderPeerIDHex
+        self.recipientPeerIDHex = recipientPeerIDHex
+        self.content = content
+        self.timestamp = timestamp
+        self.isFromSelf = isFromSelf
+        self.isDelivered = isDelivered
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        senderNickname = try container.decode(String.self, forKey: .senderNickname)
+        senderPeerIDHex = try container.decode(String.self, forKey: .senderPeerIDHex)
+        recipientPeerIDHex = try container.decodeIfPresent(String.self, forKey: .recipientPeerIDHex)
+        content = try container.decode(String.self, forKey: .content)
+        timestamp = try container.decode(Date.self, forKey: .timestamp)
+        isFromSelf = try container.decode(Bool.self, forKey: .isFromSelf)
+        isDelivered = try container.decodeIfPresent(Bool.self, forKey: .isDelivered) ?? false
+    }
 }
 
 struct AppClipHandoffPayload: Codable, Equatable, Sendable {
     static let currentVersion = 1
     static let retentionSeconds: TimeInterval = 7 * 24 * 60 * 60
     static let allowedFutureSkewSeconds: TimeInterval = 5 * 60
-    // periphery:ignore - used by AppClipHandoffPayload.init in bitchatClip
     static let maxPeers = 64
-    // periphery:ignore - used by AppClipHandoffPayload.init in bitchatClip
     static let maxMessages = 200
     static let maxMessageContentBytes = 4_096
-    // periphery:ignore - used by AppClipHandoffPayload.init and ClipBLEMeshEngine in bitchatClip
     static let maxNicknameLength = 32
     static let maxEnvelopeBytes = 196_608
 
@@ -178,7 +204,6 @@ struct AppClipHandoffPayload: Codable, Equatable, Sendable {
     let messages: [AppClipHandoffMessage]
     let lastActivePeerIDHex: String?
 
-    // periphery:ignore - constructed by bitchatClip when staging handoff snapshots
     init(
         version: Int = Self.currentVersion,
         createdAt: Date = Date(),
@@ -223,7 +248,8 @@ struct AppClipHandoffPayload: Codable, Equatable, Sendable {
                     recipientPeerIDHex: message.recipientPeerIDHex,
                     content: boundedContent,
                     timestamp: message.timestamp,
-                    isFromSelf: message.isFromSelf
+                    isFromSelf: message.isFromSelf,
+                    isDelivered: message.isDelivered
                 )
             }
         self.lastActivePeerIDHex = lastActivePeerIDHex
@@ -231,7 +257,6 @@ struct AppClipHandoffPayload: Codable, Equatable, Sendable {
 
     /// Truncates `string` on extended grapheme cluster boundaries so its UTF-8
     /// encoding never exceeds `maxBytes`.
-    // periphery:ignore - called by AppClipHandoffPayload.init in bitchatClip
     static func truncatedUTF8(_ string: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
         if string.utf8.count <= maxBytes { return string }
@@ -285,7 +310,6 @@ struct AppClipHandoffPayload: Codable, Equatable, Sendable {
 
 protocol AppClipHandoffKeyStore: AnyObject {
     func loadKey() -> SymmetricKey?
-    // periphery:ignore - used by AppClipHandoffStore.stage in bitchatClip
     @discardableResult func saveKey(_ key: SymmetricKey) -> Bool
     func deleteKey()
 }
@@ -304,7 +328,6 @@ final class InMemoryAppClipHandoffKeyStore: AppClipHandoffKeyStore, Sendable {
         return SymmetricKey(data: data)
     }
 
-    // periphery:ignore - used by AppClipHandoffStore.stage in bitchatClip
     @discardableResult
     func saveKey(_ key: SymmetricKey) -> Bool {
         let data = key.withUnsafeBytes { Data($0) }
@@ -444,7 +467,6 @@ final class SystemAppClipHandoffKeyStore: AppClipHandoffKeyStore {
         return fallback.loadKey()
     }
 
-    // periphery:ignore - used by AppClipHandoffStore.stage in bitchatClip
     @discardableResult
     func saveKey(_ key: SymmetricKey) -> Bool {
         if forceInMemory {
@@ -555,7 +577,6 @@ final class AppClipHandoffStore {
         return AppClipHandoffStore(defaults: defaults)
     }
 
-    // periphery:ignore - called by ClipIdentityStore in bitchatClip
     func stage(_ payload: AppClipHandoffPayload, now: Date = Date()) throws {
         try payload.validate(now: now)
         guard var plaintext = try? JSONEncoder().encode(payload) else {
@@ -585,7 +606,6 @@ final class AppClipHandoffStore {
     /// Stages `payload`, progressively evicting the oldest messages if the
     /// encoded envelope exceeds `maxEnvelopeBytes` so identity keys, peers,
     /// and the most recent conversation always survive upgrade.
-    // periphery:ignore - called by ClipIdentityStore in bitchatClip
     func stageTrimmingMessagesIfNeeded(
         _ payload: AppClipHandoffPayload,
         now: Date = Date()

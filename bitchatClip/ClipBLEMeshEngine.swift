@@ -60,6 +60,7 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
     private static let maxCentralConnections = 6
     private static let maxSeenPacketIDs = 1024
     private static let maxPendingNotifications = 256
+    private static let maxPendingWritesPerPeripheral = 256
     private static let maxBLEChunkBytes = 460
     /// Directed v1 frame overhead: 14-byte header + 8-byte sender + 8-byte recipient + 13-byte fragment header.
     private static let fragmentFrameOverhead =
@@ -80,6 +81,7 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
     private var notificationAssemblers: [UUID: NotificationStreamAssembler] = [:]
     private var inboundWriteBuffer = BLEInboundWriteBuffer()
     private var pendingNotifications: [(data: Data, centrals: [CBCentral]?)] = []
+    private var pendingWritesByPeripheral: [UUID: [Data]] = [:]
     private var isForeground = true
 
     // Protocol & crypto state (meshQueue-owned)
@@ -724,14 +726,24 @@ private final class ClipBLEMeshTransport: NSObject, @unchecked Sendable {
     }
 
     private func sendRawFrameOnBLEQueue(_ data: Data) {
-        for (_, entry) in connectedPeripherals {
+        for (peripheralID, entry) in connectedPeripherals {
             guard entry.peripheral.state == .connected,
                   let characteristic = entry.characteristic else {
                 continue
             }
             let maxNoResp = entry.peripheral.maximumWriteValueLength(for: .withoutResponse)
             if data.count <= maxNoResp && characteristic.properties.contains(.writeWithoutResponse) {
-                entry.peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
+                let hasQueuedWrites = !(pendingWritesByPeripheral[peripheralID]?.isEmpty ?? true)
+                if !hasQueuedWrites && entry.peripheral.canSendWriteWithoutResponse {
+                    entry.peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
+                } else {
+                    var queue = pendingWritesByPeripheral[peripheralID] ?? []
+                    if queue.count >= Self.maxPendingWritesPerPeripheral {
+                        queue.removeFirst()
+                    }
+                    queue.append(data)
+                    pendingWritesByPeripheral[peripheralID] = queue
+                }
             } else {
                 entry.peripheral.writeValue(data, for: characteristic, type: .withResponse)
             }
@@ -858,6 +870,7 @@ extension ClipBLEMeshTransport: CBCentralManagerDelegate {
         connectingPeripherals.remove(id)
         connectedPeripherals.removeValue(forKey: id)
         notificationAssemblers.removeValue(forKey: id)
+        pendingWritesByPeripheral.removeValue(forKey: id)
     }
 }
 
@@ -897,6 +910,34 @@ extension ClipBLEMeshTransport: CBPeripheralDelegate {
                     self?.handleDecodedPacket(packet)
                 }
             }
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        let id = peripheral.identifier
+        guard let entry = connectedPeripherals[id],
+              entry.peripheral.state == .connected,
+              let characteristic = entry.characteristic,
+              var queue = pendingWritesByPeripheral[id],
+              !queue.isEmpty else {
+            return
+        }
+        let maxNoResp = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        while !queue.isEmpty {
+            let next = queue[0]
+            if next.count <= maxNoResp && characteristic.properties.contains(.writeWithoutResponse) {
+                guard peripheral.canSendWriteWithoutResponse else { break }
+                queue.removeFirst()
+                peripheral.writeValue(next, for: characteristic, type: .withoutResponse)
+            } else {
+                queue.removeFirst()
+                peripheral.writeValue(next, for: characteristic, type: .withResponse)
+            }
+        }
+        if queue.isEmpty {
+            pendingWritesByPeripheral.removeValue(forKey: id)
+        } else {
+            pendingWritesByPeripheral[id] = queue
         }
     }
 }
@@ -1161,7 +1202,8 @@ final class ClipBLEMeshEngine {
                 recipientPeerIDHex: nil,
                 content: msg.content,
                 timestamp: msg.timestamp,
-                isFromSelf: msg.isFromSelf
+                isFromSelf: msg.isFromSelf,
+                isDelivered: msg.isDelivered
             )
         }
         for (peerID, thread) in privateMessagesByPeer {
@@ -1174,7 +1216,8 @@ final class ClipBLEMeshEngine {
                         recipientPeerIDHex: peerID.id,
                         content: msg.content,
                         timestamp: msg.timestamp,
-                        isFromSelf: msg.isFromSelf
+                        isFromSelf: msg.isFromSelf,
+                        isDelivered: msg.isDelivered
                     )
                 )
             }
@@ -1232,5 +1275,6 @@ final class ClipBLEMeshEngine {
         }
         thread[idx].isDelivered = true
         privateMessagesByPeer[peerID] = thread
+        scheduleHandoffStage()
     }
 }

@@ -135,6 +135,16 @@ enum AppClipHandoffImporter {
                     targetPeerID = PeerID(str: recipientHex)
                 }
                 let recipientNick = nicknameByShortPeerHex[recipientHex]
+                let deliveryStatus: DeliveryStatus
+                if msg.isFromSelf {
+                    if msg.isDelivered {
+                        deliveryStatus = .delivered(to: recipientNick ?? recipientHex, at: msg.timestamp)
+                    } else {
+                        deliveryStatus = .sent
+                    }
+                } else {
+                    deliveryStatus = .delivered(to: session.nickname, at: msg.timestamp)
+                }
                 let bitchatMsg = BitchatMessage(
                     id: msg.id,
                     sender: msg.senderNickname,
@@ -143,7 +153,8 @@ enum AppClipHandoffImporter {
                     isRelay: false,
                     isPrivate: true,
                     recipientNickname: msg.isFromSelf ? recipientNick : session.nickname,
-                    senderPeerID: senderID
+                    senderPeerID: senderID,
+                    deliveryStatus: deliveryStatus
                 )
                 _ = conversations.append(bitchatMsg, to: .directPeer(targetPeerID))
             } else {
