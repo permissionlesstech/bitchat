@@ -104,6 +104,7 @@ struct PlaceThreadSheet: View {
                             authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
                             authorTrust: LocalWebOfTrustService.shared.trust(forNostrPubkey: rootNote.pubkey),
                             isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
+                            opensThreadOnCardTap: false,
                             onTapAuthor: {
                                 selectedAuthorProfile = FeedAuthorProfileTarget(
                                     pubkeyHex: rootNote.pubkey,
@@ -130,7 +131,6 @@ struct PlaceThreadSheet: View {
                                 dismiss()
                             },
                             onOpenThread: { replyTarget = nil },
-                            opensThreadOnCardTap: false,
                             onToggleReaction: { emoji in
                                 manager.toggleReaction(emoji: emoji, on: rootNote)
                             },

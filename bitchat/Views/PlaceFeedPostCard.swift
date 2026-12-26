@@ -12,13 +12,13 @@ struct PlaceFeedPostCard: View {
     var authorTrust: FeedAuthorTrust? = nil
     var placeBadgeLabel: String? = nil
     var isFollowingAuthor: Bool = false
+    /// False inside a thread, where only the reply button may change the target.
+    var opensThreadOnCardTap: Bool = true
     var onTapAuthor: (() -> Void)? = nil
     var onTapPlace: (() -> Void)? = nil
     var onToggleFollow: (() -> Void)? = nil
     var onBlockAuthor: (() -> Void)? = nil
     var onOpenThread: (() -> Void)? = nil
-    /// False inside a thread, where only the reply button may change the target.
-    var opensThreadOnCardTap = true
     var onToggleReaction: ((String) -> Void)? = nil
     let onDelete: () -> Void
 
@@ -55,7 +55,7 @@ struct PlaceFeedPostCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let card = VStack(alignment: .leading, spacing: 10) {
             // Header row: avatar + author + timestamp + badges + follow/delete
             HStack(alignment: .top, spacing: 10) {
                 authorIdentityHeader
@@ -163,10 +163,14 @@ struct PlaceFeedPostCard: View {
                 .stroke(item.isUrgent ? palette.alertRed.opacity(0.4) : palette.cardBorder, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture {
+
+        Group {
             if opensThreadOnCardTap, item.nostrNote != nil, let onOpenThread {
-                onOpenThread()
+                card
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onOpenThread)
+            } else {
+                card
             }
         }
         // Block adds this key to the shared Nostr blocklist, which also
