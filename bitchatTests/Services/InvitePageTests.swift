@@ -70,6 +70,18 @@ struct InvitePageTests {
         #expect(CrewInvite.parse(url: appLink) == invite)
     }
 
+    @Test
+    func pageDeclaresAppClipMetaTagAndKeepsNearbyPeerHint() throws {
+        let page = try String(contentsOf: Self.pageURL, encoding: .utf8)
+        #expect(page.contains("app-clip-bundle-id=chat.bitchat.Clip"))
+        #expect(page.contains("app-clip-display=card"))
+
+        let nearby = NearbyMeshInvite(inviterPeerID: PeerID(str: "0123456789abcdef"))
+        let appLink = try Self.openInAppLink(for: nearby.universalURL)
+        #expect(appLink.scheme == "bitchat")
+        #expect(NearbyMeshInvite.parse(url: appLink) == nearby)
+    }
+
     /// The link that the page puts behind "Open in bitchat" for `link`.
     private static func openInAppLink(for link: URL) throws -> URL {
         let page = try String(contentsOf: pageURL, encoding: .utf8)

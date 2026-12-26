@@ -71,7 +71,8 @@ struct BitchatApp: App {
             // their existing Tor and RAM-only posture until the user chooses a mode.
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
             AppLanguageSettings.migrateLegacyOverrideIfNeeded()
-            initialRuntime = AppRuntime()
+            let importedClip = AppClipHandoffImporter.importIfFreshInstall()
+            initialRuntime = AppRuntime(importedAppClipSession: importedClip)
         }
         #else
         // Must run before AppRuntime/KeychainManager/ChatViewModel write any
@@ -79,7 +80,8 @@ struct BitchatApp: App {
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
         AppLanguageSettings.migrateLegacyOverrideIfNeeded()
-        let initialRuntime = AppRuntime()
+        let importedClip = AppClipHandoffImporter.importIfFreshInstall()
+        let initialRuntime = AppRuntime(importedAppClipSession: importedClip)
         #endif
         #if os(iOS)
         AppDelegate.registeredRuntime = initialRuntime

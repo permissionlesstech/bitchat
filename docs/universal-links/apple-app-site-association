@@ -7,6 +7,10 @@
         ],
         "components": [
           {
+            "/": "/nearby",
+            "comment": "Nearby Bluetooth Mesh App Clip and Universal Links"
+          },
+          {
             "/": "/invite",
             "comment": "Friend invite Universal Links"
           },
@@ -16,6 +20,11 @@
           }
         ]
       }
+    ]
+  },
+  "appclips": {
+    "apps": [
+      "L3N5LHJD5Y.chat.bitchat.Clip"
     ]
   }
 }

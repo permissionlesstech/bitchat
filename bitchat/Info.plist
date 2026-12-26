@@ -10,6 +10,8 @@
 	<string>$(PUSH_KEYCHAIN_GROUP)</string>
 	<key>ShareKeychainGroup</key>
 	<string>$(SHARE_KEYCHAIN_GROUP)</string>
+	<key>ClipKeychainGroup</key>
+	<string>$(CLIP_KEYCHAIN_GROUP)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>

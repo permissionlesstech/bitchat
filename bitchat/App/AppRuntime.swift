@@ -65,7 +65,8 @@ final class AppRuntime {
         transport: Transport? = nil,
         nostrTransport: NostrTransport? = nil,
         userDefaults: UserDefaults = .standard,
-        viewServices: AppViewServices? = nil
+        viewServices: AppViewServices? = nil,
+        importedAppClipSession: ImportedAppClipSession? = nil
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
@@ -204,6 +205,7 @@ final class AppRuntime {
             onPanicWipe: {
                 cancelPendingHandoffDrain?()
                 sharedContentImportModel.discardAll()
+                AppClipHandoffStore.makeShared()?.discardAll()
             }
         )
         let chatViewModel = self.chatViewModel
@@ -262,6 +264,16 @@ final class AppRuntime {
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
+        if let importedAppClipSession {
+            AppClipHandoffImporter.applyImportedSession(
+                importedAppClipSession,
+                identityManager: identityManager,
+                conversations: conversations,
+                appChromeModel: appChromeModel,
+                locationChannelsModel: locationChannelsModel,
+                chatViewModel: chatViewModel
+            )
+        }
     }
 
     #if DEBUG
