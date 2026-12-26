@@ -285,4 +285,228 @@ final class FavoritesPersistenceServiceTests: XCTestCase {
         XCTAssertTrue(service.isMutualFavorite(peerKey))
         XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, npub)
     }
+
+    func test_decodeFailureAtLaunch_failsClosedWithoutRetryingOrOverwritingKeychain() throws {
+        let peerAKey = Data((10..<42).map(UInt8.init))
+        let peerBKey = Data((50..<82).map(UInt8.init))
+        let peerCKey = Data((90..<122).map(UInt8.init))
+        let peerDKey = Data((130..<162).map(UInt8.init))
+        let peerBNpub = try NostrIdentity.generate().npub
+        let peerDNpub = try NostrIdentity.generate().npub
+        let backupRecord = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerDKey,
+            peerNostrPublicKey: peerDNpub,
+            peerNickname: "Dana",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(timeIntervalSince1970: 100),
+            lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+        let invalidPayloads: [(name: String, data: Data)] = [
+            ("corrupt JSON", Data("corrupt-favorites-payload".utf8)),
+            ("truncated JSON", Data("[{\"peerNoisePublicKey\":".utf8)),
+            ("empty data", Data()),
+            ("object schema mismatch", Data("{\"favorites\":[]}".utf8)),
+            ("element schema mismatch", Data("[{\"peerNoisePublicKey\":\"bad\",\"peerNickname\":123}]".utf8))
+        ]
+
+        for payload in invalidPayloads {
+            let keychain = CountingKeychain()
+            keychain.seed(payload.data, key: storageKey, service: serviceKey)
+
+            let service = FavoritesPersistenceService(keychain: keychain)
+            XCTAssertTrue(service.favorites.isEmpty, payload.name)
+            XCTAssertEqual(keychain.loadWithResultCallCount, 1, payload.name)
+            XCTAssertEqual(keychain.saveCallCount, 0, payload.name)
+
+            XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerAKey, peerNickname: "Alice"), payload.name)
+            XCTAssertTrue(service.establishMutualFavorite(
+                peerNoisePublicKey: peerBKey,
+                peerNostrPublicKey: peerBNpub,
+                peerNickname: "Bob"
+            ), payload.name)
+            service.updatePeerFavoritedUs(peerNoisePublicKey: peerCKey, favorited: true, peerNickname: "Carol")
+            XCTAssertTrue(service.importBackupRelationships([]), payload.name)
+            XCTAssertFalse(service.importBackupRelationships([backupRecord]), payload.name)
+            XCTAssertTrue(service.isMutualFavorite(peerDKey), payload.name)
+            XCTAssertEqual(service.getFavoriteStatus(for: peerDKey)?.peerNickname, "Dana", payload.name)
+            service.removeFavorite(peerNoisePublicKey: peerAKey)
+            service.clearFavoriteRelationship(peerNoisePublicKey: peerBKey)
+
+            XCTAssertEqual(keychain.storedData(key: storageKey, service: serviceKey), payload.data, payload.name)
+            XCTAssertEqual(keychain.saveCallCount, 0, payload.name)
+
+            service.retryDeferredLoad()
+            XCTAssertEqual(keychain.loadWithResultCallCount, 1, payload.name)
+            XCTAssertEqual(keychain.saveCallCount, 0, payload.name)
+            XCTAssertEqual(keychain.storedData(key: storageKey, service: serviceKey), payload.data, payload.name)
+        }
+    }
+
+    func test_lockedBootUnlockWithCorruptData_keepsLoadUnavailableAndStopsRetrying() throws {
+        let keychain = CountingKeychain()
+        let corruptData = Data("corrupt-favorites-payload".utf8)
+        keychain.seed(corruptData, key: storageKey, service: serviceKey)
+        keychain.simulatedGenericReadError = .deviceLocked
+
+        let service = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertTrue(service.favorites.isEmpty)
+        XCTAssertEqual(keychain.loadWithResultCallCount, 1)
+
+        let peerAKey = Data((10..<42).map(UInt8.init))
+        let peerBKey = Data((50..<82).map(UInt8.init))
+        let peerCKey = Data((90..<122).map(UInt8.init))
+        let peerDKey = Data((130..<162).map(UInt8.init))
+        let peerEKey = Data((170..<202).map(UInt8.init))
+
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerAKey, peerNickname: "Alice"))
+        service.updatePeerFavoritedUs(peerNoisePublicKey: peerBKey, favorited: true, peerNickname: "Bob")
+
+        keychain.simulatedGenericReadError = nil
+        service.retryDeferredLoad()
+        XCTAssertEqual(keychain.loadWithResultCallCount, 2)
+        XCTAssertEqual(keychain.saveCallCount, 0)
+        XCTAssertEqual(keychain.storedData(key: storageKey, service: serviceKey), corruptData)
+
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerCKey, peerNickname: "Carol"))
+        XCTAssertEqual(keychain.saveCallCount, 0)
+        XCTAssertEqual(keychain.storedData(key: storageKey, service: serviceKey), corruptData)
+
+        // Swapping in valid bytes after decode failure must not trigger another read or replay.
+        let validRecord = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerDKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "Dana",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(timeIntervalSince1970: 100),
+            lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+        let validData = try JSONEncoder().encode([validRecord])
+        keychain.seed(validData, key: storageKey, service: serviceKey)
+
+        service.retryDeferredLoad()
+        XCTAssertEqual(keychain.loadWithResultCallCount, 2)
+        XCTAssertEqual(keychain.saveCallCount, 0)
+        XCTAssertNil(service.getFavoriteStatus(for: peerDKey))
+        XCTAssertEqual(keychain.storedData(key: storageKey, service: serviceKey), validData)
+
+        service.clearAllFavorites()
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerEKey, peerNickname: "Eve"))
+        let persisted = try XCTUnwrap(keychain.storedData(key: storageKey, service: serviceKey))
+        let decoded = try JSONDecoder().decode([FavoritesPersistenceService.FavoriteRelationship].self, from: persisted)
+        XCTAssertEqual(decoded.map(\.peerNoisePublicKey), [peerEKey])
+    }
+
+    func test_clearAllFavoritesAfterDecodeFailure_restoresPersistence() throws {
+        let keychain = CountingKeychain()
+        let corruptData = Data("corrupt-favorites-payload".utf8)
+        keychain.seed(corruptData, key: storageKey, service: serviceKey)
+
+        let service = FavoritesPersistenceService(keychain: keychain)
+        let peerAKey = Data((10..<42).map(UInt8.init))
+
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerAKey, peerNickname: "Alice"))
+        XCTAssertEqual(keychain.saveCallCount, 0)
+        XCTAssertEqual(keychain.storedData(key: storageKey, service: serviceKey), corruptData)
+
+        service.clearAllFavorites()
+        XCTAssertTrue(service.favorites.isEmpty)
+        XCTAssertNil(keychain.storedData(key: storageKey, service: serviceKey))
+
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerAKey, peerNickname: "Alice"))
+        XCTAssertEqual(keychain.saveCallCount, 1)
+        let persisted = try XCTUnwrap(keychain.storedData(key: storageKey, service: serviceKey))
+        let decoded = try JSONDecoder().decode([FavoritesPersistenceService.FavoriteRelationship].self, from: persisted)
+        XCTAssertEqual(decoded.map(\.peerNoisePublicKey), [peerAKey])
+    }
+
+    func test_validJSONWithNeedsCleanup_migratesAndSavesOnce() throws {
+        let keychain = CountingKeychain()
+        let peerAKey = Data((10..<42).map(UInt8.init))
+        let peerBKey = Data((50..<82).map(UInt8.init))
+        let older = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerAKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "Older",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(timeIntervalSince1970: 100),
+            lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+        let newer = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerAKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "Newer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(timeIntervalSince1970: 120),
+            lastUpdated: Date(timeIntervalSince1970: 200)
+        )
+        let invalidLength = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: Data(repeating: 0xAA, count: 16),
+            peerNostrPublicKey: nil,
+            peerNickname: "Invalid",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(timeIntervalSince1970: 150),
+            lastUpdated: Date(timeIntervalSince1970: 150)
+        )
+        let encoded = try JSONEncoder().encode([older, newer, invalidLength])
+        keychain.seed(encoded, key: storageKey, service: serviceKey)
+
+        let service = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertEqual(service.favorites.count, 1)
+        XCTAssertEqual(service.getFavoriteStatus(for: peerAKey)?.peerNickname, "Newer")
+        XCTAssertEqual(keychain.loadWithResultCallCount, 1)
+        XCTAssertEqual(keychain.saveCallCount, 1)
+
+        service.retryDeferredLoad()
+        XCTAssertEqual(keychain.loadWithResultCallCount, 1)
+
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerBKey, peerNickname: "Bob"))
+        XCTAssertEqual(keychain.saveCallCount, 2)
+        let persisted = try XCTUnwrap(keychain.storedData(key: storageKey, service: serviceKey))
+        let decoded = try JSONDecoder().decode([FavoritesPersistenceService.FavoriteRelationship].self, from: persisted)
+        XCTAssertEqual(decoded.count, 2)
+    }
+}
+
+private final class CountingKeychain: KeychainManagerProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let base = MockKeychain()
+    private var _loadWithResultCallCount = 0
+    private var _saveCallCount = 0
+
+    var loadWithResultCallCount: Int { lock.withLock { _loadWithResultCallCount } }
+    var saveCallCount: Int { lock.withLock { _saveCallCount } }
+    var simulatedGenericReadError: KeychainReadResult? {
+        get { base.simulatedGenericReadError }
+        set { base.simulatedGenericReadError = newValue }
+    }
+
+    func seed(_ data: Data, key: String, service: String) { base.save(key: key, data: data, service: service, accessible: nil) }
+    func storedData(key: String, service: String) -> Data? { base.load(key: key, service: service) }
+    func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool { base.saveIdentityKey(keyData, forKey: key) }
+    func getIdentityKey(forKey key: String) -> Data? { base.getIdentityKey(forKey: key) }
+    func deleteIdentityKey(forKey key: String) -> Bool { base.deleteIdentityKey(forKey: key) }
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool { base.deleteIdentityKeys(withPrefix: prefix) }
+    func deleteAllKeychainData() -> Bool { base.deleteAllKeychainData() }
+    func secureClear(_ data: inout Data) { base.secureClear(&data) }
+    func verifyIdentityKeyExists() -> Bool { base.verifyIdentityKeyExists() }
+    func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult { base.getIdentityKeyWithResult(forKey: key) }
+    func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult { base.saveIdentityKeyWithResult(keyData, forKey: key) }
+    func load(key: String, service: String) -> Data? { base.load(key: key, service: service) }
+    func delete(key: String, service: String) { base.delete(key: key, service: service) }
+    func deleteAll(service: String) { base.deleteAll(service: service) }
+
+    func save(key: String, data: Data, service: String, accessible: CFString?) {
+        lock.withLock { _saveCallCount += 1 }
+        base.save(key: key, data: data, service: service, accessible: accessible)
+    }
+
+    func loadWithResult(key: String, service: String) -> KeychainReadResult {
+        lock.withLock { _loadWithResultCallCount += 1 }
+        return base.loadWithResult(key: key, service: service)
+    }
 }
