@@ -527,6 +527,9 @@ extension BLEMeshEngine {
 
             case let .peripheralLinkEnded(peripheralID, runPeerBookkeeping):
                 let peerID = retirePeripheralLinkIdentity(peripheralID)
+                if let peerID {
+                    clearRetiredDuplicatePeripheralCooldownsIfNoPeripheralRemains(for: peerID)
+                }
                 guard runPeerBookkeeping else { return }
                 // Peer-disconnect bookkeeping only runs once the peer's last live
                 // link is gone; retirement above already repaired the reverse map.
@@ -559,6 +562,7 @@ extension BLEMeshEngine {
                 publishPeerDisconnectToUI(peerID)
 
             case let .allPeripheralLinksEnded(peripheralIDs, retireProofsAndNotify):
+                retiredDuplicatePeripheralsByPeer.removeAll()
                 handleAllLinksEnded(
                     retireProofsAndNotify: retireProofsAndNotify,
                     retireLinks: { peripheralIDs.forEach { linkAuth.retireLink(.peripheral($0)) } },
@@ -659,7 +663,7 @@ extension BLEMeshEngine {
            linkBindings.boundPeer(for: link) == claimedSenderID,
            noiseService.hasEstablishedSession(with: claimedSenderID),
            authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
-            linkAuth.markAuthenticated(link, owner: claimedSenderID)
+            markLinkNoiseAuthenticated(link, owner: claimedSenderID)
         }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {

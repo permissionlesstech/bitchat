@@ -1,4 +1,5 @@
 import BitFoundation
+import Foundation
 import Testing
 @testable import bitchat
 
@@ -107,5 +108,74 @@ struct BLELinkBindingsTests {
         #expect(removed == peerID)
         #expect(bindings.preferredPeripheralUUID(for: peerID) == nil)
         #expect(bindings.links(to: peerID).isEmpty)
+    }
+
+    @Test
+    func choosePreferredCandidateRanksAuthenticatedThenWritableThenNewest() {
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        let olderAuthBeatsNewerUnauth = BLELinkBindings.choosePreferredCandidateUUID(from: [
+            BLELinkBindings.PeripheralCandidate(
+                uuid: "periph-auth-older",
+                isWritable: true,
+                lastConnectedAt: now.addingTimeInterval(-30),
+                isAuthenticated: true
+            ),
+            BLELinkBindings.PeripheralCandidate(
+                uuid: "periph-unauth-newer",
+                isWritable: true,
+                lastConnectedAt: now,
+                isAuthenticated: false
+            )
+        ])
+        #expect(olderAuthBeatsNewerUnauth == "periph-auth-older")
+
+        let writableAuthBeatsNewerBareAuth = BLELinkBindings.choosePreferredCandidateUUID(from: [
+            BLELinkBindings.PeripheralCandidate(
+                uuid: "periph-auth-writable",
+                isWritable: true,
+                lastConnectedAt: now.addingTimeInterval(-20),
+                isAuthenticated: true
+            ),
+            BLELinkBindings.PeripheralCandidate(
+                uuid: "periph-auth-bare",
+                isWritable: false,
+                lastConnectedAt: now,
+                isAuthenticated: true
+            )
+        ])
+        #expect(writableAuthBeatsNewerBareAuth == "periph-auth-writable")
+
+        let restoredTieBreaksDeterministically = BLELinkBindings.choosePreferredCandidateUUID(from: [
+            BLELinkBindings.PeripheralCandidate(
+                uuid: "periph-b",
+                isWritable: true,
+                lastConnectedAt: nil,
+                isAuthenticated: true
+            ),
+            BLELinkBindings.PeripheralCandidate(
+                uuid: "periph-a",
+                isWritable: true,
+                lastConnectedAt: nil,
+                isAuthenticated: true
+            )
+        ])
+        #expect(restoredTieBreaksDeterministically == "periph-a")
+    }
+
+    @Test
+    func setPreferredPeripheralUpdatesOnlyExistingBoundOwner() {
+        var bindings = BLELinkBindings()
+        bindings.bindPeripheral("periph-a", to: peerID)
+        bindings.bindPeripheral("periph-b", to: peerID)
+        bindings.bindPeripheral("periph-other", to: otherPeerID)
+        #expect(bindings.preferredPeripheralUUID(for: peerID) == "periph-b")
+
+        bindings.setPreferredPeripheral("periph-a", for: peerID)
+        #expect(bindings.preferredPeripheralUUID(for: peerID) == "periph-a")
+
+        bindings.setPreferredPeripheral("periph-other", for: peerID)
+        bindings.setPreferredPeripheral("periph-unbound", for: peerID)
+        #expect(bindings.preferredPeripheralUUID(for: peerID) == "periph-a")
     }
 }

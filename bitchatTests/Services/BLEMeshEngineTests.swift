@@ -95,7 +95,7 @@ struct BLEMeshEngineTests {
         } else {
             Issue.record("Expected beginFragmentScanPause as first effect")
         }
-        if case let .retireRedundantPeripheral(uuid) = effects[1] {
+        if case let .retireRedundantPeripheral(uuid, _) = effects[1] {
             #expect(uuid == "periph-dup-1")
         } else {
             Issue.record("Expected retireRedundantPeripheral as second effect")

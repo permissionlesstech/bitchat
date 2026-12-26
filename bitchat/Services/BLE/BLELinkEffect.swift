@@ -31,7 +31,11 @@ enum BLELinkEffect: @unchecked Sendable {
     )
     case beginFragmentScanPause(token: UUID, duration: TimeInterval)
     case endFragmentScanPause(token: UUID)
-    case retireRedundantPeripheral(uuid: String)
+    /// Cancels a redundant connection and starts its discovery cooldown. With
+    /// `survivorUUIDs`, only while at least one of them is still connected, so
+    /// an in-flight disconnect cannot tear down the peer's replacement link.
+    case retireRedundantPeripheral(uuid: String, survivorUUIDs: [String] = [])
+    case clearRedundantLinkCooldowns(peripheralIDs: Set<String>)
     #if os(iOS)
     case performBackgroundWakeMaintenanceIfStale
     #endif

@@ -92,6 +92,12 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         recentTraffic: recentTrafficTracker
     )
 
+    #if DEBUG
+    /// Simulates connected peripheral metadata (`isWritable`, `lastConnectedAt`)
+    /// for engine binding and link-auth tests that run without `CBPeripheral`.
+    var _test_connectedPeripheralSnapshot: (@Sendable (String) -> (isWritable: Bool, lastConnectedAt: Date?)?)?
+    #endif
+
     // MARK: - Initialization & Lifecycle
 
     init(
@@ -285,13 +291,20 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
                 self?.radio.endFragmentScanPause(token: token)
             }
 
-        case let .retireRedundantPeripheral(uuid):
+        case let .retireRedundantPeripheral(uuid, survivorUUIDs):
             bleQueue.async { [weak self] in
                 guard let self,
-                      let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
+                      survivorUUIDs.isEmpty || survivorUUIDs.contains(where: { self.isPeripheralConnected($0) })
+                else { return }
                 self.radio.recordRedundantLinkRetirement(peripheralID: uuid)
+                guard let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
                 self.discardPeripheralLinkPhysical(uuid)
                 self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
+            }
+
+        case let .clearRedundantLinkCooldowns(peripheralIDs):
+            bleQueue.async { [weak self] in
+                self?.radio.clearRedundantLinkCooldowns(for: peripheralIDs)
             }
 
         #if os(iOS)
@@ -301,6 +314,16 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             }
         #endif
         }
+    }
+
+    private func isPeripheralConnected(_ uuid: String) -> Bool {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        #if DEBUG
+        if let snapshot = _test_connectedPeripheralSnapshot {
+            return snapshot(uuid) != nil
+        }
+        #endif
+        return linkStateStore.state(forPeripheralID: uuid)?.isConnected == true
     }
 
     // MARK: - Lock-Backed Physical Snapshots (never blocks on bleQueue)

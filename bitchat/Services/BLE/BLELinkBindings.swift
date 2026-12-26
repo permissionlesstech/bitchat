@@ -80,8 +80,47 @@ struct BLELinkBindings {
 
     // MARK: - Binding transitions
 
+    struct PeripheralCandidate: Equatable {
+        let uuid: String
+        let isWritable: Bool
+        let lastConnectedAt: Date?
+        let isAuthenticated: Bool
+    }
+
+    /// Selects the best live peripheral candidate: Noise-authenticated first,
+    /// then writable, then most recently connected, breaking ties (or nil
+    /// state-restored timestamps) deterministically by smallest UUID.
+    static func choosePreferredCandidateUUID(
+        from candidates: [PeripheralCandidate]
+    ) -> String? {
+        guard !candidates.isEmpty else { return nil }
+        let authenticated = candidates.filter(\.isAuthenticated)
+        let authPool = authenticated.isEmpty ? candidates : authenticated
+        let writable = authPool.filter(\.isWritable)
+        let pool = writable.isEmpty ? authPool : writable
+        return pool.max { lhs, rhs in
+            switch (lhs.lastConnectedAt, rhs.lastConnectedAt) {
+            case let (l?, r?) where l != r:
+                return l < r
+            case (nil, _?):
+                return true
+            case (_?, nil):
+                return false
+            default:
+                return lhs.uuid > rhs.uuid
+            }
+        }?.uuid
+    }
+
     mutating func bindCentral(_ centralUUID: String, to peerID: PeerID) {
         centralPeers[centralUUID] = peerID
+    }
+
+    /// Updates `preferredPeripheral` for `peerID` when `peripheralUUID` is
+    /// already bound to `peerID`, without creating a new binding.
+    mutating func setPreferredPeripheral(_ peripheralUUID: String, for peerID: PeerID) {
+        guard peripheralPeers[peripheralUUID] == peerID else { return }
+        preferredPeripheral[peerID] = peripheralUUID
     }
 
     mutating func bindPeripheral(_ peripheralUUID: String, to peerID: PeerID) {
