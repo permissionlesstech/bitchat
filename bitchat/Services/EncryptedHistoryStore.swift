@@ -70,6 +70,53 @@ final class EncryptedHistoryStore {
         }
     }
 
+    /// Tracks the latest write generation and whether that generation has yet
+    /// to finish on disk under one lock so off-main I/O closures can coalesce
+    /// and settle atomically without retaining self.
+    final class PendingWriteGate: Sendable {
+        private struct State: Sendable {
+            var latest: UInt64 = 0
+            var pending: UInt64?
+        }
+
+        private let state = Mutex(State())
+
+        func current() -> UInt64 {
+            state.withLock { $0.latest }
+        }
+
+        func pendingGeneration() -> UInt64? {
+            state.withLock { $0.pending }
+        }
+
+        @discardableResult
+        func beginNext() -> UInt64 {
+            state.withLock { current in
+                current.latest &+= 1
+                current.pending = current.latest
+                return current.latest
+            }
+        }
+
+        func matches(_ expected: UInt64) -> Bool {
+            state.withLock { $0.latest == expected }
+        }
+
+        func clearPending() {
+            state.withLock { $0.pending = nil }
+        }
+
+        func settleIfMatching(_ expected: UInt64) -> Bool {
+            state.withLock { current in
+                guard current.latest == expected, current.pending == expected else {
+                    return false
+                }
+                current.pending = nil
+                return true
+            }
+        }
+    }
+
     @ObservationIgnored let keychain: KeychainManagerProtocol
     @ObservationIgnored let fileStore: AppSupportFileStore
     @ObservationIgnored let sealedStore: SealedFileStore
@@ -115,13 +162,17 @@ final class EncryptedHistoryStore {
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
     @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
+    /// Invoked on `@MainActor` on unlock when only a prior write or empty-history
+    /// removal is unfinished so the owner can persist one fresh live snapshot
+    /// without reading a stale file or pruning media.
+    @ObservationIgnored var onPendingWriteRetry: (@MainActor () -> Void)?
     /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     @ObservationIgnored let generationGate = GenerationGate()
     /// Load-only gate bumped when a synchronous flush supersedes an in-flight `loadAsync`.
     @ObservationIgnored private let loadGate = GenerationGate()
-    /// Write-only coalescing gate bumped on each save so newer off-main
-    /// encodes supersede stale queued writes without cancelling an active load.
-    @ObservationIgnored let writeGate = GenerationGate()
+    /// Write-only coalescing gate owning both the latest write generation and
+    /// whether that generation is still unfinished on disk under one lock.
+    @ObservationIgnored let writeGate = PendingWriteGate()
 
     init(
         keychain: KeychainManagerProtocol,
@@ -530,19 +581,26 @@ final class EncryptedHistoryStore {
 
     /// Retries loading `private-chats.sealed` once iOS protected data becomes
     /// available after a locked-screen background wake (`EPERM` or locked Keychain),
-    /// reconciling any live messages sent or received while locked.
+    /// reconciling any live messages sent or received while locked. When only a
+    /// prior write or empty-history removal is unfinished (`loadUnavailable` is
+    /// `false`), checks the outcome on the serial history queue and requests one
+    /// fresh owner save via `onPendingWriteRetry` without reading a stale file
+    /// or pruning media.
     func retryLoadAfterProtectedDataAvailable(
         now: Date = Date(),
         onFinished: (@MainActor @Sendable () -> Void)? = nil
     ) {
-        guard loadUnavailable, !isLoadInFlight else {
+        let hasPendingWrite = writeGate.pendingGeneration() != nil
+        guard loadUnavailable || hasPendingWrite, !isLoadInFlight else {
             onFinished?()
             return
         }
         guard persistenceEnabledProvider() else {
+            generationGate.bump()
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            writeGate.clearPending()
             clearDiskFileOnly()
             onFinished?()
             return
@@ -551,13 +609,35 @@ final class EncryptedHistoryStore {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            writeGate.clearPending()
             onFinished?()
             return
         }
+        guard loadUnavailable else {
+            retryPendingWriteIfNeeded(onFinished: onFinished)
+            return
+        }
+        let expectedLifecycle = generationGate.current()
+        let expectedLoad = loadGate.current()
         loadAsyncWithOutcome(now: now) { [weak self] snapshot, shouldPruneOrphans in
             defer { onFinished?() }
-            guard let self, shouldPruneOrphans, !self.loadUnavailable else { return }
-            let hadDeferredSave = self.consumeDeferredSaveWhileUnavailable() || self.consumeDeferredSaveDuringLoad()
+            guard let self,
+                  self.generationGate.matches(expectedLifecycle),
+                  self.loadGate.matches(expectedLoad),
+                  shouldPruneOrphans,
+                  !self.loadUnavailable else {
+                return
+            }
+            guard self.persistenceEnabledProvider() else {
+                self.generationGate.bump()
+                self.writeGate.clearPending()
+                self.clearDiskFileOnly()
+                return
+            }
+            let hadPendingWrite = self.writeGate.pendingGeneration() != nil
+            let hadDeferredSave = self.consumeDeferredSaveWhileUnavailable()
+                || self.consumeDeferredSaveDuringLoad()
+                || hadPendingWrite
             let pendingSnapshot = self.pendingUnavailableSnapshot
             self.pendingUnavailableSnapshot = nil
             if let recovery = self.onProtectedDataRecovery {
@@ -565,6 +645,42 @@ final class EncryptedHistoryStore {
             } else if let pendingSnapshot {
                 let merged = Self.mergeSnapshots(disk: snapshot, live: pendingSnapshot, timers: self.timers, now: now)
                 self.persistSnapshot(merged, synchronous: false)
+            }
+        }
+    }
+
+    private func retryPendingWriteIfNeeded(
+        onFinished: (@MainActor @Sendable () -> Void)?
+    ) {
+        guard onPendingWriteRetry != nil,
+              let observedWrite = writeGate.pendingGeneration() else {
+            onFinished?()
+            return
+        }
+        let expectedLifecycle = generationGate.current()
+        let lifecycleGate = generationGate
+        let coalescingGate = writeGate
+        fileStore.performOffMain { [weak self] in
+            let stillPending = lifecycleGate.matches(expectedLifecycle)
+                && coalescingGate.pendingGeneration() == observedWrite
+            Task { @MainActor [weak self] in
+                defer { onFinished?() }
+                guard stillPending,
+                      let self,
+                      self.generationGate.matches(expectedLifecycle),
+                      !self.isLoadInFlight,
+                      !self.loadUnavailable,
+                      self.fileStore.fileURL != nil,
+                      self.writeGate.pendingGeneration() == observedWrite else {
+                    return
+                }
+                guard self.persistenceEnabledProvider() else {
+                    self.generationGate.bump()
+                    self.writeGate.clearPending()
+                    self.clearDiskFileOnly()
+                    return
+                }
+                self.onPendingWriteRetry?()
             }
         }
     }
@@ -626,6 +742,14 @@ final class EncryptedHistoryStore {
         synchronous: Bool = false
     ) {
         guard persistenceEnabledProvider() else {
+            generationGate.bump()
+            loadGate.bump()
+            isLoadInFlight = false
+            deferredSaveDuringLoad = false
+            deferredSaveWhileUnavailable = false
+            pendingUnavailableSnapshot = nil
+            loadUnavailable = false
+            writeGate.clearPending()
             clearDiskFileOnly()
             return
         }
@@ -732,6 +856,7 @@ final class EncryptedHistoryStore {
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
+        writeGate.clearPending()
         loadUnavailable = false
         cachedKey = nil
         deletedMessageIDs.removeAll()
@@ -751,6 +876,7 @@ final class EncryptedHistoryStore {
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
+        writeGate.clearPending()
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()

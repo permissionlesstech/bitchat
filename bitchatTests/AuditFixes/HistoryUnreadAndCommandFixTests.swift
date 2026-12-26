@@ -10,6 +10,7 @@
 //
 
 import BitFoundation
+import CryptoKit
 import Foundation
 import os
 import Testing
@@ -106,6 +107,513 @@ struct HistoryUnreadAndCommandFixTests {
     }
 
     // MARK: - [H3 / #24-H2 + #26] EncryptedHistoryStore Protected-Data Recovery & Media Cache Pruning
+
+    private func withIsolatedHistoryDir(
+        _ prefix: String = "history-retry",
+        _ body: (URL, URL) async throws -> Void
+    ) async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        let url = directory.appendingPathComponent("private-chats.sealed")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try await body(directory, url)
+    }
+
+    private func makeHistoryStore(
+        keychain: MockKeychain,
+        url: URL,
+        notificationCenter: NotificationCenter,
+        persistenceEnabledProvider: @escaping () -> Bool = { true },
+        readData: (@Sendable (URL) throws -> Data)? = nil
+    ) -> EncryptedHistoryStore {
+        EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: url,
+            persistenceEnabledProvider: persistenceEnabledProvider,
+            notificationCenter: notificationCenter,
+            readData: readData
+        )
+    }
+
+    @Test("A later private message persists after a failed history write")
+    func laterMessageSurvivesFailedHistoryWrite() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let center = NotificationCenter()
+            let (vm, _, keychain, store, url, defaults, suite) = makeIsolatedEnvironment(notificationCenter: center)
+            let directory = url.deletingLastPathComponent()
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                try? FileManager.default.removeItem(at: directory)
+                defaults.removePersistentDomain(forName: suite)
+            }
+            try #require(await TestHelpers.waitUntil({ !store.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+            let peer = PeerID(str: "1234567890abcdef")
+            @MainActor func receive(_ id: String) {
+                vm.handlePrivateMessage(BitchatMessage(
+                    id: id, sender: "Alice", content: id, timestamp: Date(),
+                    isRelay: false, isPrivate: true, senderPeerID: peer
+                ))
+            }
+
+            receive("A")
+            vm.flushPersistedPrivateHistorySynchronously()
+            let original = try Data(contentsOf: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+            receive("B")
+            vm.flushPersistedPrivateHistorySynchronously()
+            try #require(try Data(contentsOf: url) == original)
+            #expect(!store.isLoadUnavailable)
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            receive("C")
+            try #require(vm.privateChats[peer]?.map(\.id) == ["A", "B", "C"])
+            try #require(await TestHelpers.waitUntil({ vm.historyPersistTask == nil }, timeout: TestConstants.settleTimeout))
+            let fresh = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+            let reopened = try #require(fresh.load())
+            #expect(reopened.messagesByPeerID[peer.id]?.map(\.id) == ["A", "B", "C"])
+        }
+    }
+
+    @Test("Unlock during pending debounce writes one fresh snapshot including newer messages")
+    func debounceWindowUnlockWritesSingleFreshSnapshot() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let center = NotificationCenter()
+            let (vm, _, keychain, store, url, defaults, suite) = makeIsolatedEnvironment(notificationCenter: center)
+            let directory = url.deletingLastPathComponent()
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                try? FileManager.default.removeItem(at: directory)
+                defaults.removePersistentDomain(forName: suite)
+            }
+            try #require(await TestHelpers.waitUntil({ !store.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+            let peer = PeerID(str: "1234567890abcdef")
+            @MainActor func receive(_ id: String) {
+                vm.handlePrivateMessage(BitchatMessage(
+                    id: id, sender: "Alice", content: id, timestamp: Date(),
+                    isRelay: false, isPrivate: true, senderPeerID: peer
+                ))
+            }
+
+            receive("A")
+            vm.flushPersistedPrivateHistorySynchronously()
+            let beforeFailure = try Data(contentsOf: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+            receive("B")
+            vm.flushPersistedPrivateHistorySynchronously()
+            try #require(try Data(contentsOf: url) == beforeFailure)
+            try #require(store.writeGate.pendingGeneration() != nil)
+            #expect(!store.isLoadUnavailable)
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            receive("C")
+            let debounceTask = try #require(vm.historyPersistTask)
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let originalRetry = store.onPendingWriteRetry
+            store.onPendingWriteRetry = {
+                retryCount.withLock { $0 += 1 }
+                originalRetry?()
+            }
+            let writesBeforeUnlock = store.writeGate.current()
+            center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+            try #require(await TestHelpers.waitUntil({
+                store.writeGate.pendingGeneration() == nil
+            }, timeout: TestConstants.settleTimeout))
+
+            #expect(debounceTask.isCancelled)
+            #expect(vm.historyPersistTask == nil)
+            #expect(retryCount.withLock { $0 == 1 })
+            #expect(store.writeGate.current() == writesBeforeUnlock + 1)
+            let fresh = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+            let reopened = try #require(fresh.load())
+            #expect(reopened.messagesByPeerID[peer.id]?.map(\.id) == ["A", "B", "C"])
+        }
+    }
+
+    @Test("First-key storage failure recovers on unlock without invoking read recovery or pruning media")
+    func firstKeyStorageFailureRecoversOnUnlockWithoutPruningMedia() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("history-retry-cache-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                try await withIsolatedHistoryDir("history-first-key") { _, url in
+                    let keychain = MockKeychain()
+                    keychain.simulatedSaveError = .otherError(-25291)
+                    let center = NotificationCenter()
+                    let store = makeHistoryStore(keychain: keychain, url: url, notificationCenter: center)
+                    let peer = PeerID(str: "1234567890abcdef")
+                    let conversations = ConversationStore()
+                    _ = conversations.append(
+                        BitchatMessage(
+                            id: "first-key-msg", sender: "Alice", content: "waiting",
+                            timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer
+                        ),
+                        to: .directPeer(peer)
+                    )
+                    let readRecoveryCalled = OSAllocatedUnfairLock(initialState: false)
+                    store.onProtectedDataRecovery = { _, _ in readRecoveryCalled.withLock { $0 = true } }
+                    store.onPendingWriteRetry = { [weak store] in
+                        store?.save(from: conversations, nostrKeyMapping: [:], synchronous: false)
+                    }
+
+                    let (_, orphanDesc, orphanURL) = try makeEncryptedMediaMessage(
+                        id: "orphan-media", senderPeerID: peer, timestamp: Date(), seed: "write-only-retry"
+                    )
+                    defer { BlossomMediaService.removeCachedDecryptedFile(for: orphanDesc) }
+                    try #require(FileManager.default.fileExists(atPath: orphanURL.path))
+
+                    store.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+                    #expect(!store.isLoadUnavailable)
+                    try #require(!FileManager.default.fileExists(atPath: url.path))
+                    try #require(store.writeGate.pendingGeneration() != nil)
+
+                    keychain.simulatedSaveError = nil
+                    center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+                    try #require(await TestHelpers.waitUntil({
+                        store.writeGate.pendingGeneration() == nil
+                            && FileManager.default.fileExists(atPath: url.path)
+                    }, timeout: TestConstants.settleTimeout))
+
+                    #expect(!readRecoveryCalled.withLock { $0 })
+                    #expect(FileManager.default.fileExists(atPath: orphanURL.path))
+                    let fresh = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                    #expect(try #require(fresh.load()).messagesByPeerID[peer.id]?.map(\.id) == ["first-key-msg"])
+                }
+            }
+        }
+    }
+
+    @Test("Failed Clear History removal retries on unlock and lets a newer message persist without stale merge")
+    func emptyHistoryRemovalFailureVariants() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let peer = PeerID(str: "abcdef0123456789")
+            @MainActor func msg(_ id: String) -> BitchatMessage {
+                BitchatMessage(
+                    id: id, sender: "Alice", content: id, timestamp: Date(),
+                    isRelay: false, isPrivate: true, senderPeerID: peer
+                )
+            }
+
+            // 1. Unlock retries empty removal without invoking read recovery; old message stays gone.
+            do {
+                let center = NotificationCenter()
+                let (vm, _, keychain, store, url, defaults, suite) = makeIsolatedEnvironment(notificationCenter: center)
+                let directory = url.deletingLastPathComponent()
+                defer {
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                    try? FileManager.default.removeItem(at: directory)
+                    defaults.removePersistentDomain(forName: suite)
+                }
+                try #require(await TestHelpers.waitUntil({ !store.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+                let readRecoveryCalled = OSAllocatedUnfairLock(initialState: false)
+                store.onProtectedDataRecovery = { _, _ in readRecoveryCalled.withLock { $0 = true } }
+
+                vm.handlePrivateMessage(msg("old-msg"))
+                vm.flushPersistedPrivateHistorySynchronously()
+                let beforeClear = try Data(contentsOf: url)
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+                vm.conversations.clear(.directPeer(peer))
+                vm.flushPersistedPrivateHistorySynchronously()
+                #expect(!store.isLoadUnavailable)
+                try #require(try Data(contentsOf: url) == beforeClear)
+                try #require(store.writeGate.pendingGeneration() != nil)
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+                try #require(await TestHelpers.waitUntil({
+                    store.writeGate.pendingGeneration() == nil
+                        && !FileManager.default.fileExists(atPath: url.path)
+                }, timeout: TestConstants.settleTimeout))
+                #expect(!readRecoveryCalled.withLock { $0 })
+                #expect(makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter()).load() == nil)
+            }
+
+            // 2. New message after failed empty removal persists only the new message without merging stale disk.
+            do {
+                let (vm, _, keychain, store, url, defaults, suite) = makeIsolatedEnvironment(notificationCenter: NotificationCenter())
+                let directory = url.deletingLastPathComponent()
+                defer {
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                    try? FileManager.default.removeItem(at: directory)
+                    defaults.removePersistentDomain(forName: suite)
+                }
+                try #require(await TestHelpers.waitUntil({ !store.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+                vm.handlePrivateMessage(msg("cleared-A"))
+                vm.flushPersistedPrivateHistorySynchronously()
+                let beforeClear = try Data(contentsOf: url)
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+                vm.conversations.clear(.directPeer(peer))
+                vm.flushPersistedPrivateHistorySynchronously()
+                try #require(try Data(contentsOf: url) == beforeClear)
+                try #require(store.writeGate.pendingGeneration() != nil)
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                vm.handlePrivateMessage(msg("new-B"))
+                vm.flushPersistedPrivateHistorySynchronously()
+                #expect(store.writeGate.pendingGeneration() == nil)
+                let fresh = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                #expect(try #require(fresh.load()).messagesByPeerID[peer.id]?.map(\.id) == ["new-B"])
+            }
+        }
+    }
+
+    @Test("Late completion of an older save does not settle a newer pending save")
+    func olderQueuedSaveDoesNotSettleNewerPendingSave() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await withIsolatedHistoryDir("history-late-save") { _, url in
+                let keychain = MockKeychain()
+                let center = NotificationCenter()
+                let store = makeHistoryStore(keychain: keychain, url: url, notificationCenter: center)
+                let peer = PeerID(str: "0011223344556677")
+                func snapshot(_ id: String) -> EncryptedHistoryStore.Snapshot {
+                    EncryptedHistoryStore.Snapshot(messagesByPeerID: [
+                        peer.id: [BitchatMessage(
+                            id: id, sender: "Alice", content: id, timestamp: Date(),
+                            isRelay: false, isPrivate: true, senderPeerID: peer
+                        )]
+                    ])
+                }
+                let newerSnapshot = snapshot("newer")
+                store.onPendingWriteRetry = { [weak store] in
+                    store?.persistSnapshot(newerSnapshot, synchronous: false)
+                }
+
+                // Seed cachedKey, pause the serial history queue synchronously with no suspension point,
+                // enqueue an older write, and supersede it with a newer first-key failure.
+                store.persistSnapshot(snapshot("seed"), synchronous: true)
+                let releaseQueue = DispatchSemaphore(value: 0)
+                let olderGen: UInt64
+                let newerGen: UInt64
+                do {
+                    defer { releaseQueue.signal() }
+                    store.fileStore.performOffMain { releaseQueue.wait() }
+                    store.persistSnapshot(snapshot("older"), synchronous: false)
+                    olderGen = try #require(store.writeGate.pendingGeneration())
+                    store.cachedKey = nil
+                    _ = keychain.deleteIdentityKey(forKey: EncryptedHistoryStore.encryptionKeyName)
+                    keychain.simulatedSaveError = .otherError(-25291)
+                    store.persistSnapshot(newerSnapshot, synchronous: false)
+                    newerGen = try #require(store.writeGate.pendingGeneration())
+                }
+                #expect(newerGen != olderGen)
+                // Simulate an older in-flight write finishing right after newerGen became active.
+                #expect(!store.writeGate.settleIfMatching(olderGen))
+
+                await withCheckedContinuation { continuation in
+                    store.fileStore.performOffMain { continuation.resume() }
+                }
+                #expect(store.writeGate.pendingGeneration() == newerGen)
+
+                keychain.simulatedSaveError = nil
+                center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+                try #require(await TestHelpers.waitUntil({
+                    store.writeGate.pendingGeneration() == nil
+                        && FileManager.default.fileExists(atPath: url.path)
+                }, timeout: TestConstants.settleTimeout))
+                let fresh = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                #expect(try #require(fresh.load()).messagesByPeerID[peer.id]?.map(\.id) == ["newer"])
+            }
+        }
+    }
+
+    @Test("Write retry respects wipe, Stealth cancellation, panic guard, and standalone callback contract")
+    func writeRetryControlsPanicGuardAndStandaloneContract() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let peer = PeerID(str: "1111111111111111")
+            let now = Date()
+            let snap = EncryptedHistoryStore.Snapshot(messagesByPeerID: [
+                peer.id: [BitchatMessage(
+                    id: "pending-1", sender: "Alice", content: "x", timestamp: now,
+                    isRelay: false, isPrivate: true, senderPeerID: peer
+                )]
+            ])
+
+            // 1. Wipe cancels pending write retry.
+            try await withIsolatedHistoryDir("history-retry-wipe") { dir, url in
+                let keychain = MockKeychain()
+                let store = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                let retried = OSAllocatedUnfairLock(initialState: false)
+                store.onPendingWriteRetry = { retried.withLock { $0 = true } }
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+                store.persistSnapshot(snap, synchronous: true)
+                try #require(!FileManager.default.fileExists(atPath: url.path))
+                try #require(store.writeGate.pendingGeneration() != nil)
+
+                store.wipe()
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+                await withCheckedContinuation { continuation in
+                    store.retryLoadAfterProtectedDataAvailable { continuation.resume() }
+                }
+                #expect(!retried.withLock { $0 })
+                #expect(store.writeGate.pendingGeneration() == nil)
+                #expect(!FileManager.default.fileExists(atPath: url.path))
+            }
+
+            // 2. Stealth -> Everyday cancels a queued retry; disabled persistence cancels and clears disk.
+            try await withIsolatedHistoryDir("history-retry-stealth") { dir, url in
+                let keychain = MockKeychain()
+                let enabled = OSAllocatedUnfairLock(initialState: true)
+                let store = makeHistoryStore(
+                    keychain: keychain, url: url, notificationCenter: NotificationCenter(),
+                    persistenceEnabledProvider: { enabled.withLock { $0 } }
+                )
+                let retryCount = OSAllocatedUnfairLock(initialState: 0)
+                store.onPendingWriteRetry = { retryCount.withLock { $0 += 1 } }
+                store.persistSnapshot(snap, synchronous: true)
+                let savedBytes = try Data(contentsOf: url)
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+                store.persistSnapshot(snap, synchronous: true)
+                try #require(try Data(contentsOf: url) == savedBytes)
+                try #require(store.writeGate.pendingGeneration() != nil)
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+                await withCheckedContinuation { continuation in
+                    store.retryLoadAfterProtectedDataAvailable { continuation.resume() }
+                    enabled.withLock { $0 = false }
+                    store.clearPersistedHistory()
+                    enabled.withLock { $0 = true }
+                }
+                #expect(retryCount.withLock { $0 == 0 })
+                #expect(store.writeGate.pendingGeneration() == nil)
+                #expect(!FileManager.default.fileExists(atPath: url.path))
+            }
+
+            // 3. ChatViewModel panicRecoveryBlocked prevents onPendingWriteRetry without consuming generation.
+            do {
+                let center = NotificationCenter()
+                let (vm, _, _, store, url, defaults, suite) = makeIsolatedEnvironment(notificationCenter: center)
+                let directory = url.deletingLastPathComponent()
+                defer {
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                    try? FileManager.default.removeItem(at: directory)
+                    defaults.removePersistentDomain(forName: suite)
+                }
+                try #require(await TestHelpers.waitUntil({ !store.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+                vm.setPanicRecoveryBlocked(true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+                vm.handlePrivateMessage(BitchatMessage(
+                    id: "panic-gated", sender: "Alice", content: "hold", timestamp: now,
+                    isRelay: false, isPrivate: true, senderPeerID: peer
+                ))
+                vm.flushPersistedPrivateHistorySynchronously()
+                try #require(!FileManager.default.fileExists(atPath: url.path))
+                let pendingBefore = try #require(store.writeGate.pendingGeneration())
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                await withCheckedContinuation { continuation in
+                    store.retryLoadAfterProtectedDataAvailable { continuation.resume() }
+                }
+                await withCheckedContinuation { continuation in
+                    store.fileStore.performOffMain { continuation.resume() }
+                }
+                #expect(store.writeGate.pendingGeneration() == pendingBefore)
+                #expect(!FileManager.default.fileExists(atPath: url.path))
+            }
+
+            // 4. Standalone callback-free store skips unlock retry and recovers on the next explicit save.
+            try await withIsolatedHistoryDir("history-retry-standalone") { dir, url in
+                let keychain = MockKeychain()
+                let store = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+                store.persistSnapshot(snap, synchronous: true)
+                try #require(!FileManager.default.fileExists(atPath: url.path))
+                let pendingBefore = try #require(store.writeGate.pendingGeneration())
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+                await withCheckedContinuation { continuation in
+                    store.retryLoadAfterProtectedDataAvailable { continuation.resume() }
+                }
+                await withCheckedContinuation { continuation in
+                    store.fileStore.performOffMain { continuation.resume() }
+                }
+                #expect(store.writeGate.pendingGeneration() == pendingBefore)
+                #expect(!FileManager.default.fileExists(atPath: url.path))
+
+                store.persistSnapshot(snap, synchronous: true)
+                #expect(store.writeGate.pendingGeneration() == nil)
+                let fresh = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                #expect(try #require(fresh.load()).messagesByPeerID[peer.id]?.map(\.id) == ["pending-1"])
+            }
+        }
+    }
+
+    @Test("Inaccessible existing key and corrupt history remain fail-closed across saves and unlock")
+    func inaccessibleKeyAndCorruptHistoryStayFailClosed() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let peer = PeerID(str: "4444444444444444")
+            let msg = BitchatMessage(
+                id: "disk-1", sender: "Alice", content: "keep", timestamp: Date(),
+                isRelay: false, isPrivate: true, senderPeerID: peer
+            )
+
+            // 1. Inaccessible existing key runs read recovery first on unlock without overwriting disk.
+            try await withIsolatedHistoryDir("history-locked-key") { _, url in
+                let keychain = MockKeychain()
+                let writer = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                let seed = ConversationStore()
+                _ = seed.append(msg, to: .directPeer(peer))
+                writer.save(from: seed, nostrKeyMapping: [:], synchronous: true)
+                let original = try Data(contentsOf: url)
+
+                keychain.simulatedReadError = .deviceLocked
+                keychain.simulatedReadErrorKeys = [EncryptedHistoryStore.encryptionKeyName]
+                let store = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                let live = ConversationStore()
+                _ = live.append(
+                    BitchatMessage(
+                        id: "live-1", sender: "Alice", content: "while locked",
+                        timestamp: Date().addingTimeInterval(1),
+                        isRelay: false, isPrivate: true, senderPeerID: peer
+                    ),
+                    to: .directPeer(peer)
+                )
+                store.save(from: live, nostrKeyMapping: [:], synchronous: true)
+                #expect(store.isLoadUnavailable)
+                #expect(store.writeGate.pendingGeneration() == nil)
+                #expect(try Data(contentsOf: url) == original)
+
+                keychain.simulatedReadError = nil
+                await withCheckedContinuation { continuation in
+                    store.retryLoadAfterProtectedDataAvailable { continuation.resume() }
+                }
+                await withCheckedContinuation { continuation in
+                    store.fileStore.performOffMain { continuation.resume() }
+                }
+                #expect(!store.isLoadUnavailable)
+                #expect(try #require(writer.load()).messagesByPeerID[peer.id]?.map(\.id) == ["disk-1", "live-1"])
+            }
+
+            // 2. Corrupt history file with a valid Keychain key stays loadUnavailable and untouched across save and unlock.
+            try await withIsolatedHistoryDir("history-corrupt") { _, url in
+                let keychain = MockKeychain()
+                let key = SymmetricKey(size: .bits256)
+                let rawKey = key.withUnsafeBytes { Data($0) }
+                #expect(keychain.saveIdentityKey(rawKey, forKey: EncryptedHistoryStore.encryptionKeyName))
+                let corrupt = Data("not-a-valid-sealed-envelope".utf8)
+                try corrupt.write(to: url)
+                let store = makeHistoryStore(keychain: keychain, url: url, notificationCenter: NotificationCenter())
+                await withCheckedContinuation { continuation in
+                    store.loadAsync { _ in continuation.resume() }
+                }
+                #expect(store.isLoadUnavailable)
+                let live = ConversationStore()
+                _ = live.append(msg, to: .directPeer(peer))
+                store.save(from: live, nostrKeyMapping: [:], synchronous: true)
+                await withCheckedContinuation { continuation in
+                    store.retryLoadAfterProtectedDataAvailable { continuation.resume() }
+                }
+                #expect(store.isLoadUnavailable)
+                #expect(try Data(contentsOf: url) == corrupt)
+            }
+        }
+    }
 
     @Test("H3: Locked-screen .completeFileProtection EPERM wake recovers on protectedDataDidBecomeAvailable, merges live DMs, and persists immediately")
     func lockedScreenFileProtectionEPERMRecoversAndMergesLiveMessages() async throws {

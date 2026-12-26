@@ -929,6 +929,13 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         _ = transportEventCoordinator
         _ = peerListCoordinator
 
+        // Register write-only retry independently of conditional startup restore
+        // so transient write failures recover once unlocked without touching read recovery.
+        self.encryptedHistoryStore.onPendingWriteRetry = { [weak self] in
+            guard let self, !self.panicRecoveryBlocked else { return }
+            self.persistPrivateHistoryImmediately()
+        }
+
         if networkActivationAllowed {
             restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()
