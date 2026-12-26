@@ -430,18 +430,36 @@ extension EncryptedHistoryStore {
     }
 
     func persistSnapshot(_ snapshot: Snapshot, synchronous: Bool) {
-        guard fileStore.fileURL != nil else { return }
+        guard let fileURL = fileStore.fileURL else { return }
         // Advance writeGate so any older still-queued off-main encode/seal
         // becomes a no-op (latest-wins coalescing) without cancelling loads.
+        // Record the unfinished write generation before resolving/creating the
+        // encryption key so first-key storage failures stay tracked for retry.
         let expectedLifecycle = generationGate.current()
-        let expectedWrite = writeGate.bump()
+        let expectedWrite = writeGate.beginNext()
         let lifecycleGate = generationGate
         let coalescingGate = writeGate
         let shouldExecute: @Sendable () -> Bool = {
             lifecycleGate.matches(expectedLifecycle) && coalescingGate.matches(expectedWrite)
         }
+        let settleOffMain: @Sendable () -> Void = {
+            guard lifecycleGate.matches(expectedLifecycle) else { return }
+            _ = coalescingGate.settleIfMatching(expectedWrite)
+        }
         if snapshot.isEmpty {
-            fileStore.removeOffMain(shouldExecute: shouldExecute)
+            fileStore.performOffMain {
+                guard shouldExecute() else { return }
+                do {
+                    try FileManager.default.removeItem(at: fileURL)
+                    settleOffMain()
+                } catch {
+                    if AppSupportFileStore.isMissingFileError(error) {
+                        settleOffMain()
+                    } else if shouldExecute() {
+                        SecureLogger.error("Failed to remove empty private history: \(error)", category: .security)
+                    }
+                }
+            }
             if synchronous {
                 fileStore.drainPendingWrites()
             }
@@ -449,6 +467,7 @@ extension EncryptedHistoryStore {
         }
         guard let key = resolveOrCreateKey() else {
             if loadUnavailable {
+                writeGate.clearPending()
                 deferredSaveWhileUnavailable = true
                 if onProtectedDataRecovery == nil {
                     pendingUnavailableSnapshot = snapshot
@@ -459,23 +478,16 @@ extension EncryptedHistoryStore {
         let store = fileStore
         let sealed = sealedStore
         // Move multi-MB JSONEncoder().encode + ChaChaPoly.seal completely off @MainActor.
-        fileStore.performOffMain { [weak self] in
+        fileStore.performOffMain {
             guard shouldExecute() else { return }
             do {
                 let payload = try sealed.sealJSON(snapshot, using: key)
                 guard shouldExecute() else { return }
                 try store.writeRaw(payload)
+                settleOffMain()
             } catch {
-                SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
-                if !AppSupportFileStore.isMissingFileError(error) {
-                    Task { @MainActor [weak self] in
-                        guard let self, lifecycleGate.matches(expectedLifecycle) else { return }
-                        self.loadUnavailable = true
-                        self.deferredSaveWhileUnavailable = true
-                        if self.onProtectedDataRecovery == nil {
-                            self.pendingUnavailableSnapshot = snapshot
-                        }
-                    }
+                if shouldExecute() {
+                    SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
                 }
             }
         }
