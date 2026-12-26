@@ -348,12 +348,23 @@ final class PanicWipeCoverageTests: XCTestCase {
     }
 
     func test_nostrProcessedEventStore_wipe_deletesFileSynchronously() {
+        let id = UUID().uuidString
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PanicProcessedEvents-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("PanicProcessedEvents-\(id)", isDirectory: true)
         let fileURL = tempDir.appendingPathComponent("processed-events.json")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let suite = "PanicProcessedEvents-\(id)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
 
-        let store = NostrProcessedEventStore(fileURL: fileURL)
+        let store = NostrProcessedEventStore(
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter()
+        )
         store.append(["evt-1", "evt-2"], cap: 100)
         // `load()` synchronizes on `ioQueue`, ensuring the async append wrote to disk.
         XCTAssertEqual(store.load(), ["evt-1", "evt-2"])

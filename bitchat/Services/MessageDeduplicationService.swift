@@ -170,7 +170,7 @@ final class MessageDeduplicationService {
     /// relays redeliver the same events on every launch; without this record
     /// each relaunch reprocesses old PMs and acks. Nil (tests, macOS callers
     /// that don't opt in) keeps the cache purely in-memory.
-    private let nostrEventStore: NostrProcessedEventStore?
+    private nonisolated let nostrEventStore: NostrProcessedEventStore?
     private let nostrEventCapacity: Int
     private let persistDebounceNanoseconds: UInt64
     private var persistScheduled = false
@@ -182,6 +182,10 @@ final class MessageDeduplicationService {
     private var needsNostrPreloadRetry = false
     private var lastNostrPreloadRetryAt: Date?
     private var prePreloadSessionEventIDs: [String] = []
+    private var handledRamOnlyEpoch: UInt64 = 0
+    private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+
+    private var isNostrPersistenceEnabled: Bool { nostrEventStore?.isPersistenceEnabled ?? false }
 
     /// Creates a new deduplication service with specified capacities.
     /// - Parameters:
@@ -204,10 +208,34 @@ final class MessageDeduplicationService {
         self.nostrEventCapacity = nostrEventCapacity
         self.persistDebounceNanoseconds = persistDebounceNanoseconds
         if let nostrEventStore {
-            self.preloadTask = startNostrPreloadTask(from: nostrEventStore)
+            let initialEpoch = nostrEventStore.currentRamOnlyEpoch
+            self.privacyModeObserver = nostrEventStore.notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let service = self else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { service.syncPrivacyModeState() }
+                } else {
+                    Task { @MainActor [weak service] in service?.syncPrivacyModeState() }
+                }
+            }
+            let currentEpoch = nostrEventStore.currentRamOnlyEpoch
+            self.handledRamOnlyEpoch = currentEpoch
+            if currentEpoch == initialEpoch, nostrEventStore.isPersistenceEnabled {
+                self.preloadTask = startNostrPreloadTask(from: nostrEventStore)
+            } else {
+                self.isNostrPreloadSettled = true
+                nostrEventStore.scrubIfPersistenceDisabled()
+            }
         } else {
             self.isNostrPreloadSettled = true
         }
+    }
+
+    deinit {
+        if let privacyModeObserver { nostrEventStore?.notificationCenter.removeObserver(privacyModeObserver) }
     }
 
     /// True once initial disk preload has finished without a pending transient-read retry.
@@ -218,7 +246,13 @@ final class MessageDeduplicationService {
     /// Waits for any in-flight initial preload (or a retry after a transient
     /// locked-device read error) to settle before inbound Nostr checks run.
     func waitForNostrEventPreload() async {
-        if needsNostrPreloadRetry, preloadTask == nil, let nostrEventStore {
+        guard let nostrEventStore else { return }
+        syncPrivacyModeState()
+        guard nostrEventStore.isPersistenceEnabled else {
+            nostrEventStore.scrubIfPersistenceDisabled()
+            return
+        }
+        if needsNostrPreloadRetry, preloadTask == nil {
             let now = Date()
             if lastNostrPreloadRetryAt.map({ now.timeIntervalSince($0) >= 1.0 }) ?? true {
                 lastNostrPreloadRetryAt = now
@@ -249,6 +283,7 @@ final class MessageDeduplicationService {
         outcome: NostrProcessedEventStore.AsyncLoadResult,
         expectedClearGeneration: UInt64
     ) {
+        syncPrivacyModeState()
         guard expectedClearGeneration == clearAllGeneration else { return }
         preloadTask = nil
 
@@ -356,6 +391,7 @@ final class MessageDeduplicationService {
     ///     chat/presence kinds 20000/20001).
     func recordNostrEvent(_ eventId: String, persist: Bool = true) {
         if persist {
+            syncPrivacyModeState()
             if !isNostrPreloadSettled, !nostrEventCache.contains(eventId) {
                 prePreloadSessionEventIDs.append(eventId)
                 let maxKeep = max(0, nostrEventCapacity)
@@ -364,7 +400,7 @@ final class MessageDeduplicationService {
                 }
             }
             nostrEventCache.record(eventId, value: true)
-            if nostrEventStore != nil {
+            if isNostrPersistenceEnabled {
                 pendingPersistIDs.append(eventId)
                 schedulePersistIfNeeded()
             }
@@ -374,9 +410,15 @@ final class MessageDeduplicationService {
     }
 
     private func flushPendingNostrEvents(to nostrEventStore: NostrProcessedEventStore) {
+        syncPrivacyModeState()
+        guard nostrEventStore.isPersistenceEnabled, !pendingPersistIDs.isEmpty else {
+            pendingPersistIDs.removeAll()
+            return
+        }
+        let expectedEpoch = handledRamOnlyEpoch
         let newIDs = pendingPersistIDs
         pendingPersistIDs.removeAll()
-        nostrEventStore.append(newIDs, cap: nostrEventCapacity)
+        nostrEventStore.append(newIDs, cap: nostrEventCapacity, expectedRamOnlyEpoch: expectedEpoch)
     }
 
     /// Debounced persistence: bursts of inbound events (reconnect redelivery)
@@ -399,11 +441,18 @@ final class MessageDeduplicationService {
         }
     }
 
-    // MARK: - Clear
+    private func syncPrivacyModeState() {
+        guard let nostrEventStore else { return }
+        let currentEpoch = nostrEventStore.currentRamOnlyEpoch
+        let sawRamOnly = currentEpoch != handledRamOnlyEpoch
+        handledRamOnlyEpoch = currentEpoch
+        if sawRamOnly || !nostrEventStore.isPersistenceEnabled {
+            cancelPendingNostrPreload()
+            cancelPendingNostrPersistence()
+        }
+    }
 
-    /// Clears all caches. This is the wipe/panic path: the persisted
-    /// private-envelope record goes with everything else.
-    func clearAll() {
+    private func cancelPendingNostrPreload() {
         clearAllGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
@@ -411,13 +460,26 @@ final class MessageDeduplicationService {
         needsNostrPreloadRetry = false
         lastNostrPreloadRetryAt = nil
         prePreloadSessionEventIDs.removeAll()
+    }
+
+    private func cancelPendingNostrPersistence() {
         persistTask?.cancel()
         persistTask = nil
         persistScheduled = false
+        pendingPersistIDs.removeAll()
+    }
+
+    // MARK: - Clear
+
+    /// Clears all caches. This is the wipe/panic path: the persisted
+    /// private-envelope record goes with everything else.
+    func clearAll() {
+        handledRamOnlyEpoch = nostrEventStore?.currentRamOnlyEpoch ?? 0
+        cancelPendingNostrPreload()
+        cancelPendingNostrPersistence()
         contentCache.clear()
         nostrEventCache.clear()
         ephemeralNostrEventCache.clear()
-        pendingPersistIDs.removeAll()
         nostrEventStore?.wipe()
     }
 

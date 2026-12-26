@@ -8,6 +8,7 @@
 
 import Testing
 import Foundation
+import os
 @testable import bitchat
 
 // MARK: - LRU Deduplication Cache Tests
@@ -378,11 +379,10 @@ struct MessageDeduplicationServiceTests {
     }
 
     @Test func recordNostrEvent_ephemeralDoesNotPersistToDisk() {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nostr-ephemeral-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "nostr-ephemeral")
+        defer { h.cleanup() }
 
-        let store = NostrProcessedEventStore(fileURL: fileURL)
+        let store = h.makeStore()
         let service = MessageDeduplicationService(
             contentCapacity: 100,
             nostrEventCapacity: 100,
@@ -393,25 +393,23 @@ struct MessageDeduplicationServiceTests {
         service.recordNostrEvent("ephemeral-geo-event", persist: false)
         #expect(service.hasProcessedNostrEvent("ephemeral-geo-event"))
         #expect(store.load().isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(!h.fileExists)
 
         service.recordNostrEvent("durable-dm-event", persist: true)
         #expect(service.hasProcessedNostrEvent("durable-dm-event"))
         #expect(store.load() == ["durable-dm-event"])
-        #expect(NostrProcessedEventStore(fileURL: fileURL).load() == ["durable-dm-event"])
+        #expect(h.makeStore(isolatedCenter: true).load() == ["durable-dm-event"])
     }
 
     @Test func nostrProcessedEventStore_recoversAfterTransientReadFailure() throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nostr-transient-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "nostr-transient")
+        defer { h.cleanup() }
 
-        let initial = try JSONEncoder().encode(["old1", "old2"])
-        try initial.write(to: fileURL, options: [.atomic])
+        try h.seed(["old1", "old2"])
 
         let lock = NSLock()
         var failReads = true
-        let store = NostrProcessedEventStore(fileURL: fileURL, readData: { url in
+        let store = h.makeStore(readData: { url in
             lock.lock()
             let shouldFail = failReads
             lock.unlock()
@@ -433,7 +431,7 @@ struct MessageDeduplicationServiceTests {
         // `load()` runs on `ioQueue.sync`, draining prior async appends.
         #expect(store.load() == ["old1", "old2", "while-locked", "after-unlock"])
 
-        let reopened = NostrProcessedEventStore(fileURL: fileURL)
+        let reopened = h.makeStore(isolatedCenter: true)
         #expect(reopened.load() == ["old1", "old2", "while-locked", "after-unlock"])
     }
 
@@ -613,15 +611,14 @@ struct MessageDeduplicationServiceTests {
     // MARK: - Async Preload Ordering, Clear Isolation & Recovery Tests
 
     @Test @MainActor func asyncPreload_preservesFreshLiveSessionIDsAtTailWhenHistoricalStoreFillsCapacity() async throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dedup-preload-order-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        try JSONEncoder().encode(["old-1", "old-2", "old-3"]).write(to: fileURL, options: [.atomic])
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-preload-order")
+        defer { h.cleanup() }
+        try h.seed(["old-1", "old-2", "old-3"])
 
         let readStarted = DispatchSemaphore(value: 0)
         let allowRead = DispatchSemaphore(value: 0)
-        let store = NostrProcessedEventStore(
-            fileURL: fileURL,
+        let fileURL = h.fileURL
+        let store = h.makeStore(
             saveEventIDs: { ids in
                 try JSONEncoder().encode(ids).write(to: fileURL, options: [.atomic])
             },
@@ -656,10 +653,9 @@ struct MessageDeduplicationServiceTests {
     }
 
     @Test @MainActor func asyncPreload_retriesAfterTransientReadErrorOnceStorageRecovers() async throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dedup-preload-retry-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        try JSONEncoder().encode(["old-1", "old-2"]).write(to: fileURL, options: [.atomic])
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-preload-retry")
+        defer { h.cleanup() }
+        try h.seed(["old-1", "old-2"])
 
         final class LockState: @unchecked Sendable {
             private let lock = NSLock()
@@ -677,8 +673,8 @@ struct MessageDeduplicationServiceTests {
         }
 
         let lockState = LockState()
-        let store = NostrProcessedEventStore(
-            fileURL: fileURL,
+        let fileURL = h.fileURL
+        let store = h.makeStore(
             saveEventIDs: { ids in
                 try JSONEncoder().encode(ids).write(to: fileURL, options: [.atomic])
             },
@@ -690,12 +686,7 @@ struct MessageDeduplicationServiceTests {
             }
         )
 
-        let service = MessageDeduplicationService(
-            contentCapacity: 10,
-            nostrEventCapacity: 10,
-            nostrEventStore: store,
-            persistDebounceNanoseconds: 0
-        )
+        let service = h.makeService(store: store, debounceNanoseconds: 0)
 
         await service.waitForNostrEventPreload()
         #expect(!service.hasProcessedNostrEvent("old-1"))
@@ -708,15 +699,14 @@ struct MessageDeduplicationServiceTests {
 
     /// A channel switch runs at startup while the disk read is still pending.
     @Test @MainActor func clearNostrCaches_keepsInFlightPreloadAndDropsEarlierLiveIDs() async throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dedup-clear-race-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        try JSONEncoder().encode(["old-1"]).write(to: fileURL, options: [.atomic])
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-clear-race")
+        defer { h.cleanup() }
+        try h.seed(["old-1"])
 
         let readStarted = DispatchSemaphore(value: 0)
         let allowRead = DispatchSemaphore(value: 0)
-        let store = NostrProcessedEventStore(
-            fileURL: fileURL,
+        let fileURL = h.fileURL
+        let store = h.makeStore(
             saveEventIDs: { ids in
                 try JSONEncoder().encode(ids).write(to: fileURL, options: [.atomic])
             },
@@ -727,12 +717,7 @@ struct MessageDeduplicationServiceTests {
             }
         )
 
-        let service = MessageDeduplicationService(
-            contentCapacity: 10,
-            nostrEventCapacity: 10,
-            nostrEventStore: store,
-            persistDebounceNanoseconds: 0
-        )
+        let service = h.makeService(store: store, debounceNanoseconds: 0)
 
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -750,10 +735,9 @@ struct MessageDeduplicationServiceTests {
     }
 
     @Test @MainActor func clearNostrCaches_keepsPendingRetryAfterTransientReadError() async throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dedup-clear-retry-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        try JSONEncoder().encode(["old-1"]).write(to: fileURL, options: [.atomic])
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-clear-retry")
+        defer { h.cleanup() }
+        try h.seed(["old-1"])
 
         final class LockState: @unchecked Sendable {
             private let lock = NSLock()
@@ -763,18 +747,13 @@ struct MessageDeduplicationServiceTests {
         }
 
         let lockState = LockState()
-        let store = NostrProcessedEventStore(fileURL: fileURL, readData: { url in
+        let store = h.makeStore(readData: { url in
             if lockState.isLocked {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
             }
             return try Data(contentsOf: url)
         })
-        let service = MessageDeduplicationService(
-            contentCapacity: 10,
-            nostrEventCapacity: 10,
-            nostrEventStore: store,
-            persistDebounceNanoseconds: 0
-        )
+        let service = h.makeService(store: store, debounceNanoseconds: 0)
 
         await service.waitForNostrEventPreload()
         service.clearNostrCaches()
@@ -782,6 +761,127 @@ struct MessageDeduplicationServiceTests {
         await service.waitForNostrEventPreload()
 
         #expect(service.hasProcessedNostrEvent("old-1"))
+    }
+
+    // MARK: - Stealth & RAM-Only Privacy Mode Tests
+
+    @Test @MainActor func stealthColdLaunch_skipsDiskPreloadSettlesCleanlyAndKeepsRamDedup() async throws {
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-privacy")
+        defer { h.cleanup() }
+        try h.seed(["old-disk-1"])
+        h.setMode(.stealth, broadcast: false)
+
+        let readCount = OSAllocatedUnfairLock(initialState: 0)
+        let store = h.makeStore(readData: { url in
+            readCount.withLock { $0 += 1 }
+            return try Data(contentsOf: url)
+        })
+        let service = h.makeService(store: store, debounceNanoseconds: 0)
+
+        #expect(service.isNostrEventPreloadSettled)
+        await service.waitForPersistedNostrEventsLoaded()
+        #expect(await h.waitForFile(exists: false))
+        #expect(!service.hasProcessedNostrEvent("old-disk-1"))
+        #expect(readCount.withLock { $0 } == 0)
+
+        service.recordNostrEvent("ram-dm-1", persist: true)
+        #expect(service.hasProcessedNostrEvent("ram-dm-1"))
+        #expect(store.load().isEmpty)
+        #expect(!h.fileExists)
+        #expect(readCount.withLock { $0 } == 0)
+    }
+
+    @Test @MainActor func everydayToStealth_cancelsDebouncedFlushScrubsDiskPreservesRamAndPanicWipesBoth() async throws {
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-privacy")
+        defer { h.cleanup() }
+        try h.seed(["persisted-1"])
+
+        let store = h.makeStore()
+        let service = h.makeService(store: store, debounceNanoseconds: 50_000_000)
+        await service.waitForPersistedNostrEventsLoaded()
+        #expect(service.hasProcessedNostrEvent("persisted-1"))
+
+        service.recordNostrEvent("debounced-1", persist: true)
+        h.setMode(.stealth)
+        #expect(await h.waitForFile(exists: false))
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(!h.fileExists)
+        #expect(store.load().isEmpty)
+        #expect(service.hasProcessedNostrEvent("persisted-1"))
+        #expect(service.hasProcessedNostrEvent("debounced-1"))
+
+        service.recordNostrEvent("stealth-dm-1", persist: true)
+        #expect(service.hasProcessedNostrEvent("stealth-dm-1"))
+        #expect(!h.fileExists)
+
+        service.clearAll()
+        #expect(!service.hasProcessedNostrEvent("persisted-1"))
+        #expect(!service.hasProcessedNostrEvent("debounced-1"))
+        #expect(!service.hasProcessedNostrEvent("stealth-dm-1"))
+        #expect(!h.fileExists)
+    }
+
+    @Test @MainActor func midPreloadToRamOnly_cancelsPreloadAndEverydayReturnPersistsOnlyNewDMs() async throws {
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-privacy")
+        defer { h.cleanup() }
+        try h.seed(["disk-old"])
+
+        let readStarted = DispatchSemaphore(value: 0)
+        let allowRead = DispatchSemaphore(value: 0)
+        let blockOnce = OSAllocatedUnfairLock(initialState: true)
+        let store = h.makeStore(readData: { url in
+            if blockOnce.withLock({ let shouldBlock = $0; $0 = false; return shouldBlock }) {
+                readStarted.signal()
+                allowRead.wait()
+            }
+            return try Data(contentsOf: url)
+        })
+        let service = h.makeService(store: store, debounceNanoseconds: 0)
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                readStarted.wait()
+                continuation.resume()
+            }
+        }
+        service.recordNostrEvent("live-pre-toggle", persist: true)
+        h.setPersistHistory(false)
+        allowRead.signal()
+
+        await service.waitForPersistedNostrEventsLoaded()
+        #expect(service.isNostrEventPreloadSettled)
+        #expect(await h.waitForFile(exists: false))
+        #expect(!service.hasProcessedNostrEvent("disk-old"))
+        #expect(service.hasProcessedNostrEvent("live-pre-toggle"))
+
+        service.recordNostrEvent("ram-only-dm", persist: true)
+        #expect(service.hasProcessedNostrEvent("ram-only-dm"))
+        #expect(!h.fileExists)
+
+        h.setPersistHistory(true)
+        #expect(service.isNostrEventPreloadSettled)
+        service.recordNostrEvent("post-everyday-dm", persist: true)
+        #expect(await h.waitForFile(exists: true))
+        #expect(h.makeStore(isolatedCenter: true).load() == ["post-everyday-dm"])
+    }
+
+    @Test @MainActor func offMainStealthBounce_dropsPreStealthDebouncedIDAndKeepsPostEverydayDM() async throws {
+        let h = NostrProcessedEventStorePrivacyHarness(prefix: "dedup-offmain-bounce")
+        defer { h.cleanup() }
+
+        let store = h.makeStore()
+        let service = h.makeService(store: store, debounceNanoseconds: 50_000_000)
+        await service.waitForPersistedNostrEventsLoaded()
+
+        service.recordNostrEvent("pre-stealth-dm", persist: true)
+        h.setModesOffMainBlockingCaller([.stealth, .everyday])
+        #expect(store.isPersistenceEnabled)
+        service.recordNostrEvent("post-everyday-dm", persist: true)
+
+        #expect(await TestHelpers.waitUntil { h.makeStore(isolatedCenter: true).load() == ["post-everyday-dm"] })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(h.makeStore(isolatedCenter: true).load() == ["post-everyday-dm"])
     }
 }
 
