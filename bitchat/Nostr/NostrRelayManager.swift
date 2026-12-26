@@ -756,11 +756,10 @@ final class NostrRelayManager {
     }
 
     /// Closes all mesh bridge pools and drops the events that wait in them.
-    /// Location channels in the same area have other pools and keep theirs.
+    /// Location channels use other pools, so their messages stay.
     func disconnectBridgeContexts() {
-        for context in Set(relayStates.map(\.isolationContext)) {
-            guard case .nostrGeo(let scope) = context, scope.hasPrefix("bridge-") else { continue }
-            disconnectIsolationContext(context)
+        for case .nostrGeo(let scope) in Set(relayStates.map(\.isolationContext)) where scope.hasPrefix("bridge-") {
+            disconnectIsolationContext(.nostrGeo(scope))
         }
     }
 
