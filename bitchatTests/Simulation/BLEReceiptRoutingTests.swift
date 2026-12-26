@@ -24,7 +24,7 @@ struct BLEReceiptRoutingTests {
         let destination = PeerID(hexData: recipient.noiseStaticPublicKeyData())
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let file = directory.appendingPathComponent("outbox.sealed")
-        let suite = "BLEReceiptRoutingTests.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("BLEReceiptRoutingTests")
         let defaults = try #require(UserDefaults(suiteName: suite))
         let notificationCenter = NotificationCenter()
         defer {

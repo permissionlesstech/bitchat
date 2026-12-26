@@ -6,7 +6,7 @@ import Testing
 @Suite("Share extension handoff", .serialized)
 struct SharedContentHandoffTests {
     private func makeStore() -> (suite: String, defaults: UserDefaults, store: SharedContentStore) {
-        let suite = "SharedContentHandoffTests.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("SharedContentHandoffTests")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return (suite, defaults, SharedContentStore(defaults: defaults))
@@ -212,7 +212,7 @@ struct SharedContentHandoffTests {
             containerURLProvider: { _ in nil },
             defaultsProvider: { _ in
                 defaultsRequested = true
-                return UserDefaults(suiteName: "should-not-be-called")
+                return UserDefaults(suiteName: TestEnvironment.scratchSuiteName("should-not-be-called"))
             }
         )
         #expect(missing == nil)

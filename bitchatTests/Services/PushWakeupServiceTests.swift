@@ -34,7 +34,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func registrationSendsBlindedTagAndStealthModeWipesToken() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-test-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-test")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -122,7 +122,7 @@ struct PushWakeupServiceTests {
     }
 
     @Test @MainActor func panicWipeDeletesTokenAndSettings() throws {
-        let suiteName = "push-panic-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-panic")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -156,7 +156,7 @@ struct PushWakeupServiceTests {
     }
 
     @Test @MainActor func backgroundWakeFetchInvokesFetchActionWithoutPreAwaitingTorAndMapsFailures() async throws {
-        let suiteName = "push-bg-wake-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-bg-wake")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -224,7 +224,7 @@ struct PushWakeupServiceTests {
     }
 
     @Test func extensionDeliveredEventIDsConsumeOnceAndSeenEventIDsSyncAndClear() throws {
-        let suiteName = "push-ext-dedup-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-ext-dedup")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -355,7 +355,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func disablingPushWhileAwaitingTorInvalidatesPendingRegistration() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-cancel-race-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-cancel-race")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -409,7 +409,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func switchingGatewayUnregistersPreviousBeforeRegisteringReplacement() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-switch-gw-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-switch-gw")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -456,7 +456,7 @@ struct PushWakeupServiceTests {
     @Test @MainActor func replacingIdentityUnregistersPreviousIdentityBeforeRegisteringNew() async throws {
         let oldIdentity = try NostrIdentity.generate()
         let newIdentity = try NostrIdentity.generate()
-        let suiteName = "push-replace-id-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-replace-id")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -519,7 +519,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func panicWipeRevokesSystemPushAndDispatchesPreSignedUnregisterAfterKeychainClear() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-panic-revoke-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-panic-revoke")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -587,7 +587,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func reenablingPushRequestsSystemRegistrationEvenWithCachedToken() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-reenable-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-reenable")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -634,7 +634,7 @@ struct PushWakeupServiceTests {
         let identityA = try NostrIdentity.generate()
         let identityB = try NostrIdentity.generate()
         let sender = try NostrIdentity.generate()
-        let suiteName = "push-handoff-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-handoff")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -796,7 +796,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func panicWipeWithTorEnabledFailsClosedWhenTorIsNotReady() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-panic-tor-failclosed-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-panic-tor-failclosed")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -842,7 +842,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func panicWipeWithTorDisabledSkipsClearnetRevocationAndWipesLocalState() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-panic-tor-disabled-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-panic-tor-disabled")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -902,7 +902,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func forgedRemotePushUserInfoCannotInjectPlaintextWithoutAuthenticatedHandoff() throws {
         let sender = try NostrIdentity.generate()
-        let suiteName = "push-runtime-handoff-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-runtime-handoff")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -997,7 +997,7 @@ struct PushWakeupServiceTests {
     }
 
     @Test func effectiveGatewayURLPinsDefaultWhenCustomOverridesDisallowed() throws {
-        let suiteName = "push-pin-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-pin")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1008,7 +1008,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func refreshRegistrationIfNeededRefreshesOnlyAfterInterval() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-refresh-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-refresh")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1056,7 +1056,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func refreshRegistrationIfNeededRefreshesWhenClockStepsBackward() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-refresh-clock-back-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-refresh-clock-back")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1098,7 +1098,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func refreshRegistrationIfNeededCoalescesConcurrentCallsBeforeTorReady() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-refresh-coalesce-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-refresh-coalesce")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1161,7 +1161,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func refreshRegistrationIfNeededUnregistersPreviousGatewayOnMismatch() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-refresh-mismatch-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-refresh-mismatch")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1207,7 +1207,7 @@ struct PushWakeupServiceTests {
     @Test("syncRegistrationWithGateway enforces Stealth, token, URL, network, Tor, identity, and HTTP failure states")
     @MainActor
     func syncRegistrationWithGatewayGuardsAndUnregister() async throws {
-        let suiteName = "push-sync-guards-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-sync-guards")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let keychain = MockKeychain()
@@ -1311,7 +1311,7 @@ struct PushWakeupServiceTests {
 
     @Test("PushNotificationExtensionBridge sync, handoff pruning, and clearAll manage shared defaults cleanly")
     func extensionBridgeSyncAndClearAll() {
-        let suiteName = "push-bridge-sync-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-bridge-sync")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let privKey = Data(repeating: 0x11, count: 32)
@@ -1404,7 +1404,7 @@ struct PushWakeupServiceTests {
         let charlieIdentity = try NostrIdentity.generate()
         let daveIdentity = try NostrIdentity.generate()
 
-        let suiteName = "push-ext-sync-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-ext-sync")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1496,7 +1496,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func panicWipeWithoutLocationPermissionBootstrapsTorForUnregisterAndShutsDownAfter() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-panic-noloc-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-panic-noloc")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1639,7 +1639,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func panicWipeWithFailedWipeLeavesNetworkStoppedAndSkipsTorBootstrap() async throws {
         let identity = try NostrIdentity.generate()
-        let suiteName = "push-panic-failed-wipe-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-panic-failed-wipe")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1830,7 +1830,7 @@ struct PushWakeupServiceTests {
     @MainActor
     @Test("unregisterFromGateway rechecks activation after Tor readiness before issuing HTTP")
     func unregisterFromGatewayAbortsWhenActivationClosesWhileAwaitingTor() async throws {
-        let suiteName = "PushWakeupServiceTests.unregisterPostWaitFence.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("PushWakeupServiceTests.unregisterPostWaitFence")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1870,7 +1870,7 @@ struct PushWakeupServiceTests {
         let identityA = try NostrIdentity.generate()
         let identityB = try NostrIdentity.generate()
         let sender = try NostrIdentity.generate()
-        let suiteName = "push-drain-all-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-drain-all")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2004,7 +2004,7 @@ struct PushWakeupServiceTests {
     @Test @MainActor func tappingBitChatPushImmediatelyShowsBurstPreservesWireModeAndDeduplicatesRelayReplay() throws {
         let sender = try NostrIdentity.generate()
         let otherSender = try NostrIdentity.generate()
-        let suiteName = "push-bitchat-tap-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-bitchat-tap")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2132,7 +2132,7 @@ struct PushWakeupServiceTests {
     @Test @MainActor func coldLaunchDrainBeforeNotificationResponseStillRoutesToTappedChat() throws {
         let sender = try NostrIdentity.generate()
         let otherSender = try NostrIdentity.generate()
-        let suiteName = "push-cold-race-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-cold-race")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2225,7 +2225,7 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func tappingGroupPushRoutesToChatsTabWithoutOpeningDirectDM() throws {
         let sender = try NostrIdentity.generate()
-        let suiteName = "push-group-tap-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-group-tap")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2273,7 +2273,7 @@ struct PushWakeupServiceTests {
     @Test @MainActor func standardNIP17PushPreservesRawWhitespaceAndEmptyIDHandoffAnchorsUnreadDivider() async throws {
         let sender = try NostrIdentity.generate()
         let legacySender = try NostrIdentity.generate()
-        let suiteName = "push-raw-content-and-anchor-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-raw-content-and-anchor")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }

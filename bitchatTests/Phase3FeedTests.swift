@@ -23,7 +23,7 @@ struct Phase3FeedTests {
     @Test
     func gatewayBridgesKind1PostAndKind7ReactionAndRejectsMetadata() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let suite = "Phase3Gateway-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("Phase3Gateway")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
 
@@ -230,7 +230,7 @@ struct Phase3FeedTests {
 
         // 2. Fail-closed when Tor is not ready
         let torBlockedService = BlossomMediaService(
-            defaults: UserDefaults(suiteName: "BlossomTor-\(UUID().uuidString)")!,
+            defaults: UserDefaults(suiteName: TestEnvironment.scratchSuiteName("BlossomTor"))!,
             dependencies: .init(
                 awaitTorReady: { false },
                 isNetworkActivationAllowed: { true },
@@ -270,7 +270,7 @@ struct Phase3FeedTests {
         }
         let store = MockBlossomStore()
         let service = BlossomMediaService(
-            defaults: UserDefaults(suiteName: "BlossomOK-\(UUID().uuidString)")!,
+            defaults: UserDefaults(suiteName: TestEnvironment.scratchSuiteName("BlossomOK"))!,
             dependencies: .init(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
@@ -306,7 +306,7 @@ struct Phase3FeedTests {
 
         // Tampered blob bytes fail SHA-256 verification
         let tamperedService = BlossomMediaService(
-            defaults: UserDefaults(suiteName: "BlossomTamper-\(UUID().uuidString)")!,
+            defaults: UserDefaults(suiteName: TestEnvironment.scratchSuiteName("BlossomTamper"))!,
             dependencies: .init(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },

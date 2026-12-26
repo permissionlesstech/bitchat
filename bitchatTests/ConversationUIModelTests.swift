@@ -24,10 +24,10 @@ private func makeChatViewModel(nickname: String) -> (viewModel: ChatViewModel, t
     let keychain = MockKeychain()
     let transport = MockTransport()
     transport.myPeerID = ConversationUIModelTests.myPeerID
-    let suiteName = "ConversationUIModelTests.\(UUID().uuidString)"
+    let suiteName = TestEnvironment.scratchSuiteName("ConversationUIModelTests")
     let storage = UserDefaults(suiteName: suiteName) ?? .standard
     storage.removePersistentDomain(forName: suiteName)
-    let ud = UserDefaults(suiteName: "ConversationUIModelTests.ud.\(UUID().uuidString)")!
+    let ud = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ConversationUIModelTests.ud"))!
     let viewModel = ChatViewModel(
         keychain: keychain,
         idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),

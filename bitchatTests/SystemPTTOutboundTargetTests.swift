@@ -61,8 +61,8 @@ private func makeOutboundTargetTestViewModel() -> (viewModel: ChatViewModel, tra
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
-    let udSuite = "SystemPTTOutboundTargetTests.ud.\(UUID().uuidString)"
-    let locSuite = "SystemPTTOutboundTargetTests.loc.\(UUID().uuidString)"
+    let udSuite = TestEnvironment.scratchSuiteName("SystemPTTOutboundTargetTests.ud")
+    let locSuite = TestEnvironment.scratchSuiteName("SystemPTTOutboundTargetTests.loc")
     let defaults = UserDefaults(suiteName: udSuite)!
     let locDefaults = UserDefaults(suiteName: locSuite)!
     let locationManager = LocationChannelManager(storage: locDefaults)

@@ -34,7 +34,7 @@ struct GroupStoreTests {
     }
 
     private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String, notificationCenter: NotificationCenter) {
-        let suiteName = "group-store-tests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("group-store-tests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         return (defaults, suiteName, NotificationCenter())

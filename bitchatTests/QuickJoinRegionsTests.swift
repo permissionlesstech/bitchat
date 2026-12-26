@@ -152,7 +152,7 @@ struct QuickJoinRegionsTests {
     @Test("LocationChannelsModel.teleport(to:) does not mark an already-local GPS region as teleported")
     @MainActor
     func teleportToLocalRegionalCellDoesNotMarkTeleported() async {
-        let suiteName = "QuickJoinRegionsTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("QuickJoinRegionsTests")
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
 

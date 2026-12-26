@@ -8,7 +8,7 @@ import Testing
 @MainActor
 struct ChatCoordinatorWeakContextTests {
     @Test func allCoordinatorsFormatterAndBootstrapperNoOpAfterOwnerDeallocates() async throws {
-        let suiteName = "ChatCoordinatorWeakContextTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatCoordinatorWeakContextTests")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }

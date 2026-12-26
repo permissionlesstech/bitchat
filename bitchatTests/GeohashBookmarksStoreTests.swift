@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 struct GeohashBookmarksStoreTests {
     private let storeKey = "locationChannel.bookmarks"
-    private let storage = UserDefaults(suiteName: UUID().uuidString)!
+    private let storage = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("GeohashBookmarksStoreTests"))!
     private let store: GeohashBookmarksStore
 
     init() {

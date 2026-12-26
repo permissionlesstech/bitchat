@@ -22,7 +22,7 @@ struct BlossomEncryptedMediaServiceTests {
     private func makeIsolatedDefaults(
         serverURL: String? = "https://blossom.example.com"
     ) throws -> (UserDefaults, String) {
-        let name = "blossom-enc-tests-\(UUID().uuidString)"
+        let name = TestEnvironment.scratchSuiteName("blossom-enc-tests")
         let defaults = try #require(UserDefaults(suiteName: name))
         if let serverURL {
             defaults.set(serverURL, forKey: BlossomMediaService.serverURLKey)
@@ -684,7 +684,7 @@ struct BlossomEncryptedMediaServiceTests {
                     s: plaintext.count
                 )
 
-                let suite = "blossom-pre-net-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("blossom-pre-net")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -768,7 +768,7 @@ struct BlossomEncryptedMediaServiceTests {
                     m: "image/jpeg", n: "photo.jpg", s: plaintext.count
                 )
 
-                let suite = "blossom-cache-key-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("blossom-cache-key")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer {
                     defaults.removePersistentDomain(forName: suite)
@@ -817,7 +817,7 @@ struct BlossomEncryptedMediaServiceTests {
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
             try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
-                let suite = "blossom-outgoing-claim-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("blossom-outgoing-claim")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer {
                     defaults.removePersistentDomain(forName: suite)
@@ -907,7 +907,7 @@ struct BlossomEncryptedMediaServiceTests {
                     s: plaintext.count
                 )
 
-                let suite = "blossom-remove-legacy-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("blossom-remove-legacy")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer {
                     defaults.removePersistentDomain(forName: suite)
@@ -1055,7 +1055,7 @@ struct BlossomEncryptedMediaServiceTests {
                 try keepPlaintext.write(to: keepV2URL)
                 try dropPlaintext.write(to: dropV2URL)
 
-                let suite = "blossom-legacy-sweep-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("blossom-legacy-sweep")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer {
                     defaults.removePersistentDomain(forName: suite)

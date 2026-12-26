@@ -275,7 +275,7 @@ struct WalkieTalkieTests {
 
     @Test("Per-chat auto-listen rules isolate public #mesh from trusted DMs and groups")
     func test_perChatAutoListenRules() {
-        let suite = "bitchat.tests.autolisten.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("bitchat.tests.autolisten")
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -372,7 +372,7 @@ struct WalkieTalkieTests {
 
     @Test("SystemPTTChannelManager degrades cleanly when PushToTalk runtime is unavailable")
     func test_systemPTTDegradesCleanlyWhenRuntimeUnavailable() {
-        let suiteName = "bitchat.tests.walkie.unavailable.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("bitchat.tests.walkie.unavailable")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -397,7 +397,7 @@ struct WalkieTalkieTests {
 
     @Test("Walkie-Talkie Lock-Screen PTT enables Live Voice only after join activates and preserves mid-join edits")
     func test_walkieTalkieSystemPTTEnablesLiveVoiceOnlyAfterJoinActivates() {
-        let suiteName = "bitchat.tests.walkie.pin-live.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("bitchat.tests.walkie.pin-live")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -673,7 +673,7 @@ struct WalkieTalkieTests {
 
     @Test("Switching into Stealth Mode unpins any active Lock-Screen PTT channel")
     func test_applyStealthModeLeavesActiveSystemPTTChannel() {
-        let suiteName = "bitchat.tests.walkie.stealth.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("bitchat.tests.walkie.stealth")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

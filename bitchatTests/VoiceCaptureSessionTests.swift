@@ -585,7 +585,7 @@ struct VoiceCaptureSessionTests {
         ble: BLEService,
         cleanup: () -> Void
     ) {
-        let suite = "bitchat.tests.voicepanic.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("bitchat.tests.voicepanic")
         let defaults = UserDefaults(suiteName: suite) ?? .standard
         defaults.removePersistentDomain(forName: suite)
         let keychain = MockKeychain()

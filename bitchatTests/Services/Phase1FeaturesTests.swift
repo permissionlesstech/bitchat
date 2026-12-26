@@ -21,7 +21,7 @@ import XCTest
 
 final class PrivacyModeSettingsTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
-        let suite = "bitchat.tests.privacyMode.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("bitchat.tests.privacyMode")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return defaults
@@ -292,7 +292,7 @@ private final class PartialFailSnapshotFileManager: FileManager {
 @MainActor
 final class PrivacyScreenTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
-        let suite = "bitchat.tests.privacyScreen.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("bitchat.tests.privacyScreen")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return defaults
@@ -1677,7 +1677,7 @@ final class PlaceTitleResolutionTests: XCTestCase {
 
 final class AppRootTabPersistenceTests: XCTestCase {
     func test_persistsAndRestoresLastSelectedTab() {
-        let suiteName = "AppRootTabPersistenceTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("AppRootTabPersistenceTests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1696,7 +1696,7 @@ final class AppRootTabPersistenceTests: XCTestCase {
 
 final class InboxPinnedChatsTests: XCTestCase {
     func test_toggleUnpinAndClearPersistAcrossReads() {
-        let suiteName = "InboxPinnedChatsTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("InboxPinnedChatsTests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1719,7 +1719,7 @@ final class InboxPinnedChatsTests: XCTestCase {
     }
 
     func test_mutedChatsToggleUnmuteAndClear() {
-        let suiteName = "InboxMutedChatsTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("InboxMutedChatsTests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1740,7 +1740,7 @@ final class InboxPinnedChatsTests: XCTestCase {
     }
 
     func test_onboardingStatePersistsCompletionAndSuppressesInTests() {
-        let suiteName = "OnboardingStateTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("OnboardingStateTests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1755,7 +1755,7 @@ final class InboxPinnedChatsTests: XCTestCase {
     }
 
     func test_stealthModeEnforcesHiddenNotificationPreviews() {
-        let suiteName = "StealthNotificationPrivacyTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("StealthNotificationPrivacyTests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

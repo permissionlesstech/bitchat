@@ -72,7 +72,7 @@ private func makeLocationManager(
     authorizationStatus: CLAuthorizationStatus = .denied,
     shouldInitializeCoreLocation: Bool = false
 ) -> LocationStateManager {
-    let suiteName = "GeoChannelCoordinatorContextTests-\(UUID().uuidString)"
+    let suiteName = TestEnvironment.scratchSuiteName("GeoChannelCoordinatorContextTests")
     let defaults = storage ?? UserDefaults(suiteName: suiteName)!
     if storage == nil {
         defaults.removePersistentDomain(forName: suiteName)
@@ -103,7 +103,7 @@ struct GeoChannelCoordinatorContextTests {
 
     @Test @MainActor
     func start_publishesPersistedChannelAndEndsSamplingWithoutGeohashes() async throws {
-        let suiteName = "GeoChannelCoordinatorContextTests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("GeoChannelCoordinatorContextTests")
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
         let persisted = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pru"))

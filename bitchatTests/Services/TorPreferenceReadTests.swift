@@ -7,7 +7,7 @@ import Testing
 /// Everyday Mode disables it, and Stealth Mode always enforces Tor fail-closed.
 struct TorPreferenceReadTests {
     private func makeDefaults() -> UserDefaults {
-        UserDefaults(suiteName: "bitchat.tests.tor.\(UUID().uuidString)")!
+        UserDefaults(suiteName: TestEnvironment.scratchSuiteName("bitchat.tests.tor"))!
     }
 
     @Test func defaultsToOnInEverydayModeWhenNothingHasBeenStored() {

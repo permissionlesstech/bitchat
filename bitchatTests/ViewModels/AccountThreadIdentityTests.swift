@@ -19,7 +19,7 @@ import Testing
 struct AccountThreadIdentityTests {
 
     private func makeViewModel() -> (ChatViewModel, cleanup: () -> Void) {
-        let suiteName = "account-thread-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("account-thread")
         let defaults = UserDefaults(suiteName: suiteName)!
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("account-thread-\(UUID().uuidString)", isDirectory: true)

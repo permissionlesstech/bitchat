@@ -540,7 +540,7 @@ struct ProductPolishTests {
     }
 
     @Test @MainActor func uploadEncryptedBlobFallbackNameHandlesUppercaseAudioMIME() async throws {
-        let suite = "ProductPolishTests.AudioMIME.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("ProductPolishTests.AudioMIME")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -630,7 +630,7 @@ struct ProductPolishTests {
                 )
 
                 BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
-                let suite = "ProductPolishTests.\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("ProductPolishTests")
                 let defaults = UserDefaults(suiteName: suite)!
                 defer {
                     defaults.removePersistentDomain(forName: suite)
@@ -683,7 +683,7 @@ struct ProductPolishTests {
             )
 
             BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
-            let suite = "ProductPolishTests.\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("ProductPolishTests")
             let defaults = UserDefaults(suiteName: suite)!
             defer {
                 defaults.removePersistentDomain(forName: suite)
@@ -747,7 +747,7 @@ struct ProductPolishTests {
                     s: existingPlain.count
                 )
 
-                let suite = "ProductPolishTests.Wipe.\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("ProductPolishTests.Wipe")
                 let defaults = UserDefaults(suiteName: suite)!
                 PrivacyModeSettings.setMode(.everyday, in: defaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
@@ -810,7 +810,7 @@ struct ProductPolishTests {
                         s: plaintext.count
                     )
 
-                    let suite = "ProductPolishTests.DirectWipe.\(UUID().uuidString)"
+                    let suite = TestEnvironment.scratchSuiteName("ProductPolishTests.DirectWipe")
                     let defaults = UserDefaults(suiteName: suite)!
                     PrivacyModeSettings.setMode(.everyday, in: defaults)
                     PrivacyModeSettings.setPersistPrivateHistory(allowDiskCache, in: defaults)
@@ -861,7 +861,7 @@ struct ProductPolishTests {
                     s: plaintext.count
                 )
 
-                let suite = "ProductPolishTests.DirectRemove.\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("ProductPolishTests.DirectRemove")
                 let defaults = UserDefaults(suiteName: suite)!
                 PrivacyModeSettings.setMode(.everyday, in: defaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
@@ -898,7 +898,7 @@ struct ProductPolishTests {
             try FileManager.default.createDirectory(at: isolatedDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: isolatedDir) }
 
-            let suite = "ProductPolishTests.Prune.\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("ProductPolishTests.Prune")
             let defaults = try #require(UserDefaults(suiteName: suite))
             PrivacyModeSettings.setMode(.everyday, in: defaults)
             PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
@@ -1169,7 +1169,7 @@ struct ProductPolishTests {
             n: "clear-test.jpg",
             s: plaintext.count
         )
-        let suite = "ProductPolishTests.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("ProductPolishTests")
         let defaults = UserDefaults(suiteName: suite)!
         defer {
             defaults.removePersistentDomain(forName: suite)

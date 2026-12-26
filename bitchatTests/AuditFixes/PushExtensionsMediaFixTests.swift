@@ -60,7 +60,7 @@ struct PushExtensionsMediaFixTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suite = "nse-h6-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("nse-h6")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -165,7 +165,7 @@ struct PushExtensionsMediaFixTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suite = "nse-m22-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("nse-m22")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -273,7 +273,7 @@ struct PushExtensionsMediaFixTests {
 
     @Test("M24: SharedContentStore seals App Group UserDefaults with ChaCha20-Poly1305, shreds keys on consume/discard, and enforces Stealth 5m retention")
     func sharedContentStoreSealsWithChaChaPolyAndHonorsEphemeralPrivacy() throws {
-        let suite = "shared-sealed-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("shared-sealed")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -300,7 +300,7 @@ struct PushExtensionsMediaFixTests {
         // 2. Wrong key store cannot open the sealed ciphertext.
         let wrongKeyStore = InMemorySharedContentKeyStore(scope: "wrong-\(UUID().uuidString)")
         _ = wrongKeyStore.saveKey(SymmetricKey(size: .bits256))
-        let wrongReaderSuite = "shared-wrong-\(UUID().uuidString)"
+        let wrongReaderSuite = TestEnvironment.scratchSuiteName("shared-wrong")
         let wrongDefaults = try #require(UserDefaults(suiteName: wrongReaderSuite))
         defer { wrongDefaults.removePersistentDomain(forName: wrongReaderSuite) }
         wrongDefaults.set(rawCiphertext, forKey: SharedContentStore.storageKey)
@@ -638,7 +638,7 @@ struct PushExtensionsMediaFixTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suite = "nse-non-filtering-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("nse-non-filtering")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 

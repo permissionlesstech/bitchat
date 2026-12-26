@@ -32,7 +32,7 @@ enum TestEnvironment {
     /// start from clean state and never touch the host app's `.standard` domain.
     /// `UserDefaults` is documented thread-safe by Foundation.
     nonisolated(unsafe) private static let uiTestingUserDefaults: UserDefaults = {
-        let suiteName = "chat.bitchat.uitests.\(UUID().uuidString)"
+        let suiteName = scratchSuiteName("chat.bitchat.uitests")
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         defaults.removePersistentDomain(forName: suiteName)
         return defaults
@@ -64,5 +64,17 @@ enum TestEnvironment {
         if isUITesting { return uiTestingUserDefaults }
         #endif
         return .standard
+    }
+
+    /// A new `UserDefaults` suite name for a test.
+    ///
+    /// The name is an absolute path in the temporary folder. With a plain name,
+    /// each test run leaves a file in `~/Library/Preferences`, and
+    /// `removePersistentDomain` does not delete that file.
+    static func scratchSuiteName(_ prefix: String) -> String {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-test-defaults", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("\(prefix).\(UUID().uuidString)").path
     }
 }

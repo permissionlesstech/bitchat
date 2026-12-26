@@ -18,7 +18,7 @@ import Testing
 struct AppFlowSmokeTests {
 
     static func makeIsolatedRuntime(start: Bool = true) -> (runtime: AppRuntime, locationManager: LocationChannelManager, suiteName: String) {
-        let suiteName = "app-flow-smoke-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("app-flow-smoke")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
         let locationManager = LocationChannelManager(storage: storage)
@@ -158,7 +158,7 @@ struct AppFlowSmokeTests {
 
     @Test("Privacy mode switch between Everyday and Stealth enforces ephemeral history, read receipts, and panic arming")
     func privacyModeEverydayToStealthAndBack() throws {
-        let suiteName = "privacy-mode-flow-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("privacy-mode-flow")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         let notificationCenter = NotificationCenter()
         defer { defaults.removePersistentDomain(forName: suiteName) }

@@ -21,7 +21,7 @@ struct CompressedLocalizationsRuntimeTests {
         ).first
         #expect(cldrFallback == "pt-BR")
 
-        let suiteName = "chat.bitchat.tests.lang-first-launch.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.lang-first-launch")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -45,7 +45,7 @@ struct CompressedLocalizationsRuntimeTests {
     }
 
     @Test func migratesSystemPerAppPortugueseWithoutSettingInAppOverride() throws {
-        let suiteName = "chat.bitchat.tests.lang-per-app.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.lang-per-app")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -75,7 +75,7 @@ struct CompressedLocalizationsRuntimeTests {
     }
 
     @Test func unconfiguredDomainDoesNotPinGlobalLanguagesOrClearUnsetKeys() throws {
-        let suiteName = "chat.bitchat.tests.lang-empty.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.lang-empty")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -100,7 +100,7 @@ struct CompressedLocalizationsRuntimeTests {
     }
 
     @Test func systemLanguageChangeSupersedesSavedPickerChoice() throws {
-        let suite = "chat.bitchat.tests.lang-settings.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("chat.bitchat.tests.lang-settings")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         AppLanguageSettings.setOverride("pt-PT", defaults: defaults)
@@ -113,7 +113,7 @@ struct CompressedLocalizationsRuntimeTests {
     }
 
     @Test func removingPerAppLanguageDoesNotPinInheritedPortuguese() throws {
-        let suite = "chat.bitchat.tests.lang-inherited.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("chat.bitchat.tests.lang-inherited")
         let inherited = suite + ".inherited"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.setPersistentDomain(["AppleLanguages": ["pt"]], forName: inherited)

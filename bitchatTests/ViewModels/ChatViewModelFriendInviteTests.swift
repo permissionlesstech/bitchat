@@ -25,10 +25,10 @@ struct ChatViewModelFriendInviteTests {
     ) -> (ChatViewModel, SecureIdentityStateManager) {
         let keychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(keychain)
-        let suiteName = "friend-invite-tests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("friend-invite-tests")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
-        let ud = UserDefaults(suiteName: "friend-invite-ud-\(UUID().uuidString)")!
+        let ud = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("friend-invite-ud"))!
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,

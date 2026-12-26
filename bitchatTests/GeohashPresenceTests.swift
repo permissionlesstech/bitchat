@@ -339,7 +339,7 @@ struct ChatViewModelPresenceHandlingTests {
         let idBridge = NostrIdentityBridge(keychain: keychainHelper)
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
-        let suiteName = "GeohashPresenceTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("GeohashPresenceTests")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
 

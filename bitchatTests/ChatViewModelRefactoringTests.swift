@@ -21,7 +21,7 @@ struct ChatViewModelRefactoringTests {
         let idBridge = NostrIdentityBridge(keychain: keychainHelper)
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
-        let suiteName = "ChatViewModelRefactoringTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelRefactoringTests")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
 

@@ -18,8 +18,8 @@ private func makeTestableViewModel() -> (viewModel: ChatViewModel, transport: Mo
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
-    let defaults = UserDefaults(suiteName: "ChatViewModelTorTests.ud.\(UUID().uuidString)")!
-    let locDefaults = UserDefaults(suiteName: "ChatViewModelTorTests.loc.\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ChatViewModelTorTests.ud"))!
+    let locDefaults = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ChatViewModelTorTests.loc"))!
 
     let viewModel = ChatViewModel(
         keychain: keychain,

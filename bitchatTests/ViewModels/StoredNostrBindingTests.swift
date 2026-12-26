@@ -29,10 +29,10 @@ struct StoredNostrBindingTests {
     ) throws -> (ChatViewModel, SecureIdentityStateManager) {
         let keychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(keychain)
-        let suiteName = "stored-npub-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("stored-npub")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
-        let defaults = try #require(UserDefaults(suiteName: "stored-npub-ud-\(UUID().uuidString)"))
+        let defaults = try #require(UserDefaults(suiteName: TestEnvironment.scratchSuiteName("stored-npub-ud")))
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),

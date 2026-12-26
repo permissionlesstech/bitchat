@@ -182,7 +182,7 @@ struct NIP44v2Tests {
     }
 
     @Test @MainActor func dmRelayListDigestIsStoredOnlyAfterARelayAccepts() throws {
-        let suiteName = "dm-relay-list-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("dm-relay-list")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let publisher = DMRelayListPublisher(defaults: defaults)
@@ -232,7 +232,7 @@ struct NIP44v2Tests {
     }
 
     @Test @MainActor func dmRelayListResetClearsDigestAndIgnoresStaleCallbacks() throws {
-        let suiteName = "dm-relay-list-reset-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("dm-relay-list-reset")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let publisher = DMRelayListPublisher(defaults: defaults)
@@ -279,7 +279,7 @@ struct NIP44v2Tests {
     }
 
     @Test @MainActor func dmRelayListPublisherResetForPanicUnblocksPostWipePublish() throws {
-        let suiteName = "dm-relay-list-panic-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("dm-relay-list-panic")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let publisher = DMRelayListPublisher(defaults: defaults)

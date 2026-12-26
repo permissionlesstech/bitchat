@@ -494,7 +494,7 @@ struct Phase2StoresAndHomeFeedTests {
 
     @Test
     func homeFeedAndPublicProfileViewsRenderWithoutCrashing() {
-        let locationManager = LocationChannelManager(storage: UserDefaults(suiteName: "HomeFeedSmoke-\(UUID().uuidString)") ?? .standard)
+        let locationManager = LocationChannelManager(storage: UserDefaults(suiteName: TestEnvironment.scratchSuiteName("HomeFeedSmoke")) ?? .standard)
         let locationModel = LocationChannelsModel(manager: locationManager)
         let homeDeps = HomeFeedDependencies(
             acquirePlaceManager: { LocationNotesManager(geohash: $0, dependencies: LocationNotesDependencies(

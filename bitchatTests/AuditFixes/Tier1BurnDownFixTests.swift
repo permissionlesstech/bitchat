@@ -32,10 +32,10 @@ struct Tier1BurnDownFixTests {
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
     ) throws -> (ChatViewModel, SecureIdentityStateManager, UserDefaults, String) {
         let identityManager = SecureIdentityStateManager(keychain)
-        let suiteName = "tier1-fix-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("tier1-fix")
         let storage = try #require(UserDefaults(suiteName: suiteName))
         storage.removePersistentDomain(forName: suiteName)
-        let defaults = try #require(UserDefaults(suiteName: "tier1-ud-\(UUID().uuidString)"))
+        let defaults = try #require(UserDefaults(suiteName: TestEnvironment.scratchSuiteName("tier1-ud")))
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge ?? NostrIdentityBridge(keychain: MockKeychainHelper()),
@@ -466,7 +466,7 @@ struct Tier1BurnDownFixTests {
 
     @Test("#5: Undecryptable inline gw is suppressed instead of ringing a loud time-sensitive alert")
     func undecryptableInlineGiftWrapIsSuppressed() throws {
-        let suiteName = "tier1-nse-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("tier1-nse")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -513,7 +513,7 @@ struct Tier1BurnDownFixTests {
 
     @Test("#6: Hand-added custom relays default to private (not advertised in kind-10050 unless opted in)")
     func customRelaysAreNotAdvertisedPubliclyByDefault() throws {
-        let suiteName = "tier1-relay-privacy-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("tier1-relay-privacy")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

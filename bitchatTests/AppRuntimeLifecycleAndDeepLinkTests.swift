@@ -19,7 +19,7 @@ import Tor
 struct AppRuntimeLifecycleAndDeepLinkTests {
 
     private func makeLocationManager() -> LocationChannelManager {
-        let suiteName = "runtime-dl-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-dl")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
         return LocationChannelManager(storage: storage)
@@ -286,13 +286,13 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     @Test("handleOpenURL ignores share, friend invite, crew invite, and geohash deep links while panic recovery is blocked")
     func handleOpenURLBlockedDuringPanicRecovery() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let locSuite = "runtime-dl-panic-\(UUID().uuidString)"
+            let locSuite = TestEnvironment.scratchSuiteName("runtime-dl-panic")
             let locDefaults = try #require(UserDefaults(suiteName: locSuite))
             locDefaults.removePersistentDomain(forName: locSuite)
             defer { locDefaults.removePersistentDomain(forName: locSuite) }
             let locationManager = LocationChannelManager(storage: locDefaults)
 
-            let shareSuite = "runtime-dl-share-\(UUID().uuidString)"
+            let shareSuite = TestEnvironment.scratchSuiteName("runtime-dl-share")
             let shareDefaults = try #require(UserDefaults(suiteName: shareSuite))
             shareDefaults.removePersistentDomain(forName: shareSuite)
             defer { shareDefaults.removePersistentDomain(forName: shareSuite) }
@@ -303,7 +303,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             let stagedPayload = SharedContentPayload.text("pending share")
             try sharedStore.stage(stagedPayload)
 
-            let runtimeSuite = "runtime-dl-ud-\(UUID().uuidString)"
+            let runtimeSuite = TestEnvironment.scratchSuiteName("runtime-dl-ud")
             let runtimeDefaults = try #require(UserDefaults(suiteName: runtimeSuite))
             runtimeDefaults.removePersistentDomain(forName: runtimeSuite)
             defer { runtimeDefaults.removePersistentDomain(forName: runtimeSuite) }
@@ -431,7 +431,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("AppRuntime start wires Tor status announcement, relay reconnect handling, and foreground Cashu/push refresh")
     func startRelayReconnectAndDidBecomeActive() async throws {
-        let suite1 = "runtime-start-1-\(UUID().uuidString)"
+        let suite1 = TestEnvironment.scratchSuiteName("runtime-start-1")
         let defaults1 = try #require(UserDefaults(suiteName: suite1))
         defer { defaults1.removePersistentDomain(forName: suite1) }
         let loc1 = LocationChannelManager(storage: defaults1)
@@ -477,7 +477,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(synced)
 
         // Dev-bypass Tor announcement branch on a fresh runtime.
-        let suite2 = "runtime-start-2-\(UUID().uuidString)"
+        let suite2 = TestEnvironment.scratchSuiteName("runtime-start-2")
         let defaults2 = try #require(UserDefaults(suiteName: suite2))
         defer { defaults2.removePersistentDomain(forName: suite2) }
         let loc2 = LocationChannelManager(storage: defaults2)
@@ -550,7 +550,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")
     func pushSeenEventIDsRingBuffer() {
-        let suiteName = "push-seen-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("push-seen")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -590,7 +590,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         torAwaitResult: Bool = true,
         onSleep: (@Sendable () async -> Void)? = nil
     ) throws -> PushWakeTestHarness {
-        let suiteName = "runtime-push-wake-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-push-wake")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         PushWakeupSettings.setEnabled(pushWakeupEnabled, in: defaults)
 
@@ -911,7 +911,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("Closing network activation mid-Tor-await fails wake without rebuilding session or connecting relays")
     func activationClosedDuringTorAwaitFailsWithoutRelayConnect() async throws {
-        let suiteName = "runtime-push-activation-closed-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-push-activation-closed")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         PushWakeupSettings.setEnabled(true, in: defaults)
@@ -977,7 +977,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("Cold background launch restores active foreground posture and Tor/Nostr on didBecomeActive without scenePhase change")
     func coldBackgroundLaunchRestoresForegroundOnDidBecomeActive() async throws {
-        let suiteName = "runtime-cold-bg-open-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-cold-bg-open")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1143,7 +1143,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     func macActivationPrunesExpiredPrivateMessagesBeforeMarkingRead() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let locationManager = makeLocationManager()
-            let suiteName = "runtime-mac-active-prune-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-mac-active-prune")
             let defaults = UserDefaults(suiteName: suiteName)!
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1209,7 +1209,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     func macSystemWakePrunesExpiredPrivateMessagesOfflineAndOnline() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let offlineLoc = makeLocationManager()
-            let offlineSuite = "runtime-mac-wake-offline-\(UUID().uuidString)"
+            let offlineSuite = TestEnvironment.scratchSuiteName("runtime-mac-wake-offline")
             let offlineDefaults = UserDefaults(suiteName: offlineSuite)!
             defer { offlineDefaults.removePersistentDomain(forName: offlineSuite) }
 
@@ -1272,7 +1272,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
             // Online wake also prunes expired private messages alongside Nostr reconnect.
             let onlineLoc = makeLocationManager()
-            let onlineSuite = "runtime-mac-wake-online-\(UUID().uuidString)"
+            let onlineSuite = TestEnvironment.scratchSuiteName("runtime-mac-wake-online")
             let onlineDefaults = UserDefaults(suiteName: onlineSuite)!
             defer { onlineDefaults.removePersistentDomain(forName: onlineSuite) }
 
@@ -1316,7 +1316,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     func macActivationFlushesPendingNostrDeliveries() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             let locationManager = makeLocationManager()
-            let suiteName = "runtime-mac-active-flush-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-mac-active-flush")
             let defaults = UserDefaults(suiteName: suiteName)!
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1616,7 +1616,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     @Test("AppRuntime.applicationWillTerminate cleans ephemeral Blossom media in Everyday mode and wipes cache in Stealth mode")
     func applicationWillTerminateCleansEncryptedMediaCache() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "runtime-term-blossom-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-term-blossom")
             let defaults = UserDefaults(suiteName: suiteName)!
             let isolatedCache = FileManager.default.temporaryDirectory
                 .appendingPathComponent("runtime-blossom-cache-\(UUID().uuidString)", isDirectory: true)
@@ -1723,7 +1723,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("Background refresh heals local BLE mesh without activating Nostr or Tor when Push Wakeup is off")
     func backgroundRefreshPerformsLocalBLEHealthRefreshWithoutNostrOrTorWhenPushDisabled() async throws {
-        let suiteName = "runtime-bg-ble-refresh-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-bg-ble-refresh")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1760,7 +1760,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     #if os(iOS)
     @Test("iOS applicationWillTerminate preserves CoreBluetooth state restoration instead of calling stopServices")
     func iOSTerminationPreservesCoreBluetoothRestoration() throws {
-        let suiteName = "runtime-ios-terminate-restore-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-ios-terminate-restore")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1780,7 +1780,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
     @Test("iOS Bluetooth background restoration launch notifies transport")
     func iOSBluetoothRestorationLaunchNotifiesTransport() throws {
-        let suiteName = "runtime-ios-bt-restore-launch-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("runtime-ios-bt-restore-launch")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1806,7 +1806,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     @Test("AppRuntime preserves Stealth, global RAM-only, and per-chat timer suppression of self-copies across handleDidBecomeActiveNotification")
     func appRuntimePreservesSelfCopyPrivacyAcrossDidBecomeActive() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "runtime-selfcopy-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-selfcopy")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defaults.removePersistentDomain(forName: suiteName)
             defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1873,7 +1873,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     @Test("AppRuntime preserves BLE media across restarts in Everyday mode and wipes it on Stealth transition, terminate, and cold launch")
     func localBLEMediaPersistenceFollowsPrivacyModeAcrossLifecycle() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "runtime-ble-media-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-ble-media")
             let defaults = UserDefaults(suiteName: suiteName)!
             nonisolated(unsafe) let isolatedDefaults = defaults
             let mediaRoot = FileManager.default.temporaryDirectory
@@ -2087,7 +2087,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     @Test("AppRuntime stops active live-voice captures and joins off-main image writers before Stealth terminate wipe")
     func applicationWillTerminateJoinsImagePrepAndLiveVoiceBeforeWipe() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "runtime-ble-term-fence-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-ble-term-fence")
             let defaults = UserDefaults(suiteName: suiteName)!
             let mediaRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("runtime-ble-term-fence-\(UUID().uuidString)", isDirectory: true)
@@ -2211,7 +2211,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     @Test("AppRuntime cancels active and suspended outgoing voice captures on ephemeral terminate while preserving drafts and Everyday PTT channel")
     func applicationWillTerminateCancelsOutgoingVoiceCapturesBeforeWipe() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "runtime-voice-term-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("runtime-voice-term")
             let defaults = UserDefaults(suiteName: suiteName)!
             let mediaRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("runtime-voice-term-\(UUID().uuidString)", isDirectory: true)

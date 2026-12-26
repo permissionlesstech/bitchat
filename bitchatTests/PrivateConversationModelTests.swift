@@ -48,7 +48,7 @@ struct PrivateConversationModelTests {
         let keychain = MockKeychain()
         let conversations = ConversationStore()
         let peerIdentityStore = PeerIdentityStore()
-        let locationSuite = "priv-conv-model-\(UUID().uuidString)"
+        let locationSuite = TestEnvironment.scratchSuiteName("priv-conv-model")
         let storage = UserDefaults(suiteName: locationSuite) ?? .standard
         storage.removePersistentDomain(forName: locationSuite)
         let locationManager = LocationChannelManager(storage: storage)
@@ -239,7 +239,7 @@ struct PrivateConversationModelTests {
 
             let conversations = ConversationStore()
             let transport = MockTransport()
-            let suite = "priv-conv-restore-replace-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-replace")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -366,7 +366,7 @@ struct PrivateConversationModelTests {
 
             let conversations = ConversationStore()
             let transport = MockTransport()
-            let suite = "priv-conv-restore-same-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-same")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -553,7 +553,7 @@ struct PrivateConversationModelTests {
             _ = try idBridge.importNostrIdentity(identityA, deviceSeed: seedA)
 
             let conversations = ConversationStore()
-            let suite = "priv-conv-restore-transient-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-transient")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -686,7 +686,7 @@ struct PrivateConversationModelTests {
             let initialSigningKey = try #require(keychain.getIdentityKey(forKey: "ed25519SigningKey"))
 
             let conversations = ConversationStore()
-            let suite = "priv-conv-restore-noise-sign-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-noise-sign")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -992,7 +992,7 @@ struct PrivateConversationModelTests {
             let prekeyStore = PrekeyBundleStore(fileURL: prekeyFileURL)
             ble.prekeyBundleStore = prekeyStore
 
-            let suite = "priv-conv-restore-nostr-profile-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-nostr-profile")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -1256,7 +1256,7 @@ struct PrivateConversationModelTests {
 
             let conversations = ConversationStore()
             let peerIdentityStore = PeerIdentityStore()
-            let suite = "priv-conv-restore-identity-wot-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-identity-wot")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -1551,7 +1551,7 @@ struct PrivateConversationModelTests {
 
             let conversations = ConversationStore()
             let peerIdentityStore = PeerIdentityStore()
-            let suite = "priv-conv-restore-same-wot-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-same-wot")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -1694,7 +1694,7 @@ struct PrivateConversationModelTests {
 
             // 4. Locked-boot ephemeral BLE identity followed by unlock and same-identity restore
             //    must reload real keys without wiping Persona A's persisted identity cache.
-            let lockedBootSuite = "priv-conv-restore-locked-boot-\(UUID().uuidString)"
+            let lockedBootSuite = TestEnvironment.scratchSuiteName("priv-conv-restore-locked-boot")
             let lockedBootStorage = UserDefaults(suiteName: lockedBootSuite) ?? .standard
             lockedBootStorage.removePersistentDomain(forName: lockedBootSuite)
             defer { lockedBootStorage.removePersistentDomain(forName: lockedBootSuite) }
@@ -1839,7 +1839,7 @@ struct PrivateConversationModelTests {
             #expect(lockedBootBLE.hasEphemeralStaticIdentityKey)
             #expect(lockedBootBLE.hasEphemeralSigningKey)
 
-            let suite = "priv-conv-restore-ephemeral-noise-swap-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-ephemeral-noise-swap")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -1942,7 +1942,7 @@ struct PrivateConversationModelTests {
 
             let conversations = ConversationStore()
             let peerIdentityStore = PeerIdentityStore()
-            let suite = "priv-conv-restore-snapshot-unavailable-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("priv-conv-restore-snapshot-unavailable")
             let storage = UserDefaults(suiteName: suite) ?? .standard
             storage.removePersistentDomain(forName: suite)
             defer { storage.removePersistentDomain(forName: suite) }
@@ -2298,7 +2298,7 @@ struct PrivateConversationModelTests {
                 )
             }
             #expect(ble.getFingerprint(for: nonNoisePrefixed) == fingerprint)
-            let bleSuite = "priv-conv-ble-\(UUID().uuidString)"
+            let bleSuite = TestEnvironment.scratchSuiteName("priv-conv-ble")
             let bleStorage = UserDefaults(suiteName: bleSuite) ?? .standard
             bleStorage.removePersistentDomain(forName: bleSuite)
             defer { bleStorage.removePersistentDomain(forName: bleSuite) }
@@ -2435,7 +2435,7 @@ struct PrivateConversationModelTests {
             let identityA = try NostrIdentity.generate()
             let identityB = try NostrIdentity.generate()
             _ = try idBridge.importNostrIdentity(identityA)
-            let restoreSuite = "priv-conv-autolisten-restore-\(UUID().uuidString)"
+            let restoreSuite = TestEnvironment.scratchSuiteName("priv-conv-autolisten-restore")
             let restoreStorage = UserDefaults(suiteName: restoreSuite) ?? .standard
             restoreStorage.removePersistentDomain(forName: restoreSuite)
             defer { restoreStorage.removePersistentDomain(forName: restoreSuite) }
@@ -2509,7 +2509,7 @@ struct PrivateConversationModelTests {
 
         let conversations = ConversationStore()
         let resolvedTransport = transport ?? MockTransport()
-        let suite = "priv-conv-cross-persona-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("priv-conv-cross-persona")
         let storage = try #require(UserDefaults(suiteName: suite))
         storage.removePersistentDomain(forName: suite)
 

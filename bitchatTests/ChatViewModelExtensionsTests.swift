@@ -30,8 +30,8 @@ private func makeTestableViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
-    let resolvedDefaults = userDefaults ?? UserDefaults(suiteName: "ChatViewModelExtensionsTests.ud.\(UUID().uuidString)")!
-    let isolatedLocationStorage = UserDefaults(suiteName: "ChatViewModelExtensionsTests.loc.\(UUID().uuidString)") ?? resolvedDefaults
+    let resolvedDefaults = userDefaults ?? UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ChatViewModelExtensionsTests.ud"))!
+    let isolatedLocationStorage = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ChatViewModelExtensionsTests.loc")) ?? resolvedDefaults
     let resolvedLocationManager = locationManager ?? LocationChannelManager(storage: isolatedLocationStorage)
 
     let viewModel = ChatViewModel(
@@ -453,7 +453,7 @@ struct ChatViewModelNostrExtensionTests {
     func subscribeNostrEvent_addsToTimeline_ifMatchesGeohash() async throws {
         let geohash = "u4pruydq"
         let channel = ChannelID.location(GeohashChannel(level: .city, geohash: geohash))
-        let suiteName = "ChatViewModelExtensionsTests.geo.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelExtensionsTests.geo")
         let storage = try #require(UserDefaults(suiteName: suiteName))
         defer { storage.removePersistentDomain(forName: suiteName) }
         let locationManager = LocationChannelManager(storage: storage)
@@ -2205,7 +2205,7 @@ struct ChatViewModelTorExtensionTests {
     func bootstrapStall_withTorPreferenceOff_announcesNothing() async throws {
         // Use a separate store: panic tests that run during the sleeps below
         // write this key in `.standard`.
-        let suiteName = "ChatViewModelTorExtensionTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelTorExtensionTests")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let key = NetworkActivationService.torPreferenceKey

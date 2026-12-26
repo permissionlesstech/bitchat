@@ -18,7 +18,7 @@ final class PostExpiryTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "PostExpiryTests.\(UUID().uuidString)"
+        suiteName = TestEnvironment.scratchSuiteName("PostExpiryTests")
         defaults = UserDefaults(suiteName: suiteName)
     }
 

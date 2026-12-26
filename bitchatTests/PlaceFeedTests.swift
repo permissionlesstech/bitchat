@@ -483,7 +483,7 @@ struct PlaceFeedManagerTests {
         let manager = LocationNotesManager(geohash: "9q8yy", dependencies: deps)
         let transport = MockTransport()
         let board = BoardManager(transport: transport, store: BoardStore(persistsToDisk: false))
-        let locationManager = LocationChannelManager(storage: UserDefaults(suiteName: "PlaceFeedSmoke-\(UUID().uuidString)") ?? .standard)
+        let locationManager = LocationChannelManager(storage: UserDefaults(suiteName: TestEnvironment.scratchSuiteName("PlaceFeedSmoke")) ?? .standard)
         let locationModel = LocationChannelsModel(manager: locationManager)
         let channel = GeohashChannel(level: .city, geohash: "9q8yy")
 

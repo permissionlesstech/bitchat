@@ -810,7 +810,7 @@ import Testing
     private static let words = ["apple", "bridge", "candle", "dolphin", "engine", "forest", "garden", "harbor"]
 
     private func makeDefaults() -> UserDefaults {
-        let suite = "SpamFilterSettingsTests-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("SpamFilterSettingsTests")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return defaults

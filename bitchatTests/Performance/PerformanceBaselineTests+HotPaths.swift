@@ -22,7 +22,7 @@ extension PerformanceBaselineTests {
         let favoriteCount = 50
         let directChatCount = 50
         let keychain = MockKeychain()
-        let suiteName = "PerformanceBaselineTests.inbox.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("PerformanceBaselineTests.inbox")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
         defer { storage.removePersistentDomain(forName: suiteName) }

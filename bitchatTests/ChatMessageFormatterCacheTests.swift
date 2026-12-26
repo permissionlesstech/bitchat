@@ -87,7 +87,7 @@ struct ChatMessageFormatterCacheTests {
         let keychain = MockKeychain()
         // A private location manager: the shared one is switched by other
         // suites running in parallel, and a switch resets the roster.
-        let locationSuite = "ChatMessageFormatterCacheTests.\(UUID().uuidString)"
+        let locationSuite = TestEnvironment.scratchSuiteName("ChatMessageFormatterCacheTests")
         let locationStorage = UserDefaults(suiteName: locationSuite) ?? .standard
         locationStorage.removePersistentDomain(forName: locationSuite)
         return ChatViewModel(
