@@ -12,20 +12,31 @@
 import Foundation
 
 extension CashuWallet {
-    /// Moves in what the pocket wallet holds, mints paid top-ups and takes back tokens nobody
-    /// claimed. Every step is best-effort, so it also runs offline. Returns the sats topped up.
+    /// Moves in what the pocket wallet holds, takes back tokens nobody claimed, refreshes mint keys
+    /// and attestation data, mints paid top-ups and settles ecash received offline. Every step is
+    /// best-effort, so it also runs offline.
     @discardableResult
-    func sync() async -> Int {
+    func sync() async -> (minted: Int, settled: Int, problem: String?) {
         await CashuPocketMigration.run(into: self)
         // A wallet nobody has opened stays untouched: no mint learns about this device.
-        guard exists else { return 0 }
+        guard exists else { return (0, 0, nil) }
         // A panic wipe that was cut short finishes before anything else reads the wallet.
         if FileManager.default.fileExists(atPath: scrubMarker.path) { await scrub() }
         await recover()
         await claimCarried()
         await retryTakeBacks()
-        await checkTokens()
-        return (try? await claimFunding()) ?? 0
+        var problem: String?
+        do { try await CashuRevocations.refresh() } catch { problem = "attestation security data could not refresh: \(error.localizedDescription)" }
+        await refreshMintKeys()
+        let minted = (try? await claimFunding()) ?? 0
+        // Also stops counting the tokens this wallet handed out that were claimed since.
+        let settled = await settle().amount
+        // After the steps above: what they put under the other seed moves on with the rest.
+        await sweep()
+        #if os(iOS)
+        try? await CashuDeviceAttestor.prepare(keychain: KeychainManager())
+        #endif
+        return (minted, settled, problem)
     }
 
     nonisolated var carriedFile: URL { directory.appendingPathComponent("carried.json") }

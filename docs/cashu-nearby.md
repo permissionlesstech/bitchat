@@ -3,8 +3,9 @@
 bitchat has a Cashu wallet and pays people nearby over the mesh. The payment
 protocol is the one the Cashu wallet app (cashubtc/wallet, "Nearby") speaks, so
 the two apps pay each other. That protocol has no written specification; this
-document records it as bitchat implements it, with the one field bitchat adds.
-Both clients behave the same.
+document records it as bitchat implements it, with what bitchat adds: a
+`SELECT` without a broadcast, and payments to a receiver who has no internet
+(`cashu-attestation.md`). Both clients behave the same.
 
 ## The wallet
 
@@ -47,8 +48,12 @@ One connection is not covered: while a Lightning payment stays pending at the
 mint, the library waits for it on a WebSocket that it opens to that mint
 directly.
 
-A panic wipe keeps the ecash and removes the history: kept are the phrase,
-unspent proofs, top-up invoices that may still be paid, a Lightning payment
+Paying a receiver who has no internet is opt-in: it moves the ecash under a
+second seed that never leaves the device, so the phrase no longer restores it
+(`cashu-attestation.md`, "Recovery phrase and offline sending").
+
+A panic wipe keeps the ecash and removes the history: kept are the seeds,
+unspent proofs, ecash received offline that still waits for its swap, top-up invoices that may still be paid, a Lightning payment
 under way, a token nobody has claimed yet, and the mints that hold any of
 these. The wallet writes a marker first, so a wipe that was cut short runs
 again before the wallet is next used. On iOS the pocket wallet of earlier
@@ -86,9 +91,11 @@ Two ways lead into it:
   app's decoders refuse members they do not know. A peer without the bit gets
   a bearer token as a chat message instead.
 
-The receiver is visible only while its Nearby screen is open and its mint
-answered a request within 2 seconds (the answer is reused for 10 seconds).
-A receiver that cannot reach its mint cannot swap, so it does not ask.
+The receiver is visible only while its Nearby screen is open. Its request
+lists the mints that answered a request within 2 seconds (the answer is reused
+for 10 seconds). When none answers it cannot swap; it then asks with `att`
+for a payment it can count without the mint, if it is able to verify one, and
+otherwise does not ask (`cashu-attestation.md`).
 
 ### Outcomes
 
@@ -107,6 +114,17 @@ brings the token back.
 
 The amount on a receipt is what arrived after the receiver's mint took its
 fee. The payer records what left its wallet.
+
+A request with `att` comes from a receiver without internet:
+
+| Payer | Sends | Receipt | Payer |
+|---|---|---|---|
+| offline sending on | ecash with device evidence, at most `mx` | pending: counted, swapped later | paid, settles when the receiver is online |
+| | | unconfirmed: kept, not counted until swapped | sent, not counted yet |
+| | | rejected: not valid money | lost: evidence payments are not taken back |
+| | | accepted: the mint answered after all | paid |
+| offline sending off | nothing, refused before any debit | | told to turn on offline sending |
+| does not know `att` (the Cashu wallet app, older bitchat) | a plain token | rejected, not claimed | takes the token back |
 
 ## Mesh packets
 
@@ -133,11 +151,11 @@ Five Noise payload types, inside `noiseEncrypted`:
 | `0x33` | `SELECT` | payer → receiver | `01` request id, `02` commitment (optional, 32 bytes), `e0` direct (optional, one byte `01`) |
 | `0x30` | `OFFER` | receiver → payer | `01` request id, `02` request, `03` receiver nonce (optional, 32 bytes) |
 | `0x34` | `VERIFY` | both | `01` request id, `02` status: `01` started, `02` matched, `03` stopped, `03` payer nonce (32 bytes, only with started) |
-| `0x31` | `TOKEN` | payer → receiver | `01` request id, `02` token |
-| `0x32` | `RECEIPT` | receiver → payer | `01` request id, `02` status: `01` accepted, `02` rejected, `03` amount (8 bytes, above 0), `05` reason |
+| `0x31` | `TOKEN` | payer → receiver | `01` request id, then `02` token, or `e1` key (33 bytes) and `e2` encrypted payload |
+| `0x32` | `RECEIPT` | receiver → payer | `01` request id, `02` status: `01` accepted, `02` rejected, `e1` pending, `e2` unconfirmed, `03` amount (8 bytes, above 0), `05` reason |
 
 Every member is type, length, value. The length is one byte, except for `02`
-in the request broadcast, `OFFER` and `TOKEN`, where it is two bytes
+in the request broadcast, `OFFER` and `TOKEN` and for `e2`, where it is two bytes
 big-endian. Text is UTF-8; a request id is 1 to 255 bytes. A body with a
 member the decoder does not know, a wrong length or a missing required member
 is dropped as a whole, and so is one that repeats a commitment or nonce.
@@ -149,9 +167,11 @@ Receipt reasons: `00` unspecified, `01` request not open, `02` receiver busy,
 the mint did not redeem it. A reason this version does not know reads as `00`.
 Only codes travel; each device words them itself.
 
-`e0` is bitchat's addition. Additions use member types from `e0` up so they
-cannot collide with the wallet app's, and are sent only to peers that
-advertised support.
+`e0`, `e1` and `e2` are bitchat's additions. Additions use member types and
+status values from `e0` up so they cannot collide with the wallet app's, and
+are sent only to a peer that showed it reads them: `e0` to a peer with
+capability bit 23, the `TOKEN` with `e1` and `e2` in answer to a request with
+`att`, the two receipt states to a payer that sent that `TOKEN`.
 
 ### The request
 
@@ -159,10 +179,13 @@ A NUT-18 payment request, `creqA` followed by unpadded base64url CBOR:
 
 ```
 { "i": id, "a": amount?, "u": "sat", "s": true?, "m": [mints]?, "d": text?,
-  "t": [ { "t": "bitchat", "a": <Noise static key, 64 hex>, "g": [["s", <Ed25519 key, 64 hex>]] } ] }
+  "t": [ { "t": "bitchat", "a": <Noise static key, 64 hex>, "g": [["s", <Ed25519 key, 64 hex>]] } ],
+  "att": { "k": <secp256k1 key, 66 hex>, "f": [formats], "mx": sats? }? }
 ```
 
-Members a reader does not know are ignored. bitchat lists the mints of its
+Members a reader does not know are ignored, also inside `att`. `att` is
+NUT-XX's option and is present only when the receiver has no internet; a
+request whose `att` has no usable key or no format is not paid. bitchat lists the mints of its
 wallet that answer at that moment (at most 8) and accepts ecash only from
 those; a request without `m`
 (the wallet app's default) takes any mint. A payer pays from a mint the
@@ -238,18 +261,25 @@ closed and cancelled.
 A request made for a direct `SELECT` is bound to the Noise key that asked,
 used once and dropped after 120 seconds; at most 64 are open.
 
+A `TOKEN` with `e1` and `e2` is read only for a request that carried `att`,
+with that request's key; `cashu-attestation.md` says how it is checked and
+kept. After a pending or unconfirmed payment the request closes like after an
+accepted one.
+
 ## Validation
 
 Both suites read the byte-identical synthetic fixture `cashu-nearby-v1.json`,
 written by `tools/testing/generate_cashu_nearby_vectors.py` in the Android
 repository. It holds the emoji list with the wallet app's published
 vector, requests as the wallet app encodes them, every message with its
-bytes, and malformed input that must be refused. Tests use no real keys or
-funds.
+bytes, and malformed input that must be refused. The evidence itself has its
+own fixture (`cashu-attestation.md`). Tests use no real keys or funds.
 
 Debug builds take a script (iOS: launch argument `-cashuDebug "…"`, Android:
 a broadcast to `CashuDebugReceiver`) that drives a real device: `fund`,
 `token`, `claim`, `wallet`, `history`, `pay=<sats>` (as `/pay` to a capable
 peer), `nearby=<sats|0|off>` (ask as Receive › Nearby does),
-`nearbylist=<n>`, `nearbypay=<sats>[,<name>]` (pay from the list) and
-`nearbycheck=match|stop` (what the script answers at the emoji check).
+`nearbylist=<n>`, `nearbypay=<sats>[,<name>]` (pay from the list),
+`nearbycheck=match|stop` (what the script answers at the emoji check),
+`offline` / `offline=off` (play an unreachable mint) and `optin=on|off`
+(offline sending).

@@ -29,6 +29,7 @@ final class WalletModel {
     private(set) var quote: CashuWallet.LightningQuote?
     /// A token whose mint the wallet does not use yet, waiting for the user's word.
     private(set) var unknownMint: (mint: String, token: String)?
+    private(set) var offline = false
     /// The recovery phrase, only while its sheet shows it.
     private(set) var phrase: [String]?
 
@@ -42,14 +43,16 @@ final class WalletModel {
     func refresh() async {
         summary = try? await wallet.summary()
         history = await wallet.history()
+        offline = wallet.offlineSending
     }
 
     func sync() async {
         guard !syncing else { return }
         syncing = true
         await refresh()
-        let minted = await wallet.sync()
-        if minted > 0 { say("topped up \(minted) sat", good: true) }
+        let synced = await wallet.sync()
+        if synced.minted > 0 { say("topped up \(synced.minted) sat", good: true) }
+        if synced.settled > 0 { say("settled \(synced.settled) sat", good: true) }
         await refresh()
         syncing = false
     }
@@ -148,6 +151,13 @@ final class WalletModel {
         }
     }
 
+    func setOffline(_ on: Bool) {
+        act { [self] in
+            let moved = try await wallet.setOfflineSending(on)
+            say("offline sending is \(on ? "on" : "off")" + (moved > 0 ? " · moved \(moved) sat" : ""), good: true)
+        }
+    }
+
     func clearSheet() {
         polling?.cancel()
         (invoice, token, quote, unknownMint, phrase) = (nil, nil, nil, nil, nil)
@@ -167,7 +177,7 @@ struct WalletTabView: View {
     @State private var sheet: WalletSheet?
 
     private enum WalletSheet: Identifiable {
-        case receive, send, addMint, phrase
+        case receive, send, addMint, phrase, offline
         case mint(String)
         case token(String)
 
@@ -177,6 +187,7 @@ struct WalletTabView: View {
             case .send: "send"
             case .addMint: "addMint"
             case .phrase: "phrase"
+            case .offline: "offline"
             case .mint(let url): "mint:" + url
             case .token(let token): "token:" + token
             }
@@ -227,6 +238,7 @@ struct WalletTabView: View {
                 case .send: WalletSendForm(model: model, mints: mints)
                 case .addMint: WalletAddMintForm(model: model, close: { self.sheet = nil })
                 case .phrase: WalletPhraseForm(model: model)
+                case .offline: WalletOfflineForm(model: model)
                 case .mint(let url): WalletMintForm(model: model, mints: mints, url: url, close: { self.sheet = nil })
                 case .token(let token): WalletTokenForm(model: model, token: token)
                 }
@@ -240,6 +252,7 @@ struct WalletTabView: View {
         case .send: "Send"
         case .addMint: "Add mint"
         case .phrase: "Recovery phrase"
+        case .offline: "Offline sending"
         case .mint(let url): walletHost(url)
         case .token: "Ecash token"
         }
@@ -293,8 +306,13 @@ struct WalletTabView: View {
 
                 ThemedSectionLabel(text: "BACKUP").padding(.top, 8)
                 ThemedCard(padding: 0, spacing: 0) {
-                    WalletRow(title: "Recovery phrase", subtitle: "12 words that restore this wallet") { open(.phrase) }
+                    WalletRow(title: "Recovery phrase",
+                              subtitle: model.offline ? "does not cover ecash kept on this device" : "12 words that restore this wallet") { open(.phrase) }
                         .accessibilityIdentifier("bitchat.wallet.phrase")
+                    Divider().opacity(0.35)
+                    WalletRow(title: "Offline sending", subtitle: "pay people who have no internet",
+                              trailing: model.offline ? "on" : "off") { open(.offline) }
+                        .accessibilityIdentifier("bitchat.wallet.offline")
                 }
 
                 ThemedSectionLabel(text: "ACTIVITY").padding(.top, 8)
@@ -330,6 +348,21 @@ struct WalletTabView: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("bitchat.wallet.balance")
+            if let pending = model.summary?.pending, pending > 0 {
+                Text(verbatim: "+ \(walletSats(pending)) sat received offline, settles when online")
+                    .bitchatFont(size: 12)
+                    .foregroundColor(palette.secondary)
+            }
+            if let unconfirmed = model.summary?.unconfirmed, unconfirmed > 0 {
+                Text(verbatim: "\(walletSats(unconfirmed)) sat unconfirmed until the mint settles it")
+                    .bitchatFont(size: 12)
+                    .foregroundColor(.orange)
+            }
+            if let moving = model.summary?.moving, moving > 0 {
+                Text(verbatim: "\(walletSats(moving)) sat on the move, arrives when its mint answers")
+                    .bitchatFont(size: 12)
+                    .foregroundColor(palette.secondary)
+            }
             if sheet == nil { WalletOutcome(model: model) }
         }
         .multilineTextAlignment(.center)
@@ -339,12 +372,15 @@ struct WalletTabView: View {
 
     private func activityRow(_ entry: CashuWallet.Entry) -> some View {
         let incoming = ["topup", "received", "claimed", "restored"].contains(entry.kind)
+        let waiting = model.summary?.waiting.first { $0.id == entry.id }
+        let refused = model.summary?.doubleSpent.contains { $0.id == entry.id } == true
+        let tag = refused ? "refused by the mint" : waiting.map { $0.attested != false ? "pending" : "unconfirmed" }
         let kind = ["topup": "top-up", "sent": "sent", "received": "received", "token": "token made", "claimed": "token claimed", "paid": "lightning paid", "restored": "restored"][entry.kind] ?? entry.kind
         return WalletRow(
             title: [kind, entry.peer].compactMap { $0 }.joined(separator: " · "),
-            subtitle: entry.time.formatted(date: .abbreviated, time: .shortened) + " · " + walletHost(entry.mint),
+            subtitle: [tag, entry.time.formatted(date: .abbreviated, time: .shortened), walletHost(entry.mint)].compactMap { $0 }.joined(separator: " · "),
             trailing: (incoming ? "+" : "−") + walletSats(entry.amount),
-            trailingColor: incoming ? palette.accent : palette.primary,
+            trailingColor: refused ? palette.alertRed : tag != nil ? .orange : incoming ? palette.accent : palette.primary,
             action: entry.token.map { token in { open(.token(token)) } }
         )
     }
@@ -508,7 +544,9 @@ private struct WalletPhraseForm: View {
     @ThemedPalette private var palette
 
     var body: some View {
-        if let phrase = model.phrase {
+        if model.offline {
+            WalletHint(text: "Offline sending is on: your ecash is kept on this device only and no phrase can restore it. Turn offline sending off to bring it back under your recovery phrase.")
+        } else if let phrase = model.phrase {
             ThemedCard(padding: 12, spacing: 0) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3), alignment: .leading, spacing: 10) {
                     ForEach(Array(phrase.enumerated()), id: \.offset) { index, word in
@@ -524,10 +562,34 @@ private struct WalletPhraseForm: View {
             WalletHint(text: "12 words restore your ecash on a new phone, from the mints that issued it.")
             WalletAction(title: "Show the words", disabled: model.busy) { model.showPhrase() }
         }
-        ThemedSectionLabel(text: "RESTORE").padding(.top, 8)
-        WalletField(text: $words, label: "recovery phrase", prose: true)
-        WalletHint(text: "Searches the mints in your list, so add your mints first. A different phrase replaces this wallet's, which works only while the wallet is empty.")
-        WalletAction(title: "Restore", disabled: model.busy || words.isEmpty) { model.restore(words) }
+        if !model.offline {
+            ThemedSectionLabel(text: "RESTORE").padding(.top, 8)
+            WalletField(text: $words, label: "recovery phrase", prose: true)
+            WalletHint(text: "Searches the mints in your list, so add your mints first. A different phrase replaces this wallet's, which works only while the wallet is empty.")
+            WalletAction(title: "Restore", disabled: model.busy || words.isEmpty) { model.restore(words) }
+        }
+    }
+}
+
+/// The opt-in to offline sending, with what it costs.
+private struct WalletOfflineForm: View {
+    let model: WalletModel
+    @ThemedPalette private var palette
+
+    var body: some View {
+        if model.offline {
+            WalletHint(text: "Offline sending is on. Your ecash is kept on this device only.")
+            WalletHint(text: "Turning it off moves your ecash back under the recovery phrase. That needs the internet and costs the mint's fee.")
+            WalletAction(title: "Turn off offline sending", disabled: model.busy) { model.setOffline(false) }
+        } else {
+            WalletHint(text: "Pay people nearby while neither of you has internet. You can always receive that way; sending it has a price:")
+            Text(verbatim: "Your ecash moves to this phone only. The recovery phrase can no longer restore it: if the phone is lost or the app is deleted, the money is gone.")
+                .bitchatFont(size: 13, weight: .semibold)
+                .foregroundColor(palette.alertRed)
+                .fixedSize(horizontal: false, vertical: true)
+            WalletHint(text: "Switching needs the internet and costs the mint's fee.")
+            WalletAction(title: "Turn on offline sending", disabled: model.busy) { model.setOffline(true) }
+        }
     }
 }
 
@@ -552,7 +614,12 @@ private struct WalletNearbyReceive: View {
                 case .matched(let name): WalletWaiting(text: "Matched. Waiting for \(name) to pay…")
                 default:
                     switch nearby.hidden {
-                    case nil: WalletWaiting(text: "Visible nearby as \(nearby.mesh?.myNickname ?? ""). Keep this open while they pay.")
+                    case nil:
+                        if let most = nearby.offlineLimit {
+                            WalletWaiting(text: "Visible nearby as \(nearby.mesh?.myNickname ?? ""). Your mint doesn't answer: only people who turned on offline sending can pay you, up to \(walletSats(most)) sat.")
+                        } else {
+                            WalletWaiting(text: "Visible nearby as \(nearby.mesh?.myNickname ?? ""). Keep this open while they pay.")
+                        }
                     case .mint: WalletHint(text: "Your mint doesn't answer. Being paid nearby needs it.")
                     case .bluetooth: WalletHint(text: "Turn on Bluetooth to be paid nearby.")
                     // The request is not on air yet: the wallet is asking which of its mints answer.
@@ -604,7 +671,8 @@ private struct WalletNearbySend: View {
                 ThemedCard(padding: 0, spacing: 0) {
                     ForEach(Array(nearby.list.enumerated()), id: \.element.id) { index, entry in
                         if index > 0 { Divider().opacity(0.35) }
-                        WalletRow(title: entry.name, subtitle: entry.request.amount.map { "asks for \(walletSats($0)) sat" } ?? "any amount") {
+                        WalletRow(title: entry.name, subtitle: (entry.request.amount.map { "asks for \(walletSats($0)) sat" } ?? "any amount")
+                                  + (entry.request.att == nil ? "" : " · offline")) {
                             model.say(nil)
                             amount = ""
                             Task {

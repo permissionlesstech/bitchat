@@ -3,7 +3,7 @@
 // bitchat
 //
 // DEBUG-only automation for on-device testing without touching the screen:
-//   -cashuDebug "mint=https://…;fund=2100;wallet;nearby=21"
+//   -cashuDebug "dev;mint=https://…;fund=2100;wallet;selftest;optin=on;nearby=21"
 // Steps run in order after launch; progress is printed with a CASHUDBG prefix.
 //   -cashuPreview <state> shows one state of the Nearby screens for a screenshot.
 //
@@ -47,7 +47,7 @@ extension ChatViewModel {
         let wallet = CashuWallet.shared
         func summary() async -> String {
             guard let summary = try? await wallet.summary() else { return "wallet unavailable" }
-            return "balance=\(summary.balance) mints=\(summary.mints.map { "\($0.url)=\($0.balance)" })"
+            return "balance=\(summary.balance) pending=\(summary.pending) unconfirmed=\(summary.unconfirmed) moving=\(summary.moving) offline=\(wallet.offlineSending) refused=\(summary.doubleSpent.count) mints=\(summary.mints.map { "\($0.url)=\($0.balance)" }) offline=\(await wallet.offlineMints())"
         }
         Task { @MainActor in
             let check = CashuDebugCheck()
@@ -76,12 +76,28 @@ extension ChatViewModel {
                         cashuDebugLog("token \(try await wallet.createToken(amount: Int(argument) ?? 0))")
                     case "claim":
                         cashuDebugLog("claimed \(try await wallet.receiveToken(argument))")
+                    case "exact":
+                        // Picks the proofs a payment of this amount would send, asking the mint for change if needed, and keeps them.
+                        struct Kept: Error {}
+                        do {
+                            _ = try await wallet.send(amount: Int(argument) ?? 0, accepted: await wallet.mints()) { mint, proofs -> Bool in
+                                cashuDebugLog("exact \(proofs.map(\.amount)) at \(mint)")
+                                throw Kept()
+                            }
+                        } catch is Kept {}
+                    case "optin":
+                        do {
+                            let moved = try await wallet.setOfflineSending(argument != "off")
+                            cashuDebugLog("optin on=\(wallet.offlineSending) moved=\(moved)")
+                        } catch { cashuDebugLog("optin failed: \(error.localizedDescription)") }
                     case "phrase":
                         // The words themselves stay out of the log; a fingerprint shows whether a seed is still the same one.
-                        let fingerprint = keychain.load(key: "phrase", service: "chat.bitchat.cashu.seed").map { $0.sha256Hash().hexEncodedString().prefix(6) } ?? "none"
-                        cashuDebugLog("phrase words=\(try await wallet.recoveryPhrase().count) seed=\(fingerprint)")
+                        let prints = ["phrase", "device"].map { key in
+                            keychain.load(key: key, service: "chat.bitchat.cashu.seed").map { $0.sha256Hash().hexEncodedString().prefix(6) } ?? "none"
+                        }
+                        cashuDebugLog("phrase words=\((try await wallet.recoveryPhrase())?.count ?? 0) offlineSending=\(wallet.offlineSending) seeds=\(prints)")
                     case "restore":
-                        let words = try await wallet.recoveryPhrase().joined(separator: " ")
+                        let words = (try await wallet.recoveryPhrase() ?? []).joined(separator: " ")
                         cashuDebugLog("restore found \(try await wallet.restore(phrase: words)) \(await summary())")
                     case "panic":
                         // The whole panic wipe, as the triple tap runs it. Erases this install's identity and chats.
@@ -97,7 +113,8 @@ extension ChatViewModel {
                         cashuDebugLog("pocket wallet holds \(CashuWalletStore.shared.spendableBalance(unit: "sat")) sat at \(CashuWalletStore.shared.activeMintURLs)")
                         cashuDebugLog("migrated \(await CashuPocketMigration.run(into: wallet)) \(await summary())")
                     case "wallet":
-                        cashuDebugLog("synced minted=\(await wallet.sync())")
+                        let synced = await wallet.sync()
+                        cashuDebugLog("synced minted=\(synced.minted) settled=\(synced.settled) problem=\(synced.problem ?? "-")")
                         cashuDebugLog("summary \(await summary())")
                     case "probe":
                         // What the mint probe really does on this network, with its timing.
@@ -121,6 +138,23 @@ extension ChatViewModel {
                             do { bridge = try await URLSession(configuration: configuration).data(from: check).0 } catch { cashuDebugLog("tor bridge check: \(error.localizedDescription)") }
                         }
                         cashuDebugLog("tor wanted=\((try? CashuTor.proxy()) != nil) ready=\(ready) session=\(isTor(session)) bridge=\(isTor(bridge))")
+                    case "dev":
+                        // Accept development App Attest keys and debug-signed Android builds on this test device.
+                        UserDefaults.standard.set(argument != "off", forKey: "cashu.debugDevelopmentPolicy")
+                    case "selftest":
+                        // Makes evidence on this device and checks it with the receiver's verifier.
+                        do {
+                            #if os(iOS)
+                            try await CashuDeviceAttestor.prepare(keychain: keychain)
+                            let k = try CashuEnvelope.publicKey(CashuEnvelope.randomBytes(32))
+                            let secrets = ["synthetic-selftest"]
+                            let digest = try CashuAttestationVerifier.paymentDigest(k: k, secrets: secrets)
+                            try CashuAttestationVerifier.verify(try await CashuDeviceAttestor.evidence(digest: digest, keychain: keychain), k: k, secrets: secrets)
+                            cashuDebugLog("selftest ok")
+                            #else
+                            throw CashuAttestationError.unsupported
+                            #endif
+                        } catch { cashuDebugLog("selftest failed: \(error.localizedDescription)") }
                     case "pay":
                         var target: PeerID?
                         for _ in 0..<90 where target == nil {
@@ -148,7 +182,9 @@ extension ChatViewModel {
                         }
                     case "nearbylist":
                         for _ in 0..<(Int(argument) ?? 1) {
-                            let entries = nearby.list.map { "\($0.name)|\($0.id)|\($0.request.amount.map(String.init) ?? "any")|\($0.request.mints.count)" }
+                            let entries = nearby.list.map {
+                                "\($0.name)|\($0.id)|\($0.request.amount.map(String.init) ?? "any")|\($0.request.mints.count)" + ($0.request.att == nil ? "" : "|offline")
+                            }
                             cashuDebugLog("nearby list [\(entries.joined(separator: ", "))]")
                             try await Task.sleep(nanoseconds: 2_000_000_000)
                         }

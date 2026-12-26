@@ -5,7 +5,9 @@
 // Nearby payments over the mesh, as the Cashu wallet app speaks them
 // (docs/cashu-nearby.md): the receiver asks, the payer selects it, compares
 // four emojis with the other person and sends a token; the receiver swaps it
-// at the mint and answers. One object for the app, so a payment from a
+// at the mint and answers. A receiver whose mint does not answer asks for
+// ecash with device evidence instead and keeps it until it can be swapped
+// (docs/cashu-attestation.md). One object for the app, so a payment from a
 // private chat also arrives while the wallet is closed.
 //
 // This is free and unencumbered software released into the public domain.
@@ -34,6 +36,34 @@ final class CashuNearby {
             try await CashuWallet.shared.createToken(amount: $0, mint: $1, peer: $2)
         }
         var takeBack: @Sendable (String) async -> Bool = { await CashuWallet.shared.takeBack($0) }
+
+        // Without the mint (docs/cashu-attestation.md).
+        var offlineSending: @Sendable () -> Bool = { CashuWallet.shared.offlineSending }
+        /// The evidence formats this device can make.
+        var formats: @Sendable () -> [String] = { CashuDeviceAttestor.isSupported ? [CashuEvidence.apple] : [] }
+        /// Deletes proofs worth exactly the amount and returns them sealed with evidence. `go` is asked last, before the delete.
+        var sendOffline: @Sendable (_ amount: Int, _ mints: [String], _ id: String, _ att: CashuAttOption, _ peer: String,
+                                    _ go: @escaping @Sendable () async -> Bool) async throws -> (key: Data, payload: String) = {
+            try await CashuNearby.sealed(amount: $0, mints: $1, id: $2, att: $3, peer: $4, go: $5)
+        }
+        /// What a request can ask for while no mint answers: the mints whose keys are cached, the evidence
+        /// formats that can be verified now and what the wallet still takes on evidence alone.
+        var offlineTerms: @Sendable () async -> (mints: [String], formats: [String], max: Int) = {
+            guard CashuWallet.shared.exists else { return ([], [], 0) }
+            // Android evidence needs a fresh revocation list.
+            var formats = [CashuEvidence.apple]
+            if (try? CashuRevocations.load()?.check(serialNumbers: [], now: Date())) != nil { formats.insert(CashuEvidence.android, at: 0) }
+            return (await CashuWallet.shared.offlineMints(), formats, await CashuWallet.shared.headroom())
+        }
+        /// Keeps a payment that came with evidence; returns the receipt's amount and status, or throws `Refused`.
+        var keep: @Sendable (_ payload: CashuPayload, _ att: CashuAttOption, _ id: String, _ from: String, _ mints: [String]) async throws -> (amount: Int, status: UInt8) = {
+            try await CashuWallet.shared.receiveOffline($0, att: $1, id: $2, from: $3, asked: $4)
+        }
+    }
+
+    /// A payment with evidence that is not valid money, with the reason its receipt carries.
+    struct Refused: Error {
+        let reason: UInt8
     }
 
     /// Seconds. The wallet app's values; tests shorten them.
@@ -90,20 +120,32 @@ final class CashuNearby {
     }
 
     struct Outcome: Equatable {
-        enum Result: Equatable { case paid, rejected(UInt8), unconfirmed, stopped(byMe: Bool), failed(String) }
+        enum Result: Equatable {
+            case paid, rejected(UInt8), unconfirmed, stopped(byMe: Bool), failed(String)
+            /// A payment with evidence: kept by the receiver and counted, kept and not counted yet, or refused and gone.
+            case pending, uncounted, lost(UInt8)
+            /// The receiver has no internet and nothing was debited: offline sending is off, the amount is over its limit, no evidence it can check.
+            case needsOptIn, overLimit(Int), noEvidence
+        }
         var result: Result
         var amount = 0
         /// Whether the token came back: "true", "later" (at the next sync) or "false" (none was out, or it stays out).
         var takenBack = "false"
 
         /// The money reached the receiver for good: the wallet shows these with a checkmark.
-        var good: Bool { result == .paid }
+        var good: Bool { result == .paid || result == .pending }
 
         /// What the payer reads.
         func words(_ name: String) -> String {
             switch result {
             case .paid: "paid \(walletSats(amount)) sat to \(name)"
             case .unconfirmed: "sent \(walletSats(amount)) sat to \(name), not confirmed yet"
+            case .pending: "paid \(walletSats(amount)) sat to \(name). They settle it when they are online."
+            case .uncounted: "sent \(walletSats(amount)) sat to \(name). They count it once their mint confirms it."
+            case .lost: "\(name) refused the payment. It was already sent and cannot be taken back."
+            case .needsOptIn: "\(name) has no internet. Turn on offline sending in the wallet to pay them."
+            case .overLimit(let most): "\(name) has no internet and takes at most \(walletSats(most)) sat right now."
+            case .noEvidence: "\(name) has no internet and this device can't prove itself to them right now."
             case .stopped(let byMe): byMe ? "Stopped. Nothing was sent." : "They said the emojis didn't match. Nothing was sent."
             case .failed(let text): text
             case .rejected where takenBack == "later": "\(name) did not take the payment. The ecash returns to your wallet at the next sync."
@@ -116,8 +158,13 @@ final class CashuNearby {
         var debugLine: String {
             let text = switch result {
             case .paid: "paid"
-            case .rejected(let code): "rejected:\(code)"
+            case .rejected(let code), .lost(let code): "rejected:\(code)"
             case .unconfirmed: "unconfirmed"
+            case .pending: "pending"
+            case .uncounted: "uncounted"
+            case .needsOptIn: "refused:optin"
+            case .overLimit: "refused:limit"
+            case .noEvidence: "refused:evidence"
             case .stopped(let byMe): "stopped:\(byMe ? "me" : "them")"
             case .failed(let text): "failed:\(text)"
             }
@@ -131,6 +178,9 @@ final class CashuNearby {
         /// A request made for a direct `SELECT` is for the Noise key that asked.
         var key: Data?
         var made = Date()
+        /// Once it has asked for evidence: the secret of its `att` key, and the request as it last asked.
+        var secret: Data?
+        var asked: CashuNearbyRequest?
     }
 
     // MARK: - State
@@ -144,6 +194,8 @@ final class CashuNearby {
 
     /// Why the Nearby request is not on air; nil while it is.
     private(set) var hidden: Hidden? = .closed
+    /// What the Nearby request takes on evidence while no mint answers; nil while it asks for a token.
+    private(set) var offlineLimit: Int?
     /// The last payment that got no receipt in time: a late "rejected" still brings its token back.
     private var unconfirmed: (id: String, peer: PeerID, token: String)?
     private(set) var receiving = Receiving.waiting
@@ -203,6 +255,17 @@ final class CashuNearby {
         }
     }
 
+    /// What this device asks for right now: the mints that answer, or with `att` the ones whose ecash it
+    /// can check without them. nil: it cannot be paid. `secret` is the key the request already has.
+    private func requestTerms(secret: Data?) async -> (mints: [String], att: CashuAttOption?, secret: Data?)? {
+        let mints = await reachableMints()
+        if !mints.isEmpty { return (mints, nil, secret) }
+        let offline = await wallet.offlineTerms()
+        guard !offline.mints.isEmpty, !offline.formats.isEmpty, offline.max > 0,
+              let secret = secret ?? (try? CashuEnvelope.randomBytes(32)), let k = try? CashuEnvelope.publicKey(secret) else { return nil }
+        return (offline.mints, CashuAttOption(k: k.hexEncodedString(), f: offline.formats, mx: offline.max), secret)
+    }
+
     /// The peer repeats its `stopped`. A session dropped before the repeats pass makes the mesh answer
     /// them with a recovery handshake, which collides with the peer's own reset.
     private func dropSessionAfterRepeats(_ peer: PeerID) {
@@ -237,7 +300,8 @@ final class CashuNearby {
 
     // MARK: - Being paid
 
-    /// Opens the Nearby request, replacing the one before. It is on air while Bluetooth is on and the mint answers.
+    /// Opens the Nearby request, replacing the one before. It is on air while Bluetooth is on and the mint
+    /// answers, or the wallet can take a payment on evidence.
     func ask(amount: Int?) {
         guard !isPreview else { return }
         stopAsking()
@@ -262,6 +326,7 @@ final class CashuNearby {
             thrice { [weak self] in self?.radio?.broadcastCashu(.cashuPaymentCancel, payload: body) }
             open = nil
             selected = [:]
+            offlineLimit = nil
             endCheck()
         }
         guard hidden != reason else { return }
@@ -272,34 +337,42 @@ final class CashuNearby {
     private func broadcast(amount: Int?) async {
         guard let mesh else { return }
         // A receiver that cannot reach a mint cannot swap there, so it asks only for the mints that answer.
-        let mints = bluetoothOff ? [] : await reachableMints()
+        let terms = bluetoothOff ? nil : await requestTerms(secret: open?.secret)
         guard !Task.isCancelled else { return }
-        if mints.isEmpty { return hide(bluetoothOff ? .bluetooth : .mint) }
-        if open?.request.mints != mints {
-            let request = CashuNearbyRequest(id: open?.request.id ?? Self.newID(), amount: amount, singleUse: true, mints: mints,
+        guard let terms else { return hide(bluetoothOff ? .bluetooth : .mint) }
+        if open?.request.mints != terms.mints || open?.request.att != terms.att {
+            let request = CashuNearbyRequest(id: open?.request.id ?? Self.newID(), amount: amount, singleUse: true, mints: terms.mints,
                                              noiseKey: mesh.noiseStaticPublicKeyData().hexEncodedString(),
-                                             signingKey: mesh.noiseSigningPublicKeyData().hexEncodedString())
-            if open == nil {
+                                             signingKey: mesh.noiseSigningPublicKeyData().hexEncodedString(), att: terms.att)
+            if open == nil || (open?.request.att == nil) != (terms.att == nil) {
                 hidden = nil
-                cashuDebugLog("nearby visible id=\(request.id) amount=\(amount.map(String.init) ?? "any")")
+                cashuDebugLog("nearby visible id=\(request.id) amount=\(amount.map(String.init) ?? "any")" + (terms.att.map { " offline=\($0.mx ?? 0)" } ?? ""))
             }
-            open = Open(request: request, creq: request.encoded)
+            offlineLimit = terms.att?.mx
+            // A payer that was offered `att` may still answer it after the mint is back.
+            open = Open(request: request, creq: request.encoded, secret: terms.secret, asked: terms.att == nil ? open?.asked : request)
         }
         guard settling == nil, let open, let body = CashuNearbyMessage(id: open.request.id, text: open.creq).encode(.request) else { return }
         radio?.broadcastCashu(.cashuPaymentRequest, payload: body)
     }
 
     /// The request a token or `SELECT` names, if it is open for this peer.
-    private func openRequest(_ id: String, from peer: PeerID) -> (request: CashuNearbyRequest, direct: Bool)? {
-        if let open, open.request.id == id { return (open.request, false) }
+    private func openRequest(_ id: String, from peer: PeerID) -> (open: Open, direct: Bool)? {
+        if let open, open.request.id == id { return (open, false) }
         if let made = direct[id], Date().timeIntervalSince(made.made) < timing.direct, made.key == mesh?.noiseSessionPublicKeyData(for: peer) {
-            return (made.request, true)
+            return (made, true)
         }
         return nil
     }
 
     private func sendReceipt(_ receipt: CashuNearbyMessage, to peer: PeerID) {
-        cashuDebugLog("nearby receipt \(receipt.status == CashuNearbyMessage.accepted ? "accepted" : "rejected:\(receipt.reason ?? 0)") id=\(receipt.id) to=\(peer.id)")
+        let status = switch receipt.status {
+        case CashuNearbyMessage.accepted: "accepted"
+        case CashuNearbyMessage.pending: "pending"
+        case CashuNearbyMessage.unconfirmed: "uncounted"
+        default: "rejected:\(receipt.reason ?? 0)"
+        }
+        cashuDebugLog("nearby receipt \(status) id=\(receipt.id) to=\(peer.id)")
         thrice { [weak self] in self?.send(.cashuReceipt, .receipt, receipt, to: peer) }
         forget(peer)
     }
@@ -313,14 +386,14 @@ final class CashuNearby {
         guard let mesh, let key = mesh.noiseSessionPublicKeyData(for: peer) else { return }
         direct = direct.filter { Date().timeIntervalSince($0.value.made) < timing.direct }
         if direct[id] == nil {
-            let mints = await reachableMints()
-            guard direct.count < 64, id != open?.request.id, !mints.isEmpty else {
+            let terms = await requestTerms(secret: nil)
+            guard direct.count < 64, id != open?.request.id, let terms else {
                 return reject(id, 1, to: peer)
             }
-            let request = CashuNearbyRequest(id: id, singleUse: true, mints: mints,
+            let request = CashuNearbyRequest(id: id, singleUse: true, mints: terms.mints,
                                              noiseKey: mesh.noiseStaticPublicKeyData().hexEncodedString(),
-                                             signingKey: mesh.noiseSigningPublicKeyData().hexEncodedString())
-            direct[id] = direct[id] ?? Open(request: request, creq: request.encoded, key: key)
+                                             signingKey: mesh.noiseSigningPublicKeyData().hexEncodedString(), att: terms.att)
+            direct[id] = direct[id] ?? Open(request: request, creq: request.encoded, key: key, secret: terms.secret, asked: terms.att == nil ? nil : request)
         }
         guard let made = direct[id], made.key == key else { return reject(id, 1, to: peer) }
         send(.cashuOffer, .offer, CashuNearbyMessage(id: id, text: made.creq), to: peer)
@@ -400,13 +473,22 @@ final class CashuNearby {
     }
 
     private func take(_ message: CashuNearbyMessage, from peer: PeerID) {
-        guard let token = message.text else { return }
-        let key = message.id + ":" + Data(token.utf8).sha256Hash().hexEncodedString()
+        guard let body = message.text ?? message.payload else { return }
+        let hash = Data(body.utf8).sha256Hash().hexEncodedString()
+        let key = message.id + ":" + hash
         // The payer repeats the token until it hears a receipt: the same answer again, or silence while the swap runs.
         if let known = receipts[key] { return sendReceipt(known, to: peer) }
         if settling == key { return }
-        guard let (request, isDirect) = openRequest(message.id, from: peer) else { return reject(message.id, 1, to: peer) }
-        guard let terms = wallet.terms(token) else { return reject(message.id, 3, to: peer) }
+        guard let (found, isDirect) = openRequest(message.id, from: peer) else { return reject(message.id, 1, to: peer) }
+        let request = found.request
+        let terms = message.text.flatMap(wallet.terms)
+        // Evidence is read only for a request that asked for it, with that request's key.
+        let sealed: (payload: CashuPayload, att: CashuAttOption, mints: [String])? = {
+            guard let c = message.payload, let sender = message.key, let secret = found.secret, let asked = found.asked, let att = asked.att,
+                  let payload = try? JSONDecoder().decode(CashuPayload.self, from: CashuEnvelope.open(c, from: sender, secret: secret)) else { return nil }
+            return (payload, att, asked.mints)
+        }()
+        guard terms != nil || sealed != nil else { return reject(message.id, 3, to: peer) }
         guard settling == nil else { return reject(message.id, 2, to: peer) }
         settling = key
         let name = nickname(peer)
@@ -420,7 +502,16 @@ final class CashuNearby {
         Task { [self] in
             var receipt = CashuNearbyMessage(id: message.id, status: CashuNearbyMessage.rejected, reason: 4)
             var amount: Int?
-            if terms.sat, request.mints.contains(terms.mint), terms.amount >= request.amount ?? 1 {
+            if let sealed {
+                do {
+                    // Valid money is kept whatever its amount: the payer has already deleted it.
+                    let kept = try await wallet.keep(sealed.payload, sealed.att, hash, name, sealed.mints)
+                    amount = kept.amount
+                    receipt = CashuNearbyMessage(id: message.id, status: kept.status, amount: kept.amount > 0 ? kept.amount : nil)
+                } catch {
+                    receipt.reason = (error as? Refused)?.reason ?? 3
+                }
+            } else if let terms, let token = message.text, terms.sat, request.mints.contains(terms.mint), terms.amount >= request.amount ?? 1 {
                 do {
                     let received = try await wallet.receive(token, name)
                     amount = received
@@ -438,14 +529,19 @@ final class CashuNearby {
                 if !isDirect, open?.request.id == message.id { receiving = .failed }
                 return
             }
-            cashuDebugLog("nearby received \(amount) from=\(name) id=\(message.id)")
-            let words = "received \(walletSats(amount)) sat from \(name)"
+            let (state, words) = switch receipt.status {
+            case CashuNearbyMessage.pending: (" state=pending", "received \(walletSats(amount)) sat from \(name), settles when online")
+            case CashuNearbyMessage.unconfirmed: (" state=uncounted", "\(walletSats(amount)) sat from \(name), not counted until the mint settles it")
+            default: ("", "received \(walletSats(amount)) sat from \(name)")
+            }
+            cashuDebugLog("nearby received \(amount) from=\(name) id=\(message.id)\(state)")
+            let good = receipt.status != CashuNearbyMessage.unconfirmed
             if isDirect {
-                chatLine?(peer, "✓ " + words)
+                chatLine?(peer, (good ? "✓ " : "") + words)
             } else if open?.request.id == message.id {
                 receiving = .waiting
                 stopAsking()
-                arrived = (words, true)
+                arrived = (words, good)
             }
         }
     }
@@ -501,6 +597,12 @@ final class CashuNearby {
         if payment?.left == true { return stopped }
         if let refused = payment?.receipt { return Outcome(result: .rejected(refused.reason ?? 0)) }
         guard offered, let request = payment?.request else { return unreachable }
+        // The receiver has no internet. Nothing has left the wallet yet, so these refusals cost nothing.
+        if let att = request.att {
+            // Evidence says this device cannot recreate what it sends. Under the recovery phrase it could.
+            guard wallet.offlineSending() else { return Outcome(result: .needsOptIn) }
+            guard !Set(att.f).isDisjoint(with: wallet.formats()) else { return Outcome(result: .noEvidence) }
+        }
 
         let balances = await wallet.balances()
         let accepted = request.mints.isEmpty ? Array(balances.keys) : request.mints.map(CashuProtocol.canonicalMintURL)
@@ -558,6 +660,42 @@ final class CashuNearby {
         guard request.noiseKey == mesh.noiseSessionPublicKeyData(for: peer)?.hexEncodedString() else { return unreachable }
         if let refused = payment?.receipt { return Outcome(result: .rejected(refused.reason ?? 0), amount: amount) }
         payment?.phase = .sending
+        if let att = request.att {
+            let most = min(att.mx ?? .max, CashuWallet.maxOfflineAmount)
+            if amount > most { return Outcome(result: .overLimit(most), amount: amount) }
+            if let expires = att.exp, Int64(Date().timeIntervalSince1970) >= expires {
+                return Outcome(result: .failed("the receiver's request expired — try again"), amount: amount)
+            }
+            let sealed: (key: Data, payload: String)
+            do {
+                sealed = try await wallet.sendOffline(amount, accepted, id, att, name) { @MainActor [weak self] in
+                    self?.payment?.receipt == nil && self?.payment?.stoppedByPeer != true
+                }
+            } catch is CancellationError {
+                // Stopped or refused while the evidence was made: nothing was deleted.
+                let result: Outcome.Result = payment?.receipt.map { .rejected($0.reason ?? 0) } ?? .stopped(byMe: false)
+                return Outcome(result: result, amount: amount)
+            } catch is CashuAttestationError {
+                return Outcome(result: .noEvidence, amount: amount)
+            } catch {
+                return Outcome(result: .failed(error.localizedDescription), amount: amount)
+            }
+            // The proofs are deleted and nothing is written down: the message is repeated from memory, and nothing comes back.
+            let evidence = CashuNearbyMessage(id: id, key: sealed.key, payload: sealed.payload)
+            let sendEvidence = { [self] in send(.cashuToken, .token, evidence, to: peer) }
+            payment?.tokenOut = true
+            sendEvidence()
+            guard await wait(timing.receipt, every: timing.tokenRetry, until: { payment?.receipt != nil }, retry: sendEvidence),
+                  let receipt = payment?.receipt else { return Outcome(result: .unconfirmed, amount: amount) }
+            if receipt.status != CashuNearbyMessage.rejected { list.removeAll { $0.id == id && $0.peer == peer } }
+            let result: Outcome.Result = switch receipt.status {
+            case CashuNearbyMessage.accepted: .paid
+            case CashuNearbyMessage.pending: .pending
+            case CashuNearbyMessage.unconfirmed: .uncounted
+            default: .lost(receipt.reason ?? 0)
+            }
+            return Outcome(result: result, amount: amount)
+        }
         let token: String
         do { token = try await wallet.create(amount, mint, name) } catch {
             return Outcome(result: .failed(error.localizedDescription), amount: amount)
@@ -598,7 +736,8 @@ final class CashuNearby {
               current.request == nil || current.request == request else { return }
         if let signing = request.signingKey, let announced = radio?.signingPublicKey(of: peer), signing != announced.hexEncodedString() { return }
         if current.request == nil {
-            cashuDebugLog("nearby offer id=\(message.id) from=\(current.name) amount=\(request.amount.map(String.init) ?? "any") mints=\(request.mints.count)")
+            cashuDebugLog("nearby offer id=\(message.id) from=\(current.name) amount=\(request.amount.map(String.init) ?? "any") mints=\(request.mints.count)"
+                          + (request.att.map { " offline=\($0.mx.map(String.init) ?? "any")" } ?? ""))
             payment?.request = request
         }
         payment?.theirNonce = message.sas
@@ -757,14 +896,15 @@ final class CashuNearby {
         preview = state
         let emojis = CashuNearbyEmoji.code(handshakeHash: Data(0..<32), id: "req-1", payerNonce: Data(repeating: 0x11, count: 32),
                                            receiverNonce: Data(repeating: 0x22, count: 32))
-        let people: [(String, Int?)] = [("alice", 2100), ("bob", nil), ("carol", nil)]
+        let people: [(String, Int?)] = [("alice", 2100), ("bob", nil), ("carol", nil), ("dave", 500)]
         let entries = people.enumerated().map { index, entry in
             Entry(id: "preview\(index)", peer: PeerID(str: "000000000000000\(index)"), name: entry.0,
-                  request: CashuNearbyRequest(id: "preview\(index)", amount: entry.1))
+                  request: CashuNearbyRequest(id: "preview\(index)", amount: entry.1, att: entry.0 == "dave" ? CashuAttOption(k: "", f: []) : nil))
         }
         switch state {
         case "receive-visible": hidden = nil
         case "receive-unreachable": hidden = .mint
+        case "receive-offline": (hidden, offlineLimit) = (nil, CashuWallet.maxOfflineAmount)
         case "receive-check": (hidden, receiving) = (nil, .checking("alice", emojis))
         case "receive-connected": (hidden, receiving) = (nil, .connected("alice"))
         case "receive-matched": (hidden, receiving) = (nil, .matched("alice"))
@@ -781,4 +921,38 @@ final class CashuNearby {
         }
     }
     #endif
+}
+
+extension CashuNearby {
+    /// The payer's side of a payment on evidence: the wallet picks exact proofs, this makes the evidence over
+    /// them and seals both to the request's key, and the wallet deletes the proofs when it returns. Whatever
+    /// is thrown before that leaves the balance untouched.
+    nonisolated static func sealed(amount: Int, mints: [String], id: String, att: CashuAttOption, peer: String,
+                                   go: @escaping @Sendable () async -> Bool) async throws -> (key: Data, payload: String) {
+        #if os(iOS)
+        guard let k = Data(hexString: att.k), att.f.contains(CashuEvidence.apple) else { throw CashuAttestationError.unsupported }
+        // Enrolling needs Apple; a key enrolled within the week signs without the network.
+        try? await CashuDeviceAttestor.prepare(keychain: KeychainManager())
+        guard CashuDeviceAttestor.isReady(keychain: KeychainManager()) else { throw CashuAttestationError.unsupported }
+        return try await CashuWallet.shared.send(amount: amount, accepted: mints, peer: peer) { mint, proofs in
+            var payload = CashuPayload(id: id, mint: mint, proofs: proofs)
+            let sealed: (E: String, c: String)
+            do {
+                let digest = try CashuAttestationVerifier.paymentDigest(k: k, secrets: proofs.map(\.secret))
+                payload.att = try await CashuDeviceAttestor.evidence(digest: digest, keychain: KeychainManager())
+                sealed = try CashuEnvelope.seal(try JSONEncoder().encode(payload), to: k)
+            } catch {
+                throw CashuAttestationError.unsupported
+            }
+            // A message too long to send must fail here, while the proofs still exist.
+            guard let key = Data(hexString: sealed.E), CashuNearbyMessage(id: id, key: key, payload: sealed.c).encode(.token) != nil else {
+                throw CashuAttestationError.unsupported
+            }
+            guard await go() else { throw CancellationError() }
+            return (key, sealed.c)
+        }
+        #else
+        throw CashuAttestationError.unsupported
+        #endif
+    }
 }

@@ -9,6 +9,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import CryptoKit
 import Foundation
 
@@ -17,6 +18,8 @@ struct CashuNearbyMessage: Equatable {
     enum Kind { case request, cancel, select, offer, token, receipt, verify }
 
     static let accepted: UInt8 = 1, rejected: UInt8 = 2
+    /// Kept without the mint (docs/cashu-attestation.md): counted, or not counted until it is swapped.
+    static let pending: UInt8 = 0xE1, unconfirmed: UInt8 = 0xE2
     static let started: UInt8 = 1, matched: UInt8 = 2, stopped: UInt8 = 3
 
     var id: String
@@ -30,6 +33,9 @@ struct CashuNearbyMessage: Equatable {
     /// The 32 bytes of the emoji check: the payer's commitment in a `select`, the receiver's nonce
     /// in an `offer`, the payer's nonce in a `started` `verify`.
     var sas: Data?
+    /// A token with evidence, in place of `text`: the payer's fresh key (33 bytes) and the NIP-44 payload.
+    var key: Data?
+    var payload: String?
 
     func encode(_ kind: Kind) -> Data? {
         let id = Data(self.id.utf8)
@@ -38,6 +44,10 @@ struct CashuNearbyMessage: Equatable {
         func short(_ type: UInt8, _ value: [UInt8]) { out += [type, UInt8(value.count)] + value }
         func wide(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (56 - 8 * $0)) } }
         switch kind {
+        case .token where key != nil || payload != nil:
+            let sealed = Data((payload ?? "").utf8)
+            guard text == nil, let key, key.count == 33, (1...0xFFFF).contains(sealed.count) else { return nil }
+            out += [0xE1, 33] + key + [0xE2, UInt8(sealed.count >> 8), UInt8(sealed.count & 0xFF)] + sealed
         case .request, .offer, .token:
             let text = Data((self.text ?? "").utf8)
             guard (1...0xFFFF).contains(text.count) else { return nil }
@@ -70,7 +80,7 @@ struct CashuNearbyMessage: Equatable {
         var at = 0
         while at < bytes.count {
             let type = bytes[at]
-            let long = type == 0x02 && [.request, .offer, .token].contains(kind)
+            let long = type == 0x02 && [.request, .offer, .token].contains(kind) || type == 0xE2 && kind == .token
             let head = long ? 3 : 2
             guard at + head <= bytes.count else { return nil }
             let length = long ? Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) : Int(bytes[at + 1])
@@ -85,7 +95,7 @@ struct CashuNearbyMessage: Equatable {
             case (0x02, .request), (0x02, .offer), (0x02, .token):
                 guard let text = String(bytes: value, encoding: .utf8) else { return nil }
                 message.text = text
-            case (0x02, .receipt) where value.count == 1 && (1...2).contains(value[0]),
+            case (0x02, .receipt) where value.count == 1 && [accepted, rejected, pending, unconfirmed].contains(value[0]),
                  (0x02, .verify) where value.count == 1 && (1...3).contains(value[0]):
                 message.status = value[0]
             case (0x03, .request) where number != nil:
@@ -100,6 +110,11 @@ struct CashuNearbyMessage: Equatable {
                 message.sas = Data(value)
             case (0xE0, .select) where value == [1]:
                 message.direct = true
+            case (0xE1, .token) where value.count == 33:
+                message.key = Data(value)
+            case (0xE2, .token):
+                guard let payload = String(bytes: value, encoding: .utf8) else { return nil }
+                message.payload = payload
             default:
                 return nil
             }
@@ -107,13 +122,30 @@ struct CashuNearbyMessage: Equatable {
         func blank(_ text: String?) -> Bool { (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !blank(message.id) else { return nil }
         switch kind {
-        case .request, .offer, .token: return blank(message.text) ? nil : message
+        case .request, .offer: return blank(message.text) ? nil : message
+        case .token:
+            // A token or evidence, never both.
+            if message.key == nil, message.payload == nil { return blank(message.text) ? nil : message }
+            return message.text == nil && message.key != nil && !blank(message.payload) ? message : nil
+        case .receipt where [pending, unconfirmed].contains(message.status ?? 0): return message.amount == nil ? nil : message
         case .receipt: return message.status == nil ? nil : message
         // Only `started` reveals the nonce.
         case .verify: return message.status == nil || (message.sas != nil && message.status != started) ? nil : message
         case .select, .cancel: return message
         }
     }
+}
+
+/// NUT-XX's `att` option of a payment request: the receiver has no internet and asks for device evidence.
+struct CashuAttOption: Equatable {
+    /// The receiver's single-use secp256k1 key, compressed, lowercase hex: challenge and encryption key.
+    var k: String
+    /// Evidence formats the receiver can verify right now, by preference.
+    var f: [String]
+    /// The most the receiver counts on evidence alone.
+    var mx: Int?
+    /// Unix seconds after which the key is gone. bitchat receivers never set it: both sides time the exchange themselves.
+    var exp: Int64?
 }
 
 /// A NUT-18 payment request, `creqA` + unpadded base64url CBOR, with the bitchat transport.
@@ -128,27 +160,34 @@ struct CashuNearbyRequest: Equatable {
     var noiseKey: String?
     /// The receiver's Ed25519 announce key, lowercase hex.
     var signingKey: String?
+    var att: CashuAttOption?
 
-    /// The members in the order the wallet app writes them.
+    /// The members in the order the wallet app writes them; `att` last.
     var encoded: String {
-        var fields: [(String, CBOR)] = [("i", .text(id))]
+        var fields: [(String, RequestCBOR)] = [("i", .text(id))]
         if let amount, amount > 0 { fields.append(("a", .uint(UInt64(amount)))) }
         if let unit { fields.append(("u", .text(unit))) }
         if let singleUse { fields.append(("s", .bool(singleUse))) }
-        if !mints.isEmpty { fields.append(("m", .array(mints.map(CBOR.text)))) }
+        if !mints.isEmpty { fields.append(("m", .array(mints.map(RequestCBOR.text)))) }
         if let description { fields.append(("d", .text(description))) }
         fields.append(("t", .array([.map([
             ("t", .text("bitchat")), ("a", .text(noiseKey ?? "")),
             ("g", .array([.array([.text("s"), .text(signingKey ?? "")])]))
         ])])))
+        if let att {
+            var option: [(String, RequestCBOR)] = [("k", .text(att.k)), ("f", .array(att.f.map(RequestCBOR.text)))]
+            if let mx = att.mx { option.append(("mx", .uint(UInt64(max(0, mx))))) }
+            if let exp = att.exp { option.append(("exp", .uint(UInt64(max(0, exp))))) }
+            fields.append(("att", .map(option)))
+        }
         var out = Data()
-        CBOR.map(fields).write(to: &out)
+        RequestCBOR.map(fields).write(to: &out)
         return "creqA" + out.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 
     init(id: String, amount: Int? = nil, singleUse: Bool? = nil, mints: [String] = [], description: String? = nil,
-         noiseKey: String? = nil, signingKey: String? = nil) {
+         noiseKey: String? = nil, signingKey: String? = nil, att: CashuAttOption? = nil) {
         self.id = id
         self.amount = amount
         self.singleUse = singleUse
@@ -156,6 +195,7 @@ struct CashuNearbyRequest: Equatable {
         self.description = description
         self.noiseKey = noiseKey
         self.signingKey = signingKey
+        self.att = att
     }
 
     /// Reads a request the way the wallet app does: members it does not know are ignored.
@@ -170,7 +210,7 @@ struct CashuNearbyRequest: Equatable {
         guard base64.count % 4 != 1 else { return nil }
         base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
         guard let data = Data(base64Encoded: base64) else { return nil }
-        var reader = CBOR.Reader(bytes: [UInt8](data))
+        var reader = RequestCBOR.Reader(bytes: [UInt8](data))
         guard let root = reader.read(depth: 0), reader.at == reader.bytes.count, case .map(let entries) = root else { return nil }
         let map = Dictionary(entries, uniquingKeysWith: { $1 })
         id = map["i"]?.string ?? ""
@@ -182,7 +222,21 @@ struct CashuNearbyRequest: Equatable {
         if case .bool(let single) = map["s"] { singleUse = single }
         if case .array(let items) = map["m"] { mints = items.compactMap(\.string) }
         description = map["d"]?.string
-        func key(_ value: CBOR?) -> String? {
+        if case .map(let entries)? = map["att"] {
+            // An option without a usable key or a format cannot be paid: the request is not read at all.
+            let option = Dictionary(entries, uniquingKeysWith: { $1 })
+            guard let k = option["k"]?.string?.lowercased(), k.count == 66, Data(hexString: k)?.count == 33,
+                  case .array(let formats)? = option["f"], !formats.compactMap(\.string).isEmpty else { return nil }
+            att = CashuAttOption(k: k, f: formats.compactMap(\.string))
+            for (name, value) in [("mx", option["mx"]), ("exp", option["exp"])] {
+                guard let value else { continue }
+                guard case .uint(let number) = value else { return nil }
+                if name == "mx" { att?.mx = Int(number) } else { att?.exp = Int64(number) }
+            }
+        } else if map["att"] != nil {
+            return nil
+        }
+        func key(_ value: RequestCBOR?) -> String? {
             guard let hex = value?.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   hex.count == 64, hex.allSatisfy(\.isHexDigit) else { return nil }
             return hex
@@ -204,9 +258,9 @@ struct CashuNearbyRequest: Equatable {
     }
 }
 
-/// As much CBOR as a payment request needs.
-private indirect enum CBOR {
-    case uint(UInt64), text(String), bool(Bool), array([CBOR]), map([(String, CBOR)]), other
+/// As much CBOR as a payment request needs. (`CBOR` reads App Attest objects.)
+private indirect enum RequestCBOR {
+    case uint(UInt64), text(String), bool(Bool), array([RequestCBOR]), map([(String, RequestCBOR)]), other
 
     var string: String? {
         if case .text(let text) = self { return text }
@@ -231,7 +285,7 @@ private indirect enum CBOR {
         case .map(let entries):
             head(5, UInt64(entries.count))
             for (key, value) in entries {
-                CBOR.text(key).write(to: &out)
+                RequestCBOR.text(key).write(to: &out)
                 value.write(to: &out)
             }
         case .other: out.append(0xF6)
@@ -256,12 +310,12 @@ private indirect enum CBOR {
             return value <= UInt64(Int64.max) ? value : nil
         }
 
-        mutating func read(depth: Int) -> CBOR? {
+        mutating func read(depth: Int) -> RequestCBOR? {
             guard depth <= 16, let first = take(1)?.first else { return nil }
             let info = first & 0x1F
             switch first >> 5 {
             case 0:
-                return number(info).map(CBOR.uint)
+                return number(info).map(RequestCBOR.uint)
             case 2:
                 guard let length = number(info), take(Int(clamping: length)) != nil else { return nil }
                 return .other
@@ -270,7 +324,7 @@ private indirect enum CBOR {
                 return String(bytes: raw, encoding: .utf8).map { .text($0) }
             case 4:
                 guard let count = number(info), count <= 256, count <= UInt64(bytes.count - at) else { return nil }
-                var items: [CBOR] = []
+                var items: [RequestCBOR] = []
                 for _ in 0..<count {
                     guard let item = read(depth: depth + 1) else { return nil }
                     items.append(item)
@@ -278,7 +332,7 @@ private indirect enum CBOR {
                 return .array(items)
             case 5:
                 guard let count = number(info), count <= 256, count * 2 <= UInt64(bytes.count - at) else { return nil }
-                var entries: [(String, CBOR)] = []
+                var entries: [(String, RequestCBOR)] = []
                 for _ in 0..<count {
                     guard let key = read(depth: depth + 1), let value = read(depth: depth + 1) else { return nil }
                     // Only text keys mean something in a request.

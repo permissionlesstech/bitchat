@@ -2,8 +2,9 @@
 // CashuNearbyTests.swift
 // bitchatTests
 //
-// The branches of a nearby payment (docs/cashu-nearby.md), with a mesh that
-// records and a wallet that answers what the test says: no radio, no mint.
+// The branches of a nearby payment (docs/cashu-nearby.md), also to a receiver
+// without internet (docs/cashu-attestation.md), with a mesh that records and
+// a wallet that answers what the test says: no radio, no mint.
 // This is free and unencumbered software released into the public domain.
 //
 
@@ -19,9 +20,12 @@ struct CashuNearbyTests {
     /// What the wallet was asked, and a gate that holds a swap open.
     private final class Calls: @unchecked Sendable {
         private let lock = NSLock()
-        private var received: [String] = [], takenBack: [String] = []
+        private var received: [String] = [], takenBack: [String] = [], notes: [String] = []
         var receivedTokens: [String] { lock.withLock { received } }
         var takenBackTokens: [String] { lock.withLock { takenBack } }
+        /// What the wallet was asked to do without the mint.
+        var noted: [String] { lock.withLock { notes } }
+        func note(_ text: String) { lock.withLock { notes.append(text) } }
         func receive(_ token: String) { lock.withLock { received.append(token) } }
         func takeBack(_ token: String) { lock.withLock { takenBack.append(token) } }
     }
@@ -58,7 +62,19 @@ struct CashuNearbyTests {
                 return 20
             },
             create: { amount, _, _ in "token-\(amount)" },
-            takeBack: { calls.takeBack($0); return true }
+            takeBack: { calls.takeBack($0); return true },
+            offlineSending: { false },
+            formats: { [CashuEvidence.apple] },
+            sendOffline: { amount, _, _, _, _, go in
+                guard await go() else { throw CancellationError() }
+                calls.note("sealed \(amount)")
+                return (Data(repeating: 3, count: 33), "sealed-\(amount)")
+            },
+            offlineTerms: { ([], [], 0) },
+            keep: { payload, _, _, from, _ in
+                calls.note("kept from \(from)")
+                return (payload.proofs.reduce(0) { $0 + $1.amount }, CashuNearbyMessage.pending)
+            }
         )
     }
 
@@ -277,6 +293,149 @@ struct CashuNearbyTests {
         #expect(sent(.cashuOffer, .offer).count == 1)
     }
 
+    // MARK: - Receiver without its mint
+
+    private func onAir(after before: Int = 0) -> CashuNearbyRequest? {
+        mesh.cashuBroadcasts.dropFirst(before).last { $0.type == .cashuPaymentRequest }
+            .flatMap { CashuNearbyMessage.decode(.request, $0.payload)?.text }.flatMap { CashuNearbyRequest($0) }
+    }
+
+    /// Opens the Nearby request while no mint answers and returns it as broadcast.
+    private func askOffline() async throws -> CashuNearbyRequest {
+        nearby.wallet.reachable = { _ in false }
+        nearby.wallet.offlineTerms = { ([Self.mint], [CashuEvidence.apple], 1023) }
+        let before = mesh.cashuBroadcasts.count
+        nearby.ask(amount: nil)
+        #expect(await until { nearby.hidden == nil && onAir(after: before)?.att != nil })
+        return try #require(onAir(after: before))
+    }
+
+    /// 300 sat with (unchecked) evidence, sealed to the request's key or to `k`.
+    private func evidence(for request: CashuNearbyRequest, secret: String = "synthetic", to k: Data? = nil) throws -> CashuNearbyMessage {
+        let payload = CashuPayload(id: request.id, mint: Self.mint, proofs: [CashuProof(id: "00ab", amount: 300, secret: secret, C: "02cd")],
+                                   att: CashuEvidence(f: CashuEvidence.apple, certs: []))
+        let sealed = try CashuEnvelope.seal(JSONEncoder().encode(payload), to: try #require(k ?? Data(hexString: request.att?.k ?? "")))
+        return CashuNearbyMessage(id: request.id, key: Data(hexString: sealed.E), payload: sealed.c)
+    }
+
+    @Test func aReceiverWithoutItsMintAsksForEvidenceWhileItCanCheckSome() async throws {
+        let id = try await ask()
+        #expect(onAir()?.att == nil && nearby.offlineLimit == nil)
+        // The mint stops answering: the same request now asks for evidence, with a key of its own.
+        nearby.wallet.offlineTerms = { ([Self.mint], [CashuEvidence.android, CashuEvidence.apple], 1023) }
+        nearby.wallet.reachable = { _ in false }
+        #expect(await until { onAir()?.att != nil })
+        let first = try #require(onAir())
+        #expect(first.id == id && first.amount == 21 && first.mints == [Self.mint])
+        #expect(first.att?.f == [CashuEvidence.android, CashuEvidence.apple] && first.att?.mx == 1023 && first.att?.exp == nil)
+        #expect(Data(hexString: first.att?.k ?? "")?.count == 33)
+        #expect(nearby.hidden == nil && nearby.offlineLimit == 1023)
+        // Less room and an old revocation list: rebuilt under the same id and key.
+        nearby.wallet.offlineTerms = { ([Self.mint], [CashuEvidence.apple], 500) }
+        #expect(await until { onAir()?.att?.mx == 500 })
+        #expect(onAir()?.id == id && onAir()?.att?.k == first.att?.k && onAir()?.att?.f == [CashuEvidence.apple] && nearby.offlineLimit == 500)
+        // The mint is back: a plain request again.
+        nearby.wallet.reachable = { _ in true }
+        #expect(await until { onAir()?.att == nil })
+        #expect(onAir()?.id == id && nearby.offlineLimit == nil && nearby.hidden == nil)
+
+        // No cached keys, nothing it could verify or no room left: it does not ask.
+        nearby.wallet.reachable = { _ in false }
+        let unable: [(mints: [String], formats: [String], max: Int)] = [([], [CashuEvidence.apple], 1023), ([Self.mint], [], 1023), ([Self.mint], [CashuEvidence.apple], 0)]
+        for terms in unable {
+            nearby.wallet.offlineTerms = { ([Self.mint], [CashuEvidence.apple], 1023) }
+            #expect(await until { nearby.hidden == nil })
+            nearby.wallet.offlineTerms = { terms }
+            #expect(await until { nearby.hidden == .mint && nearby.offlineLimit == nil })
+        }
+    }
+
+    @Test func ecashWithEvidenceIsKeptOnceForTheRequestThatAskedForIt() async throws {
+        func receipts() -> [CashuNearbyMessage] { sent(.cashuReceipt, .receipt) }
+        /// Delivers a token and returns the receipt it got, once that has gone out three times.
+        func answer(to token: CashuNearbyMessage) async throws -> CashuNearbyMessage? {
+            let before = receipts().count
+            try deliver(.cashuToken, .token, token)
+            #expect(await until { receipts().count >= before + 3 })
+            return receipts().last
+        }
+        let otherKey = try CashuEnvelope.publicKey(Data(repeating: 9, count: 32))
+
+        // A request that reaches its mint did not ask for evidence and has no key to read it with.
+        let online = try await ask()
+        let unasked = CashuNearbyRequest(id: online, att: CashuAttOption(k: otherKey.hexEncodedString(), f: [CashuEvidence.apple]))
+        #expect(try await answer(to: try evidence(for: unasked)) == CashuNearbyMessage(id: online, status: 2, reason: 3))
+
+        var request = try await askOffline()
+        // A plain token cannot be swapped now: not claimed, so the payer takes it back.
+        #expect(try await answer(to: CashuNearbyMessage(id: request.id, text: "spent")) == CashuNearbyMessage(id: request.id, status: 2, reason: 5))
+        // Sealed to another key: not readable.
+        #expect(try await answer(to: try evidence(for: request, to: otherKey)) == CashuNearbyMessage(id: request.id, status: 2, reason: 3))
+        #expect(calls.noted.isEmpty)
+        // Not valid money: refused with the wallet's reason, and the request stays open.
+        nearby.wallet.keep = { _, _, _, _, _ in throw CashuNearby.Refused(reason: 4) }
+        #expect(try await answer(to: try evidence(for: request, secret: "wrong-mint")) == CashuNearbyMessage(id: request.id, status: 2, reason: 4))
+        #expect(nearby.receiving == .failed && nearby.hidden == nil)
+
+        // Kept and counted: the payer hears "pending" with the amount, and the request closes.
+        let calls = calls
+        nearby.wallet.keep = { payload, att, id, from, mints in
+            calls.note("kept \(payload.proofs.map(\.secret)) from \(from) at \(mints) f=\(att.f) id=\(id.count)")
+            return (300, CashuNearbyMessage.pending)
+        }
+        let token = try evidence(for: request)
+        let pending = CashuNearbyMessage(id: request.id, status: CashuNearbyMessage.pending, amount: 300)
+        #expect(try await answer(to: token) == pending)
+        #expect(nearby.hidden == .closed && nearby.arrived?.words == "received 300 sat from alice, settles when online")
+        // The payer repeats it: the same receipt, and it is kept once.
+        #expect(try await answer(to: token) == pending)
+        #expect(calls.noted == ["kept [\"synthetic\"] from alice at [\"\(Self.mint)\"] f=[\"apple-appattest\"] id=64"])
+
+        // Kept but not counted.
+        request = try await askOffline()
+        nearby.wallet.keep = { _, _, _, _, _ in (300, CashuNearbyMessage.unconfirmed) }
+        #expect(try await answer(to: try evidence(for: request)) == CashuNearbyMessage(id: request.id, status: CashuNearbyMessage.unconfirmed, amount: 300))
+        #expect(nearby.hidden == .closed && nearby.arrived?.words == "300 sat from alice, not counted until the mint settles it")
+
+        // The mint answered after all: the request is a plain one again, but a payer that was offered
+        // evidence is still read, for the mints it was offered. Swapped, and an ordinary receipt.
+        request = try await askOffline()
+        let before = mesh.cashuBroadcasts.count
+        nearby.wallet.mints = { ["https://back.example"] }
+        nearby.wallet.reachable = { _ in true }
+        #expect(await until { onAir(after: before).map { $0.att == nil && $0.id == request.id } == true })
+        nearby.wallet.keep = { _, _, _, _, mints in (mints == [Self.mint] ? 299 : 1, CashuNearbyMessage.accepted) }
+        #expect(try await answer(to: try evidence(for: request)) == CashuNearbyMessage(id: request.id, status: 1, amount: 299))
+        #expect(nearby.arrived?.words == "received 299 sat from alice")
+    }
+
+    @Test func aDirectSelectWithoutTheMintGetsARequestWithAKeyForThatPayer() async throws {
+        var lines: [String] = []
+        nearby.chatLine = { _, text in lines.append(text) }
+        nearby.wallet.reachable = { _ in false }
+        nearby.wallet.offlineTerms = { ([Self.mint], [CashuEvidence.apple], 700) }
+        try deliver(.cashuSelect, .select, CashuNearbyMessage(id: "direct-1", direct: true))
+        #expect(await until { !sent(.cashuOffer, .offer).isEmpty })
+        let request = try #require(CashuNearbyRequest(sent(.cashuOffer, .offer)[0].text ?? ""))
+        #expect(request.id == "direct-1" && request.mints == [Self.mint] && request.att?.mx == 700 && mesh.cashuBroadcasts.isEmpty)
+
+        // Someone else cannot pay into it.
+        let other = PeerID(str: "ffeeddccbbaa0099")
+        mesh.noiseSessionKeys[other] = Data(repeating: 9, count: 32)
+        try deliver(.cashuToken, .token, try evidence(for: request), from: other)
+        #expect(await until { sent(.cashuReceipt, .receipt, to: other).count == 3 })
+        #expect(sent(.cashuReceipt, .receipt, to: other).last == CashuNearbyMessage(id: "direct-1", status: 2, reason: 1) && calls.noted.isEmpty)
+
+        try deliver(.cashuToken, .token, try evidence(for: request))
+        #expect(await until { sent(.cashuReceipt, .receipt).count == 3 })
+        #expect(sent(.cashuReceipt, .receipt).last == CashuNearbyMessage(id: "direct-1", status: CashuNearbyMessage.pending, amount: 300))
+        #expect(lines == ["✓ received 300 sat from alice, settles when online"] && calls.noted == ["kept from alice"])
+        // Its key is used once.
+        try deliver(.cashuToken, .token, try evidence(for: request, secret: "again"))
+        #expect(await until { sent(.cashuReceipt, .receipt).count == 6 })
+        #expect(sent(.cashuReceipt, .receipt).last == CashuNearbyMessage(id: "direct-1", status: 2, reason: 1) && calls.noted.count == 1)
+    }
+
     // MARK: - Payer
 
     /// A request as `peer` would broadcast it, listed.
@@ -480,5 +639,101 @@ struct CashuNearbyTests {
         #expect(refused == CashuNearby.Outcome(result: .rejected(1)))
         #expect(refused.words("alice") == "Could not connect to alice. Is their request still open?")
         #expect(refused.debugLine == "nearby pay result=rejected:1 amount=0 takenBack=false")
+    }
+
+    // MARK: - Paying a receiver without internet
+
+    /// Starts a `/pay` and answers it with a request that asks for evidence.
+    private func payOffline(_ amount: Int, most: Int? = 1023, formats: [String] = [CashuEvidence.apple]) async throws -> (payment: Task<CashuNearby.Outcome, Never>, id: String) {
+        let before = sent(.cashuSelect, .select).count
+        let payment = Task { await nearby.pay(amount, to: peer) }
+        #expect(await until { sent(.cashuSelect, .select).count > before })
+        let id = try #require(sent(.cashuSelect, .select).last?.id)
+        let request = CashuNearbyRequest(id: id, singleUse: true, mints: [Self.mint], noiseKey: peerKey.hexEncodedString(),
+                                         signingKey: peerSigningKey.hexEncodedString(),
+                                         att: CashuAttOption(k: String(repeating: "02", count: 33), f: formats, mx: most))
+        try deliver(.cashuOffer, .offer, CashuNearbyMessage(id: id, text: request.encoded))
+        return (payment, id)
+    }
+
+    @Test func aReceiverWithoutInternetIsRefusedBeforeAnythingIsDebited() async throws {
+        // Offline sending is off: the ecash is under the phrase, which could recreate it.
+        var outcome = try await payOffline(21).payment.value
+        #expect(outcome == CashuNearby.Outcome(result: .needsOptIn))
+        #expect(outcome.words("alice") == "alice has no internet. Turn on offline sending in the wallet to pay them.")
+        #expect(outcome.debugLine == "nearby pay result=refused:optin amount=0 takenBack=false")
+
+        nearby.wallet.offlineSending = { true }
+        outcome = try await payOffline(600, most: 500).payment.value
+        #expect(outcome == CashuNearby.Outcome(result: .overLimit(500), amount: 600))
+        #expect(outcome.words("alice") == "alice has no internet and takes at most 500 sat right now.")
+        #expect(outcome.debugLine == "nearby pay result=refused:limit amount=600 takenBack=false")
+
+        // The receiver can check nothing this device can make, or the evidence cannot be made now.
+        outcome = try await payOffline(21, formats: [CashuEvidence.android]).payment.value
+        #expect(outcome == CashuNearby.Outcome(result: .noEvidence))
+        #expect(outcome.words("alice") == "alice has no internet and this device can't prove itself to them right now.")
+        #expect(outcome.debugLine == "nearby pay result=refused:evidence amount=0 takenBack=false")
+        #expect(calls.noted.isEmpty)
+        nearby.wallet.sendOffline = { _, _, _, _, _, _ in throw CashuAttestationError.unsupported }
+        #expect(try await payOffline(21).payment.value == CashuNearby.Outcome(result: .noEvidence, amount: 21))
+        // No exact amount without the mint: the wallet's own words.
+        nearby.wallet.sendOffline = { _, _, _, _, _, _ in throw CashuPaymentError("can't make that exact amount") }
+        #expect(try await payOffline(21).payment.value == CashuNearby.Outcome(result: .failed("can't make that exact amount"), amount: 21))
+
+        // Refused while the evidence was being made: the wallet is told not to delete.
+        let (nearby, peer) = (nearby, peer)
+        nearby.wallet.sendOffline = { _, _, id, _, _, go in
+            await MainActor.run {
+                if let body = CashuNearbyMessage(id: id, status: 2, reason: 1).encode(.receipt) { nearby.handle(.cashuReceipt, body, from: peer) }
+            }
+            guard await go() else { throw CancellationError() }
+            return (Data(repeating: 3, count: 33), "never")
+        }
+        #expect(try await payOffline(21).payment.value == CashuNearby.Outcome(result: .rejected(1), amount: 21))
+        #expect(sent(.cashuToken, .token).isEmpty && calls.takenBackTokens.isEmpty)
+    }
+
+    @Test func aPaymentOnEvidenceIsRepeatedFromMemoryAndNeverTakenBack() async throws {
+        nearby.wallet.offlineSending = { true }
+        /// Pays 21 sat, answers the token with `receipt` and returns the outcome.
+        func pay(_ status: UInt8, amount: Int? = 21, reason: UInt8? = nil) async throws -> CashuNearby.Outcome {
+            let (payment, id) = try await payOffline(21)
+            #expect(await until { sent(.cashuToken, .token).last?.id == id })
+            #expect(sent(.cashuToken, .token).last == CashuNearbyMessage(id: id, key: Data(repeating: 3, count: 33), payload: "sealed-21"))
+            try deliver(.cashuReceipt, .receipt, CashuNearbyMessage(id: id, status: status, amount: amount, reason: reason))
+            return await payment.value
+        }
+
+        var outcome = try await pay(CashuNearbyMessage.pending)
+        #expect(outcome == CashuNearby.Outcome(result: .pending, amount: 21))
+        #expect(outcome.words("alice") == "paid 21 sat to alice. They settle it when they are online.")
+        #expect(outcome.debugLine == "nearby pay result=pending amount=21 takenBack=false")
+
+        outcome = try await pay(CashuNearbyMessage.unconfirmed)
+        #expect(outcome == CashuNearby.Outcome(result: .uncounted, amount: 21))
+        #expect(outcome.words("alice") == "sent 21 sat to alice. They count it once their mint confirms it.")
+        #expect(outcome.debugLine == "nearby pay result=uncounted amount=21 takenBack=false")
+
+        // The receiver's mint answered after all.
+        #expect(try await pay(CashuNearbyMessage.accepted, amount: 20) == CashuNearby.Outcome(result: .paid, amount: 21))
+
+        // Refused: the ecash was deleted when it was sent, so there is nothing to take back.
+        outcome = try await pay(CashuNearbyMessage.rejected, amount: nil, reason: 3)
+        #expect(outcome == CashuNearby.Outcome(result: .lost(3), amount: 21))
+        #expect(outcome.words("alice") == "alice refused the payment. It was already sent and cannot be taken back.")
+        #expect(outcome.debugLine == "nearby pay result=rejected:3 amount=21 takenBack=false")
+
+        // No receipt: the same message again from memory, then the payment is left as sent.
+        nearby.timing.receipt = 2 // long enough for a repeat on a busy test machine
+        let (payment, id) = try await payOffline(21)
+        outcome = await payment.value
+        #expect(outcome == CashuNearby.Outcome(result: .unconfirmed, amount: 21))
+        #expect(outcome.words("alice") == "sent 21 sat to alice, not confirmed yet")
+        #expect(sent(.cashuToken, .token).filter { $0.id == id }.count >= 3)
+        // A late "rejected" brings nothing back.
+        try deliver(.cashuReceipt, .receipt, CashuNearbyMessage(id: id, status: 2, reason: 3))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(calls.takenBackTokens.isEmpty && calls.noted == Array(repeating: "sealed 21", count: 5))
     }
 }

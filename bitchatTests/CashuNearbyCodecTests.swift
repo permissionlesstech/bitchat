@@ -27,6 +27,7 @@ struct CashuNearbyCodecTests {
         }
         /// The members of a request or of a message, whichever the entry is.
         struct Fields: Decodable {
+            struct Att: Decodable { let key: String; let formats: [String]; let max: Int? }
             let id: String
             let amount: Int?
             let unit: String?
@@ -42,6 +43,10 @@ struct CashuNearbyCodecTests {
             let status: String?
             let reason: UInt8?
             let sas: String?
+            let att: Att?
+            /// A token with evidence: the payer's key and the encrypted payload.
+            let key: String?
+            let payload: String?
         }
         struct Request: Decodable { let name: String; let fields: Fields; let creq: String }
         struct Tolerated: Decodable { let name: String; let id: String; let amount: Int; let creq: String }
@@ -78,15 +83,20 @@ struct CashuNearbyCodecTests {
         for test in f.requests {
             var request = CashuNearbyRequest(id: test.fields.id, amount: test.fields.amount, singleUse: test.fields.singleUse,
                                              mints: test.fields.mints ?? [], description: test.fields.description,
-                                             noiseKey: test.fields.noiseKey, signingKey: test.fields.signingKey)
+                                             noiseKey: test.fields.noiseKey, signingKey: test.fields.signingKey,
+                                             att: test.fields.att.map { CashuAttOption(k: $0.key, f: $0.formats, mx: $0.max) })
             request.unit = test.fields.unit
             #expect(request.encoded == test.creq, "\(test.name)")
             #expect(CashuNearbyRequest(test.creq) == request, "\(test.name)")
         }
+        #expect(f.requests.contains { $0.fields.att?.max != nil } && f.requests.contains { $0.fields.att != nil && $0.fields.att?.max == nil })
         for test in f.requestsTolerated {
             let request = try #require(CashuNearbyRequest(test.creq), "\(test.name)")
             #expect(request.id == test.id && request.amount == test.amount && request.noiseKey != nil, "\(test.name)")
         }
+        // What a reader does not know inside `att` is ignored; an expiry is read.
+        let extended = try #require(f.requestsTolerated.first { $0.name.contains("members of att") }.flatMap { CashuNearbyRequest($0.creq) }?.att)
+        #expect(extended.f == [CashuEvidence.android] && extended.mx == 1023 && extended.exp == 1_900_000_000)
         // Also as a link, and whatever the case of the prefix.
         let first = try #require(f.requests.first)
         #expect(CashuNearbyRequest(" cashu:" + first.creq) == CashuNearbyRequest(first.creq))
@@ -101,18 +111,20 @@ struct CashuNearbyCodecTests {
     @Test func messagesAreWrittenAndReadByteForByte() throws {
         let f = try fixture()
         #expect(Set(f.messages.map(\.type)) == Set(Self.kinds.keys))
-        let statuses: [String: UInt8] = ["accepted": 1, "rejected": 2, "started": 1, "matched": 2, "stopped": 3]
+        let statuses: [String: UInt8] = ["accepted": 1, "rejected": 2, "pending": 0xE1, "unconfirmed": 0xE2, "started": 1, "matched": 2, "stopped": 3]
         for test in f.messages {
             let kind = try #require(Self.kinds[test.type])
             let fields = test.fields
             let message = CashuNearbyMessage(id: fields.id, text: fields.creq ?? fields.token, expires: fields.expires, direct: fields.direct ?? false,
                                              status: fields.status.flatMap { statuses[$0] }, amount: fields.amount, reason: fields.reason,
-                                             sas: fields.sas.flatMap { Data(hexString: $0) })
+                                             sas: fields.sas.flatMap { Data(hexString: $0) },
+                                             key: fields.key.flatMap { Data(hexString: $0) }, payload: fields.payload)
             let bytes = try #require(Data(hexString: test.hex))
             #expect(CashuNearbyMessage.decode(kind, bytes) == message, "\(test.name)")
             // A reason this version does not know reads as 0 and is not what was on the wire.
             if fields.reason != 0 { #expect(message.encode(kind) == bytes, "\(test.name)") }
         }
+        #expect(f.messages.contains { $0.fields.payload != nil } && Set(f.messages.compactMap(\.fields.status)).isSuperset(of: ["pending", "unconfirmed"]))
         #expect(!f.messageRejects.isEmpty)
         for test in f.messageRejects {
             let kind = try #require(Self.kinds[test.type])
@@ -124,6 +136,11 @@ struct CashuNearbyCodecTests {
         #expect(CashuNearbyMessage(id: "a", text: String(repeating: "a", count: 0x1_0000)).encode(.token) == nil)
         #expect(CashuNearbyMessage(id: "a", sas: Data(count: 31)).encode(.select) == nil)
         #expect(CashuNearbyMessage(id: "a", status: CashuNearbyMessage.matched, sas: Data(count: 32)).encode(.verify) == nil)
+        let key = Data(repeating: 2, count: 33)
+        #expect(CashuNearbyMessage(id: "a", key: key, payload: String(repeating: "a", count: 0x1_0000)).encode(.token) == nil)
+        #expect(CashuNearbyMessage(id: "a", key: key.dropLast(), payload: "a").encode(.token) == nil)
+        #expect(CashuNearbyMessage(id: "a", key: key).encode(.token) == nil)
+        #expect(CashuNearbyMessage(id: "a", text: "a", key: key, payload: "a").encode(.token) == nil)
     }
 
     @Test func theEmojiCodeIsTheWalletApps() throws {

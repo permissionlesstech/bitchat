@@ -2,9 +2,9 @@
 // CashuWalletStorageTests.swift
 // bitchatTests
 //
-// The wallet's own rules that need no mint: its mint list, its recovery
-// phrase and where it is kept, what a panic wipe leaves, and what it never
-// touches.
+// The wallet's own rules that need no mint: its mint list, bearer tokens and
+// their way back, and what a panic wipe leaves. The two seeds and payments
+// without the mint are in CashuOfflinePaymentTests.
 // This is free and unencumbered software released into the public domain.
 //
 
@@ -103,41 +103,6 @@ struct CashuWalletStorageTests {
         // Still out of reach: it keeps waiting.
         await wallet.retryTakeBacks()
         #expect(try JSONDecoder().decode([String].self, from: Data(contentsOf: waiting)) == [token])
-    }
-
-    @Test func theWalletLivesUnderItsRecoveryPhraseAndLeavesTheOtherSeedAlone() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        // The one seed of a wallet from before the recovery phrase becomes the phrase.
-        let keychain = MockKeychain()
-        let legacy = try generateMnemonic()
-        keychain.save(key: "cashu.mnemonic", data: Data(legacy.utf8), service: "chat.bitchat.cashu", accessible: nil)
-        // What a test build with offline sending left behind: a second seed, its store and its marker.
-        let device = Data("synthetic device seed".utf8)
-        keychain.save(key: "device", data: device, service: "chat.bitchat.cashu.seed", accessible: nil)
-        let marker = directory.appendingPathComponent("offline"), store = directory.appendingPathComponent("offline-other.example.sqlite")
-        FileManager.default.createFile(atPath: marker.path, contents: nil)
-        FileManager.default.createFile(atPath: store.path, contents: Data("synthetic".utf8))
-
-        let wallet = CashuWallet(keychain: keychain, directory: directory)
-        try await wallet.useMint(Self.other)
-        #expect(try await wallet.recoveryPhrase().joined(separator: " ") == legacy)
-        #expect(keychain.load(key: "phrase", service: "chat.bitchat.cashu.seed").flatMap { String(bytes: $0, encoding: .utf8) } == legacy)
-        // The ecash is where the phrase-mode wallet kept it.
-        let db = try createWalletDb(backend: .sqlite(path: directory.appendingPathComponent("wallet-other.example.sqlite").path))
-        try await add(syntheticProof("synthetic-phrase"), to: db, mint: Self.other)
-        #expect(try await wallet.summary().balance == 8)
-        // Not a phrase, or another wallet's phrase while this one holds ecash: refused.
-        await #expect(throws: CashuPaymentError.self) { try await wallet.restore(phrase: "not a phrase") }
-        await #expect(throws: CashuPaymentError.self) { try await wallet.restore(phrase: try generateMnemonic()) }
-
-        await wallet.scrub()
-        #expect(keychain.load(key: "device", service: "chat.bitchat.cashu.seed") == device)
-        #expect(FileManager.default.fileExists(atPath: marker.path))
-        #expect(try Data(contentsOf: store) == Data("synthetic".utf8))
-        #expect(await wallet.mints() == [Self.other])
-        #expect(try await wallet.summary().balance == 8)
     }
 
     @Test func aPanicKeepsTheEcashAndRemovesTheHistory() async throws {
