@@ -2863,88 +2863,94 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
-    func pendingPanicRecoveryCompletesBeforeTransportBootstrap() {
-        var events: [String] = []
-        let operations = PanicRecoveryOperations(
-            isPending: {
-                events.append("read")
-                return true
-            },
-            begin: {
-                events.append("begin")
-                return PanicRecoveryIntent(
-                    fileMarkerEstablished: true,
-                    externalMarkerEstablished: false
-                )
-            },
-            wipeMedia: { _ in events.append("wipe") },
-            complete: { events.append("complete") }
-        )
+    func pendingPanicRecoveryCompletesBeforeTransportBootstrap() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: {
+                    events.append("read")
+                    return true
+                },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: false
+                    )
+                },
+                wipeMedia: { _ in events.append("wipe") },
+                complete: { events.append("complete") }
+            )
 
-        let (viewModel, transport) = makeTestableViewModel(
-            panicRecoveryOperations: operations
-        )
+            let (viewModel, transport) = makeTestableViewModel(
+                panicRecoveryOperations: operations
+            )
 
-        #expect(events == ["read", "begin", "wipe", "complete"])
-        #expect(transport.emergencyDisconnectCallCount == 1)
-        #expect(transport.startServicesCallCount == 1)
-        #expect(viewModel.networkActivationAllowed)
+            #expect(events == ["read", "begin", "wipe", "complete"])
+            #expect(transport.emergencyDisconnectCallCount == 1)
+            #expect(transport.startServicesCallCount == 1)
+            #expect(viewModel.networkActivationAllowed)
+        }
     }
 
     @Test @MainActor
-    func failedStartupRecoveryLeavesTransportAndNetworkBlocked() {
-        enum WipeFailure: Error { case failed }
-        var completedMarker = false
-        let operations = PanicRecoveryOperations(
-            isPending: { true },
-            begin: {
-                PanicRecoveryIntent(
-                    fileMarkerEstablished: true,
-                    externalMarkerEstablished: false
-                )
-            },
-            wipeMedia: { _ in throw WipeFailure.failed },
-            complete: { completedMarker = true }
-        )
+    func failedStartupRecoveryLeavesTransportAndNetworkBlocked() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            enum WipeFailure: Error { case failed }
+            var completedMarker = false
+            let operations = PanicRecoveryOperations(
+                isPending: { true },
+                begin: {
+                    PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: false
+                    )
+                },
+                wipeMedia: { _ in throw WipeFailure.failed },
+                complete: { completedMarker = true }
+            )
 
-        let (viewModel, transport) = makeTestableViewModel(
-            panicRecoveryOperations: operations
-        )
+            let (viewModel, transport) = makeTestableViewModel(
+                panicRecoveryOperations: operations
+            )
 
-        #expect(!completedMarker)
-        #expect(transport.emergencyDisconnectCallCount == 1)
-        #expect(transport.startServicesCallCount == 0)
-        #expect(!viewModel.networkActivationAllowed)
+            #expect(!completedMarker)
+            #expect(transport.emergencyDisconnectCallCount == 1)
+            #expect(transport.startServicesCallCount == 0)
+            #expect(!viewModel.networkActivationAllowed)
+        }
     }
 
     @Test @MainActor
-    func failedStartupKeychainRecoveryLeavesIntentAndTransportBlocked() {
-        let keychain = MockKeychain()
-        keychain.simulatedDeleteAllResult = false
-        var events: [String] = []
-        let operations = PanicRecoveryOperations(
-            isPending: { true },
-            begin: {
-                events.append("begin")
-                return PanicRecoveryIntent(
-                    fileMarkerEstablished: true,
-                    externalMarkerEstablished: true
-                )
-            },
-            wipeMedia: { _ in events.append("wipe") },
-            complete: { events.append("complete") }
-        )
+    func failedStartupKeychainRecoveryLeavesIntentAndTransportBlocked() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            keychain.simulatedDeleteAllResult = false
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { true },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipe") },
+                complete: { events.append("complete") }
+            )
 
-        let (viewModel, transport) = makeTestableViewModel(
-            keychain: keychain,
-            panicRecoveryOperations: operations
-        )
+            let (viewModel, transport) = makeTestableViewModel(
+                keychain: keychain,
+                panicRecoveryOperations: operations
+            )
 
-        #expect(events == ["begin", "wipe"])
-        #expect(keychain.deleteAllCallCount == 1)
-        #expect(transport.emergencyDisconnectCallCount == 1)
-        #expect(transport.startServicesCallCount == 0)
-        #expect(!viewModel.networkActivationAllowed)
+            #expect(events == ["begin", "wipe"])
+            #expect(keychain.deleteAllCallCount == 1)
+            #expect(transport.emergencyDisconnectCallCount == 1)
+            #expect(transport.startServicesCallCount == 0)
+            #expect(!viewModel.networkActivationAllowed)
+        }
     }
 
     @Test @MainActor

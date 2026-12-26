@@ -1,7 +1,6 @@
 import BitNostrCore
 import BitFoundation
 import Combine
-import CryptoKit
 import Foundation
 import Observation
 
@@ -404,18 +403,13 @@ final class PrivateConversationModel {
             nostrFollowsStore.clearExplicitFollows()
             nostrProfileStore.resetForPanic()
             prekeyBundleStore.wipe()
-            if let ble = chatViewModel.meshService as? BLEService,
-               ble.prekeyBundleStore !== prekeyBundleStore {
-                ble.prekeyBundleStore.wipe()
-            }
+            chatViewModel.meshService.wipePrekeyBundles(unlessStoredIn: prekeyBundleStore)
             chatViewModel.userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
             chatViewModel.nostrCoordinator.subscriptions.resetDMRelayListPublisher()
             settingsRevision &+= 1
         }
         chatViewModel.invalidateCachedGeohashIdentity()
-        if let ble = chatViewModel.meshService as? BLEService {
-            ble.reloadIdentityFromKeychain()
-        }
+        chatViewModel.meshService.reloadIdentityFromKeychain()
         if didIdentityChange {
             chatViewModel.unifiedPeerService.refreshPeers()
             let refreshedPeers = chatViewModel.unifiedPeerService.peers
@@ -445,34 +439,7 @@ final class PrivateConversationModel {
     }
 
     private func hasNoiseOrSigningKeyChange() -> Bool {
-        guard let ble = chatViewModel.meshService as? BLEService else { return false }
-
-        func publicKeyChanged(
-            currentPublicKey: Data,
-            isEphemeralCurrentKey: Bool,
-            keychainAccount: String,
-            derivePublicKey: (Data) throws -> Data
-        ) -> Bool {
-            guard !isEphemeralCurrentKey,
-                  !currentPublicKey.isEmpty,
-                  case .success(let rawPrivateKey) = ble.keychain.getIdentityKeyWithResult(forKey: keychainAccount),
-                  let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
-                return false
-            }
-            return restoredPublicKey != currentPublicKey
-        }
-
-        return publicKeyChanged(
-            currentPublicKey: ble.noiseStaticPublicKeyData(),
-            isEphemeralCurrentKey: ble.hasEphemeralStaticIdentityKey,
-            keychainAccount: "noiseStaticKey",
-            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
-        ) || publicKeyChanged(
-            currentPublicKey: ble.noiseSigningPublicKeyData(),
-            isEphemeralCurrentKey: ble.hasEphemeralSigningKey,
-            keychainAccount: "ed25519SigningKey",
-            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
-        )
+        chatViewModel.meshService.hasPendingKeychainIdentityChange()
     }
 
     func leaveGroup(peerID: PeerID) -> CommandResult {
