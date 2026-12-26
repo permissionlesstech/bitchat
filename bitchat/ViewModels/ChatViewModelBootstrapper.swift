@@ -179,6 +179,9 @@ extension ChatViewModelBootstrapper {
         viewModel.privateChatManager.carryReadRecords = { [weak viewModel] sourcePeerID, targetPeerID in
             viewModel?.carryReadRecords(from: sourcePeerID, to: targetPeerID)
         }
+        viewModel.privateChatManager.onSelectionChanged = { [weak viewModel] in
+            viewModel?.liveVoiceCoordinator.stopPlaybackOutsideVisibleConversation()
+        }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow

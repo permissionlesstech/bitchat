@@ -81,11 +81,9 @@ extension ChatLiveVoiceCoordinator {
         // Live playback only when the user is looking at this conversation
         // with the app frontmost, live voice enabled, speaker unmuted, and the
         // conversation's auto-listen policy allows automatic playback.
-        let isViewing: Bool
         let policyAllowsAutoPlay: Bool
         switch scope {
         case .directMessage:
-            isViewing = context.selectedPrivateChatPeer?.toShort() == peerID.toShort()
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: false,
                 chatKey: context.autoListenPolicyKey(for: peerID),
@@ -95,7 +93,6 @@ extension ChatLiveVoiceCoordinator {
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         case .group(let groupPeerID):
-            isViewing = context.selectedPrivateChatPeer == groupPeerID
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: false,
                 chatKey: context.autoListenPolicyKey(for: groupPeerID),
@@ -104,7 +101,6 @@ extension ChatLiveVoiceCoordinator {
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         case .publicMesh:
-            isViewing = context.isViewingPublicMeshTimeline
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: true,
                 chatKey: nil,
@@ -113,7 +109,7 @@ extension ChatLiveVoiceCoordinator {
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         }
-        if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
+        if policyAllowsAutoPlay, isForegroundAppActive(), isViewing(scope, peerID: peerID) {
             assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()
@@ -335,7 +331,7 @@ extension ChatLiveVoiceCoordinator {
             // still be playing out its tail — or still acquiring the audio
             // session off-main — so it must stay alive until it stops.
             let id = ObjectIdentifier(player)
-            drainingPlayers[id] = player
+            drainingPlayers[id] = (player, assembly.scope, assembly.peerID)
             player.onStopped = { [weak self] in
                 self?.drainingPlayers.removeValue(forKey: id)
             }

@@ -22,6 +22,7 @@ final class ChatLiveVoiceCoordinator {
     /// Builds the speaker player for an auto-played burst. Tests return nil so
     /// no real AVAudioEngine starts in the test host.
     var makeBurstPlayer: () -> PTTBurstPlayer? = { PTTBurstPlayer() }
+    var isForegroundAppActive: () -> Bool = { PTTSettings.isAppActive }
 
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full
@@ -176,7 +177,7 @@ final class ChatLiveVoiceCoordinator {
     /// mid-tail (or mid session-acquire, killing the whole burst's audio)
     /// and its registered session token would only be reclaimed by the
     /// deinit backstop. Entries remove themselves via `onStopped`.
-    var drainingPlayers: [ObjectIdentifier: PTTBurstPlayer] = [:]
+    var drainingPlayers: [ObjectIdentifier: (player: PTTBurstPlayer, scope: VoiceBurstScope, peerID: PeerID)] = [:]
 
     deinit {
         for task in pendingRemoteUpgradeTasks.values {
@@ -345,10 +346,36 @@ final class ChatLiveVoiceCoordinator {
             assembly.player?.stop()
             assembly.player = nil
         }
-        for player in drainingPlayers.values {
-            player.stop()
+        for draining in Array(drainingPlayers.values) {
+            draining.player.stop()
         }
         drainingPlayers.removeAll(keepingCapacity: false)
+    }
+
+    /// Playback starts only for the conversation on screen, so it also ends when
+    /// the user leaves it. The burst keeps recording into its replayable bubble.
+    func stopPlaybackOutsideVisibleConversation() {
+        for assembly in assemblies.values where assembly.player != nil {
+            guard !isViewing(assembly.scope, peerID: assembly.peerID) else { continue }
+            assembly.player?.stop()
+            assembly.player = nil
+        }
+        // A finished burst can still be playing its buffered tail.
+        for draining in Array(drainingPlayers.values) where !isViewing(draining.scope, peerID: draining.peerID) {
+            draining.player.stop()
+        }
+    }
+
+    func isViewing(_ scope: VoiceBurstScope, peerID: PeerID) -> Bool {
+        guard let context else { return false }
+        switch scope {
+        case .directMessage:
+            return context.selectedPrivateChatPeer?.toShort() == peerID.toShort()
+        case .group(let groupPeerID):
+            return context.selectedPrivateChatPeer == groupPeerID
+        case .publicMesh:
+            return context.isViewingPublicMeshTimeline
+        }
     }
 
     /// Cancels active live-voice bursts, closes capture file handles, and
@@ -364,8 +391,8 @@ final class ChatLiveVoiceCoordinator {
         for assembly in Array(assemblies.values) {
             cancelAssembly(assembly)
         }
-        for player in drainingPlayers.values {
-            player.stop()
+        for draining in Array(drainingPlayers.values) {
+            draining.player.stop()
         }
         drainingPlayers.removeAll(keepingCapacity: false)
         finishedBursts.removeAll(keepingCapacity: false)

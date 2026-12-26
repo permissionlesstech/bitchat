@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import AVFoundation
 import Testing
 import Combine
 import Foundation
@@ -214,6 +215,184 @@ struct ChatLiveVoiceCoordinatorTests {
         let republished = try #require(context.upsertedMessages.last { $0.message.id == bubble.id })
         #expect(republished.message.content == "[voice] \(fallbackName(burstID: burstID, peerID: peer))")
         #expect(context.removedMessageIDs.isEmpty)
+    }
+
+    private final class SilentPlaybackEngine: PTTPlaybackEngine {
+        var configChangeObject: AnyObject? { nil }
+        func start() throws {}
+        func play() {}
+        func stop() {}
+        func schedule(
+            _ buffer: AVAudioPCMBuffer,
+            completionType: PTTPlaybackCompletionType,
+            completionHandler: @escaping @Sendable (PTTPlaybackCompletionEvent) -> Void
+        ) {}
+    }
+
+    private struct SilentSession: SessionApplying {
+        func setCategory(_ category: AudioSessionCoordinator.Category) throws {}
+        func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {}
+    }
+
+    private func encodeSineFrames(seconds: Double = 0.4) throws -> [Data] {
+        let encoder = try #require(PTTFrameEncoder())
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        let totalFrames = AVAudioFrameCount(seconds * PTTAudioFormat.sampleRate)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: totalFrames))
+        buffer.frameLength = totalFrames
+        let channel = try #require(buffer.floatChannelData?[0])
+        for i in 0..<Int(totalFrames) {
+            channel[i] = sinf(2 * .pi * 440 * Float(i) / Float(PTTAudioFormat.sampleRate)) * 0.5
+        }
+        return encoder.encode(buffer)
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(TestConstants.settleTimeout))
+        while !condition(), ContinuousClock.now < deadline {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        #expect(condition())
+    }
+
+    private func makeIsolatedBurstPlayer() throws -> PTTBurstPlayer {
+        let candidate = PTTBurstPlayer(
+            coordinator: AudioSessionCoordinator(session: SilentSession()),
+            exclusivity: VoiceNotePlaybackCoordinator(),
+            makeEngine: { SilentPlaybackEngine() }
+        )
+        return try #require(candidate)
+    }
+
+    @Test func leavingTheChatStopsTheTailOfAFinishedBurst() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let wasMuted = PTTSettings.isAutoListenMuted
+            defer { PTTSettings.isAutoListenMuted = wasMuted }
+            PTTSettings.isAutoListenMuted = false
+            let (store, _, cleanup) = try makeTempStore()
+            defer { cleanup() }
+            let context = MockChatLiveVoiceContext()
+            context.selectedPrivateChatPeer = peer
+            let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+            coordinator.liveVoiceEnabled = { true }
+            coordinator.isForegroundAppActive = { true }
+            let player = try makeIsolatedBurstPlayer()
+            coordinator.makeBurstPlayer = { player }
+            let burstID = makeBurstID(0xD8)
+            let frames = try encodeSineFrames()
+            send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+            send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames(frames))), to: coordinator, from: peer)
+            send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 400))), to: coordinator, from: peer)
+            await waitUntil { player.isPlaying }
+            #expect(!player.stopped)
+
+            context.selectedPrivateChatPeer = nil
+            coordinator.stopPlaybackOutsideVisibleConversation()
+            #expect(player.stopped)
+        }
+    }
+
+    @Test func leavingTheChatStopsPlaybackAndKeepsRecording() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let wasMuted = PTTSettings.isAutoListenMuted
+            defer { PTTSettings.isAutoListenMuted = wasMuted }
+            PTTSettings.isAutoListenMuted = false
+            let (store, _, cleanup) = try makeTempStore()
+            defer { cleanup() }
+            let context = MockChatLiveVoiceContext()
+            context.selectedPrivateChatPeer = peer
+            let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+            coordinator.liveVoiceEnabled = { true }
+            coordinator.isForegroundAppActive = { true }
+            let player = try makeIsolatedBurstPlayer()
+            coordinator.makeBurstPlayer = { player }
+            let frames = try encodeSineFrames()
+            send(try #require(VoiceBurstPacket(burstID: makeBurstID(0xD7), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+            send(try #require(VoiceBurstPacket(burstID: makeBurstID(0xD7), seq: 1, kind: .frames(frames))), to: coordinator, from: peer)
+            let bubble = try #require(context.handledPrivateMessages.first)
+            await waitUntil { player.isPlaying }
+            #expect(!player.stopped)
+
+            context.selectedPrivateChatPeer = nil
+            coordinator.stopPlaybackOutsideVisibleConversation()
+            #expect(player.stopped)
+            #expect(coordinator.isLiveVoiceMessage(bubble))
+        }
+    }
+
+    @Test func leavingTheVisibleConversationStopsPlaybackThroughSelectionWiring() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let wasMuted = PTTSettings.isAutoListenMuted
+            let wasPublicAutoPlay = PTTSettings.publicAutoPlayEnabled
+            defer {
+                PTTSettings.isAutoListenMuted = wasMuted
+                PTTSettings.publicAutoPlayEnabled = wasPublicAutoPlay
+            }
+            PTTSettings.isAutoListenMuted = false
+            PTTSettings.publicAutoPlayEnabled = true
+
+            let keychain = MockKeychain()
+            let defaults = UserDefaults(suiteName: "ChatLiveVoiceCoordinatorTests.wire.\(UUID().uuidString)")!
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                userDefaults: defaults,
+                panicMediaWipe: {}
+            )
+            let (store, _, cleanup) = try makeTempStore()
+            defer { cleanup() }
+            let coordinator = ChatLiveVoiceCoordinator(
+                context: viewModel,
+                fileStore: store,
+                sweepsOnInit: false
+            )
+            coordinator.liveVoiceEnabled = { true }
+            coordinator.isForegroundAppActive = { true }
+            viewModel.liveVoiceCoordinator = coordinator
+
+            let dmPlayer = try makeIsolatedBurstPlayer()
+            coordinator.makeBurstPlayer = { dmPlayer }
+            viewModel.selectedPrivateChatPeer = peer
+            let dmFrames = try encodeSineFrames()
+            send(
+                try #require(VoiceBurstPacket(burstID: makeBurstID(0xD9), seq: 0, kind: .start(codec: .aacLC16kMono))),
+                to: coordinator,
+                from: peer
+            )
+            send(
+                try #require(VoiceBurstPacket(burstID: makeBurstID(0xD9), seq: 1, kind: .frames(dmFrames))),
+                to: coordinator,
+                from: peer
+            )
+            await waitUntil { dmPlayer.isPlaying }
+            #expect(!dmPlayer.stopped)
+            viewModel.selectedPrivateChatPeer = nil
+            #expect(dmPlayer.stopped)
+
+            let meshPlayer = try makeIsolatedBurstPlayer()
+            coordinator.makeBurstPlayer = { meshPlayer }
+            viewModel.activeChannel = .mesh
+            let meshFrames = try encodeSineFrames()
+            coordinator.handlePublicVoiceFramePayload(
+                from: peer,
+                nickname: "alice",
+                payload: try #require(VoiceBurstPacket(burstID: makeBurstID(0xDA), seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
+                timestamp: Date()
+            )
+            coordinator.handlePublicVoiceFramePayload(
+                from: peer,
+                nickname: "alice",
+                payload: try #require(VoiceBurstPacket(burstID: makeBurstID(0xDA), seq: 1, kind: .frames(meshFrames))).encode(),
+                timestamp: Date()
+            )
+            await waitUntil { meshPlayer.isPlaying }
+            #expect(!meshPlayer.stopped)
+            viewModel.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+            #expect(meshPlayer.stopped)
+        }
     }
 
     @Test func absorbsFinalizedNoteIntoLiveBubble() throws {
