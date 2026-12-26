@@ -41,7 +41,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)
 - **Emergency Panic Wipe**: Available in Settings; in Stealth Mode (and 1.x upgrades until changed), triple-tapping the top header bar opens a confirmation alert before wiping all local keys, history, media, wallet data, and active state
-- **Performance Optimizations**: LZ4 message compression, adaptive battery modes, and optimized networking
+- **Performance Optimizations**: zlib message compression, adaptive battery modes, and optimized networking
 
 ## [Technical Architecture](https://deepwiki.com/permissionlesstech/bitchat)
 
