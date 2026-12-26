@@ -87,6 +87,8 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     /// Optional synchronous hook for send-ordering tests (for example, an ack
     /// arriving before the router's send call returns).
     var onSendPrivateMessage: (@MainActor @Sendable (_ messageID: String) -> Void)?
+    /// Runs inside `emergencyDisconnectAll()`, for tests of the panic wipe order.
+    var onEmergencyDisconnect: (() -> Void)?
     private let mockKeychain = MockKeychain()
 
     // MARK: - Transport Protocol Implementation
@@ -109,6 +111,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func emergencyDisconnectAll() {
         emergencyDisconnectCallCount += 1
+        onEmergencyDisconnect?()
         connectedPeers.removeAll()
         reachablePeers.removeAll()
     }
