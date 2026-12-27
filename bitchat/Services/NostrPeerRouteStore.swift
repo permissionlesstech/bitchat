@@ -466,7 +466,10 @@ final class NostrPeerRouteStore {
             return
         }
         retryKeyScrubIfPending(repersistEverydayState: false)
-        guard !keyScrubPending else { return }
+        guard !keyScrubPending else {
+            SecureLogger.warning("⚠️ Skipping Nostr peer route save while a key scrub is pending", category: .security)
+            return
+        }
         if routes.isEmpty {
             fileStore.removeOffMain()
             return
