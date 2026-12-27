@@ -490,7 +490,13 @@ public final class ChessSessionManager {
                let crossed = crossedResignOfferByGameID[wire.g],
                (wire.ply == nil || (wire.ply ?? -1) >= crossed.offeredPly) {
                 crossedResignOfferByGameID.removeValue(forKey: wire.g)
-                ratingProfile = crossed.priorProfile
+                // Revert only this match's category stats to the pre-resign snapshot so
+                // intervening results in other games/categories are preserved.
+                let category = session.timeControl.category
+                let priorStats = crossed.priorProfile.stats(for: category)
+                var nextProfile = ratingProfile
+                nextProfile.statsByCategory[category] = priorStats
+                ratingProfile = nextProfile
                 session.ratingApplied = false
                 session.state.outcome = .ongoing
                 session.state = session.state.agreedDraw()
