@@ -133,8 +133,8 @@ public enum FideRatingCalculator {
     }
 
     public static func expectedScore(playerRating: Int, opponentRating: Int) -> Double {
-        let rawDiff = opponentRating - playerRating
-        let clampedDiff = Double(min(maxRatingDiff, max(-maxRatingDiff, rawDiff)))
+        let rawDiff = Double(opponentRating) - Double(playerRating)
+        let clampedDiff = min(Double(maxRatingDiff), max(-Double(maxRatingDiff), rawDiff))
         return 1.0 / (1.0 + pow(10.0, clampedDiff / 400.0))
     }
 
@@ -233,5 +233,9 @@ public final class FideRatingStore {
         if let data = try? JSONEncoder().encode(profile) {
             defaults.set(data, forKey: Self.storageKey)
         }
+    }
+
+    public func clear() {
+        defaults.removeObject(forKey: Self.storageKey)
     }
 }

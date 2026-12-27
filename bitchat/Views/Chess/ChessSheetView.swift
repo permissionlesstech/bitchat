@@ -903,7 +903,8 @@ struct ChessMatchView: View {
     }
 
     private func formatClock(ms: Int) -> String {
-        let totalSec = max(0, (ms + 999) / 1000)
+        let clamped = max(0, ms)
+        let totalSec = (clamped / 1000) + ((clamped % 1000) > 0 ? 1 : 0)
         let mins = totalSec / 60
         let secs = totalSec % 60
         return String(format: "%d:%02d", mins, secs)

@@ -53,6 +53,33 @@ public final class ChessSessionManager {
     private let ratingStore: FideRatingStore
     private var clockTask: Task<Void, Never>?
     private var processedMessageIDs: Set<String> = []
+    private var pendingEarlyMoveByGameID: [String: ChessWireMessage] = [:]
+
+    private static let minValidRating = 100
+    private static let maxValidRating = 4_000
+    private static let maxValidClockMs = ChessTimeControl.maxInitialSeconds * 1000
+
+    private static func clampRating(_ raw: Int?) -> Int {
+        guard let raw else { return FideRatingCalculator.initialRating }
+        return min(maxValidRating, max(minValidRating, raw))
+    }
+
+    private static func clampClockMs(_ raw: Int) -> Int {
+        min(maxValidClockMs, max(0, raw))
+    }
+
+    /// Clears all in-memory and persisted chess state (for emergency panic wipe).
+    public func resetAllData() {
+        clockTask?.cancel()
+        clockTask = nil
+        matches.removeAll()
+        activeMatchID = nil
+        processedMessageIDs.removeAll()
+        pendingEarlyMoveByGameID.removeAll()
+        onSendWireMessage = nil
+        ratingStore.clear()
+        ratingProfile = FideRatingProfile()
+    }
 
     /// Closure wired by the app to send a private message to a peer key.
     public var onSendWireMessage: ((String, String) -> Void)?
@@ -222,7 +249,6 @@ public final class ChessSessionManager {
         session.state = nextState
         session.lastClockTickAt = now
         session.incomingDrawOfferPly = nil
-        session.outgoingDrawOfferPly = nil
         session.updatedAt = now
 
         if nextState.outcome.isFinished {
@@ -331,6 +357,7 @@ public final class ChessSessionManager {
 
         switch wire.t {
         case .invite:
+            guard matches[wire.g] == nil else { return true }
             let tc = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
             let pref = ChessColorPreference(rawValue: wire.col ?? "r") ?? .random
             let challengerColor = ChessWireMessage.resolveChallengerColor(preference: pref, gameId: wire.g)
@@ -340,7 +367,7 @@ public final class ChessSessionManager {
                 id: wire.g,
                 peerKey: peerKey,
                 opponentName: senderName,
-                opponentRating: wire.elo ?? FideRatingCalculator.initialRating,
+                opponentRating: Self.clampRating(wire.elo),
                 localColor: localColor,
                 timeControl: tc,
                 isComputerGame: false,
@@ -362,48 +389,34 @@ public final class ChessSessionManager {
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
                   session.status == .awaitingAccept else { return true }
-            if let oppElo = wire.elo { session.opponentRating = oppElo }
+            if wire.elo != nil { session.opponentRating = Self.clampRating(wire.elo) }
             session.status = .active
             session.lastClockTickAt = now
             session.updatedAt = now
             matches[wire.g] = session
             ensureClockRunning()
+            if let buffered = pendingEarlyMoveByGameID.removeValue(forKey: wire.g) {
+                applyInboundMove(buffered, toGameID: wire.g, peerKey: peerKey, now: now)
+            }
 
         case .decline:
-            guard var session = matches[wire.g], session.peerKey == peerKey else { return true }
+            guard var session = matches[wire.g],
+                  session.peerKey == peerKey,
+                  session.status == .awaitingAccept else { return true }
             session.status = .declined
             session.updatedAt = now
+            pendingEarlyMoveByGameID.removeValue(forKey: wire.g)
             matches[wire.g] = session
 
         case .move:
-            guard var session = matches[wire.g],
-                  session.peerKey == peerKey,
-                  session.status == .active,
-                  let uci = wire.u,
-                  let move = ChessMove(uci: uci) else { return true }
-            let expectedPly = session.state.moveHistory.count + 1
-            if let wirePly = wire.ply, wirePly != expectedPly {
-                return true // Ignore duplicate or out-of-order BLE mesh packet
+            if let session = matches[wire.g],
+               session.peerKey == peerKey,
+               session.status == .awaitingAccept,
+               wire.ply == 1 {
+                pendingEarlyMoveByGameID[wire.g] = wire
+                return true
             }
-            guard session.state.activeColor != session.localColor,
-                  let nextState = session.state.applying(move) else { return true }
-            if let ms = wire.ms, !session.timeControl.isUnlimited {
-                if session.localColor == .white {
-                    session.blackRemainingMs = max(0, ms)
-                } else {
-                    session.whiteRemainingMs = max(0, ms)
-                }
-            }
-            session.state = nextState
-            session.lastClockTickAt = now
-            session.incomingDrawOfferPly = nil
-            session.outgoingDrawOfferPly = nil
-            session.updatedAt = now
-            if nextState.outcome.isFinished {
-                finalizeSession(&session)
-            }
-            matches[wire.g] = session
-            ensureClockRunning()
+            applyInboundMove(wire, toGameID: wire.g, peerKey: peerKey, now: now)
 
         case .drawOffer:
             guard var session = matches[wire.g],
@@ -416,7 +429,9 @@ public final class ChessSessionManager {
         case .drawAccept:
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
-                  session.status == .active else { return true }
+                  session.status == .active,
+                  let offeredPly = session.outgoingDrawOfferPly else { return true }
+            if let wirePly = wire.ply, wirePly < offeredPly { return true }
             session.state = session.state.agreedDraw()
             session.incomingDrawOfferPly = nil
             session.outgoingDrawOfferPly = nil
@@ -424,7 +439,9 @@ public final class ChessSessionManager {
             matches[wire.g] = session
 
         case .drawDecline:
-            guard var session = matches[wire.g], session.peerKey == peerKey else { return true }
+            guard var session = matches[wire.g],
+                  session.peerKey == peerKey,
+                  session.status == .active else { return true }
             session.outgoingDrawOfferPly = nil
             session.updatedAt = now
             matches[wire.g] = session
@@ -440,23 +457,25 @@ public final class ChessSessionManager {
         case .timeout:
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
-                  session.status == .active else { return true }
-            let loser = ChessColor(rawValue: wire.loser ?? "") ?? session.state.activeColor
+                  session.status == .active,
+                  let loser = ChessColor(rawValue: wire.loser ?? ""),
+                  loser == session.localColor.opposite else { return true }
             session.state = session.state.timedOut(loser: loser)
             finalizeSession(&session)
             matches[wire.g] = session
 
         case .rematch:
             if let existing = matches[wire.g], existing.peerKey != peerKey { return true }
-            let newId = wire.ng ?? UUID().uuidString.prefix(8).lowercased()
+            let newId = String(wire.ng ?? String(UUID().uuidString.prefix(8).lowercased()))
+            guard matches[newId] == nil else { return true }
             let tc = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
             let localColor: ChessColor = (matches[wire.g]?.localColor ?? .white).opposite
             let initialMs = tc.initialSeconds * 1000
             let session = ChessMatchSession(
-                id: String(newId),
+                id: newId,
                 peerKey: peerKey,
                 opponentName: senderName,
-                opponentRating: wire.elo ?? FideRatingCalculator.initialRating,
+                opponentRating: Self.clampRating(wire.elo),
                 localColor: localColor,
                 timeControl: tc,
                 isComputerGame: false,
@@ -475,6 +494,37 @@ public final class ChessSessionManager {
             matches[session.id] = session
         }
         return true
+    }
+
+    private func applyInboundMove(_ wire: ChessWireMessage, toGameID gameId: String, peerKey: String, now: Date) {
+        guard var session = matches[gameId],
+              session.peerKey == peerKey,
+              session.status == .active,
+              let uci = wire.u,
+              let move = ChessMove(uci: uci) else { return }
+        let expectedPly = session.state.moveHistory.count + 1
+        if let wirePly = wire.ply, wirePly != expectedPly {
+            return
+        }
+        guard session.state.activeColor != session.localColor,
+              let nextState = session.state.applying(move) else { return }
+        if let ms = wire.ms, !session.timeControl.isUnlimited {
+            let safeMs = Self.clampClockMs(ms)
+            if session.localColor == .white {
+                session.blackRemainingMs = safeMs
+            } else {
+                session.whiteRemainingMs = safeMs
+            }
+        }
+        session.state = nextState
+        session.lastClockTickAt = now
+        session.outgoingDrawOfferPly = nil
+        session.updatedAt = now
+        if nextState.outcome.isFinished {
+            finalizeSession(&session)
+        }
+        matches[gameId] = session
+        ensureClockRunning()
     }
 
     // MARK: - Internals
