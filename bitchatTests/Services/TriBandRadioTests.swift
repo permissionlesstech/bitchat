@@ -2427,10 +2427,12 @@ struct UWBRangingServiceTests {
         #expect(backend.ranPeers.count == 1)
         #expect(service.verificationState == verifyState)
 
-        // 2. Delayed/reordered Crew Radar with an older token & older sender timestamp is ignored.
+        // 2. Delayed/reordered Crew Radar from a monotonic (nonce-bearing) sender with an older
+        //    token & older sender timestamp is ignored.
         let staleOlderTokenCrew = try #require(UWBHandshakePayload(
             purpose: .crewRadar,
             discoveryTokenData: Data("peer-old-crew-token".utf8),
+            challengeNonce: Data(repeating: 0x88, count: 16),
             groupID: crewGroupID,
             timestampMs: 1_765_000_009_000
         ))
@@ -2471,12 +2473,35 @@ struct UWBRangingServiceTests {
         let newerCrewRecovery = try #require(UWBHandshakePayload(
             purpose: .crewRadar,
             discoveryTokenData: Data("peer-new-crew-token-2".utf8),
+            challengeNonce: Data(repeating: 0x99, count: 16),
             groupID: crewGroupID,
             timestampMs: 1_765_000_025_000
         ))
         service.handleInboundHandshakePayload(newerCrewRecovery.encode(), from: peer)
         #expect(sent.count == 2)
         #expect(backend.ranPeers.count == ranBeforeRecovery + 1)
+        #expect(service.verificationState == .idle)
+
+        // 5. Legacy (`18cfe41`) peer without monotonic timestamps cancels ranging Point-to-Verify
+        //    with `.stop` dropped and reopens Crew Radar after a backward wall-clock correction
+        //    (fresh token, `challengeNonce == nil`, older timestamp): must still recover and reply.
+        service.stopAllSessions(notifyPeers: false)
+        sent.removeAll()
+        #expect(service.startProximityVerification(with: peer))
+        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
+        #expect(sent.count == 1)
+        let ranBeforeLegacyRecovery = backend.ranPeers.count
+        let legacyClockRollbackCrew = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("legacy-rollback-crew-token".utf8),
+            challengeNonce: nil,
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_005_000
+        ))
+        service.handleInboundHandshakePayload(legacyClockRollbackCrew.encode(), from: peer)
+        #expect(sent.count == 2)
+        #expect(backend.ranPeers.count == ranBeforeLegacyRecovery + 1)
+        #expect(backend.ranPeers.last?.1 == Data("legacy-rollback-crew-token".utf8))
         #expect(service.verificationState == .idle)
     }
 

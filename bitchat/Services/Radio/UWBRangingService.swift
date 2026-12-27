@@ -838,8 +838,14 @@ final class UWBRangingService {
                     return false
                 }()
                 let isAwaitingReply = existing.remoteTokenData == nil
+                // Only apply the timestamp fence when the incoming `.crewRadar`
+                // initiation carries `challengeNonce` (updated senders guaranteeing
+                // monotonic `nextOutboundTimestampMs()` across purposes). Legacy
+                // (`18cfe41`) peers omit `challengeNonce` on `.crewRadar` and use raw
+                // wall-clock timestamps that can roll back before a dropped-`.stop`
+                // recovery; same-token, awaiting, and readyToConfirm guards still hold.
                 let isStaleOrSameToken = existing.remoteTokenData == payload.discoveryTokenData
-                    || payload.timestampMs < existing.remoteTimestampMs
+                    || (payload.challengeNonce != nil && payload.timestampMs < existing.remoteTimestampMs)
                 if isAwaitingReply || isReadyToConfirm || isStaleOrSameToken {
                     return
                 }
