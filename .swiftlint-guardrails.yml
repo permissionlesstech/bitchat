@@ -1,0 +1,182 @@
+# Regression-guardrail SwiftLint configuration (advisory in CI during rollout,
+# matching the Periphery #1410 -> #1648 promotion path once open PRs rebase).
+# Run locally with:
+#   swiftlint lint --strict --config .swiftlint-guardrails.yml
+excluded:
+  - .build
+  - .build-perf
+  - .claude
+  - .device-lab
+  - .swiftpm
+  - .DerivedData
+  - DerivedData
+  - build
+  - localPackages/*/.build
+  - push-gateway/.build
+
+only_rules:
+  # Built-in AST opt-in rules preventing crashes, retain cycles, schema drift,
+  # VoiceOver regressions, and avoidable allocations.
+  - implicitly_unwrapped_optional
+  - unowned_variable_capture
+  - discarded_notification_center_observer
+  - weak_delegate
+  - identical_operands
+  - unhandled_throwing_task
+  - overridden_super_call
+  - prohibited_super_call
+  - fallthrough
+  - fatal_error_message
+  - raw_value_for_camel_cased_codable_enum
+  - accessibility_trait_for_button
+  - empty_xctest_method
+  - final_test_case
+  - nslocalizedstring_require_bundle
+  - untyped_error_in_catch
+  - contains_over_filter_count
+  - first_where
+  - last_where
+  - flatmap_over_map_reduce
+  - reduce_into
+  - sorted_first_last
+  - array_init
+  - custom_rules
+
+# Structural guardrails derived from past bugs and regressions.
+custom_rules:
+  no_urlsession_shared:
+    name: "No URLSession.shared"
+    regex: '\bURLSession\.shared\b'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    match_kinds:
+      - identifier
+    message: "Do not use URLSession.shared in production code; route requests through TorURLSession so Tor isolation and proxy failover are never bypassed."
+    severity: error
+
+  no_raw_urlsession_init:
+    name: "No Raw URLSession Initialization"
+    regex: '\bURLSession(?:\.init)?\s*\(\s*configuration:'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/|localPackages/Arti/Sources/TorURLSession\.swift|push-gateway/)'
+    match_kinds:
+      - identifier
+    message: "Do not construct raw URLSession(configuration:) in app/extension code; use TorURLSession so proxy settings and invalidation locks stay centralized."
+    severity: error
+
+  no_direct_tor_session_lookup:
+    name: "No Direct TorURLSession.session(for:)"
+    regex: '\b[Tt]orURLSession(?:\.shared)?\.session\s*\('
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/|localPackages/Arti/Sources/)'
+    match_kinds:
+      - identifier
+    message: "Use TorURLSession.dataTask(for:with:delegate:), torOnlyDataTask(...), or webSocketTask(...) instead of .session(for:) to prevent invalidated-session crashes (#2798)."
+    severity: error
+
+  no_dispatch_main_sync:
+    name: "No DispatchQueue.main.sync"
+    regex: '\bDispatchQueue\.main\.sync\b'
+    # BLE directory is guarded line-by-line by BLEQueueContractTests (which tracks
+    # the single audited init-time waiver in BLEService.swift).
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/|bitchat/Services/BLE/BLEService\.swift)'
+    match_kinds:
+      - identifier
+    message: "DispatchQueue.main.sync risks 0x8BADF00D watchdog deadlocks; use async dispatch or lock-backed snapshots instead (#3085)."
+    severity: error
+
+  no_dictionary_unique_keys_trap:
+    name: "No Dictionary(uniqueKeysWithValues:) Crash Trap"
+    regex: '(?:Dictionary(?:\.init)?|\])\s*\(\s*uniqueKeysWithValues:'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    message: "Dictionary(uniqueKeysWithValues:) fatally traps on duplicate keys; use Dictionary(_:uniquingKeysWith:) instead."
+    severity: error
+
+  no_per_byte_hex_format:
+    name: "No Per-Byte String(format: %02x) Hex Encoding"
+    regex: '\.(?:map|reduce)\b[^\n]*String\s*\(\s*format:\s*"%02(?:hh)?[xX]"'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    message: "Do not hex-encode bytes via per-byte String(format: \"%02x\", ...); use Data.hexEncodedString() or a nibble lookup table (#2180, #2181)."
+    severity: error
+
+  no_raw_nsregularexpression:
+    name: "No Raw NSRegularExpression"
+    regex: '\bNSRegularExpression\s*\('
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/|bitchat/Utils/SafeRegex\.swift)'
+    match_kinds:
+      - identifier
+    message: "Compile app regex patterns through SafeRegex.compile(...) so malformed patterns degrade safely instead of crashing (#1604)."
+    severity: error
+
+  no_nsrange_swift_count:
+    name: "No NSRange Using Swift String.count"
+    regex: 'NSRange\s*\([^)\n]*(?<!\.utf16)\.count\b'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    message: "NSRange requires UTF-16 lengths; use NSRange(str.startIndex..., in: str) or str.utf16.count to avoid multi-byte Unicode crashes."
+    severity: error
+
+  no_production_print:
+    name: "No Raw print/debugPrint/NSLog/dump in Production"
+    regex: '(?<![.\w])(?:Swift\.)?(?:print|debugPrint|NSLog|dump)\s*\('
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/|scripts/|push-gateway/|localPackages/BitLogger/Sources/SecureLogger\.swift)'
+    match_kinds:
+      - identifier
+    message: "Use SecureLogger instead of print/debugPrint/NSLog/dump so sensitive metadata never leaks to device console logs in Release builds."
+    severity: error
+
+  no_icloud_syncable_keychain:
+    name: "Keychain Items Must Stay ThisDeviceOnly and Non-Synchronizable"
+    regex: '\b(?:kSecAttrAccessible(?!AfterFirstUnlockThisDeviceOnly\b|WhenUnlockedThisDeviceOnly\b|WhenPasscodeSetThisDeviceOnly\b|AlwaysThisDeviceOnly\b)[A-Za-z]+|kSecAttrSynchronizable[^\n]*(?:true|kCFBooleanTrue)\b)'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    message: "Keychain items must use a *ThisDeviceOnly accessibility constant and never set kSecAttrSynchronizable to true so private keys and seeds never sync via iCloud Keychain."
+    severity: error
+
+  no_ble_notify_on_connect:
+    name: "No CoreBluetooth Notify-On-Connect Options"
+    regex: '\bCBConnectPeripheralOptionNotifyOn(Connection|Disconnection|Notification)Key\b'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    match_kinds:
+      - identifier
+    message: "Do not pass CBConnectPeripheralOptionNotifyOn* keys; they trigger lock-screen accessory prompts naming the app (#1758)."
+    severity: error
+
+  no_fixed_font_size_in_views:
+    name: "Use Dynamic Type Instead of Fixed Font Sizes in Views"
+    regex: '(?:\.font\s*\(\s*(?:Font)?\.system|\bFont\.system)\s*\(\s*size:'
+    included: '/bitchat/Views/'
+    # GlobeRenderer draws map labels inside a Canvas scaled to globe radius.
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/|/bitchat/Views/Globe/GlobeRenderer\.swift$)'
+    message: "Use .bitchatFont(...) or semantic Font text styles instead of fixed Font.system(size:) so Dynamic Type scales cleanly (#2801)."
+    severity: error
+
+  no_high_priority_gesture_in_views:
+    name: "No Ancestor highPriorityGesture in Views"
+    regex: '\.highPriorityGesture\s*\('
+    included: '/bitchat/Views/'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    match_kinds:
+      - identifier
+    message: "Avoid .highPriorityGesture(...) in SwiftUI views; it starves child tap and press-and-hold gestures like mic recording and image reveal (#1402, #1405)."
+    severity: error
+
+  no_bundle_id_nil_test_detection:
+    name: "Use TestEnvironment.isRunningTests"
+    regex: 'Bundle\.main\.bundleIdentifier\s*==\s*nil'
+    excluded: '(Tests/|bitchatTests/|bitchatUITests/)'
+    message: "Use TestEnvironment.isRunningTests instead of checking Bundle.main.bundleIdentifier == nil."
+    severity: error
+
+  no_raw_test_audio_engine:
+    name: "No Real AVAudioEngine in Unit Tests"
+    regex: '\bAVAudioEngine\s*\('
+    included: '/bitchatTests/'
+    match_kinds:
+      - identifier
+    message: "Keep unit tests off real CoreAudio / AVAudioEngine; inject a mock or fake audio backend so headless CI runners never hang (#2329)."
+    severity: error
+
+  no_keychain_shared_in_tests:
+    name: "No KeychainManager.shared in Unit Tests"
+    regex: '\bKeychainManager\.shared\b'
+    included: '/bitchatTests/'
+    match_kinds:
+      - identifier
+    message: "Use MockKeychain instead of KeychainManager.shared in tests so test runs never touch the host login keychain (#1413)."
+    severity: error

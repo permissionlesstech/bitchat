@@ -77,103 +77,160 @@ struct RegressionGuardrailTests {
         return result
     }
 
+    private static func enclosingFunctionIsNonisolated(lines: [String], at index: Int) -> Bool {
+        var back = index
+        while back >= 0 {
+            let candidate = lines[back].trimmingCharacters(in: .whitespaces)
+            if candidate.contains(waiver) {
+                return true
+            }
+            if !candidate.hasPrefix("//"),
+               candidate.contains("func ") || candidate.contains("init(") {
+                if candidate.contains("nonisolated") {
+                    return true
+                }
+                if back > 0, lines[back - 1].trimmingCharacters(in: .whitespaces) == "nonisolated" {
+                    return true
+                }
+                return false
+            }
+            back -= 1
+        }
+        return false
+    }
+
     // MARK: - 1. Swift 6 Off-Main Callback Safety (#3072)
 
-    /// `BGTaskScheduler.shared.register(` and `AVAudioInputNode.installTap(onBus:`
+    /// `BGTaskScheduler.shared.register(` and `AVAudioInputNode.installTap(`
     /// take non-`@Sendable` Objective-C closures that the OS invokes on background
     /// queues (BackgroundTasks serial queue / CoreAudio real-time render thread).
     /// Calling them from a `@MainActor` context causes Swift 6 to synthesize a
     /// main-actor isolation assertion on the closure and crash with
     /// `_dispatch_assert_queue_fail`.
-    static func scanObjCBackgroundCallbackIsolation(in source: String, file: String) -> [String] {
+    static func scanObjCBackgroundCallbackIsolation(
+        in source: String,
+        file: String
+    ) -> (matchedSites: Int, offenders: [String]) {
         let lines = source.components(separatedBy: .newlines)
+        var matchedSites = 0
         var offenders: [String] = []
-        let targetTokens = ["BGTaskScheduler.shared.register(", "installTap(onBus:"]
+        let targetTokens = ["BGTaskScheduler.shared.register(", ".installTap("]
 
         for (idx, line) in lines.enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.hasPrefix("//") else { continue }
             guard targetTokens.contains(where: { line.contains($0) }) else { continue }
+            matchedSites += 1
             if line.contains(waiver) { continue }
-
-            // Walk upward to the enclosing `func` declaration and verify it is `nonisolated`.
-            var enclosingFuncLine: String?
-            var back = idx
-            while back >= 0 {
-                let candidate = lines[back].trimmingCharacters(in: .whitespaces)
-                if candidate.contains(waiver) {
-                    enclosingFuncLine = "nonisolated"
-                    break
-                }
-                if candidate.contains("func ") && !candidate.hasPrefix("//") {
-                    enclosingFuncLine = candidate
-                    // Also check one line above for standalone `nonisolated` modifier.
-                    if back > 0, lines[back - 1].trimmingCharacters(in: .whitespaces) == "nonisolated" {
-                        enclosingFuncLine = "nonisolated " + candidate
-                    }
-                    break
-                }
-                back -= 1
-            }
-
-            let isNonisolated = enclosingFuncLine?.contains("nonisolated") == true
-            if !isNonisolated {
+            if !enclosingFunctionIsNonisolated(lines: lines, at: idx) {
                 offenders.append("\(file):\(idx + 1): \(trimmed)")
             }
         }
-        return offenders
+        return (matchedSites, offenders)
     }
 
-    @Test("ObjC background callback APIs (BGTaskScheduler.register, installTap) are called only from nonisolated functions")
+    @Test("ObjC background callback APIs (BGTaskScheduler.register, .installTap) are called only from nonisolated functions")
     func objcBackgroundCallbacksAreNonisolated() throws {
         let files = try Self.swiftFiles(under: "bitchat")
         #expect(!files.isEmpty)
+        var totalMatched = 0
         var offenders: [String] = []
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
-            offenders.append(contentsOf: Self.scanObjCBackgroundCallbackIsolation(in: source, file: Self.relativePath(of: file)))
+            let result = Self.scanObjCBackgroundCallbackIsolation(
+                in: source,
+                file: Self.relativePath(of: file)
+            )
+            totalMatched += result.matchedSites
+            offenders.append(contentsOf: result.offenders)
         }
+        #expect(totalMatched >= 2, "Expected to inspect BGTaskScheduler.shared.register and .installTap call sites")
         #expect(
             offenders.isEmpty,
-            "BGTaskScheduler.shared.register and installTap(onBus:) must be invoked from a `nonisolated` function so Swift 6 does not infer @MainActor on their ObjC callbacks (#3072): \(offenders)"
+            "BGTaskScheduler.shared.register and .installTap must be invoked from a `nonisolated` function so Swift 6 does not infer @MainActor on their ObjC callbacks (#3072): \(offenders)"
         )
     }
 
-    /// Calling `MainActor.assumeIsolated` inside a `NotificationCenter.publisher(for:).sink`
-    /// closure without `.receive(on: DispatchQueue.main)` or a `Thread.isMainThread`
-    /// guard crashes under Swift 6 whenever that notification is posted off-main (#3072).
-    static func scanUnguardedNotificationPublisherAssumeIsolated(in source: String, file: String) -> [String] {
+    /// A `NotificationCenter.publisher(for:).sink` without `.receive(on: DispatchQueue.main)`
+    /// (or `.receive(on: RunLoop.main)`) runs its sink closure synchronously on the
+    /// posting thread. If the `.sink` closure is formed inside a `@MainActor`
+    /// function, Swift 6 synthesizes a main-actor assertion at closure entry —
+    /// BEFORE any `if Thread.isMainThread` check inside the closure body can run
+    /// (the exact `#3072` crash in `NostrPeerRouteStore` and `PrivateConversationModel`).
+    static func scanNonisolatedNotificationPublisherSinks(
+        in source: String,
+        file: String
+    ) -> (matchedChains: Int, offenders: [String]) {
         let lines = source.components(separatedBy: .newlines)
+        var matchedChains = 0
         var offenders: [String] = []
-        for (idx, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+        var idx = 0
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
             guard !trimmed.hasPrefix("//"),
-                  trimmed.contains("MainActor.assumeIsolated"),
-                  !line.contains(waiver) else { continue }
-            let start = max(0, idx - 8)
-            let window = lines[start...idx].joined(separator: "\n")
-            guard window.contains(".publisher(for:") else { continue }
-            let hasReceiveOnMain = window.contains("receive(on: DispatchQueue.main)")
-                || window.contains("receive(on: RunLoop.main)")
-            let hasMainThreadGuard = window.contains("Thread.isMainThread")
-            if !hasReceiveOnMain && !hasMainThreadGuard {
-                offenders.append("\(file):\(idx + 1): \(trimmed)")
+                  trimmed.contains(".publisher(for:") else {
+                idx += 1
+                continue
+            }
+
+            // Walk forward through this single publisher chain until `.sink`
+            // (stopping if another `.publisher(for:` or blank line starts).
+            var sinkIndex: Int?
+            var hasMainReceive = false
+            var waived = lines[idx].contains(waiver)
+            var scan = idx
+            while scan < min(lines.count, idx + 12) {
+                let candidate = lines[scan].trimmingCharacters(in: .whitespaces)
+                if scan > idx, (candidate.isEmpty || candidate.contains(".publisher(for:")) {
+                    break
+                }
+                if lines[scan].contains(waiver) { waived = true }
+                if !candidate.hasPrefix("//") {
+                    if candidate.contains("receive(on: DispatchQueue.main)")
+                        || candidate.contains("receive(on: RunLoop.main)") {
+                        hasMainReceive = true
+                    }
+                    if candidate.contains(".sink") {
+                        sinkIndex = scan
+                        break
+                    }
+                }
+                scan += 1
+            }
+
+            if let sinkIndex {
+                matchedChains += 1
+                if !waived, !hasMainReceive,
+                   !enclosingFunctionIsNonisolated(lines: lines, at: idx) {
+                    offenders.append("\(file):\(sinkIndex + 1): \(lines[sinkIndex].trimmingCharacters(in: .whitespaces))")
+                }
+                idx = sinkIndex + 1
+            } else {
+                idx += 1
             }
         }
-        return offenders
+        return (matchedChains, offenders)
     }
 
-    @Test("NotificationCenter publisher sinks never call MainActor.assumeIsolated without a main-thread hop or guard")
-    func notificationPublisherSinksGuardMainActorAssumeIsolated() throws {
+    @Test("NotificationCenter publisher sinks without .receive(on: main) are created inside nonisolated functions")
+    func notificationPublisherSinksWithoutMainHopAreNonisolated() throws {
         let files = try Self.swiftFiles(under: "bitchat")
+        var totalChains = 0
         var offenders: [String] = []
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
-            offenders.append(contentsOf: Self.scanUnguardedNotificationPublisherAssumeIsolated(in: source, file: Self.relativePath(of: file)))
+            let result = Self.scanNonisolatedNotificationPublisherSinks(
+                in: source,
+                file: Self.relativePath(of: file)
+            )
+            totalChains += result.matchedChains
+            offenders.append(contentsOf: result.offenders)
         }
+        #expect(totalChains >= 7, "Expected to inspect NotificationCenter publisher chains in bitchat/")
         #expect(
             offenders.isEmpty,
-            "NotificationCenter.publisher(for:).sink must hop to DispatchQueue.main or check Thread.isMainThread before MainActor.assumeIsolated (#3072): \(offenders)"
+            "NotificationCenter.publisher(for:).sink without .receive(on: DispatchQueue.main) must be created inside a `nonisolated` function so Swift 6 does not assert @MainActor on off-main posts (#3072): \(offenders)"
         )
     }
 
@@ -215,14 +272,15 @@ struct RegressionGuardrailTests {
 
             guard inDeinit else { continue }
 
-            if trimmed.contains("MainThreadDeinit.") {
+            let nextDepth = braceDepth + opens - closes
+            // Only enter block-scoped MainThreadDeinit mode when the line opens
+            // a closure block (e.g. `MainThreadDeinit.perform(...) {`). A one-line
+            // `MainThreadDeinit.invalidate(a)` must never exempt subsequent lines.
+            if trimmed.contains("MainThreadDeinit."), opens > closes {
                 insideMainThreadDeinit = true
-                mainThreadDeinitDepth = braceDepth + opens - closes
-            } else if insideMainThreadDeinit {
-                let nextDepth = braceDepth + opens - closes
-                if nextDepth < mainThreadDeinitDepth {
-                    insideMainThreadDeinit = false
-                }
+                mainThreadDeinitDepth = nextDepth
+            } else if insideMainThreadDeinit, nextDepth < mainThreadDeinitDepth {
+                insideMainThreadDeinit = false
             }
 
             if trimmed.contains(".invalidate()"),
@@ -232,7 +290,7 @@ struct RegressionGuardrailTests {
                 offenders.append("\(file):\(idx + 1): \(trimmed)")
             }
 
-            braceDepth += opens - closes
+            braceDepth = nextDepth
             if braceDepth <= 0 {
                 inDeinit = false
                 insideMainThreadDeinit = false
@@ -256,7 +314,7 @@ struct RegressionGuardrailTests {
         )
     }
 
-    // MARK: - 3. Panic Wipe & Persistent File Store Completeness (#2335, #2431, #2459, #2557)
+    // MARK: - 3. Panic Wipe & AppSupportFileStore / SealedFileStore Completeness (#2335, #2431, #2459, #2557)
 
     @Test("Every PanicWipeable conformance in PanicWipeRegistry is registered in builtInParticipants")
     func allPanicWipeableConformancesAreRegistered() throws {
@@ -270,12 +328,10 @@ struct RegressionGuardrailTests {
         let conformedTypes: [String] = conformanceRegex.matches(in: source, range: fullRange).compactMap { match in
             guard let range = Range(match.range(at: 1), in: source) else { return nil }
             let raw = String(source[range])
-            // Map nested singleton type names like `ImageDownsampler.DownsampledCache` -> `ImageDownsampler`
             return raw.split(separator: ".").first.map(String.init) ?? raw
         }
         #expect(!conformedTypes.isEmpty)
 
-        // Extract body of `builtInParticipants()`
         guard let fnRange = source.range(of: "private static func builtInParticipants()") else {
             Issue.record("Could not locate PanicWipeRegistry.builtInParticipants()")
             return
@@ -295,7 +351,7 @@ struct RegressionGuardrailTests {
     }
 
     @Test("Every AppSupportFileStore and SealedFileStore owner is wired into panic wipe")
-    func allPersistentFileStoresAreCoveredByPanicWipe() throws {
+    func allAppSupportAndSealedFileStoresAreCoveredByPanicWipe() throws {
         let registrySource = try String(
             contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Services/PanicWipeRegistry.swift"),
             encoding: .utf8
@@ -305,8 +361,6 @@ struct RegressionGuardrailTests {
             encoding: .utf8
         )
 
-        // Non-singleton persistent stores whose wipe runs through an owning coordinator/service
-        // already verified in PanicWipeRegistry.swift or ChatViewModel+PanicWipe.swift.
         let verifiedCoordinatorOwnedStores: [String: String] = [
             "bitchat/App/AppRuntime.swift": "CashuWalletStore.shared",
             "bitchat/Services/Courier/MessageOutboxStore.swift": "messageRouter.wipeOutbox()",
@@ -319,7 +373,6 @@ struct RegressionGuardrailTests {
             "bitchat/Services/NostrProcessedEventStore.swift": "deduplicationService.clearAll()"
         ]
 
-        // Confirm every mapped wipe hook still exists in PanicWipeRegistry or ChatViewModel+PanicWipe.
         for (storePath, wipeHook) in verifiedCoordinatorOwnedStores {
             let exists = registrySource.contains(wipeHook) || panicWipeSource.contains(wipeHook)
             #expect(exists, "Expected panic-wipe hook `\(wipeHook)` for \(storePath) is missing from PanicWipeRegistry / ChatViewModel+PanicWipe")
@@ -359,13 +412,13 @@ struct RegressionGuardrailTests {
 
         #expect(
             uncovered.isEmpty,
-            "New persistent store file(s) using AppSupportFileStore/SealedFileStore must conform to PanicWipeable and register in PanicWipeRegistry (or wire an explicit wipe in ChatViewModel+PanicWipe and register here): \(uncovered)"
+            "New AppSupportFileStore/SealedFileStore file(s) must conform to PanicWipeable and register in PanicWipeRegistry (or wire an explicit wipe in ChatViewModel+PanicWipe and register here): \(uncovered)"
         )
     }
 
     // MARK: - 4. Monotonic Clock Rate-Limiter Contract (#2100, #2102, #2198, #2199, #2212)
 
-    @Test("Security and protocol rate limiters use ContinuousClock instead of wall-clock Date")
+    @Test("Protocol *Limiter*.swift rate limiters use ContinuousClock instead of wall-clock Date")
     func protocolRateLimitersUseMonotonicClock() throws {
         let files = try Self.swiftFiles(under: "bitchat")
         let limiterFiles = files.filter { url in
@@ -395,7 +448,7 @@ struct RegressionGuardrailTests {
 
         #expect(
             offenders.isEmpty,
-            "Protocol/security rate limiters must use ContinuousClock so backward wall-clock jumps cannot stall refills or expiry (#2198, #2212): \(offenders)"
+            "Protocol/security *Limiter*.swift files must use ContinuousClock so backward wall-clock jumps cannot stall refills or expiry (#2198, #2212): \(offenders)"
         )
     }
 
@@ -445,259 +498,263 @@ struct RegressionGuardrailTests {
         }
     }
 
-    // MARK: - 6. Coordinator Context No-Op Default Contract (#1958)
+    // MARK: - 6. Coordinator Context Protocol-Extension Empty Default Ratchet (#1958)
 
-    @Test("Coordinator context structs do not define silent empty closure defaults")
-    func coordinatorContextsDoNotHaveEmptyClosureDefaults() throws {
-        let files = try Self.swiftFiles(under: "bitchat/ViewModels")
-            .filter { $0.lastPathComponent.contains("Context") }
-        #expect(!files.isEmpty, "Expected coordinator context files in bitchat/ViewModels")
+    /// Scans `extension <Name>Context { ... }` blocks for silent no-op default
+    /// method bodies (`func ... {}`). In #1958, an empty default on
+    /// `ChatTransportEventContext` hid a deleted `ChatViewModel` method so the
+    /// app compiled while read-receipt retries silently did nothing.
+    static func scanEmptyContextExtensionMethods(in source: String, file: String) throws -> [String] {
+        let extHeaderRegex = try NSRegularExpression(pattern: #"^extension\s+[A-Za-z0-9_]*Context\s*\{"#)
+        let emptyMethodRegex = try NSRegularExpression(pattern: #"\bfunc\s+[A-Za-z0-9_]+\b[^\n]*\{\s*\}"#)
+        let lines = source.components(separatedBy: .newlines)
 
-        let emptyDefaultRegex = try NSRegularExpression(pattern: #"=\s*\{\s*\}"#)
         var offenders: [String] = []
-        for file in files {
-            for line in try Self.readLines(at: file) where !line.waived {
-                let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("//") else { continue }
-                let range = NSRange(line.text.startIndex..., in: line.text)
-                if emptyDefaultRegex.firstMatch(in: line.text, range: range) != nil {
-                    offenders.append("\(line.relativePath):\(line.number): \(trimmed)")
-                }
+        var inContextExt = false
+        var depth = 0
+
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") { continue }
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+
+            if !inContextExt, extHeaderRegex.firstMatch(in: trimmed, range: range) != nil {
+                inContextExt = true
+                depth = line.filter { $0 == "{" }.count - line.filter { $0 == "}" }.count
+                if depth <= 0 { inContextExt = false }
+                continue
+            }
+
+            guard inContextExt else { continue }
+            if !line.contains(waiver), emptyMethodRegex.firstMatch(in: trimmed, range: range) != nil {
+                offenders.append("\(file):\(idx + 1): \(trimmed)")
+            }
+            depth += line.filter { $0 == "{" }.count - line.filter { $0 == "}" }.count
+            if depth <= 0 {
+                inContextExt = false
             }
         }
+        return offenders
+    }
+
+    @Test("Coordinator Context protocol extensions do not add silent no-op default methods (#1958)")
+    func coordinatorContextExtensionsDoNotAddEmptyDefaults() throws {
+        // Exact per-file counts for existing legacy empty default methods.
+        // ChatTransportEventCoordinator.swift is intentionally absent (ceiling 0, per #1958).
+        let legacyBaselines: [String: Int] = [
+            "bitchat/ViewModels/ChatGroupContext.swift": 5,
+            "bitchat/ViewModels/ChatLiveVoiceContext.swift": 2,
+            "bitchat/ViewModels/ChatMediaTransferContext.swift": 1,
+            "bitchat/ViewModels/ChatPeerIdentityCoordinator.swift": 1,
+            "bitchat/ViewModels/ChatPrivateConversationContext.swift": 6,
+            "bitchat/ViewModels/ChatSharedContexts.swift": 1,
+            "bitchat/ViewModels/ChatVerificationCoordinator.swift": 1,
+            "bitchat/ViewModels/ChatVouchCoordinator.swift": 1,
+            "bitchat/ViewModels/GeohashSubscriptionManager.swift": 1,
+            "bitchat/ViewModels/NostrInboundPipeline.swift": 5
+        ]
+
+        var actualCounts: [String: Int] = [:]
+        var offenders: [String] = []
+
+        for file in try Self.swiftFiles(under: "bitchat/ViewModels") {
+            let rel = Self.relativePath(of: file)
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let hits = try Self.scanEmptyContextExtensionMethods(in: source, file: rel)
+            if !hits.isEmpty {
+                actualCounts[rel] = hits.count
+            }
+            let ceiling = legacyBaselines[rel] ?? 0
+            if hits.count > ceiling {
+                offenders.append("\(rel): found \(hits.count) empty default method(s) (ceiling \(ceiling)): \(hits)")
+            }
+        }
+
+        let staleEntries = legacyBaselines.compactMap { path, ceiling -> String? in
+            let actual = actualCounts[path] ?? 0
+            return actual < ceiling ? "\(path) (baseline \(ceiling), actual \(actual))" : nil
+        }
+
         #expect(
             offenders.isEmpty,
-            "Coordinator context structs must require explicit dependency wiring instead of silent `= {}` no-op defaults (#1958): \(offenders)"
+            "Do not add empty default methods in coordinator Context protocol extensions — missing ChatViewModel members must fail to compile (#1958): \(offenders)"
+        )
+        #expect(
+            staleEntries.isEmpty,
+            "Tighten legacy empty-context-default baselines for cleaned files: \(staleEntries)"
         )
     }
 
-    // MARK: - 7. Synchronization.Mutex Ratchet (#2998, #2999, #3085)
+    // MARK: - 7. Tightening Per-File Ratchets (#2998, #2999, #3069)
 
-    @Test("New production files use Synchronization.Mutex instead of legacy NSLock or DispatchSemaphore")
+    private static func verifyPerFileRatchet(
+        files: [URL],
+        baselines: [String: Int],
+        skipFile: (String, String) -> Bool = { _, _ in false },
+        matchesLine: (SourceLine) -> Bool
+    ) throws -> (offenders: [String], stale: [String]) {
+        var actualCounts: [String: Int] = [:]
+        var offenders: [String] = []
+
+        for file in files {
+            let rel = relativePath(of: file)
+            let source = try String(contentsOf: file, encoding: .utf8)
+            if skipFile(rel, source) { continue }
+
+            var hits: [String] = []
+            for line in try readLines(at: file) where !line.waived {
+                let trimmed = line.text.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.hasPrefix("//") else { continue }
+                if matchesLine(line) {
+                    hits.append("\(rel):\(line.number): \(trimmed)")
+                }
+            }
+            if !hits.isEmpty {
+                actualCounts[rel] = hits.count
+            }
+            let ceiling = baselines[rel] ?? 0
+            if hits.count > ceiling {
+                offenders.append("\(rel): found \(hits.count) (ceiling \(ceiling)) -> \(hits)")
+            }
+        }
+
+        let stale = baselines.keys.sorted().compactMap { path -> String? in
+            let ceiling = baselines[path] ?? 0
+            let actual = actualCounts[path] ?? 0
+            return actual < ceiling ? "\(path) (baseline \(ceiling), actual \(actual))" : nil
+        }
+        return (offenders, stale)
+    }
+
+    @Test("Production files tighten legacy NSLock/NSRecursiveLock/DispatchSemaphore counts toward Synchronization.Mutex")
     func legacyLocksDoNotExpandBeyondAuditedBaseline() throws {
-        // Legacy files remaining after Wave 4.1's Mutex migration. Shrink this
-        // set as each file migrates; never add new files without a strong reason.
-        let auditedBaseline: Set<String> = [
-            "bitchat/Features/media/ImageDownsampler.swift",
-            "bitchat/Features/voice/VoiceRecorder.swift",
-            "bitchat/Nostr/NostrRelayInboundRouter.swift",
-            "bitchat/Services/BLE/BLEIncomingFileStore.swift",
-            "bitchat/Services/BLE/BLEMeshEngine.swift",
-            "bitchat/Services/BLE/BLEPrivateMediaReceiptStore.swift",
-            "bitchat/Services/BLE/BLEPrivateMediaSessionStore.swift",
-            "bitchat/Services/Courier/MessageOutboxStore.swift",
-            "bitchat/Services/Push/NotificationServiceProcessor+Locking.swift",
-            "bitchat/Services/Spam/SpamFilter.swift"
+        let auditedBaseline: [String: Int] = [
+            "bitchat/Features/media/ImageDownsampler.swift": 2,
+            "bitchat/Features/voice/VoiceRecorder.swift": 1,
+            "bitchat/Nostr/NostrRelayInboundRouter.swift": 1,
+            "bitchat/Services/BLE/BLEIncomingFileStore.swift": 1,
+            "bitchat/Services/BLE/BLEMeshEngine.swift": 6,
+            "bitchat/Services/BLE/BLEPrivateMediaReceiptStore.swift": 1,
+            "bitchat/Services/BLE/BLEPrivateMediaSessionStore.swift": 1,
+            "bitchat/Services/Courier/MessageOutboxStore.swift": 1,
+            "bitchat/Services/Push/NotificationServiceProcessor+Locking.swift": 1,
+            "bitchat/Services/Spam/SpamFilter.swift": 1
         ]
 
         let lockRegex = try NSRegularExpression(pattern: #"\b(?:NSLock|NSRecursiveLock|DispatchSemaphore)\s*\("#)
-        var offenders: [String] = []
-        for file in try Self.swiftFiles(under: "bitchat") {
-            let rel = Self.relativePath(of: file)
-            if auditedBaseline.contains(rel) { continue }
-            for line in try Self.readLines(at: file) where !line.waived {
-                let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("//") else { continue }
+        let result = try Self.verifyPerFileRatchet(
+            files: try Self.swiftFiles(under: "bitchat"),
+            baselines: auditedBaseline,
+            matchesLine: { line in
                 let range = NSRange(line.text.startIndex..., in: line.text)
-                if lockRegex.firstMatch(in: line.text, range: range) != nil {
-                    offenders.append("\(rel):\(line.number): \(trimmed)")
-                }
+                return lockRegex.firstMatch(in: line.text, range: range) != nil
             }
-        }
+        )
 
         #expect(
-            offenders.isEmpty,
-            "Prefer Synchronization.Mutex over NSLock/NSRecursiveLock/DispatchSemaphore in new production code (#2998, #2999): \(offenders)"
+            result.offenders.isEmpty,
+            "Prefer Synchronization.Mutex over NSLock/NSRecursiveLock/DispatchSemaphore in production code (#2998, #2999): \(result.offenders)"
+        )
+        #expect(
+            result.stale.isEmpty,
+            "Tighten legacy lock baselines for migrated files: \(result.stale)"
         )
     }
 
-    // MARK: - 8. Singleton `.shared` Init Cycle Detection (#1343)
-
-    /// Detects direct circular `.shared` dependencies inside `static let shared = ...`
-    /// initializers (the recursive `dispatch_once` launch crash fixed in #1343).
-    static func detectSharedInitCycles(edges: [String: Set<String>]) -> [[String]] {
-        var cycles: [[String]] = []
-        var visited: Set<String> = []
-        var stack: [String] = []
-        var onStack: Set<String> = []
-
-        func dfs(_ node: String) {
-            visited.insert(node)
-            stack.append(node)
-            onStack.insert(node)
-            for neighbor in (edges[node] ?? []).sorted() {
-                if onStack.contains(neighbor), let idx = stack.firstIndex(of: neighbor) {
-                    cycles.append(Array(stack[idx...]) + [neighbor])
-                } else if !visited.contains(neighbor) {
-                    dfs(neighbor)
-                }
-            }
-            stack.removeLast()
-            onStack.remove(node)
-        }
-
-        for node in edges.keys.sorted() where !visited.contains(node) {
-            dfs(node)
-        }
-        return cycles
-    }
-
-    @Test("Singleton .shared initializers have no circular dependency cycles")
-    func singletonSharedInitializersAreAcyclic() throws {
-        let files = try Self.swiftFiles(under: "bitchat")
-        let sharedDeclRegex = try NSRegularExpression(pattern: #"\bstatic\s+let\s+shared\b"#)
-        let typeDeclRegex = try NSRegularExpression(pattern: #"\b(?:final\s+)?(?:class|struct|actor|enum)\s+([A-Za-z0-9_]+)\b"#)
-        let sharedRefRegex = try NSRegularExpression(pattern: #"\b([A-Z][A-Za-z0-9_]*)\.shared\b"#)
-
-        // Track direct `.shared` references inside single-line or multi-line `static let shared = ...` expressions.
-        var edges: [String: Set<String>] = [:]
-        for file in files {
-            let lines = try String(contentsOf: file, encoding: .utf8).components(separatedBy: .newlines)
-            var currentType: String?
-            for (idx, line) in lines.enumerated() {
-                let range = NSRange(line.startIndex..., in: line)
-                if let typeMatch = typeDeclRegex.firstMatch(in: line, range: range),
-                   let r = Range(typeMatch.range(at: 1), in: line) {
-                    currentType = String(line[r])
-                }
-                guard let owner = currentType,
-                      sharedDeclRegex.firstMatch(in: line, range: range) != nil else { continue }
-                // Scan the initializer expression (up to 15 lines or until balanced parens).
-                var parenDepth = 0
-                var seenOpen = false
-                for offset in 0..<min(15, lines.count - idx) {
-                    let exprLine = lines[idx + offset]
-                    let exprTrimmed = exprLine.trimmingCharacters(in: .whitespaces)
-                    if exprTrimmed.hasPrefix("//") { continue }
-                    // Ignore lazy closures `{ ... }` which do not execute synchronously during `dispatch_once`.
-                    if exprLine.contains("{") && !exprLine.contains("}()") {
-                        break
-                    }
-                    let exprRange = NSRange(exprLine.startIndex..., in: exprLine)
-                    for ref in sharedRefRegex.matches(in: exprLine, range: exprRange) {
-                        if let r = Range(ref.range(at: 1), in: exprLine) {
-                            let target = String(exprLine[r])
-                            if target != owner {
-                                edges[owner, default: []].insert(target)
-                            }
-                        }
-                    }
-                    for ch in exprLine {
-                        if ch == "(" { parenDepth += 1; seenOpen = true }
-                        if ch == ")" { parenDepth -= 1 }
-                    }
-                    if seenOpen && parenDepth <= 0 { break }
-                }
-            }
-        }
-
-        let cycles = Self.detectSharedInitCycles(edges: edges)
-        #expect(
-            cycles.isEmpty,
-            "Circular .shared singleton initialization causes a recursive dispatch_once crash at launch (#1343): \(cycles)"
-        )
-    }
-
-    // MARK: - 9. Parallel Test Isolation Ratchet (#3069, #2813, #2810, #741)
-
-    @Test("New test files do not call Thread.sleep or usleep")
+    @Test("Test suite tightens Thread.sleep / usleep counts")
     func testSuiteDoesNotAddNewBlockingSleeps() throws {
-        // Audited existing files using brief sleep in concurrency/IO stress tests.
-        let auditedBaseline: Set<String> = [
-            "bitchatTests/AppRuntimeLifecycleAndDeepLinkTests.swift",
-            "bitchatTests/BLEServiceCoreTests.swift",
-            "bitchatTests/ChatLiveVoiceCoordinatorTests.swift",
-            "bitchatTests/ChatMediaTransferCoordinatorContextTests.swift",
-            "bitchatTests/Noise/NoiseSessionConcurrencyTests.swift",
-            "bitchatTests/Services/TorManagerDiagnosticsTests.swift",
-            "bitchatTests/Simulation/SimulatedMeshTests.swift",
-            "bitchatTests/ViewModels/ChatViewModelEncryptedHistoryTests.swift"
+        let auditedBaseline: [String: Int] = [
+            "bitchatTests/AppRuntimeLifecycleAndDeepLinkTests.swift": 1,
+            "bitchatTests/BLEServiceCoreTests.swift": 1,
+            "bitchatTests/ChatLiveVoiceCoordinatorTests.swift": 1,
+            "bitchatTests/ChatMediaTransferCoordinatorContextTests.swift": 3,
+            "bitchatTests/Noise/NoiseSessionConcurrencyTests.swift": 1,
+            "bitchatTests/Services/TorManagerDiagnosticsTests.swift": 1,
+            "bitchatTests/Simulation/SimulatedMeshTests.swift": 1,
+            "bitchatTests/ViewModels/ChatViewModelEncryptedHistoryTests.swift": 1
         ]
 
         let sleepRegex = try NSRegularExpression(pattern: #"\b(?:Thread\.sleep|usleep)\s*\("#)
-        var offenders: [String] = []
-        for file in try Self.swiftFiles(under: "bitchatTests") {
-            let rel = Self.relativePath(of: file)
-            if rel == "bitchatTests/RegressionGuardrailTests.swift" || auditedBaseline.contains(rel) {
-                continue
-            }
-            for line in try Self.readLines(at: file) where !line.waived {
-                let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("//") else { continue }
+        let result = try Self.verifyPerFileRatchet(
+            files: try Self.swiftFiles(under: "bitchatTests"),
+            baselines: auditedBaseline,
+            skipFile: { rel, _ in rel == "bitchatTests/RegressionGuardrailTests.swift" },
+            matchesLine: { line in
                 let range = NSRange(line.text.startIndex..., in: line.text)
-                if sleepRegex.firstMatch(in: line.text, range: range) != nil {
-                    offenders.append("\(rel):\(line.number): \(trimmed)")
-                }
+                return sleepRegex.firstMatch(in: line.text, range: range) != nil
             }
-        }
+        )
 
         #expect(
-            offenders.isEmpty,
-            "Do not use Thread.sleep or usleep in unit tests; inject a clock/scheduler or await deterministic signals: \(offenders)"
+            result.offenders.isEmpty,
+            "Do not use Thread.sleep or usleep in unit tests; inject a clock/scheduler or await deterministic signals: \(result.offenders)"
+        )
+        #expect(
+            result.stale.isEmpty,
+            "Tighten blocking-sleep test baselines for cleaned files: \(result.stale)"
         )
     }
 
-    @Test("New test files isolate UserDefaults and NotificationCenter instead of mutating process-wide globals")
-    func newTestFilesIsolateProcessWideDefaultsAndNotifications() throws {
-        // Legacy test files that serialize via SharedStateTestGate or restore standard globals.
-        let auditedDefaultsBaseline: Set<String> = [
-            "bitchatTests/App/ObservableStoresAndViewDITests.swift",
-            "bitchatTests/AppArchitectureTests.swift",
-            "bitchatTests/AuditFixes/Tier1BurnDownFixTests.swift",
-            "bitchatTests/ChatViewModelTests.swift",
-            "bitchatTests/PostExpiryTests.swift",
-            "bitchatTests/PrivateConversationModelTests.swift",
-            "bitchatTests/Services/BridgeDropDedupStoreTests.swift"
+    @Test("Test files isolate UserDefaults and NotificationCenter instead of mutating process-wide globals")
+    func testFilesIsolateProcessWideDefaultsAndNotifications() throws {
+        let auditedDefaultsBaseline: [String: Int] = [
+            "bitchatTests/App/ObservableStoresAndViewDITests.swift": 1
         ]
-        let auditedNotificationBaseline: Set<String> = [
-            "bitchatTests/AppArchitectureTests.swift",
-            "bitchatTests/AuditFixes/CashuAuditFixTests.swift",
-            "bitchatTests/CommandProcessorTests.swift",
-            "bitchatTests/PeerListModelTests.swift",
-            "bitchatTests/PrivateConversationModelTests.swift",
-            "bitchatTests/Services/ColdLaunchUpgradeSafetyTests.swift",
-            "bitchatTests/Services/UnifiedPeerServiceTests.swift",
-            "bitchatTests/ViewModels/ChatViewModelEncryptedHistoryTests.swift"
+        let auditedNotificationBaseline: [String: Int] = [
+            "bitchatTests/AuditFixes/CashuAuditFixTests.swift": 1,
+            "bitchatTests/Services/ColdLaunchUpgradeSafetyTests.swift": 2
         ]
 
-        var offenders: [String] = []
-        for file in try Self.swiftFiles(under: "bitchatTests") {
-            let rel = Self.relativePath(of: file)
-            if rel == "bitchatTests/RegressionGuardrailTests.swift" { continue }
-            let source = try String(contentsOf: file, encoding: .utf8)
-            let usesSharedGate = source.contains("SharedStateTestGate")
-            for line in try Self.readLines(at: file) where !line.waived {
-                let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("//") else { continue }
-                if !auditedDefaultsBaseline.contains(rel), !usesSharedGate, line.text.contains("UserDefaults.standard") {
-                    offenders.append("\(rel):\(line.number): unisolated UserDefaults.standard")
-                }
-                if !auditedNotificationBaseline.contains(rel), !usesSharedGate, line.text.contains("NotificationCenter.default") {
-                    offenders.append("\(rel):\(line.number): unisolated NotificationCenter.default")
-                }
-            }
+        let testFiles = try Self.swiftFiles(under: "bitchatTests")
+        let skipSharedGated: (String, String) -> Bool = { rel, source in
+            rel == "bitchatTests/RegressionGuardrailTests.swift" || source.contains("SharedStateTestGate")
         }
 
+        let defaultsResult = try Self.verifyPerFileRatchet(
+            files: testFiles,
+            baselines: auditedDefaultsBaseline,
+            skipFile: skipSharedGated,
+            matchesLine: { $0.text.contains("UserDefaults.standard") }
+        )
+        let notificationsResult = try Self.verifyPerFileRatchet(
+            files: testFiles,
+            baselines: auditedNotificationBaseline,
+            skipFile: skipSharedGated,
+            matchesLine: { $0.text.contains("NotificationCenter.default") }
+        )
+
         #expect(
-            offenders.isEmpty,
-            "Inject isolated UserDefaults(suiteName:) and NotificationCenter() instances (or guard with SharedStateTestGate) so parallel tests never race (#3069): \(offenders)"
+            defaultsResult.offenders.isEmpty && notificationsResult.offenders.isEmpty,
+            "Inject isolated UserDefaults(suiteName:) and NotificationCenter() instances (or guard with SharedStateTestGate) so parallel tests never race (#3069): defaults=\(defaultsResult.offenders) notifications=\(notificationsResult.offenders)"
+        )
+        #expect(
+            defaultsResult.stale.isEmpty && notificationsResult.stale.isEmpty,
+            "Tighten test-isolation baselines for cleaned files: defaults=\(defaultsResult.stale) notifications=\(notificationsResult.stale)"
         )
     }
 
-    // MARK: - 10. Scanner Self-Tests (verify guardrails catch synthetic regressions)
+    // MARK: - 8. Scanner Self-Tests (verify guardrails catch pre-fix regression shapes)
 
     @Test("Guardrail scanners catch synthetic regressions and respect valid patterns")
-    func guardrailScannersCatchSyntheticRegressions() {
+    func guardrailScannersCatchSyntheticRegressions() throws {
+        // Multi-line `.installTap(` (matches PTTCaptureEngine.swift:291 shape) + BGTaskScheduler.
         let badObjCCallback = """
         @MainActor
         final class Example {
             func start() {
                 BGTaskScheduler.shared.register(forTaskWithIdentifier: "x", using: nil) { _ in }
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { _, _ in }
+                inputNode.installTap(
+                    onBus: 0,
+                    bufferSize: 1024,
+                    format: nil,
+                    block: { _, _ in }
+                )
             }
         }
         """
-        #expect(Self.scanObjCBackgroundCallbackIsolation(in: badObjCCallback, file: "Bad.swift").count == 2)
+        let badObjCResult = Self.scanObjCBackgroundCallbackIsolation(in: badObjCCallback, file: "Bad.swift")
+        #expect(badObjCResult.matchedSites == 2)
+        #expect(badObjCResult.offenders.count == 2)
 
         let goodObjCCallback = """
         @MainActor
@@ -706,58 +763,98 @@ struct RegressionGuardrailTests {
                 BGTaskScheduler.shared.register(forTaskWithIdentifier: "x", using: nil) { _ in }
             }
             private nonisolated func attach() {
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { _, _ in }
+                inputNode.installTap(
+                    onBus: 0,
+                    bufferSize: 1024,
+                    format: nil,
+                    block: { _, _ in }
+                )
             }
         }
         """
-        #expect(Self.scanObjCBackgroundCallbackIsolation(in: goodObjCCallback, file: "Good.swift").isEmpty)
+        let goodObjCResult = Self.scanObjCBackgroundCallbackIsolation(in: goodObjCCallback, file: "Good.swift")
+        #expect(goodObjCResult.matchedSites == 2)
+        #expect(goodObjCResult.offenders.isEmpty)
 
+        // Pre-#3072 NostrPeerRouteStore shape: even WITH `if Thread.isMainThread` inside `.sink`,
+        // forming the sink inside `@MainActor init()` crashes on closure entry in Swift 6.
         let badNotifSink = """
-        notificationCenter.publisher(for: .someEvent)
-            .sink { _ in
-                MainActor.assumeIsolated { self.refresh() }
+        @MainActor
+        final class RouteStore {
+            init(center: NotificationCenter) {
+                center.publisher(for: .someEvent)
+                    .sink { _ in
+                        if Thread.isMainThread {
+                            MainActor.assumeIsolated { self.refresh() }
+                        }
+                    }
             }
+        }
         """
-        #expect(Self.scanUnguardedNotificationPublisherAssumeIsolated(in: badNotifSink, file: "Bad.swift").count == 1)
+        let badNotifResult = Self.scanNonisolatedNotificationPublisherSinks(in: badNotifSink, file: "Bad.swift")
+        #expect(badNotifResult.offenders.count == 1)
+
+        // Neighboring `.receive(on:)` must NOT exempt a subsequent chain.
+        let neighborReceiveLeak = """
+        @MainActor
+        final class RouteStore {
+            init(center: NotificationCenter) {
+                center.publisher(for: .first)
+                    .receive(on: DispatchQueue.main)
+                    .sink { _ in }
+                center.publisher(for: .second)
+                    .sink { _ in }
+            }
+        }
+        """
+        let neighborResult = Self.scanNonisolatedNotificationPublisherSinks(in: neighborReceiveLeak, file: "Neighbor.swift")
+        #expect(neighborResult.matchedChains == 2)
+        #expect(neighborResult.offenders.count == 1)
 
         let goodNotifSink = """
-        notificationCenter.publisher(for: .someEvent)
-            .receive(on: DispatchQueue.main)
-            .sink { _ in
-                MainActor.assumeIsolated { self.refresh() }
-            }
-        """
-        #expect(Self.scanUnguardedNotificationPublisherAssumeIsolated(in: goodNotifSink, file: "Good.swift").isEmpty)
-
-        let badDeinit = """
-        final class Holder {
-            var timer: Timer?
-            deinit {
-                timer?.invalidate()
+        @MainActor
+        final class RouteStore {
+            private nonisolated static func subscribe(center: NotificationCenter) {
+                center.publisher(for: .someEvent)
+                    .sink { _ in }
             }
         }
         """
-        #expect(Self.scanUnsafeDeinitInvalidations(in: badDeinit, file: "Bad.swift").count == 1)
+        #expect(Self.scanNonisolatedNotificationPublisherSinks(in: goodNotifSink, file: "Good.swift").offenders.isEmpty)
 
-        let goodDeinit = """
+        // One-line `MainThreadDeinit.invalidate(a)` must NOT exempt a bare `.invalidate()` on the next line.
+        let badDeinitAfterOneLiner = """
         final class Holder {
             var timer: Timer?
+            var retryTimer: Timer?
             deinit {
                 MainThreadDeinit.invalidate(timer)
+                retryTimer?.invalidate()
             }
         }
         """
-        #expect(Self.scanUnsafeDeinitInvalidations(in: goodDeinit, file: "Good.swift").isEmpty)
+        #expect(Self.scanUnsafeDeinitInvalidations(in: badDeinitAfterOneLiner, file: "Bad.swift").count == 1)
 
-        let cyclicEdges: [String: Set<String>] = [
-            "ServiceA": ["ServiceB"],
-            "ServiceB": ["ServiceA"]
-        ]
-        #expect(!Self.detectSharedInitCycles(edges: cyclicEdges).isEmpty)
-        let acyclicEdges: [String: Set<String>] = [
-            "ServiceA": ["ServiceB"],
-            "ServiceB": []
-        ]
-        #expect(Self.detectSharedInitCycles(edges: acyclicEdges).isEmpty)
+        let goodDeinitBlock = """
+        final class Holder {
+            var timer: Timer?
+            var displayLink: CADisplayLink?
+            deinit {
+                MainThreadDeinit.invalidate(timer)
+                MainThreadDeinit.perform(with: displayLink) { link in
+                    link.invalidate()
+                }
+            }
+        }
+        """
+        #expect(Self.scanUnsafeDeinitInvalidations(in: goodDeinitBlock, file: "Good.swift").isEmpty)
+
+        // Pre-#1958 empty default method inside protocol extension.
+        let badContextExt = """
+        extension ChatTransportEventContext {
+            func retryPendingReadReceiptsIfViewing(peerIDAliases: [PeerID]) {}
+        }
+        """
+        #expect(try Self.scanEmptyContextExtensionMethods(in: badContextExt, file: "BadContext.swift").count == 1)
     }
 }

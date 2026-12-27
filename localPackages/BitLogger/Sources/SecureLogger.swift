@@ -52,7 +52,6 @@ func os_log(_ message: StaticString, log: OSLog, type: OSLogType, _ args: CVarAr
         .replacingOccurrences(of: "%{private}@", with: "%@")
     let formatted = String(format: format, arguments: args)
     let timestamp = secureLoggerFallbackFormatter.string(from: Date())
-    // swiftlint:disable:next no_production_print
     print("[\(timestamp)] [\(log.subsystem)::\(log.category)] [\(type.description)] \(formatted)")
 }
 #endif

@@ -14,20 +14,28 @@ final class PostExpiryTests: XCTestCase {
     private let legacyGeoKey = "bitchat.postExpiry.lastUsed"
     private let meshKey = "bitchat.postExpiry.lastUsedMesh"
     private var suiteName = ""
-    private var defaults = UserDefaults(suiteName: "PostExpiryTests.placeholder") ?? .standard
+    private var isolatedDefaults: UserDefaults?
 
-    override func setUp() {
-        super.setUp()
-        suiteName = "PostExpiryTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName) ?? .standard
+    private var defaults: UserDefaults {
+        guard let isolatedDefaults else {
+            preconditionFailure("PostExpiryTests.setUpWithError() must initialize isolatedDefaults before test execution")
+        }
+        return isolatedDefaults
     }
 
-    override func tearDown() {
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        suiteName = "PostExpiryTests.\(UUID().uuidString)"
+        isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+
+    override func tearDownWithError() throws {
         if !suiteName.isEmpty {
-            defaults.removePersistentDomain(forName: suiteName)
+            isolatedDefaults?.removePersistentDomain(forName: suiteName)
         }
+        isolatedDefaults = nil
         suiteName = ""
-        super.tearDown()
+        try super.tearDownWithError()
     }
 
     func test_optionsOrderAndDurations() {

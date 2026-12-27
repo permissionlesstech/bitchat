@@ -109,7 +109,6 @@ final class BLEService: NSObject, @unchecked Sendable {
             // exists yet that main could be sync-waiting on, so this cannot
             // pair into a cycle. Everything after init caches main-actor
             // state instead (see scheduleBluetoothStatusSample).
-            // swiftlint:disable:next no_dispatch_main_sync
             DispatchQueue.main.sync {
                 MainActor.assumeIsolated {
                     engine.isAppActive = UIApplication.shared.applicationState == .active

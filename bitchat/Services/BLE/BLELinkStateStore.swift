@@ -293,9 +293,8 @@ final class BLELinkStateStore: @unchecked Sendable {
         _ body: (inout BLEPeripheralLinkState) -> Result
     ) -> Result {
         assertOwned()
-        let existing = peripherals.removeValue(forKey: peripheralID)
-        let existed = existing != nil
-        var state = existing ?? makeDefault()
+        let existed = peripherals[peripheralID] != nil
+        var state = peripherals.removeValue(forKey: peripheralID) ?? makeDefault()
         let before = existed ? BLEPeripheralLinkSnapshot(from: state) : nil
         let result = body(&state)
         let after = BLEPeripheralLinkSnapshot(from: state)

@@ -557,7 +557,6 @@ final class NoiseHandshakeState {
     private var localStaticPrivate: Curve25519.KeyAgreement.PrivateKey?
     private var localStaticPublic: Curve25519.KeyAgreement.PublicKey?
     private var localEphemeralPrivate: Curve25519.KeyAgreement.PrivateKey?
-    private var localEphemeralPublic: Curve25519.KeyAgreement.PublicKey?
     
     private var remoteStaticPublic: Curve25519.KeyAgreement.PublicKey?
     private var remoteEphemeralPublic: Curve25519.KeyAgreement.PublicKey?
@@ -641,7 +640,6 @@ final class NoiseHandshakeState {
                 }
                 let ephemeralPublic = ephemeralPrivate.publicKey
                 localEphemeralPrivate = ephemeralPrivate
-                localEphemeralPublic = ephemeralPublic
                 messageBuffer.append(ephemeralPublic.rawRepresentation)
                 symmetricState.mixHash(ephemeralPublic.rawRepresentation)
                 

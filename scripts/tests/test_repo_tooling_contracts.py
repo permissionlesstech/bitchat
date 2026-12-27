@@ -28,12 +28,18 @@ DOCKERIGNORE = REPOSITORY_ROOT / ".dockerignore"
 JUSTFILE = REPOSITORY_ROOT / "Justfile"
 RELEASE_XCCONFIG = REPOSITORY_ROOT / "Configs/Release.xcconfig"
 SWIFTLINT_CONFIG = REPOSITORY_ROOT / ".swiftlint.yml"
+SWIFTLINT_GUARDRAILS_CONFIG = REPOSITORY_ROOT / ".swiftlint-guardrails.yml"
 SWIFTLINT_PROD_CONFIG = REPOSITORY_ROOT / ".swiftlint-production.yml"
 
 
 def extract_workflow_job_timeouts(text: str) -> dict[str, bool]:
-    """Return {job_id: has_timeout_minutes} for each job in a GitHub Actions workflow."""
+    """Return {job_id: has_timeout_minutes} for each non-reusable job in a workflow.
+
+    GitHub Actions forbids `timeout-minutes` on reusable workflow caller jobs
+    (those with a job-level `uses:` key), so those jobs are exempt.
+    """
     jobs: dict[str, bool] = {}
+    reusable_jobs: set[str] = set()
     in_jobs = False
     current_job: str | None = None
     for line in text.splitlines():
@@ -49,9 +55,11 @@ def extract_workflow_job_timeouts(text: str) -> dict[str, bool]:
         if job_match:
             current_job = job_match.group(1)
             jobs[current_job] = False
+        elif current_job is not None and re.match(r"^    uses:\s*\S+", line):
+            reusable_jobs.add(current_job)
         elif current_job is not None and re.match(r"^    timeout-minutes:\s*\d+", line):
             jobs[current_job] = True
-    return jobs
+    return {job_id: has_timeout for job_id, has_timeout in jobs.items() if job_id not in reusable_jobs}
 
 
 class WorkflowReliabilityContractTests(unittest.TestCase):
@@ -79,6 +87,8 @@ class WorkflowReliabilityContractTests(unittest.TestCase):
             "  good:\n"
             "    runs-on: ubuntu-latest\n"
             "    timeout-minutes: 10\n"
+            "  reusable:\n"
+            "    uses: ./.github/workflows/other.yml\n"
             "  bad:\n"
             "    runs-on: ubuntu-latest\n"
         )
@@ -108,11 +118,16 @@ class WorkflowReliabilityContractTests(unittest.TestCase):
                     "push-gateway tests must run with --no-parallel in CI to avoid cooperative-pool starvation (#3091)",
                 )
 
-    def test_swiftlint_job_runs_root_and_production_configs_strictly(self) -> None:
+    def test_swiftlint_job_runs_root_guardrails_and_production_configs_strictly(self) -> None:
         text = SWIFT_TESTS_WORKFLOW.read_text(encoding="utf-8")
         self.assertTrue(SWIFTLINT_CONFIG.exists())
+        self.assertTrue(SWIFTLINT_GUARDRAILS_CONFIG.exists())
         self.assertTrue(SWIFTLINT_PROD_CONFIG.exists())
         self.assertIn("swiftlint lint --strict --reporter github-actions-logging", text)
+        self.assertIn(
+            "swiftlint lint --strict --config .swiftlint-guardrails.yml --reporter github-actions-logging",
+            text,
+        )
         self.assertIn(
             "swiftlint lint --strict --config .swiftlint-production.yml --reporter github-actions-logging",
             text,
