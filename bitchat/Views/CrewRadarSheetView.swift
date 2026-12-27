@@ -2,7 +2,7 @@
 // CrewRadarSheetView.swift
 // bitchat
 //
-// The crew radar: who needs help, sharing the live location, where everyone is,
+// The crew radar: where everyone is, who needs help, sharing the live location,
 // and checking in. Pins are end-to-end encrypted to the group, come over
 // Bluetooth mesh or Nostr, and are kept in memory only.
 //
@@ -34,6 +34,7 @@ struct CrewRadarSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @ThemedPalette private var palette
+    @CrewAlertColor private var alertColor
 
     @State private var compass = CrewHeadingProvider()
     @State private var turnsWithPhone = true
@@ -118,19 +119,20 @@ struct CrewRadarSheetView: View {
         )
         let orientation = CrewRadarOrientation(heading: compass.heading, turnsWithPhone: turnsWithPhone)
         let blocker = CrewLocationBlocker(locationManager)
+        let others = scene.members.filter { $0.urgentStatus == nil }
         return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach(scene.urgent) { member in
-                    if let status = member.urgentStatus {
-                        CrewAlertCard(
-                            member: member,
-                            status: status,
-                            isMeasuredFromUs: scene.center?.isOwn == true,
-                            orientation: orientation,
-                            missingPosition: isStealthMode ? nil : blocker?.message ?? CrewRadarText.locating,
-                            now: now
-                        )
-                    }
+            VStack(alignment: .leading, spacing: 16) {
+                radar(scene, orientation: orientation, isLocating: !isStealthMode && blocker == nil)
+                if !scene.urgent.isEmpty {
+                    CrewMemberSection(
+                        title: CrewRadarText.status(.needHelp),
+                        icon: "exclamationmark.triangle.fill",
+                        iconColor: alertColor,
+                        members: scene.urgent,
+                        color: color,
+                        orientation: orientation,
+                        now: now
+                    )
                 }
                 CrewShareCard(
                     share: share,
@@ -143,78 +145,84 @@ struct CrewRadarSheetView: View {
                     onStop: { radarStore.stopSharing(with: group.groupID) },
                     onResolveBlocker: { resolve(blocker) }
                 )
-                radarCard(scene, orientation: orientation, isLocating: !isStealthMode && blocker == nil)
-                CrewMembersCard(
-                    scene: scene,
-                    orientation: orientation,
-                    crewName: group.name,
-                    ownNickname: group.members.first { $0.fingerprint == ownFingerprint }?.nickname ?? CrewRadarText.you,
-                    ownColor: ownColor,
-                    color: color,
-                    ownAccuracyMeters: ownFix.map { UInt16(min(65_535, max(1, $0.accuracyMeters.rounded(.up)))) },
-                    isSharing: share != nil,
-                    offersShare: Self.offersShare(
-                        ownPin: scene.ownPin,
-                        isSharing: share != nil,
-                        isStealthMode: isStealthMode
-                    ),
-                    hasCheckInFailed: checkInFailedAt.map { now.timeIntervalSince($0) < Self.failureSeconds } ?? false,
-                    now: now,
-                    onCheckIn: checkIn,
-                    onHoldSOS: { send(.sos) },
-                    onStartShare: { startSharing(for: duration) }
-                )
+                if !others.isEmpty {
+                    CrewMemberSection(
+                        title: CrewRadarText.crew,
+                        icon: "person.3.fill",
+                        iconColor: palette.accent,
+                        count: others.count,
+                        members: others,
+                        color: color,
+                        orientation: orientation,
+                        now: now
+                    )
+                }
                 Label(CrewRadarText.footer, systemImage: "lock.fill")
                     .bitchatFont(size: 11)
                     .foregroundColor(palette.secondary)
                     .frame(maxWidth: .infinity)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 24)
+            .padding(.bottom, 12)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            CrewCheckInBar(
+                ownStatus: scene.ownPin?.checkIn?.status,
+                isSharing: share != nil,
+                hasFailed: checkInFailedAt.map { now.timeIntervalSince($0) < Self.failureSeconds } ?? false,
+                offersShare: Self.offersShare(
+                    ownPin: scene.ownPin,
+                    isSharing: share != nil,
+                    isStealthMode: isStealthMode
+                ),
+                crewName: group.name,
+                onCheckIn: checkIn,
+                onHoldSOS: { send(.sos) },
+                onStartShare: { startSharing(for: duration) }
+            )
         }
     }
 
     // MARK: - Radar
 
-    private func radarCard(
+    private func radar(
         _ scene: CrewRadarScene,
         orientation: CrewRadarOrientation,
         isLocating: Bool
     ) -> some View {
-        ThemedCard(padding: 10, spacing: 6) {
-            ZStack(alignment: .topTrailing) {
-                CrewRadarDial(scene: scene, orientation: orientation, ownColor: ownColor, color: color)
-                    .aspectRatio(1, contentMode: .fit)
-                    .frame(maxWidth: 420)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(Text(verbatim: scene.accessibilitySummary(heading: compass.heading)))
-                if compass.heading != nil { compassChip }
-            }
+        VStack(spacing: 4) {
+            CrewRadarDial(scene: scene, orientation: orientation, color: color)
+                .frame(height: 288)
+                .frame(maxWidth: 460)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: scene.accessibilitySummary(heading: compass.heading)))
+                .overlay(alignment: .bottomTrailing) {
+                    if compass.heading != nil { compassButton.padding(.bottom, 6) }
+                }
+                .frame(maxWidth: .infinity)
             if let note = Self.note(for: scene, isLocating: isLocating) {
                 Text(verbatim: note)
                     .bitchatFont(size: 12)
                     .foregroundColor(palette.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
             }
         }
     }
 
-    private var compassChip: some View {
+    private var compassButton: some View {
         Button {
             withAnimation(.easeInOut(duration: 0.35)) { turnsWithPhone.toggle() }
         } label: {
-            Label(CrewRadarText.compass, systemImage: "location.north.line")
-                .bitchatFont(size: 12, weight: .semibold)
+            Image(systemName: turnsWithPhone ? "location.north.line.fill" : "location.north.line")
+                .font(.bitchatSystem(size: 16, weight: .semibold))
                 .foregroundColor(turnsWithPhone ? palette.accent : palette.secondary)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 30)
-                .background(Capsule().fill((turnsWithPhone ? palette.accent : palette.secondary).opacity(0.14)))
-                .contentShape(Rectangle().inset(by: -8))
+                .frame(width: 44, height: 44)
+                .crewFloatingCapsule()
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .accessibilityLabel(CrewRadarText.compass)
         .accessibilityAddTraits(turnsWithPhone ? [.isToggle, .isSelected] : .isToggle)
     }
 
@@ -232,8 +240,6 @@ struct CrewRadarSheetView: View {
     static func offersShare(ownPin: CrewMemberPin?, isSharing: Bool, isStealthMode: Bool) -> Bool {
         ownPin?.urgentStatus != nil && !isSharing && !isStealthMode
     }
-
-    private var ownColor: Color { PeerColorContrast.selfColor(isDark: isDark) }
 
     private func color(of member: CrewRadarScene.Member) -> Color {
         // The same ID the group chat gives this member's messages.

@@ -3,8 +3,8 @@
 // bitchat
 //
 // The math behind the crew radar: what it is centered on, how far it reaches,
-// how compass readings turn it, and what its beam does. No views in here, so
-// that all of it can be tested.
+// and how compass readings turn it. No views in here, so that all of it can be
+// tested.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -162,44 +162,5 @@ enum CrewHeading {
     static func smooth(previous: Double?, reading: Double) -> Double {
         guard let previous else { return normalize(reading) }
         return normalize(previous + shortestTurn(from: previous, to: reading) * smoothing)
-    }
-}
-
-/// Where the radar's beam is, and how the ping it sets off grows and fades.
-enum CrewRadarSweep {
-    static let turnSeconds: TimeInterval = 8
-    /// Where the beam starts, and where it rests with Reduce Motion.
-    static let startDegrees = 40.0
-    static let pingSeconds: TimeInterval = 2
-    private static let secondRingDelay: TimeInterval = 0.3
-
-    struct Ring: Equatable {
-        /// How far the ring has spread and how visible it still is, `0...1`.
-        let spread: Double
-        let alpha: Double
-    }
-
-    /// The beam on screen, in degrees clockwise from up.
-    static func beam(at elapsed: TimeInterval) -> Double {
-        CrewHeading.normalize(startDegrees + elapsed.truncatingRemainder(dividingBy: turnSeconds) * 360 / turnSeconds)
-    }
-
-    /// How long ago the beam passed something at `angle` on screen.
-    static func secondsSincePassing(_ angle: Double, at elapsed: TimeInterval) -> TimeInterval? {
-        let since = CrewHeading.normalize(beam(at: elapsed) - angle) / 360 * turnSeconds
-        // Not passed yet since the beam started.
-        return since <= elapsed ? since : nil
-    }
-
-    /// The rings to draw that long after the beam passed: two, the second fainter.
-    static func rings(since seconds: TimeInterval) -> [Ring] {
-        [ring(since: seconds, peak: 0.95), ring(since: seconds - secondRingDelay, peak: 0.6)].compactMap { $0 }
-    }
-
-    private static func ring(since seconds: TimeInterval, peak: Double) -> Ring? {
-        let duration = pingSeconds - secondRingDelay
-        guard seconds >= 0, seconds < duration else { return nil }
-        let left = 1 - seconds / duration
-        return Ring(spread: 1 - left * left * left, alpha: left * peak)
     }
 }

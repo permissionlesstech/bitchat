@@ -140279,7 +140279,7 @@
       }
     },
     "crew.alert.need_help": {
-      "comment": "Alert in the crew radar and the group chat; %@ is a member's name",
+      "comment": "Alert in the group chat; %@ is a member's name",
       "extractionState": "manual",
       "localizations": {
         "am": {
@@ -140651,7 +140651,7 @@
       }
     },
     "crew.alert.sos": {
-      "comment": "Alert in the crew radar and the group chat; %@ is a member's name",
+      "comment": "Alert in the group chat; %@ is a member's name",
       "extractionState": "manual",
       "localizations": {
         "am": {
@@ -141395,7 +141395,7 @@
       }
     },
     "crew.checkin.hint": {
-      "comment": "Below the check-in buttons while no location is shared",
+      "comment": "VoiceOver hint of the check-in buttons while no location is shared",
       "extractionState": "manual",
       "localizations": {
         "am": {
@@ -141767,7 +141767,7 @@
       }
     },
     "crew.checkin.hint_location": {
-      "comment": "Below the check-in buttons while the live location is shared",
+      "comment": "VoiceOver hint of the check-in buttons while the live location is shared",
       "extractionState": "manual",
       "localizations": {
         "am": {
@@ -142134,378 +142134,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "回報會連同你的位置一起送出。"
-          }
-        }
-      }
-    },
-    "crew.compass.e": {
-      "comment": "Compass letter for east",
-      "extractionState": "manual",
-      "localizations": {
-        "am": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ም"
-          }
-        },
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ق"
-          }
-        },
-        "az": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ş"
-          }
-        },
-        "be": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "У"
-          }
-        },
-        "bg": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "И"
-          }
-        },
-        "bn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "পূ"
-          }
-        },
-        "ckb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ڕۆهە"
-          }
-        },
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "V"
-          }
-        },
-        "da": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ø"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Α"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "es-419": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "fa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ق"
-          }
-        },
-        "fi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "I"
-          }
-        },
-        "fil": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "gu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "પૂ"
-          }
-        },
-        "ha": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "G"
-          }
-        },
-        "he": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "מז׳"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "पू"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "I"
-          }
-        },
-        "hu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "K"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "T"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "東"
-          }
-        },
-        "ka": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ა"
-          }
-        },
-        "kk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ш"
-          }
-        },
-        "km": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ក"
-          }
-        },
-        "kn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ಪೂ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "동"
-          }
-        },
-        "ml": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "കി"
-          }
-        },
-        "mr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "पू"
-          }
-        },
-        "ms": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "T"
-          }
-        },
-        "my": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ရှေ့"
-          }
-        },
-        "nb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ø"
-          }
-        },
-        "ne": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "पू"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "pa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ਪੂ"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "ps": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "خ"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "L"
-          }
-        },
-        "pt-PT": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "ro": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "В"
-          }
-        },
-        "si": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "නැ"
-          }
-        },
-        "sr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "И"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ö"
-          }
-        },
-        "sw": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "M"
-          }
-        },
-        "ta": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "கி"
-          }
-        },
-        "te": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "తూ"
-          }
-        },
-        "th": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "D"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Сх"
-          }
-        },
-        "ur": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "مشرق"
-          }
-        },
-        "uz": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shq"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Đ"
-          }
-        },
-        "zh-HK": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "東"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "东"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "東"
           }
         }
       }
@@ -142878,750 +142506,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "北"
-          }
-        }
-      }
-    },
-    "crew.compass.s": {
-      "comment": "Compass letter for south",
-      "extractionState": "manual",
-      "localizations": {
-        "am": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ደ"
-          }
-        },
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ج"
-          }
-        },
-        "az": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "C"
-          }
-        },
-        "be": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Пд"
-          }
-        },
-        "bg": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ю"
-          }
-        },
-        "bn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "দ"
-          }
-        },
-        "ckb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "باش"
-          }
-        },
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "J"
-          }
-        },
-        "da": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ν"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "es-419": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "fa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ج"
-          }
-        },
-        "fi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "E"
-          }
-        },
-        "fil": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "T"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "gu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "દ"
-          }
-        },
-        "ha": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "K"
-          }
-        },
-        "he": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ד׳"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "द"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "J"
-          }
-        },
-        "hu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "D"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "南"
-          }
-        },
-        "ka": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ს"
-          }
-        },
-        "kk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "О"
-          }
-        },
-        "km": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ត"
-          }
-        },
-        "kn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ದ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "남"
-          }
-        },
-        "ml": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "തെ"
-          }
-        },
-        "mr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "द"
-          }
-        },
-        "ms": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "my": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "တောင်"
-          }
-        },
-        "nb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "ne": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "द"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Z"
-          }
-        },
-        "pa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ਦ"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "ps": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "س"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "pt-PT": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "ro": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ю"
-          }
-        },
-        "si": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ද"
-          }
-        },
-        "sr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ј"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "sw": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "ta": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "தெ"
-          }
-        },
-        "te": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ద"
-          }
-        },
-        "th": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "S"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "G"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Пд"
-          }
-        },
-        "ur": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "جنوب"
-          }
-        },
-        "uz": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "J"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "N"
-          }
-        },
-        "zh-HK": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "南"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "南"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "南"
-          }
-        }
-      }
-    },
-    "crew.compass.w": {
-      "comment": "Compass letter for west",
-      "extractionState": "manual",
-      "localizations": {
-        "am": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ም"
-          }
-        },
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "غ"
-          }
-        },
-        "az": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Q"
-          }
-        },
-        "be": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "З"
-          }
-        },
-        "bg": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "З"
-          }
-        },
-        "bn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "প"
-          }
-        },
-        "ckb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ڕۆئا"
-          }
-        },
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Z"
-          }
-        },
-        "da": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "V"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "W"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Δ"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "W"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "es-419": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "fa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "غ"
-          }
-        },
-        "fi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "L"
-          }
-        },
-        "fil": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "K"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "gu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "પ"
-          }
-        },
-        "ha": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Y"
-          }
-        },
-        "he": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "מע׳"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "प"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Z"
-          }
-        },
-        "hu": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ny"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "B"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "西"
-          }
-        },
-        "ka": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "დ"
-          }
-        },
-        "kk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Б"
-          }
-        },
-        "km": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ល"
-          }
-        },
-        "kn": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ಪ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "서"
-          }
-        },
-        "ml": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "പ"
-          }
-        },
-        "mr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "प"
-          }
-        },
-        "ms": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "B"
-          }
-        },
-        "my": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "နောက်"
-          }
-        },
-        "nb": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "V"
-          }
-        },
-        "ne": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "प"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "W"
-          }
-        },
-        "pa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ਪ"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "W"
-          }
-        },
-        "ps": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ل"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "pt-PT": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O"
-          }
-        },
-        "ro": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "V"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "З"
-          }
-        },
-        "si": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "බ"
-          }
-        },
-        "sr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "З"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "V"
-          }
-        },
-        "sw": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "G"
-          }
-        },
-        "ta": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "மே"
-          }
-        },
-        "te": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ప"
-          }
-        },
-        "th": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "W"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "B"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Зх"
-          }
-        },
-        "ur": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "مغرب"
-          }
-        },
-        "uz": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "G‘"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "T"
-          }
-        },
-        "zh-HK": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "西"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "西"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "西"
           }
         }
       }
@@ -156646,374 +155530,374 @@
         }
       }
     },
-    "crew.share.interval": {
-      "comment": "Below the switch that shares the live location; %@ is a duration such as 10 seconds",
+    "crew.share.duration": {
+      "comment": "How long the live location is shared, before a value such as 1 h, 3 h or 52 min left",
       "extractionState": "manual",
       "localizations": {
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በየ%@ ይዘምናል"
+            "value": "ቆይታ"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "تحديث كل %@"
+            "value": "المدة"
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yenilənmə aralığı: %@"
+            "value": "Müddət"
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Інтэрвал абнаўлення: %@"
+            "value": "Працягласць"
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Обновява се на всеки %@"
+            "value": "Продължителност"
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ পর পর আপডেট হয়"
+            "value": "সময়কাল"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "هەر %@ نوێ دەبێتەوە"
+            "value": "ماوە"
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Interval aktualizace: %@"
+            "value": "Doba"
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Opdateres hvert %@"
+            "value": "Varighed"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktualisiert alle %@"
+            "value": "Dauer"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ενημέρωση κάθε %@"
+            "value": "Διάρκεια"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Updates every %@"
+            "value": "Duration"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Se actualiza cada %@"
+            "value": "Duración"
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Se actualiza cada %@"
+            "value": "Duración"
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "به‌روزرسانی هر %@"
+            "value": "مدت"
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Päivitysväli: %@"
+            "value": "Kesto"
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nag-a-update kada %@"
+            "value": "Tagal"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Actualisée toutes les %@"
+            "value": "Durée"
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "દર %@ અપડેટ"
+            "value": "સમયગાળો"
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ana sabuntawa duk %@"
+            "value": "Tsawon lokaci"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מתעדכן כל %@"
+            "value": "משך"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "हर %@ में अपडेट"
+            "value": "अवधि"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Interval ažuriranja: %@"
+            "value": "Trajanje"
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Frissítés gyakorisága: %@"
+            "value": "Időtartam"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Diperbarui setiap %@"
+            "value": "Durasi"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Si aggiorna ogni %@"
+            "value": "Durata"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ごとに更新"
+            "value": "期間"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "განახლების ინტერვალი: %@"
+            "value": "ხანგრძლივობა"
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Жаңарту аралығы: %@"
+            "value": "Ұзақтығы"
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "ធ្វើបច្ចុប្បន្នភាពរៀងរាល់ %@"
+            "value": "រយៈពេល"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ಪ್ರತಿ %@ ಗೆ ಅಪ್‌ಡೇಟ್"
+            "value": "ಅವಧಿ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@마다 업데이트"
+            "value": "기간"
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "ഓരോ %@ കൂടുമ്പോൾ അപ്‌ഡേറ്റ്"
+            "value": "ദൈർഘ്യം"
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "दर %@ अपडेट"
+            "value": "कालावधी"
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dikemas kini setiap %@"
+            "value": "Tempoh"
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ တိုင်း အပ်ဒိတ်လုပ်သည်"
+            "value": "ကြာချိန်"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Oppdateres hvert %@"
+            "value": "Varighet"
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "हरेक %@ मा अपडेट हुन्छ"
+            "value": "अवधि"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Elke %@ bijgewerkt"
+            "value": "Duur"
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "ਹਰ %@ ਅੱਪਡੇਟ"
+            "value": "ਮਿਆਦ"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktualizacja co %@"
+            "value": "Czas trwania"
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "هر %@ تازه کېږي"
+            "value": "موده"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Atualiza a cada %@"
+            "value": "Duração"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Atualiza a cada %@"
+            "value": "Duração"
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Actualizare la fiecare %@"
+            "value": "Durată"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Обновляется раз в %@"
+            "value": "Длительность"
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "සෑම %@ වරක් යාවත්කාලීන වේ"
+            "value": "කාලය"
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Интервал ажурирања: %@"
+            "value": "Трајање"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uppdateringsintervall: %@"
+            "value": "Varaktighet"
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Husasishwa kila %@"
+            "value": "Muda"
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "புதுப்பிக்கும் இடைவெளி: %@"
+            "value": "கால அளவு"
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "ప్రతి %@ కు అప్‌డేట్"
+            "value": "వ్యవధి"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "อัปเดตทุก %@"
+            "value": "ระยะเวลา"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ arayla güncellenir"
+            "value": "Süre"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Оновлюється раз на %@"
+            "value": "Тривалість"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "ہر %@ بعد اپ ڈیٹ"
+            "value": "دورانیہ"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yangilanish oralig‘i: %@"
+            "value": "Davomiyligi"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cập nhật mỗi %@"
+            "value": "Thời lượng"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "每 %@更新一次"
+            "value": "時長"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "每 %@更新一次"
+            "value": "时长"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "每 %@更新一次"
+            "value": "時間長度"
           }
         }
       }
@@ -161850,6 +160734,378 @@
           "stringUnit": {
             "state": "translated",
             "value": "按住即可發出 SOS"
+          }
+        }
+      }
+    },
+    "crew.sos.hold_short": {
+      "comment": "Below SOS on a small round button: press and hold it. One short word",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ተጭነው ይያዙ"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اضغط مطوّلًا"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Basıb saxla"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Утрымлівайце"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Задръжте"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "চেপে ধরুন"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دایبگرە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Podržte"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Halten"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Κρατήστε"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mantén"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mantén"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "نگه دارید"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pidä"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I-hold"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maintenir"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "દબાવી રાખો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Riƙe"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לחיצה ארוכה"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "दबाए रखें"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Držite"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tartsd"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tahan"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tieni"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押し"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გეჭიროთ"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Басып тұрыңыз"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សង្កត់"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಒತ್ತಿ ಹಿಡಿಯಿರಿ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "길게 누르기"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "അമർത്തിപ്പിടിക്കുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "दाबून ठेवा"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tahan"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဖိထားပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "थिचिराख्नुहोस्"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Houd vast"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਦਬਾ ਕੇ ਰੱਖੋ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Przytrzymaj"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ونیسئ"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Segure"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manter"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ține apăsat"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Удерживайте"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "අල්ලාගෙන සිටින්න"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Држите"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Håll in"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shikilia"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "அழுத்திப் பிடி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "నొక్కి పట్టుకోండి"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กดค้าง"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Basılı tut"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Утримуйте"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دبائے رکھیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bosib turing"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Giữ"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住"
           }
         }
       }

@@ -296,36 +296,20 @@ struct CrewRadarLayoutTests {
         }
     }
 
-    @Test func ringDistancesAvoidMarkers() {
+    private func ringAngle(markerAt angle: Double?) -> Double {
         let center = CGPoint(x: 150, y: 150)
-        let angle = CrewRadarLayout.ringLabelAngle(
-            rects: { [CrewRadarLayout.ringLabelRect(center: center, distance: 80, angle: $0, size: CGSize(width: 30, height: 12), gap: 3)] },
-            obstacles: [.init(center: CrewRadarLayout.point(from: center, distance: 90, angle: 135), radius: 20)],
+        return CrewRadarLayout.ringLabelAngle(
+            rects: { [CrewRadarLayout.ringLabelRect(center: center, distance: 80, angle: $0, size: CGSize(width: 30, height: 12))] },
+            obstacles: angle.map { [.init(center: CrewRadarLayout.point(from: center, distance: 90, angle: $0), radius: 20)] } ?? [],
             labels: [],
             bounds: bounds,
             previous: nil
         )
-        #expect(angle == 45)
-    }
-}
-
-struct CrewRadarSweepTests {
-    @Test func beamGoesRoundOnceInEightSeconds() {
-        #expect(CrewRadarSweep.beam(at: 0) == 40)
-        #expect(abs(CrewRadarSweep.beam(at: 2) - 130) < 0.001)
-        #expect(abs(CrewRadarSweep.beam(at: 8) - 40) < 0.001)
     }
 
-    @Test func pingsOnlyWhatTheBeamHasPassed() throws {
-        #expect(CrewRadarSweep.secondsSincePassing(130, at: 1) == nil)
-        let since = try #require(CrewRadarSweep.secondsSincePassing(130, at: 3))
-        #expect(abs(since - 1) < 0.001)
-    }
-
-    @Test func pingsFadeOut() {
-        #expect(CrewRadarSweep.rings(since: 0.1).count == 1)
-        #expect(CrewRadarSweep.rings(since: 0.5).count == 2)
-        #expect(CrewRadarSweep.rings(since: CrewRadarSweep.pingSeconds).isEmpty)
+    @Test func ringDistancesLieBelowUsAndAvoidMarkers() {
+        #expect(ringAngle(markerAt: nil) == 180)
+        #expect(ringAngle(markerAt: 180) == 135)
     }
 }
 

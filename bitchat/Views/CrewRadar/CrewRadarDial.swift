@@ -2,8 +2,8 @@
 // CrewRadarDial.swift
 // bitchat
 //
-// The radar itself: three rings with round distances, a compass around them,
-// everyone's name where they are, and a beam that goes round.
+// The radar itself: three rings with round distances, north, everyone with their
+// name where they are, and us in the middle with a beam where the phone points.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -14,8 +14,6 @@ import SwiftUI
 struct CrewRadarDial: View {
     let scene: CrewRadarScene
     let orientation: CrewRadarOrientation
-    /// Our own marker and everyone else's.
-    let ownColor: Color
     let color: (CrewRadarScene.Member) -> Color
 
     var body: some View {
@@ -23,12 +21,12 @@ struct CrewRadarDial: View {
             markers: markers,
             center: scene.center,
             reach: scene.reach,
-            ownColor: ownColor,
             glide: CrewRadarGlide(points: Dictionary(
                 markers.map { ($0.id, $0.point) },
                 uniquingKeysWith: { first, _ in first }
             )),
-            up: orientation.up
+            up: orientation.up,
+            heading: orientation.heading
         )
         // Moves with new positions. Turning follows the phone without a delay.
         .animation(.easeInOut(duration: 0.4), value: scene)
@@ -112,23 +110,22 @@ private struct CrewRadarDialCanvas: View, Animatable {
     let markers: [CrewRadarMarker]
     let center: CrewRadarCenter?
     let reach: Double
-    let ownColor: Color
     var glide: CrewRadarGlide
     /// The bearing that is up.
     var up: Double
+    /// Where the phone points, or `nil` without a compass.
+    let heading: Double?
 
     nonisolated var animatableData: AnimatablePair<CrewRadarGlide, Double> {
         get { AnimatablePair(glide, up) }
         set { (glide, up) = (newValue.first, newValue.second) }
     }
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
     @CrewAlertColor private var alertColor
     @State private var placement = LabelPlacement()
-    @State private var sweepStart = Date()
 
     /// Which side every label was on, so that names stay put while the radar turns.
     private final class LabelPlacement {
@@ -137,30 +134,28 @@ private struct CrewRadarDialCanvas: View, Animatable {
     }
 
     private enum Metrics {
-        static let margin: CGFloat = 24
-        static let markerRadius: CGFloat = 13
-        static let labelGap: CGFloat = 4
+        static let margin: CGFloat = 20
+        static let markerRadius: CGFloat = 16
+        static let markerBorder: CGFloat = 2.5
+        static let urgentHalo: CGFloat = 28
+        static let labelGap: CGFloat = 1
+        static let selfRadius: CGFloat = 7
+        static let selfBorder: CGFloat = 3
         /// Someone right beside us still stands clear of our own marker.
-        static let nearestToSelf: CGFloat = 26
+        static let nearestToSelf: CGFloat = 30
+        /// How far the beam shows where the phone points.
+        static let beamLength: CGFloat = 46
+        static let beamHalfWidth = 30.0
     }
 
     private var isDark: Bool { colorScheme == .dark }
 
     var body: some View {
-        ZStack {
-            Canvas { context, size in
-                drawDial(in: &context, Dial(size: size))
-            }
-            TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
-                Canvas { context, size in
-                    // Reduce Motion: the beam rests and nothing pings.
-                    let elapsed = reduceMotion ? 0 : timeline.date.timeIntervalSince(sweepStart)
-                    drawBeam(in: &context, Dial(size: size), elapsed: elapsed)
-                }
-            }
-            Canvas { context, size in
-                drawMarkers(in: &context, Dial(size: size))
-            }
+        Canvas { context, size in
+            let dial = Dial(size: size)
+            drawDial(in: &context, dial)
+            drawBeam(in: &context, dial)
+            drawMarkers(in: &context, dial)
         }
     }
 
@@ -187,38 +182,47 @@ private struct CrewRadarDialCanvas: View, Animatable {
         .bitchatSystem(size: size, weight: weight, design: theme.bodyFontDesign)
     }
 
+    /// Around everything that stands on the dial.
+    private var borderColor: Color { isDark ? palette.background : .white }
+
     private func drawDial(in context: inout GraphicsContext, _ dial: Dial) {
-        context.fill(dial.circle(dial.radius), with: .color(palette.accent.opacity(isDark ? 0.08 : 0.05)))
-        for ring in 1...CrewRadarScale.ringCount {
-            let isOuter = ring == CrewRadarScale.ringCount
-            context.stroke(
-                dial.circle(dial.radius * CGFloat(ring) / CGFloat(CrewRadarScale.ringCount)),
-                with: .color(palette.accent.opacity(isOuter ? 0.35 : 0.2)),
-                lineWidth: 1
-            )
+        // Each ring lies on the ones around it, so the dial gets darker toward us.
+        for ring in (1...CrewRadarScale.ringCount).reversed() {
+            let circle = dial.circle(dial.radius * CGFloat(ring) / CGFloat(CrewRadarScale.ringCount))
+            context.fill(circle, with: .color(palette.primary.opacity(isDark ? 0.045 : 0.022)))
+            context.stroke(circle, with: .color(palette.primary.opacity(isDark ? 0.14 : 0.10)), lineWidth: 1)
         }
-        for degrees in stride(from: 0.0, to: 360, by: 15) {
-            let isMajor = degrees.truncatingRemainder(dividingBy: 90) == 0
-            var tick = Path()
-            tick.move(to: CrewRadarLayout.point(from: dial.center, distance: dial.radius, angle: degrees - up))
-            tick.addLine(to: CrewRadarLayout.point(
-                from: dial.center, distance: dial.radius - (isMajor ? 9 : 4), angle: degrees - up
-            ))
-            context.stroke(tick, with: .color(palette.accent.opacity(isMajor ? 0.7 : 0.3)), lineWidth: 1)
-        }
-        for (index, letter) in CrewRadarText.compassLetters.enumerated() {
-            let isNorth = index == 0
-            context.draw(
-                Text(verbatim: letter)
-                    .font(font(11, isNorth ? .bold : .semibold))
-                    .foregroundColor(isNorth ? palette.accent : palette.secondary),
-                at: letterCenter(index, in: dial)
-            )
-        }
+        context.draw(
+            Text(verbatim: CrewRadarText.north).font(font(12, .bold)).foregroundColor(alertColor),
+            at: northCenter(in: dial)
+        )
     }
 
-    private func letterCenter(_ index: Int, in dial: Dial) -> CGPoint {
-        CrewRadarLayout.point(from: dial.center, distance: dial.radius + 13, angle: Double(index) * 90 - up)
+    private func northCenter(in dial: Dial) -> CGPoint {
+        CrewRadarLayout.point(from: dial.center, distance: dial.radius + 10, angle: -up)
+    }
+
+    /// Where the phone points, as on a map.
+    private func drawBeam(in context: inout GraphicsContext, _ dial: Dial) {
+        guard let heading, center?.isOwn == true else { return }
+        // Path angles start on the right, compass angles at the top.
+        let middle = heading - up - 90
+        var beam = Path()
+        beam.move(to: dial.center)
+        beam.addArc(
+            center: dial.center,
+            radius: Metrics.beamLength,
+            startAngle: .degrees(middle - Metrics.beamHalfWidth),
+            endAngle: .degrees(middle + Metrics.beamHalfWidth),
+            clockwise: false
+        )
+        beam.closeSubpath()
+        context.fill(beam, with: .radialGradient(
+            Gradient(colors: [.blue.opacity(0.45), .blue.opacity(0)]),
+            center: dial.center,
+            startRadius: Metrics.selfRadius,
+            endRadius: Metrics.beamLength
+        ))
     }
 
     // MARK: - Markers
@@ -242,7 +246,7 @@ private struct CrewRadarDialCanvas: View, Animatable {
         let resolved = zip(markers, points).reversed().map { marker, point in
             let text = context.resolve(
                 Text(verbatim: marker.name)
-                    .font(font(12, marker.isUrgent ? .bold : .semibold))
+                    .font(font(11, marker.isUrgent ? .bold : .semibold))
                     .foregroundColor(marker.isUrgent ? alertColor : palette.primary)
             )
             let size = text.measure(in: dial.bounds.size)
@@ -252,7 +256,9 @@ private struct CrewRadarDialCanvas: View, Animatable {
             CrewRadarLayout.Obstacle(center: point, radius: reach(of: marker))
         }
         if center != nil { obstacles.append(.init(center: dial.center, radius: 12)) }
-        obstacles += (0..<4).map { .init(center: letterCenter($0, in: dial), radius: 8) }
+        obstacles.append(.init(center: northCenter(in: dial), radius: 8))
+        // The compass button lies over this corner.
+        obstacles.append(.init(center: CGPoint(x: dial.bounds.maxX - 20, y: dial.bounds.maxY - 28), radius: 24))
 
         let labels = CrewRadarLayout.placeLabels(
             resolved.map { .init(anchor: $0.point, markerRadius: reach(of: $0.marker), size: $0.size) },
@@ -272,16 +278,15 @@ private struct CrewRadarDialCanvas: View, Animatable {
         }
         for (item, label) in zip(resolved, labels) {
             context.fill(
-                Path(roundedRect: label.rect, cornerRadius: 4),
-                with: .color(palette.background.opacity(0.8))
+                Path(roundedRect: label.rect, cornerRadius: label.rect.height / 2),
+                with: .color(palette.background.opacity(0.6))
             )
             context.draw(item.text, at: CGPoint(x: label.rect.midX, y: label.rect.midY))
         }
     }
 
     private func reach(of marker: CrewRadarMarker) -> CGFloat {
-        if marker.isUrgent { return Metrics.markerRadius * 1.55 }
-        return Metrics.markerRadius + (marker.isPrecise ? 6 : 2)
+        Metrics.markerRadius + (marker.isPrecise ? 6 : Metrics.markerBorder)
     }
 
     private func drawRingDistances(
@@ -305,8 +310,7 @@ private struct CrewRadarDialCanvas: View, Animatable {
                     center: dial.center,
                     distance: dial.radius * CGFloat(index + 1) / CGFloat(CrewRadarScale.ringCount),
                     angle: angle,
-                    size: size,
-                    gap: 3
+                    size: CGSize(width: size.width + 8, height: size.height + 2)
                 )
             }
         }
@@ -315,6 +319,10 @@ private struct CrewRadarDialCanvas: View, Animatable {
         )
         placement.ringAngle = angle
         for (text, rect) in zip(texts, rects(angle)) {
+            context.fill(
+                Path(roundedRect: rect, cornerRadius: rect.height / 2),
+                with: .color(palette.background.opacity(0.85))
+            )
             context.draw(text, at: CGPoint(x: rect.midX, y: rect.midY))
         }
     }
@@ -322,15 +330,9 @@ private struct CrewRadarDialCanvas: View, Animatable {
     private func drawCenter(in context: inout GraphicsContext, _ dial: Dial) {
         switch center {
         case .own(_, _, let isShared):
-            if isShared {
-                context.fill(dial.circle(14), with: .color(ownColor.opacity(0.22)))
-                context.fill(dial.circle(8), with: .color(palette.background))
-                context.fill(dial.circle(6), with: .color(ownColor))
-            } else {
-                drawHollowSelf(in: &context, dial)
-            }
+            drawSelf(in: &context, dial, isShared: isShared)
         case .phone:
-            drawHollowSelf(in: &context, dial)
+            drawSelf(in: &context, dial, isShared: false)
         case .middle:
             var cross = Path()
             for angle in [0.0, 90, 180, 270] {
@@ -343,70 +345,45 @@ private struct CrewRadarDialCanvas: View, Animatable {
         }
     }
 
-    /// Only this phone knows where we are.
-    private func drawHollowSelf(in context: inout GraphicsContext, _ dial: Dial) {
-        context.fill(dial.circle(6), with: .color(palette.background))
-        context.stroke(dial.circle(6), with: .color(ownColor), lineWidth: 2.5)
+    /// Hollow while only this phone knows where we are.
+    private func drawSelf(in context: inout GraphicsContext, _ dial: Dial, isShared: Bool) {
+        drawRaised(dial.circle(Metrics.selfRadius + Metrics.selfBorder), in: context, color: .white)
+        if isShared {
+            context.fill(dial.circle(Metrics.selfRadius), with: .color(.blue))
+        } else {
+            context.stroke(dial.circle(Metrics.selfRadius - 1.5), with: .color(.blue), lineWidth: 3)
+        }
     }
 
     private func draw(_ marker: CrewRadarMarker, at point: CGPoint, in context: inout GraphicsContext, _ dial: Dial) {
         let radius = Metrics.markerRadius
         let color = marker.isUrgent ? alertColor : marker.color
         if marker.isUrgent {
-            context.fill(dial.circle(radius * 2.1, at: point), with: .color(color.opacity(0.18)))
-            context.fill(dial.circle(radius * 1.55, at: point), with: .color(color.opacity(0.35)))
+            context.fill(dial.circle(Metrics.urgentHalo, at: point), with: .color(color.opacity(isDark ? 0.28 : 0.18)))
         }
         if marker.isPrecise {
             var line = Path()
             let angle = atan2(point.x - dial.center.x, dial.center.y - point.y) * 180 / .pi
             // From the edge of our own marker.
-            line.move(to: CrewRadarLayout.point(from: dial.center, distance: 11, angle: angle))
+            line.move(to: CrewRadarLayout.point(from: dial.center, distance: 13, angle: angle))
             line.addLine(to: point)
             context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [0.5, 5]))
             context.stroke(dial.circle(radius + 5, at: point), with: .color(color), lineWidth: 1.5)
         }
-        context.fill(dial.circle(radius + 2, at: point), with: .color(palette.background))
+        drawRaised(dial.circle(radius + Metrics.markerBorder, at: point), in: context, color: borderColor)
         context.fill(dial.circle(radius, at: point), with: .color(color))
         context.draw(
             Text(verbatim: marker.initial)
-                .font(font(12, .bold))
+                .font(font(14, .bold))
                 .foregroundColor(isDark ? .black : .white),
             at: point
         )
     }
 
-    // MARK: - Beam
-
-    private func drawBeam(in context: inout GraphicsContext, _ dial: Dial, elapsed: TimeInterval) {
-        let beam = CrewRadarSweep.beam(at: elapsed)
-        // The gradient starts on the right, so the beam is turned to end there.
-        let tail = Gradient(stops: [
-            .init(color: palette.accent.opacity(0), location: 0),
-            .init(color: palette.accent.opacity(0), location: 250.0 / 360),
-            .init(color: palette.accent.opacity(0.08), location: 310.0 / 360),
-            .init(color: palette.accent.opacity(isDark ? 0.34 : 0.26), location: 1)
-        ])
-        context.fill(
-            dial.circle(dial.radius),
-            with: .conicGradient(tail, center: dial.center, angle: .degrees(beam - 90))
-        )
-        var line = Path()
-        line.move(to: dial.center)
-        line.addLine(to: CrewRadarLayout.point(from: dial.center, distance: dial.radius, angle: beam))
-        context.stroke(line, with: .color(palette.accent.opacity(0.7)), lineWidth: 1.5)
-
-        guard !reduceMotion else { return }
-        for marker in markers where !marker.isCenter {
-            let point = point(of: marker, in: dial)
-            let angle = atan2(point.x - dial.center.x, dial.center.y - point.y) * 180 / .pi
-            guard let since = CrewRadarSweep.secondsSincePassing(angle, at: elapsed) else { continue }
-            for ring in CrewRadarSweep.rings(since: since) {
-                context.stroke(
-                    dial.circle(Metrics.markerRadius * (1 + 0.9 * ring.spread), at: point),
-                    with: .color((marker.isUrgent ? alertColor : marker.color).opacity(ring.alpha)),
-                    lineWidth: 1.75
-                )
-            }
-        }
+    /// With a soft shadow, to lift it off the dial.
+    private func drawRaised(_ path: Path, in context: GraphicsContext, color: Color) {
+        var raised = context
+        raised.addFilter(.shadow(color: .black.opacity(0.2), radius: 3, y: 1))
+        raised.fill(path, with: .color(color))
     }
 }

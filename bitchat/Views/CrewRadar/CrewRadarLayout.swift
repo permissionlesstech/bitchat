@@ -30,9 +30,10 @@ enum CrewRadarLayout {
         case below, above, right, left
     }
 
-    /// Screen angles for the ring distances, clockwise from up; they avoid the
-    /// compass letters of a radar with north up.
-    static let ringLabelAngles: [Double] = [135, 45, 225, 315]
+    /// Screen angles for the ring distances, clockwise from up, in order of
+    /// preference: below us, where a radar with north up has nothing else. Never
+    /// beside us, where they would run into each other.
+    static let ringLabelAngles: [Double] = [180, 135, 225, 45, 315]
 
     /// Puts each label, in order, on the side of its marker where it covers the
     /// least of `obstacles`, of labels placed before it and of what lies outside
@@ -69,14 +70,13 @@ enum CrewRadarLayout {
         }
     }
 
-    /// A ring distance beside the ring line, where the ring crosses `angle`.
+    /// A ring distance on the ring line, where the ring crosses `angle`.
     static func ringLabelRect(
-        center: CGPoint, distance: CGFloat, angle: Double, size: CGSize, gap: CGFloat
+        center: CGPoint, distance: CGFloat, angle: Double, size: CGSize
     ) -> CGRect {
         let point = self.point(from: center, distance: distance, angle: angle)
-        let isOnRight = point.x >= center.x
         return CGRect(
-            x: isOnRight ? point.x + gap : point.x - gap - size.width,
+            x: point.x - size.width / 2,
             y: point.y - size.height / 2,
             width: size.width,
             height: size.height

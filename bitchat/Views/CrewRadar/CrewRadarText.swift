@@ -27,16 +27,6 @@ enum CrewRadarText {
         String(localized: "crew.share.title", defaultValue: "Share live location", comment: "Switch that shares the live location with the crew")
     }
 
-    static var shareInterval: String {
-        let interval = Duration.seconds(CrewLocationSharer.updateInterval)
-            .formatted(.units(allowed: [.seconds], width: .wide))
-        return String(
-            format: String(localized: "crew.share.interval", defaultValue: "Updates every %@", comment: "Below the switch that shares the live location; %@ is a duration such as 10 seconds"),
-            locale: .current,
-            interval
-        )
-    }
-
     static var shareNote: String {
         let fades = Duration.seconds(CrewLocationSharer.pinTTLSeconds)
             .formatted(.units(allowed: [.minutes], width: .abbreviated))
@@ -45,6 +35,10 @@ enum CrewRadarText {
             locale: .current,
             fades
         )
+    }
+
+    static var duration: String {
+        String(localized: "crew.share.duration", defaultValue: "Duration", comment: "How long the live location is shared, before a value such as 1 h, 3 h or 52 min left")
     }
 
     static func durationLabel(_ duration: CrewShareDuration) -> String {
@@ -175,14 +169,9 @@ enum CrewRadarText {
         )
     }
 
-    /// The letters around the dial: north, east, south, west.
-    static var compassLetters: [String] {
-        [
-            String(localized: "crew.compass.n", defaultValue: "N", comment: "Compass letter for north"),
-            String(localized: "crew.compass.e", defaultValue: "E", comment: "Compass letter for east"),
-            String(localized: "crew.compass.s", defaultValue: "S", comment: "Compass letter for south"),
-            String(localized: "crew.compass.w", defaultValue: "W", comment: "Compass letter for west")
-        ]
+    /// The letter that marks north on the dial.
+    static var north: String {
+        String(localized: "crew.compass.n", defaultValue: "N", comment: "Compass letter for north")
     }
 
     /// The spelled out direction, such as southeast.
@@ -203,10 +192,6 @@ enum CrewRadarText {
 
     static var crew: String {
         String(localized: "crew.members.title", defaultValue: "Crew", comment: "Header above the list of crew members")
-    }
-
-    static var you: String {
-        String(localized: "geohash_people.state.you")
     }
 
     static var notCheckedIn: String {
@@ -252,8 +237,8 @@ enum CrewRadarText {
 
     static func alert(_ status: CrewCheckInStatus, nickname: String) -> String {
         let format = status == .sos
-            ? String(localized: "crew.alert.sos", defaultValue: "%@ sent SOS", comment: "Alert in the crew radar and the group chat; %@ is a member's name")
-            : String(localized: "crew.alert.need_help", defaultValue: "%@ needs help", comment: "Alert in the crew radar and the group chat; %@ is a member's name")
+            ? String(localized: "crew.alert.sos", defaultValue: "%@ sent SOS", comment: "Alert in the group chat; %@ is a member's name")
+            : String(localized: "crew.alert.need_help", defaultValue: "%@ needs help", comment: "Alert in the group chat; %@ is a member's name")
         return String(format: format, locale: .current, nickname)
     }
 
@@ -270,8 +255,8 @@ enum CrewRadarText {
 
     static func checkInHint(withLocation: Bool) -> String {
         withLocation
-            ? String(localized: "crew.checkin.hint_location", defaultValue: "Check-ins are sent with your location.", comment: "Below the check-in buttons while the live location is shared")
-            : String(localized: "crew.checkin.hint", defaultValue: "Check-ins are sent as a message.", comment: "Below the check-in buttons while no location is shared")
+            ? String(localized: "crew.checkin.hint_location", defaultValue: "Check-ins are sent with your location.", comment: "VoiceOver hint of the check-in buttons while the live location is shared")
+            : String(localized: "crew.checkin.hint", defaultValue: "Check-ins are sent as a message.", comment: "VoiceOver hint of the check-in buttons while no location is shared")
     }
 
     static var checkInFailed: String {
@@ -280,6 +265,10 @@ enum CrewRadarText {
 
     static var holdForSOS: String {
         String(localized: "crew.sos.hold", defaultValue: "Hold for SOS", comment: "Button that sends SOS to the crew once it is held for 1.5 seconds")
+    }
+
+    static var hold: String {
+        String(localized: "crew.sos.hold_short", defaultValue: "Hold", comment: "Below SOS on a small round button: press and hold it. One short word")
     }
 
     static func confirmTitle(_ status: CrewCheckInStatus) -> String {
