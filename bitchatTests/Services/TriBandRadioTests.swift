@@ -1991,6 +1991,169 @@ struct UWBRangingServiceTests {
         updated.stopAllSessions(notifyPeers: false)
     }
 
+    @Test func outOfOrderRotatedCrewRadarInitiationConvergesAgainstUpdatedAndLegacyPeers() async throws {
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let groupID = Data(repeating: 0x46, count: 16)
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+
+        // 1. Updated sender -> Updated receiver under Noise out-of-order delivery (retry A2 arrives
+        //    BEFORE obsolete A1, even on a frozen clock): monotonic outbound timestamps + Subcase B
+        //    same-purpose timestamp fence drop obsolete A1 so both stay on A2 <-> B1.
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        var aCounter = 0
+        let backendA = MockUWBBackend()
+        backendA.tokenGenerator = {
+            aCounter += 1
+            return Data("alice-rot-\(aCounter)".utf8)
+        }
+        let backendB = MockUWBBackend()
+        backendB.tokenToReturn = Data("bob-rot-1".utf8)
+
+        let alice = UWBRangingService(
+            backend: backendA,
+            now: { fixedDate },
+            userDefaults: defaultsA,
+            crewRadarRetryDelaySeconds: 0.03
+        )
+        let bob = UWBRangingService(
+            backend: backendB,
+            now: { fixedDate },
+            userDefaults: defaultsB
+        )
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+        alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
+        alice.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && gid == groupID }
+        bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
+        bob.isPeerAuthorizedForCrewRanging = { peer, gid in peer == aliceID && gid == groupID }
+
+        var aToBQueue: [Data] = []
+        var bToAQueue: [Data] = []
+        alice.sendHandshakePayload = { payload, _ in aToBQueue.append(payload) }
+        bob.sendHandshakePayload = { payload, _ in bToAQueue.append(payload) }
+
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        let rotated = await TestHelpers.waitUntil { aToBQueue.count == 2 }
+        #expect(rotated)
+        let initA1 = aToBQueue[0]
+        let retryA2 = aToBQueue[1]
+        let decodedA1 = try #require(UWBHandshakePayload.decode(initA1))
+        let decodedA2 = try #require(UWBHandshakePayload.decode(retryA2))
+        #expect(decodedA2.timestampMs > decodedA1.timestampMs)
+
+        // Deliver retry A2 FIRST, then obsolete A1 SECOND.
+        bob.handleInboundHandshakePayload(retryA2, from: aliceID)
+        #expect(backendB.ranPeers.count == 1)
+        #expect(backendB.ranPeers.last?.1 == Data("alice-rot-2".utf8))
+        #expect(bToAQueue.count == 1)
+
+        bob.handleInboundHandshakePayload(initA1, from: aliceID)
+        #expect(backendB.ranPeers.count == 1)
+        #expect(backendB.ranPeers.last?.1 == Data("alice-rot-2".utf8))
+        #expect(bToAQueue.count == 1)
+
+        alice.handleInboundHandshakePayload(bToAQueue.removeFirst(), from: bobID)
+        #expect(backendA.ranPeers.count == 1)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-rot-1".utf8))
+
+        // 2. Updated sender -> Legacy peer without timestamp fencing (both idle AND awaiting late-open)
+        //    under out-of-order delivery (retry A2 arrives BEFORE obsolete A1): legacy overwrites with
+        //    obsolete A1 and replies echoing retired n1 -> updated sender sends one single-use repair
+        //    with active A2 so both converge cleanly on A2 <-> B1 with zero loop.
+        for startLegacyAwaiting in [false, true] {
+            let dA = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: dA)
+            var tokIdx = 0
+            let bA = MockUWBBackend()
+            bA.tokenGenerator = {
+                tokIdx += 1
+                return Data("alice-leg-\(startLegacyAwaiting)-\(tokIdx)".utf8)
+            }
+            let sender = UWBRangingService(
+                backend: bA,
+                now: { fixedDate },
+                userDefaults: dA,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            sender.setEnabled(true)
+            sender.hasEstablishedNoiseSession = { _ in true }
+            sender.peerSupportsUWB = { _ in true }
+            sender.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && gid == groupID }
+
+            var legacyHasSession = startLegacyAwaiting
+            var legacyRemoteToken: Data?
+            let legacyLocalToken = Data("legacy-bob-\(startLegacyAwaiting)".utf8)
+            var toLegacy: [Data] = []
+            var toSender: [Data] = []
+            sender.sendHandshakePayload = { payload, _ in toLegacy.append(payload) }
+
+            let deliverToLegacy: (Data) -> Void = { raw in
+                guard let p = UWBHandshakePayload.decode(raw),
+                      p.purpose == .crewRadar,
+                      p.groupID == groupID else { return }
+                if legacyHasSession {
+                    if legacyRemoteToken == nil {
+                        // Legacy awaiting Subcase A consumes token without replying.
+                        legacyRemoteToken = p.discoveryTokenData
+                        return
+                    }
+                    // Legacy Subcase B has no timestamp fence; any different token overwrites and replies.
+                    guard p.inReplyToNonce == nil, legacyRemoteToken != p.discoveryTokenData else { return }
+                    legacyRemoteToken = p.discoveryTokenData
+                } else {
+                    legacyHasSession = true
+                    legacyRemoteToken = p.discoveryTokenData
+                }
+                if let reply = UWBHandshakePayload(
+                    purpose: .crewRadar,
+                    discoveryTokenData: legacyLocalToken,
+                    challengeNonce: nil,
+                    inReplyToNonce: p.challengeNonce,
+                    groupID: groupID,
+                    timestampMs: 1_765_000_500_000
+                ) {
+                    toSender.append(reply.encode())
+                }
+            }
+
+            #expect(sender.startCrewRanging(with: bobID, groupID: groupID))
+            let senderRotated = await TestHelpers.waitUntil { toLegacy.count == 2 }
+            #expect(senderRotated)
+            let obsoleteA1 = toLegacy.removeFirst()
+            let freshA2 = toLegacy.removeFirst()
+
+            // Deliver fresh A2 FIRST, then obsolete A1 SECOND (worst-case Noise reordering).
+            deliverToLegacy(freshA2)
+            deliverToLegacy(obsoleteA1)
+            #expect(legacyRemoteToken == Data("alice-leg-\(startLegacyAwaiting)-1".utf8))
+
+            // Drain all messages in bounded steps until quiescent.
+            var steps = 0
+            while (!toSender.isEmpty || !toLegacy.isEmpty) && steps < 10 {
+                steps += 1
+                if !toSender.isEmpty {
+                    sender.handleInboundHandshakePayload(toSender.removeFirst(), from: bobID)
+                }
+                if !toLegacy.isEmpty {
+                    deliverToLegacy(toLegacy.removeFirst())
+                }
+            }
+
+            #expect(toSender.isEmpty && toLegacy.isEmpty)
+            #expect(legacyRemoteToken == Data("alice-leg-\(startLegacyAwaiting)-2".utf8))
+            #expect(bA.ranPeers.count == 1)
+            #expect(bA.ranPeers.last?.1 == legacyLocalToken)
+            sender.stopAllSessions(notifyPeers: false)
+        }
+    }
+
     @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {
         let defaultsA = makeIsolatedDefaults()
         let defaultsB = makeIsolatedDefaults()

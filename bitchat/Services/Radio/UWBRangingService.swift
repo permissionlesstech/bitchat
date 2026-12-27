@@ -308,6 +308,12 @@ final class UWBRangingService {
         var purpose: UWBRangingPurpose
         let localTokenData: Data
         var localNonce: Data?
+        var groupID: Data?
+        /// Single-use pre-rotation initiation nonce for `.crewRadar`. If a
+        /// legacy peer without timestamp fencing processes a reordered obsolete
+        /// initiation after our retry and replies echoing this nonce, we re-send
+        /// our current token once to restore convergence.
+        var supersededRetryNonce: Data?
         var remoteTokenData: Data?
         var remoteTimestampMs: UInt64
         let startedAt: Date
@@ -344,6 +350,7 @@ final class UWBRangingService {
     @ObservationIgnored private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
     @ObservationIgnored private var crewRadarRetryTasks: [PeerID: Task<Void, Never>] = [:]
     @ObservationIgnored private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
+    @ObservationIgnored private var lastOutboundTimestampMs: UInt64 = 0
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
 
@@ -457,6 +464,14 @@ final class UWBRangingService {
         // dropped/refused initial offer when this side opens Crew Radar later
         // (without caching refused tokens) while preventing echo loops or
         // delayed replies from reopening stopped sessions.
+        let previousAwaitingNonce: Data? = {
+            guard let existing = sessions[shortPeer],
+                  existing.purpose == .crewRadar,
+                  existing.remoteTokenData == nil else {
+                return nil
+            }
+            return existing.localNonce
+        }()
         let localNonce = Self.randomNonce()
         guard let prepared = prepareSession(
             for: shortPeer,
@@ -465,6 +480,10 @@ final class UWBRangingService {
             challengeNonce: localNonce
         ) else {
             return false
+        }
+        if let previousAwaitingNonce {
+            sessions[shortPeer]?.supersededRetryNonce = previousAwaitingNonce
+            recordRetiredNonce(previousAwaitingNonce, for: shortPeer)
         }
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
         // If no reciprocal token arrived yet, schedule one bounded retry with a
@@ -642,7 +661,7 @@ final class UWBRangingService {
            let stopPayload = UWBHandshakePayload(
                purpose: .stop,
                discoveryTokenData: Data(),
-               timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+               timestampMs: nextOutboundTimestampMs()
            ) {
             sendHandshakePayload?(stopPayload.encode(), shortPeer)
         }
@@ -737,7 +756,7 @@ final class UWBRangingService {
                let stopPayload = UWBHandshakePayload(
                    purpose: .stop,
                    discoveryTokenData: Data(),
-                   timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                   timestampMs: nextOutboundTimestampMs()
                ) {
                 sendHandshakePayload?(stopPayload.encode(), shortPeer)
             }
@@ -777,7 +796,32 @@ final class UWBRangingService {
         if let replyTo = payload.inReplyToNonce {
             let matchesLiveSession = sessions[shortPeer]?.localNonce == replyTo
                 && !(retiredAttemptNonces[shortPeer]?.contains(replyTo) ?? false)
-            guard matchesLiveSession else { return }
+            if !matchesLiveSession {
+                // If a legacy peer without timestamp fencing processed a superseded
+                // pre-rotation Crew Radar initiation out of order after our retry,
+                // it replies echoing `supersededRetryNonce`. Re-send our active
+                // rotated token at most once so the peer re-installs it cleanly.
+                if payload.purpose == .crewRadar,
+                   var existing = sessions[shortPeer],
+                   existing.purpose == .crewRadar,
+                   existing.supersededRetryNonce == replyTo,
+                   let liveGroupID = existing.groupID,
+                   isPeerAuthorizedForCrewRanging?(shortPeer, liveGroupID) == true {
+                    existing.supersededRetryNonce = nil
+                    sessions[shortPeer] = existing
+                    if let repair = UWBHandshakePayload(
+                        purpose: .crewRadar,
+                        discoveryTokenData: existing.localTokenData,
+                        challengeNonce: existing.localNonce,
+                        inReplyToNonce: nil,
+                        groupID: liveGroupID,
+                        timestampMs: nextOutboundTimestampMs()
+                    ) {
+                        sendHandshakePayload?(repair.encode(), shortPeer)
+                    }
+                }
+                return
+            }
         }
 
         if var existing = sessions[shortPeer] {
@@ -849,7 +893,7 @@ final class UWBRangingService {
                               challengeNonce: nil,
                               inReplyToNonce: payload.challengeNonce,
                               groupID: payload.groupID,
-                              timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                              timestampMs: nextOutboundTimestampMs()
                           ) {
                     sendHandshakePayload?(reply.encode(), shortPeer)
                 }
@@ -859,9 +903,13 @@ final class UWBRangingService {
             // Subcase B: Session already had a peer token (e.g. Crew Radar was active,
             // and the peer replaced its NISession to start Point-to-Verify). Only
             // reciprocate when the peer's discovery token or purpose actually changed
-            // (a fresh NISession or mode upgrade), never on a reciprocal reply or
-            // nonce-only update for the same token — preventing unbounded nonce ping-pong.
+            // (a fresh NISession or mode upgrade), never on a reciprocal reply,
+            // out-of-order obsolete initiation, or nonce-only update for the same token —
+            // preventing both stale-token regressions and unbounded nonce ping-pong.
             guard payload.inReplyToNonce == nil else { return }
+            if existing.purpose == payload.purpose, payload.timestampMs < existing.remoteTimestampMs {
+                return
+            }
             let tokenOrPurposeChanged = existing.remoteTokenData != payload.discoveryTokenData
                 || existing.purpose != payload.purpose
             guard tokenOrPurposeChanged else { return }
@@ -901,6 +949,8 @@ final class UWBRangingService {
             crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
             existing.purpose = payload.purpose
             existing.localNonce = replyNonce
+            existing.groupID = payload.groupID
+            existing.supersededRetryNonce = nil
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteTimestampMs = payload.timestampMs
             sessions[shortPeer] = existing
@@ -925,7 +975,7 @@ final class UWBRangingService {
                 challengeNonce: replyNonce,
                 inReplyToNonce: payload.challengeNonce,
                 groupID: payload.groupID,
-                timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                timestampMs: nextOutboundTimestampMs()
             ) {
                 sendHandshakePayload?(reply.encode(), shortPeer)
             }
@@ -1007,6 +1057,7 @@ final class UWBRangingService {
 
     func resetForPanic() {
         retiredAttemptNonces.removeAll()
+        lastOutboundTimestampMs = 0
         stopAllSessions(notifyPeers: false)
         authorizedProximityVerifyPeer = nil
         TriBandRadioSettings.resetForPanic(in: userDefaults)
@@ -1071,9 +1122,17 @@ final class UWBRangingService {
             ) else {
                 return
             }
+            self.sessions[shortPeer]?.supersededRetryNonce = awaitingNonce
             self.recordRetiredNonce(awaitingNonce, for: shortPeer)
             self.sendHandshakePayload?(prepared.handshakeData, shortPeer)
         }
+    }
+
+    private func nextOutboundTimestampMs() -> UInt64 {
+        let wallMs = UInt64(max(0, now().timeIntervalSince1970) * 1000)
+        let monotonic = max(wallMs, lastOutboundTimestampMs &+ 1)
+        lastOutboundTimestampMs = monotonic
+        return monotonic
     }
 
     private func prepareSession(
@@ -1111,7 +1170,7 @@ final class UWBRangingService {
             challengeNonce: challengeNonce,
             inReplyToNonce: inReplyToNonce,
             groupID: groupID,
-            timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+            timestampMs: nextOutboundTimestampMs()
         ) else {
             backend.invalidateSession(for: peerID)
             return nil
@@ -1121,6 +1180,8 @@ final class UWBRangingService {
             purpose: purpose,
             localTokenData: localToken,
             localNonce: challengeNonce,
+            groupID: groupID,
+            supersededRetryNonce: nil,
             remoteTokenData: nil,
             remoteTimestampMs: 0,
             startedAt: now()
