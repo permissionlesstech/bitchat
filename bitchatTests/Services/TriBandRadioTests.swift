@@ -631,6 +631,7 @@ struct UWBRangingServiceTests {
         service.localFingerprintProvider = { localFP }
         service.peerFingerprintProvider = { _ in peerFP }
         service.hasEstablishedNoiseSession = { _ in true }
+        service.peerSupportsUWB = { _ in true }
 
         #expect(service.startProximityVerification(with: peer))
         #expect(sentHandshakes.count == 1)
@@ -763,10 +764,12 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
         alice.isPeerAuthorizedForCrewRanging = { _, _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
         bob.isPeerAuthorizedForCrewRanging = { _, _ in true }
 
         var aToBCount = 0
@@ -824,6 +827,7 @@ struct UWBRangingServiceTests {
         #expect(service.shouldAdvertiseCapability)
 
         let peer = PeerID(str: "aabbccddeeff0011")
+        service.peerSupportsUWB = { _ in true }
         #expect(service.startCrewRanging(with: peer, groupID: Data(repeating: 1, count: 16)))
         backend.emitSample(for: peer, distance: 2.5, direction: UWBDirectionVector(x: 0.5, z: -0.86))
         #expect(service.activeSamples[peer]?.formattedDistance == "2.5 m")
@@ -941,6 +945,7 @@ struct UWBRangingServiceTests {
         alice1.localFingerprintProvider = { aliceFP }
         alice1.peerFingerprintProvider = { _ in bobFP }
         alice1.hasEstablishedNoiseSession = { _ in true }
+        alice1.peerSupportsUWB = { _ in true }
 
         alice1.sendHandshakePayload = { payload, _ in
             bob1.handleInboundHandshakePayload(payload, from: aliceID)
@@ -979,6 +984,7 @@ struct UWBRangingServiceTests {
         alice2.localFingerprintProvider = { aliceFP }
         alice2.peerFingerprintProvider = { _ in bobFP }
         alice2.hasEstablishedNoiseSession = { _ in true }
+        alice2.peerSupportsUWB = { _ in true }
 
         var bobSentPayloads = 0
         alice2.sendHandshakePayload = { payload, _ in
@@ -1036,10 +1042,12 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
         alice.isPeerAuthorizedForProximityVerify = { _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
         bob.isPeerAuthorizedForProximityVerify = { _ in true }
 
         enum DirectedPacket {
@@ -1120,10 +1128,12 @@ struct UWBRangingServiceTests {
         aliceFIFO.localFingerprintProvider = { aliceFP }
         aliceFIFO.peerFingerprintProvider = { _ in bobFP }
         aliceFIFO.hasEstablishedNoiseSession = { _ in true }
+        aliceFIFO.peerSupportsUWB = { _ in true }
         aliceFIFO.isPeerAuthorizedForProximityVerify = { _ in true }
         bobFIFO.localFingerprintProvider = { bobFP }
         bobFIFO.peerFingerprintProvider = { _ in aliceFP }
         bobFIFO.hasEstablishedNoiseSession = { _ in true }
+        bobFIFO.peerSupportsUWB = { _ in true }
         bobFIFO.isPeerAuthorizedForProximityVerify = { _ in true }
         aliceFIFO.sendHandshakePayload = { payload, _ in aToB.append(payload) }
         bobFIFO.sendHandshakePayload = { payload, _ in bToA.append(payload) }
@@ -1205,10 +1215,12 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
         alice.isPeerAuthorizedForProximityVerify = { _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
         bob.isPeerAuthorizedForProximityVerify = { _ in true }
 
         alice.sendHandshakePayload = { payload, _ in
@@ -1307,6 +1319,7 @@ struct UWBRangingServiceTests {
 
         service.isPeerBlocked = { blockedPeers.contains($0.toShort()) }
         service.hasEstablishedNoiseSession = { _ in true }
+        service.peerSupportsUWB = { _ in true }
         service.localFingerprintProvider = { localFP }
         service.peerFingerprintProvider = { peerID in
             peerID.toShort() == bob ? bobFP : carolFP
@@ -1410,6 +1423,668 @@ struct UWBRangingServiceTests {
         #expect(service.verificationState == .idle)
         #expect(service.consumeConfirmedProximityVerification(confirmedSASCode: sasCode2) == nil)
         #expect(sentHandshakes.count == handshakesBeforeDirectVerifyBlock)
+    }
+
+    @Test func startProximityVerificationAndCrewRangingFailClosedWhenPeerLacksUWBCapability() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let androidPeer = PeerID(str: "0102030405060708")
+        var sentHandshakes: [Data] = []
+        service.sendHandshakePayload = { payload, _ in sentHandshakes.append(payload) }
+        service.localFingerprintProvider = { String(repeating: "1", count: 64) }
+        service.peerFingerprintProvider = { _ in String(repeating: "2", count: 64) }
+        service.hasEstablishedNoiseSession = { _ in true }
+
+        // Unwired peerSupportsUWB must fail closed for both verify and crew ranging.
+        #expect(!service.startProximityVerification(with: androidPeer))
+        if case let .failed(reason) = service.verificationState {
+            #expect(!reason.isEmpty)
+        } else {
+            Issue.record("Expected failed state when peerSupportsUWB is unwired, got \(service.verificationState)")
+        }
+        #expect(!service.startCrewRanging(with: androidPeer, groupID: Data(repeating: 0xAA, count: 16)))
+        #expect(sentHandshakes.isEmpty)
+        #expect(backend.createdPeers.isEmpty)
+        #expect(service.activeSessionPeers.isEmpty)
+
+        // Explicitly false peerSupportsUWB must also fail closed without sending 0x23.
+        service.peerSupportsUWB = { _ in false }
+        #expect(!service.startProximityVerification(with: androidPeer))
+        if case let .failed(reason) = service.verificationState {
+            #expect(!reason.isEmpty)
+        } else {
+            Issue.record("Expected failed state when peer lacks .uwbRanging, got \(service.verificationState)")
+        }
+        #expect(!service.startCrewRanging(with: androidPeer, groupID: Data(repeating: 0xAA, count: 16)))
+        #expect(sentHandshakes.isEmpty)
+        #expect(backend.createdPeers.isEmpty)
+        #expect(service.activeSessionPeers.isEmpty)
+    }
+
+    @Test func inboundCrewRadarHandshakeRequiresAuthorizedGroupMembership() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let stranger = PeerID(str: "1111222233334444")
+        let crewMember = PeerID(str: "5555666677778888")
+        let crewGroupID = Data(repeating: 0x42, count: 16)
+        let otherGroupID = Data(repeating: 0x99, count: 16)
+        var replies: [(Data, PeerID)] = []
+        service.sendHandshakePayload = { payload, peer in replies.append((payload, peer)) }
+
+        // 1. Unwired authorization fails closed even with a groupID present.
+        let crewPayload = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("stranger-token".utf8),
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_000_000
+        ))
+        service.handleInboundHandshakePayload(crewPayload.encode(), from: crewMember)
+        #expect(replies.isEmpty)
+        #expect(backend.createdPeers.isEmpty)
+        #expect(backend.ranPeers.isEmpty)
+
+        // Wire authorization for `crewMember` in `crewGroupID` only.
+        service.isPeerAuthorizedForCrewRanging = { peer, groupID in
+            peer == crewMember && groupID == crewGroupID
+        }
+
+        // 2. Crew Radar payload with missing groupID is rejected even from a crew member.
+        let missingGroupPayload = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("missing-group-token".utf8),
+            groupID: nil,
+            timestampMs: 1_765_000_000_000
+        ))
+        service.handleInboundHandshakePayload(missingGroupPayload.encode(), from: crewMember)
+        #expect(replies.isEmpty)
+        #expect(backend.ranPeers.isEmpty)
+
+        // 3. Non-member Noise peer claiming our real groupID is rejected.
+        service.handleInboundHandshakePayload(crewPayload.encode(), from: stranger)
+        #expect(replies.isEmpty)
+        #expect(backend.ranPeers.isEmpty)
+
+        // 4. Member claiming a different groupID they are not in is rejected.
+        let wrongGroupPayload = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("wrong-group-token".utf8),
+            groupID: otherGroupID,
+            timestampMs: 1_765_000_000_000
+        ))
+        service.handleInboundHandshakePayload(wrongGroupPayload.encode(), from: crewMember)
+        #expect(replies.isEmpty)
+        #expect(backend.ranPeers.isEmpty)
+
+        // 5. Authorized member for the matching groupID starts ranging and gets a reciprocal token.
+        service.handleInboundHandshakePayload(crewPayload.encode(), from: crewMember)
+        #expect(replies.count == 1)
+        #expect(replies.first?.1 == crewMember)
+        #expect(backend.ranPeers.count == 1)
+        #expect(service.activeSessionPeers.contains(crewMember))
+    }
+
+    @Test func unauthorizedCrewRadarCannotPivotExistingProximityVerifySession() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let peer = PeerID(str: "1234567890abcdef")
+        var sent: [Data] = []
+        service.sendHandshakePayload = { payload, _ in sent.append(payload) }
+        service.localFingerprintProvider = { String(repeating: "a", count: 64) }
+        service.peerFingerprintProvider = { _ in String(repeating: "b", count: 64) }
+        service.hasEstablishedNoiseSession = { _ in true }
+        service.peerSupportsUWB = { _ in true }
+        service.isPeerAuthorizedForCrewRanging = { _, _ in false }
+
+        #expect(service.startProximityVerification(with: peer))
+        let verifyReply = try #require(UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("peer-verify-token".utf8),
+            challengeNonce: Data(repeating: 0x33, count: 16),
+            timestampMs: 1_765_000_000_000
+        ))
+        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
+        #expect(sent.count == 1)
+        #expect(backend.ranPeers.count == 1)
+        let stateBeforePivot = service.verificationState
+
+        let pivotWithGroup = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("pivot-crew-token-1".utf8),
+            groupID: Data(repeating: 0x77, count: 16),
+            timestampMs: 1_765_000_001_000
+        ))
+        let pivotWithoutGroup = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("pivot-crew-token-2".utf8),
+            groupID: nil,
+            timestampMs: 1_765_000_002_000
+        ))
+        service.handleInboundHandshakePayload(pivotWithGroup.encode(), from: peer)
+        service.handleInboundHandshakePayload(pivotWithoutGroup.encode(), from: peer)
+
+        #expect(sent.count == 1)
+        #expect(backend.ranPeers.count == 1)
+        #expect(service.verificationState == stateBeforePivot)
+    }
+
+    @Test func subcaseAPurposeCheckProtectsAwaitingProximityVerifyAndUpgradesAwaitingCrewRadar() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let peer = PeerID(str: "fedcba9876543210")
+        let crewGroupID = Data(repeating: 0x51, count: 16)
+        var sent: [Data] = []
+        service.sendHandshakePayload = { payload, _ in sent.append(payload) }
+        service.localFingerprintProvider = { String(repeating: "c", count: 64) }
+        service.peerFingerprintProvider = { _ in String(repeating: "d", count: 64) }
+        service.hasEstablishedNoiseSession = { _ in true }
+        service.peerSupportsUWB = { _ in true }
+        service.isPeerAuthorizedForCrewRanging = { incomingPeer, gid in
+            incomingPeer == peer && gid == crewGroupID
+        }
+
+        // Direction 1: Awaiting Point-to-Verify reply ignores authorized Crew Radar and converges on verify reply.
+        #expect(service.startProximityVerification(with: peer))
+        #expect(service.verificationState == .awaitingToken(peerID: peer))
+        #expect(sent.count == 1)
+
+        let crewHandshake = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("crew-token".utf8),
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_000_000
+        ))
+        service.handleInboundHandshakePayload(crewHandshake.encode(), from: peer)
+        #expect(service.verificationState == .awaitingToken(peerID: peer))
+        #expect(backend.ranPeers.isEmpty)
+        #expect(sent.count == 1)
+
+        let verifyReply = try #require(UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("verify-token".utf8),
+            challengeNonce: Data(repeating: 0x44, count: 16),
+            timestampMs: 1_765_000_001_000
+        ))
+        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
+        #expect(backend.ranPeers.count == 1)
+        if case .ranging(peerID: peer, _, _, _) = service.verificationState {
+            // Expected
+        } else {
+            Issue.record("Expected ranging state after verify reply, got \(service.verificationState)")
+        }
+
+        // Direction 2: Awaiting Crew Radar reply must upgrade to inbound Point-to-Verify and reciprocate
+        // a responder nonce instead of swallowing it in Subcase A.
+        service.stopAllSessions(notifyPeers: false)
+        sent.removeAll()
+        #expect(service.startCrewRanging(with: peer, groupID: crewGroupID))
+        #expect(sent.count == 1)
+        let peerNonce = Data(repeating: 0x88, count: 16)
+        let inboundVerify = try #require(UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("peer-verify-upgrade".utf8),
+            challengeNonce: peerNonce,
+            timestampMs: 1_765_000_002_000
+        ))
+        service.handleInboundHandshakePayload(inboundVerify.encode(), from: peer)
+        #expect(sent.count == 2)
+        let decodedReply = try #require(UWBHandshakePayload.decode(sent[1]))
+        #expect(decodedReply.purpose == .proximityVerify)
+        #expect(decodedReply.challengeNonce != nil)
+        #expect(decodedReply.inReplyToNonce == peerNonce)
+        if case .ranging(peerID: peer, _, _, _) = service.verificationState {
+            // Expected
+        } else {
+            Issue.record("Expected upgrade from awaiting crewRadar to proximityVerify .ranging, got \(service.verificationState)")
+        }
+    }
+
+    @Test func simultaneousCrossGroupCrewRadarExchangesTerminateInTwoMessages() throws {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        backendA.tokenToReturn = Data("alice-crew-token".utf8)
+        backendB.tokenToReturn = Data("bob-crew-token".utf8)
+
+        let alice = UWBRangingService(backend: backendA, userDefaults: defaultsA)
+        let bob = UWBRangingService(backend: backendB, userDefaults: defaultsB)
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let group1 = Data(repeating: 0x11, count: 16)
+        let group2 = Data(repeating: 0x22, count: 16)
+        let sharedGroups: Set<Data> = [group1, group2]
+
+        alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
+        alice.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && sharedGroups.contains(gid) }
+        bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
+        bob.isPeerAuthorizedForCrewRanging = { peer, gid in peer == aliceID && sharedGroups.contains(gid) }
+
+        enum Recipient { case alice, bob }
+        var queue: [(Recipient, Data)] = []
+        var aToBCount = 0
+        var bToACount = 0
+        alice.sendHandshakePayload = { payload, _ in
+            aToBCount += 1
+            queue.append((.bob, payload))
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            bToACount += 1
+            queue.append((.alice, payload))
+        }
+
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group2))
+        #expect(queue.count == 2)
+
+        var deliveries = 0
+        while !queue.isEmpty && deliveries < 20 {
+            let (recipient, payload) = queue.removeFirst()
+            deliveries += 1
+            switch recipient {
+            case .alice:
+                alice.handleInboundHandshakePayload(payload, from: bobID)
+            case .bob:
+                bob.handleInboundHandshakePayload(payload, from: aliceID)
+            }
+        }
+
+        #expect(queue.isEmpty)
+        #expect(deliveries == 2)
+        #expect(aToBCount == 1)
+        #expect(bToACount == 1)
+        #expect(backendA.ranPeers.count == 1)
+        #expect(backendB.ranPeers.count == 1)
+        #expect(backendA.ranPeers.first?.1 == Data("bob-crew-token".utf8))
+        #expect(backendB.ranPeers.first?.1 == Data("alice-crew-token".utf8))
+
+        let sameTokenOtherGroup = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("bob-crew-token".utf8),
+            groupID: group1,
+            timestampMs: 1_765_000_005_000
+        ))
+        alice.handleInboundHandshakePayload(sameTokenOtherGroup.encode(), from: bobID)
+        #expect(queue.isEmpty)
+        #expect(aToBCount == 1)
+        #expect(backendA.ranPeers.count == 1)
+    }
+
+    @Test func lateOpenCrewRadarConvergesInOneRoundTripUsingCachedPendingOfferAndClearsOnTeardown() throws {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        var now = Date(timeIntervalSince1970: 1_765_000_000)
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        backendA.tokenToReturn = Data("alice-early-token".utf8)
+        backendB.tokenToReturn = Data("bob-late-token".utf8)
+
+        let alice = UWBRangingService(backend: backendA, now: { now }, userDefaults: defaultsA)
+        let bob = UWBRangingService(backend: backendB, now: { now }, userDefaults: defaultsB)
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let strangerID = PeerID(str: "cccccccccccccccc")
+        let groupID = Data(repeating: 0x33, count: 16)
+
+        var bobConsented = false
+        var bobGroupMembers: Set<PeerID> = [aliceID]
+
+        alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
+        alice.isCrewGroupMember = { peer, gid in peer == bobID && gid == groupID }
+        alice.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && gid == groupID }
+
+        bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
+        bob.isCrewGroupMember = { peer, gid in bobGroupMembers.contains(peer) && gid == groupID }
+        bob.isPeerAuthorizedForCrewRanging = { peer, gid in
+            bobConsented && bobGroupMembers.contains(peer) && gid == groupID
+        }
+
+        var aToBCount = 0
+        var bToACount = 0
+        alice.sendHandshakePayload = { payload, _ in
+            aToBCount += 1
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            bToACount += 1
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        // 1. Alice opens Crew Radar first while Bob has no consent yet -> Bob refuses without replying,
+        //    but caches member Alice's discovery token in RAM.
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        #expect(aToBCount == 1)
+        #expect(bToACount == 0)
+        #expect(backendA.ranPeers.isEmpty)
+        #expect(backendB.ranPeers.isEmpty)
+
+        // An older out-of-order offer from Alice must not overwrite the newer cached token.
+        let olderOffer = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("alice-stale-token".utf8),
+            groupID: groupID,
+            timestampMs: 1_764_999_999_000
+        ))
+        bob.handleInboundHandshakePayload(olderOffer.encode(), from: aliceID)
+
+        // 2. Bob later opens Crew Radar ONCE -> Bob grants consent, consumes Alice's cached token,
+        //    runs Bob's NISession with Alice's token, and sends Bob's token to Alice (which satisfies
+        //    Alice's awaiting Subcase A with zero extra messages!).
+        bobConsented = true
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        #expect(aToBCount == 1)
+        #expect(bToACount == 1)
+        #expect(backendB.ranPeers.count == 1)
+        #expect(backendB.ranPeers.first?.1 == Data("alice-early-token".utf8))
+        #expect(backendA.ranPeers.count == 1)
+        #expect(backendA.ranPeers.first?.1 == Data("bob-late-token".utf8))
+
+        // 3. Stranger (not a group member) is never cached when refused.
+        let strangerOffer = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("stranger-token".utf8),
+            groupID: groupID,
+            timestampMs: 1_765_000_010_000
+        ))
+        bob.handleInboundHandshakePayload(strangerOffer.encode(), from: strangerID)
+        let ranBeforeStranger = backendB.ranPeers.count
+        #expect(bob.startCrewRanging(with: strangerID, groupID: groupID))
+        #expect(backendB.ranPeers.count == ranBeforeStranger)
+
+        // 4. Cached pending offers are cleared on disconnect, block, group removal, UWB off,
+        //    Stealth Mode, identity change, `.stop`, and panic wipe.
+        bob.stopAllSessions(notifyPeers: false)
+        alice.stopAllSessions(notifyPeers: false)
+        bobConsented = false
+
+        let cleanupEvents: [() -> Void] = [
+            { bob.handlePeerDisconnected(aliceID) },
+            { bob.handlePeerBlocked(aliceID) },
+            { bob.clearPendingCrewOffers(forGroupID: groupID) },
+            {
+                bob.setEnabled(false)
+                bob.setEnabled(true)
+            },
+            {
+                PrivacyModeSettings.setMode(.stealth, in: defaultsB)
+                bob.refreshForPrivacyMode()
+                PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+                bob.refreshForPrivacyMode()
+                bob.setEnabled(true)
+            },
+            { bob.resetForIdentityChange() },
+            {
+                if let stop = UWBHandshakePayload(purpose: .stop, discoveryTokenData: Data(), timestampMs: 1_765_000_050_000) {
+                    bob.handleInboundHandshakePayload(stop.encode(), from: aliceID)
+                }
+            },
+            {
+                bob.resetForPanic()
+                bob.setEnabled(true)
+            }
+        ]
+
+        for (idx, clearEvent) in cleanupEvents.enumerated() {
+            now = now.addingTimeInterval(1)
+            bobConsented = false
+            let offer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: Data("alice-offer-\(idx)".utf8),
+                groupID: groupID,
+                timestampMs: UInt64(now.timeIntervalSince1970 * 1000)
+            ))
+            bob.handleInboundHandshakePayload(offer.encode(), from: aliceID)
+            clearEvent()
+            bobConsented = true
+            let ranBefore = backendB.ranPeers.count
+            // Detach Alice reply so we only measure whether Bob reused a cached offer locally.
+            bob.sendHandshakePayload = { _, _ in }
+            #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+            #expect(backendB.ranPeers.count == ranBefore, "Pending offer survived cleanup event #\(idx)")
+            bob.stopAllSessions(notifyPeers: false)
+        }
+
+        // 5. If Alice loses membership before Bob opens Crew Radar, Bob re-checks authorization and drops the offer.
+        now = now.addingTimeInterval(1)
+        bobConsented = false
+        let revokedOffer = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("alice-revoked-offer".utf8),
+            groupID: groupID,
+            timestampMs: UInt64(now.timeIntervalSince1970 * 1000)
+        ))
+        bob.handleInboundHandshakePayload(revokedOffer.encode(), from: aliceID)
+        bobConsented = true
+        bobGroupMembers.remove(aliceID)
+        let ranBeforeRevoked = backendB.ranPeers.count
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        #expect(backendB.ranPeers.count == ranBeforeRevoked)
+
+        // 6. Cross-group late open: Alice opened group1 (refused & cached on Bob), then Bob
+        //    later opens shared group2 -> both still converge in two total messages.
+        let group2 = Data(repeating: 0x34, count: 16)
+        let sharedGroups: Set<Data> = [groupID, group2]
+        bobGroupMembers.insert(aliceID)
+        bobConsented = false
+        alice.isCrewGroupMember = { peer, gid in peer == bobID && sharedGroups.contains(gid) }
+        alice.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && sharedGroups.contains(gid) }
+        bob.isCrewGroupMember = { peer, gid in bobGroupMembers.contains(peer) && sharedGroups.contains(gid) }
+        bob.isPeerAuthorizedForCrewRanging = { peer, gid in
+            bobConsented && bobGroupMembers.contains(peer) && sharedGroups.contains(gid)
+        }
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        backendA.tokenToReturn = Data("alice-g1-token".utf8)
+        backendB.tokenToReturn = Data("bob-g2-token".utf8)
+        aToBCount = 0
+        bToACount = 0
+        alice.sendHandshakePayload = { payload, _ in
+            aToBCount += 1
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            bToACount += 1
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+        now = now.addingTimeInterval(1)
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        #expect(aToBCount == 1 && bToACount == 0)
+        bobConsented = true
+        let ranABefore = backendA.ranPeers.count
+        let ranBBefore = backendB.ranPeers.count
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group2))
+        #expect(aToBCount == 1 && bToACount == 1)
+        #expect(backendA.ranPeers.count == ranABefore + 1)
+        #expect(backendB.ranPeers.count == ranBBefore + 1)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-g2-token".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-g1-token".utf8))
+    }
+
+    @Test func staleOrConflictingCrewRadarRespectsActiveProximityVerifyWhileNewerRecoversFromDroppedStop() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        var currentTime = Date(timeIntervalSince1970: 1_765_000_010)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, now: { currentTime }, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let peer = PeerID(str: "1122334455667788")
+        let crewGroupID = Data(repeating: 0x55, count: 16)
+        let sharedPeerToken = Data("peer-upgraded-token".utf8)
+        var sent: [Data] = []
+        service.sendHandshakePayload = { payload, _ in sent.append(payload) }
+        service.localFingerprintProvider = { String(repeating: "a", count: 64) }
+        service.peerFingerprintProvider = { _ in String(repeating: "b", count: 64) }
+        service.hasEstablishedNoiseSession = { _ in true }
+        service.peerSupportsUWB = { _ in true }
+        service.isPeerAuthorizedForCrewRanging = { incoming, gid in incoming == peer && gid == crewGroupID }
+
+        #expect(service.startProximityVerification(with: peer))
+        let verifyReply = try #require(UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: sharedPeerToken,
+            challengeNonce: Data(repeating: 0x77, count: 16),
+            timestampMs: 1_765_000_010_000
+        ))
+        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
+        #expect(sent.count == 1)
+        #expect(backend.ranPeers.count == 1)
+        let verifyState = service.verificationState
+
+        // 1. Delayed/reordered Crew Radar carrying the same discoveryTokenData is ignored.
+        let staleSameTokenCrew = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: sharedPeerToken,
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_010_000
+        ))
+        service.handleInboundHandshakePayload(staleSameTokenCrew.encode(), from: peer)
+        #expect(sent.count == 1)
+        #expect(backend.ranPeers.count == 1)
+        #expect(service.verificationState == verifyState)
+
+        // 2. Delayed/reordered Crew Radar with an older token & older sender timestamp is ignored.
+        let staleOlderTokenCrew = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("peer-old-crew-token".utf8),
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_009_000
+        ))
+        service.handleInboundHandshakePayload(staleOlderTokenCrew.encode(), from: peer)
+        #expect(sent.count == 1)
+        #expect(backend.ranPeers.count == 1)
+        #expect(service.verificationState == verifyState)
+
+        // 3. Once converged to `.readyToConfirm`, even a newer Crew Radar must not wipe the SAS prompt.
+        for _ in 0..<3 {
+            backend.emitSample(for: peer, distance: 0.20)
+            currentTime = currentTime.addingTimeInterval(0.4)
+        }
+        guard case .readyToConfirm(peerID: peer, _, _, _) = service.verificationState else {
+            Issue.record("Expected readyToConfirm, got \(service.verificationState)")
+            return
+        }
+        let readyState = service.verificationState
+        let newerCrewWhileReady = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("peer-new-crew-token-1".utf8),
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_020_000
+        ))
+        service.handleInboundHandshakePayload(newerCrewWhileReady.encode(), from: peer)
+        #expect(sent.count == 1)
+        #expect(backend.ranPeers.count == 1)
+        #expect(service.verificationState == readyState)
+
+        // 4. While still `.ranging` (not `.readyToConfirm`), a genuinely newer Crew Radar token
+        //    recovers cleanly if the peer's `.stop` packet was lost over BLE.
+        service.cancelProximityVerification()
+        sent.removeAll()
+        #expect(service.startProximityVerification(with: peer))
+        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
+        #expect(sent.count == 1)
+        let ranBeforeRecovery = backend.ranPeers.count
+        let newerCrewRecovery = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("peer-new-crew-token-2".utf8),
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_025_000
+        ))
+        service.handleInboundHandshakePayload(newerCrewRecovery.encode(), from: peer)
+        #expect(sent.count == 2)
+        #expect(backend.ranPeers.count == ranBeforeRecovery + 1)
+        #expect(service.verificationState == .idle)
+    }
+
+    @Test func resolvedUWBVerificationPeerIDHidesCardWhenPeerLacksUWBUnlessSessionIsActive() {
+        let noiseKey = Data((0..<32).map { UInt8($0 + 1) })
+        let fullPeer = PeerID(hexData: noiseKey)
+        let shortPeer = fullPeer.toShort()
+        let ephemeralPeer = PeerID(str: "0123456789fedcba")
+        let otherPeer = PeerID(str: "0011223344556677")
+
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: shortPeer,
+            verificationState: .idle,
+            isHardwareActive: true,
+            isPeerVerified: { _ in false },
+            peerSupportsUWB: { _ in false }
+        ) == nil)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: shortPeer,
+            verificationState: .failed(reason: "Peer declined or does not have Ultra Wideband enabled."),
+            isHardwareActive: true,
+            isPeerVerified: { _ in false },
+            peerSupportsUWB: { _ in false }
+        ) == nil)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: fullPeer,
+            verificationState: .idle,
+            isHardwareActive: true,
+            resolveUWBPeerID: { _ in ephemeralPeer },
+            isPeerVerified: { _ in false },
+            peerSupportsUWB: { _ in true }
+        ) == ephemeralPeer)
+
+        let rangingState: UWBProximityVerificationState = .ranging(
+            peerID: ephemeralPeer,
+            distanceMeters: 0.25,
+            consecutiveCloseSamples: 1,
+            requiredSamples: 3
+        )
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: fullPeer,
+            verificationState: rangingState,
+            isHardwareActive: true,
+            resolveUWBPeerID: { _ in ephemeralPeer },
+            isPeerVerified: { _ in false },
+            peerSupportsUWB: { _ in false }
+        ) == ephemeralPeer)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: otherPeer,
+            verificationState: rangingState,
+            isHardwareActive: true,
+            isPeerVerified: { _ in false },
+            peerSupportsUWB: { _ in false }
+        ) == nil)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: nil,
+            verificationState: rangingState,
+            isHardwareActive: true,
+            isPeerVerified: { _ in false },
+            peerSupportsUWB: { _ in false }
+        ) == ephemeralPeer)
     }
 }
 
@@ -2733,6 +3408,7 @@ struct TriBandRadioCoordinatorTests {
 
         // Drive UWB Point-to-Verify through coordinator commit and confirm exact SAS-bound fingerprint passes through
         let peer = PeerID(str: "0102030405060708")
+        transport.peerCapabilities[peer] = [.uwbRanging]
         #expect(uwb.startProximityVerification(with: peer))
         let reply = UWBHandshakePayload(
             purpose: .proximityVerify,
@@ -2885,6 +3561,7 @@ struct TriBandRadioCoordinatorTests {
             lora.connectToRadio(deviceID: "radio-restore")
 
             let peer = PeerID(str: "0102030405060708")
+            transport.peerCapabilities[peer] = [.uwbRanging]
             #expect(uwb.startCrewRanging(with: peer, groupID: Data(repeating: 0x05, count: 16)))
             #expect(!uwb.activeSessionPeers.isEmpty)
 
@@ -3422,5 +4099,435 @@ struct TriBandRadioCoordinatorTests {
             #expect(viewModel.mediaTransferCoordinator.messageIDToTransferId[carolMsgID] == carolTxID)
             #expect(TransferProgressManager.shared.snapshot(id: carolTxID) != nil)
         }
+    }
+
+    private struct ChatViewModelUWBTestFixture {
+        let identityManager: MockIdentityManager
+        let transport: MockTransport
+        let viewModel: ChatViewModel
+        let verificationModel: VerificationModel
+    }
+
+    private func makeChatViewModelUWBTestFixture(
+        configureTransport: ((MockTransport) -> Void)? = nil
+    ) -> ChatViewModelUWBTestFixture {
+        let keychain = MockKeychain()
+        let keychainHelper = MockKeychainHelper()
+        let idBridge = NostrIdentityBridge(keychain: keychainHelper)
+        let identityManager = MockIdentityManager(keychain)
+        let locationDefaults = makeIsolatedDefaults()
+        let locationManager = LocationChannelManager(storage: locationDefaults)
+        let defaults = makeIsolatedDefaults()
+        let transport = MockTransport()
+        configureTransport?(transport)
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            transport: transport,
+            locationManager: locationManager,
+            userDefaults: defaults,
+            panicMediaWipe: {}
+        )
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations
+        )
+        let verificationModel = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel
+        )
+        return ChatViewModelUWBTestFixture(
+            identityManager: identityManager,
+            transport: transport,
+            viewModel: viewModel,
+            verificationModel: verificationModel
+        )
+    }
+
+    @Test func coordinatorEnforcesPeerUWBCapabilityCrewAuthAndClearsInitiatedConsentOnTeardown() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+        let uwbBackend = MockUWBBackend()
+        let uwb = UWBRangingService(backend: uwbBackend, userDefaults: defaults)
+        let wifi = WiFiBulkTransferService(backend: LoopbackWiFiBulkBackend(), userDefaults: defaults)
+        let lora = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: defaults)
+        let coordinator = TriBandRadioCoordinator(uwbService: uwb, wifiBulkService: wifi, loraBridgeService: lora)
+
+        let transport = MockTriBandTransport()
+        let memberPeer = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let nonMemberPeer = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let myFP = String(repeating: "1", count: 64)
+        let memberFP = String(repeating: "2", count: 64)
+        let nonMemberFP = String(repeating: "3", count: 64)
+        let groupID = Data(repeating: 0x31, count: 16)
+
+        var groupIsActive = true
+        var recordedInitiations: [(PeerID, Data, Bool)] = []
+        coordinator.configure(
+            transport: transport,
+            localFingerprint: { myFP },
+            isPeerBlocked: { _ in false },
+            isCrewGroupMember: { peer, gid in
+                groupIsActive && peer.toShort() == memberPeer && gid == groupID
+            },
+            isPeerAuthorizedForCrewRanging: { [weak coordinator] peer, gid in
+                let initiated = coordinator?.hasInitiatedCrewRanging(for: gid) ?? false
+                recordedInitiations.append((peer, gid, initiated))
+                return groupIsActive && peer.toShort() == memberPeer && gid == groupID
+            },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { peer in
+                peer.toShort() == memberPeer ? memberFP : nonMemberFP
+            },
+            onPeerVerifiedByUWB: { _, _ in true },
+            isActiveGroup: { gid in
+                groupIsActive && gid == groupID
+            }
+        )
+        uwb.setEnabled(true)
+
+        // 1. Point-to-Verify fails closed when peer lacks .uwbRanging; succeeds once advertised.
+        #expect(!uwb.startProximityVerification(with: nonMemberPeer))
+        #expect(transport.sentUWB.isEmpty)
+        transport.peerCapabilities[nonMemberPeer] = [.uwbRanging]
+        #expect(uwb.startProximityVerification(with: nonMemberPeer))
+        #expect(transport.sentUWB.count == 1)
+        uwb.cancelProximityVerification()
+        transport.sentUWB.removeAll()
+
+        // 2. Inbound Crew Radar from non-member is dropped; from authorized member is answered.
+        let crewHandshake = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("remote-crew-token".utf8),
+            groupID: groupID,
+            timestampMs: 1_765_000_000_000
+        ))
+        coordinator.handleUWBHandshakePayload(crewHandshake.encode(), from: nonMemberPeer)
+        #expect(transport.sentUWB.isEmpty)
+        #expect(recordedInitiations.last?.2 == false)
+
+        coordinator.handleUWBHandshakePayload(crewHandshake.encode(), from: memberPeer)
+        #expect(transport.sentUWB.count == 1)
+        #expect(transport.sentUWB.first?.1 == memberPeer)
+        #expect(recordedInitiations.last?.2 == false)
+
+        // 3. Starting Crew Radar records initiation; group removal, pruning, UWB off,
+        //    identity change, and panic wipe clear it immediately.
+        uwb.stopAllSessions(notifyPeers: false)
+        transport.sentUWB.removeAll()
+        transport.peerCapabilities[memberPeer] = [.uwbRanging]
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "crew",
+            epoch: 1,
+            members: [
+                GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x01, count: 32), nickname: "me"),
+                GroupMember(fingerprint: memberFP, signingKey: Data(repeating: 0x02, count: 32), nickname: "alice")
+            ],
+            creatorFingerprint: memberFP
+        )
+        #expect(coordinator.startCrewUWBRanging(for: group) == 1)
+        #expect(coordinator.hasInitiatedCrewRanging(for: groupID))
+        coordinator.handleUWBHandshakePayload(crewHandshake.encode(), from: memberPeer)
+        #expect(recordedInitiations.last?.2 == true)
+
+        coordinator.handleGroupRemoved(groupID)
+        #expect(!coordinator.hasInitiatedCrewRanging(for: groupID))
+
+        uwb.stopAllSessions(notifyPeers: false)
+        #expect(coordinator.startCrewUWBRanging(for: group) == 1)
+        coordinator.pruneInitiatedCrewGroups(activeGroupIDs: [])
+        #expect(!coordinator.hasInitiatedCrewRanging(for: groupID))
+
+        uwb.stopAllSessions(notifyPeers: false)
+        #expect(coordinator.startCrewUWBRanging(for: group) == 1)
+        uwb.setEnabled(false)
+        uwb.setEnabled(true)
+        #expect(!coordinator.hasInitiatedCrewRanging(for: groupID))
+
+        uwb.stopAllSessions(notifyPeers: false)
+        #expect(coordinator.startCrewUWBRanging(for: group) == 1)
+        coordinator.resetForIdentityChange()
+        #expect(!coordinator.hasInitiatedCrewRanging(for: groupID))
+
+        uwb.stopAllSessions(notifyPeers: false)
+        #expect(coordinator.startCrewUWBRanging(for: group) == 1)
+        coordinator.resetForPanic()
+        uwb.setEnabled(true)
+        #expect(!coordinator.hasInitiatedCrewRanging(for: groupID))
+
+        // 4. Starting Crew Radar for a removed/inactive group fails closed without recording consent.
+        groupIsActive = false
+        transport.sentUWB.removeAll()
+        #expect(coordinator.startCrewUWBRanging(for: group) == 0)
+        #expect(transport.sentUWB.isEmpty)
+        #expect(!coordinator.hasInitiatedCrewRanging(for: groupID))
+    }
+
+    @Test func chatViewModelAuthorizesCrewRadarOnlyForTrustedActiveMembersAndRevokesOnLeave() throws {
+        let fixture = makeChatViewModelUWBTestFixture()
+        let viewModel = fixture.viewModel
+        let transport = fixture.transport
+        let identityManager = fixture.identityManager
+        let verificationModel = fixture.verificationModel
+
+        let myFP = viewModel.myNoiseFingerprint()
+        let aliceNoiseKey = Data((0..<32).map { UInt8($0 + 0x10) })
+        let aliceFullPeer = PeerID(hexData: aliceNoiseKey)
+        let aliceShortPeer = aliceFullPeer.toShort()
+        let aliceFP = aliceNoiseKey.sha256Fingerprint()
+
+        let malloryNoiseKey = Data((0..<32).map { UInt8($0 + 0x40) })
+        let malloryPeer = PeerID(hexData: malloryNoiseKey).toShort()
+        let malloryFP = malloryNoiseKey.sha256Fingerprint()
+
+        transport.peerNoiseStates[aliceShortPeer] = .established
+        transport.peerNoiseStates[malloryPeer] = .established
+        transport.noiseSessionPublicKeysByID[aliceShortPeer] = aliceNoiseKey
+        transport.noiseSessionPublicKeysByID[malloryPeer] = malloryNoiseKey
+
+        // VerificationModel reflects peer .uwbRanging capability for short, 64-hex, and ephemeral-mapped IDs.
+        #expect(!verificationModel.peerSupportsUWB(for: aliceShortPeer))
+        #expect(!verificationModel.peerSupportsUWB(for: aliceFullPeer))
+        transport.peerCapabilitiesByID[aliceShortPeer] = [.uwbRanging]
+        #expect(verificationModel.peerSupportsUWB(for: aliceShortPeer))
+        #expect(verificationModel.peerSupportsUWB(for: aliceFullPeer))
+        #expect(verificationModel.uwbPeerID(for: aliceFullPeer) == aliceShortPeer)
+        #expect(!verificationModel.peerSupportsUWB(for: malloryPeer))
+
+        let rotatedEphemeralPeer = PeerID(str: "0123456789fedcba")
+        viewModel.cacheStablePeerID(aliceFullPeer, for: rotatedEphemeralPeer)
+        transport.peerCapabilitiesByID[rotatedEphemeralPeer] = [.uwbRanging]
+        #expect(verificationModel.uwbPeerID(for: aliceFullPeer) == rotatedEphemeralPeer)
+        #expect(verificationModel.peerSupportsUWB(for: aliceFullPeer))
+        transport.peerCapabilitiesByID[rotatedEphemeralPeer] = []
+        #expect(!verificationModel.peerSupportsUWB(for: aliceFullPeer))
+        viewModel.cacheStablePeerID(aliceFullPeer, for: aliceShortPeer)
+
+        // Unknown group -> rejected.
+        let groupID = Data(repeating: 0x61, count: 16)
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: groupID))
+
+        // Unsolicited zero-click invite from an untrusted stranger is rejected EVEN IF it sets `crewModeEnabled = true`,
+        // while `isActiveCrewGroupMember` accurately identifies active members (for pending-offer caching) and rejects non-members.
+        let aliceSigningKey = Data(repeating: 0x0A, count: 32)
+        let meMember = GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x0B, count: 32), nickname: "me")
+        let aliceMember = GroupMember(fingerprint: aliceFP, signingKey: aliceSigningKey, nickname: "alice")
+        let malloryMember = GroupMember(fingerprint: malloryFP, signingKey: Data(repeating: 0x0C, count: 32), nickname: "mallory")
+        let unsolicitedGroup = BitchatGroup(
+            groupID: groupID,
+            name: "unsolicited",
+            epoch: 1,
+            members: [aliceMember, meMember],
+            creatorFingerprint: aliceFP,
+            crewModeEnabled: true
+        )
+        #expect(viewModel.groupStore.upsert(unsolicitedGroup, key: Data(repeating: 0x22, count: 32)))
+        #expect(viewModel.isActiveCrewGroupMember(aliceShortPeer, inGroupID: groupID))
+        #expect(!viewModel.isActiveCrewGroupMember(malloryPeer, inGroupID: groupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: groupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: groupID))
+
+        // Explicitly opening Crew Radar for the group authorizes active members (even with `crewModeEnabled == false`),
+        // and leaving the group via ChatGroupCoordinator synchronously revokes remembered consent on the coordinator.
+        let coordDefaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: coordDefaults)
+        let uwb = UWBRangingService(backend: MockUWBBackend(), userDefaults: coordDefaults)
+        let triBand = TriBandRadioCoordinator(
+            uwbService: uwb,
+            wifiBulkService: WiFiBulkTransferService(backend: LoopbackWiFiBulkBackend(), userDefaults: coordDefaults),
+            loraBridgeService: LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: coordDefaults)
+        )
+        let triBandTransport = MockTriBandTransport()
+        triBand.configure(
+            transport: triBandTransport,
+            localFingerprint: { myFP },
+            isPeerBlocked: { _ in false },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { $0.toShort() == aliceShortPeer ? aliceFP : malloryFP },
+            onPeerVerifiedByUWB: { _, _ in true },
+            isActiveGroup: { viewModel.groupStore.group(withID: $0) != nil }
+        )
+        uwb.setEnabled(true)
+        #expect(triBand.startCrewUWBRanging(for: unsolicitedGroup) == 0)
+        #expect(triBand.hasInitiatedCrewRanging(for: groupID))
+        #expect(viewModel.isAuthorizedCrewRangingPeer(
+            aliceShortPeer,
+            inGroupID: groupID,
+            locallyInitiated: triBand.hasInitiatedCrewRanging(for: groupID)
+        ))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(
+            malloryPeer,
+            inGroupID: groupID,
+            locallyInitiated: triBand.hasInitiatedCrewRanging(for: groupID)
+        ))
+
+        let groupCoord = ChatGroupCoordinator(
+            context: viewModel,
+            triBandRadioCoordinator: triBand
+        )
+        groupCoord.leaveGroup(peerID: unsolicitedGroup.peerID)
+        #expect(!triBand.hasInitiatedCrewRanging(for: groupID))
+
+        // A higher-epoch re-invite reusing the same groupID (same or different creator) does NOT inherit pre-leave consent.
+        let reinvited = BitchatGroup(
+            groupID: groupID,
+            name: "reinvited",
+            epoch: 2,
+            members: [aliceMember, meMember],
+            creatorFingerprint: aliceFP,
+            crewModeEnabled: true
+        )
+        #expect(viewModel.groupStore.upsert(reinvited, key: Data(repeating: 0x23, count: 32)))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(
+            aliceShortPeer,
+            inGroupID: groupID,
+            locallyInitiated: triBand.hasInitiatedCrewRanging(for: groupID)
+        ))
+
+        // Normal locally created group (`crewModeEnabled == false`) authorizes members and rejects non-members.
+        let created = try #require(viewModel.groupStore.createGroup(named: "my-crew", creator: meMember))
+        #expect(!created.crewModeEnabled)
+        let ownedGroupID = created.groupID
+        _ = try #require(viewModel.groupStore.rotateKey(groupID: ownedGroupID, members: [meMember, aliceMember]))
+        #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: ownedGroupID))
+
+        // Blocking the member's fingerprint immediately revokes authorization.
+        identityManager.setBlocked(aliceFP, isBlocked: true)
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
+        identityManager.setBlocked(aliceFP, isBlocked: false)
+        #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
+
+        // Live Noise-session key is required: no fallback to announce-registry fingerprints.
+        transport.peerFingerprints[malloryPeer] = aliceFP
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: ownedGroupID))
+        transport.peerFingerprints.removeValue(forKey: malloryPeer)
+
+        transport.peerFingerprints[aliceShortPeer] = aliceFP
+        transport.peerNoiseStates[aliceShortPeer] = .handshaking
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
+        transport.peerNoiseStates[aliceShortPeer] = .established
+        transport.noiseSessionPublicKeysByID.removeValue(forKey: aliceShortPeer)
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
+        transport.noiseSessionPublicKeysByID[aliceShortPeer] = aliceNoiseKey
+        #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
+        transport.peerFingerprints.removeValue(forKey: aliceShortPeer)
+
+        // Spoofed co-admin invite claiming OUR fingerprint as creatorFingerprint must NOT authorize stranger.
+        let spoofedSelfCreatorGroupID = Data(repeating: 0x64, count: 16)
+        let spoofedSelfCreatorGroup = BitchatGroup(
+            groupID: spoofedSelfCreatorGroupID,
+            name: "spoofed-self",
+            epoch: 1,
+            members: [meMember, malloryMember],
+            creatorFingerprint: myFP,
+            adminFingerprints: [myFP, malloryFP],
+            crewModeEnabled: true
+        )
+        #expect(viewModel.groupStore.upsert(spoofedSelfCreatorGroup, key: Data(repeating: 0x55, count: 32)))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: spoofedSelfCreatorGroupID))
+
+        // Verified live sender on a non-participated group is authorized; stranger spoofing them as creator is rejected.
+        let verifiedSenderGroupID = Data(repeating: 0x63, count: 16)
+        let verifiedSenderGroup = BitchatGroup(
+            groupID: verifiedSenderGroupID,
+            name: "friends",
+            epoch: 1,
+            members: [aliceMember, meMember, malloryMember],
+            creatorFingerprint: aliceFP,
+            adminFingerprints: [aliceFP, malloryFP]
+        )
+        #expect(viewModel.groupStore.upsert(verifiedSenderGroup, key: Data(repeating: 0x44, count: 32)))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedSenderGroupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: verifiedSenderGroupID))
+        transport.peerFingerprints[aliceShortPeer] = aliceFP
+        viewModel.verifyFingerprint(for: aliceShortPeer)
+        #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedSenderGroupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: verifiedSenderGroupID))
+        viewModel.unverifyFingerprint(for: aliceShortPeer)
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedSenderGroupID))
+    }
+
+    @Test func verificationModelInvalidatesOnCapabilityOnlyAnnounceAndPreSeededDowngrade() {
+        let fixture = makeChatViewModelUWBTestFixture()
+        let viewModel = fixture.viewModel
+        let transport = fixture.transport
+        let verificationModel = fixture.verificationModel
+
+        let peerNoiseKey = Data((0..<32).map { UInt8($0 + 0x20) })
+        let peerID = PeerID(hexData: peerNoiseKey).toShort()
+        transport.connectedPeers.insert(peerID)
+        transport.peerNicknames[peerID] = "alice"
+        transport.peerFingerprints[peerID] = peerNoiseKey.sha256Fingerprint()
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(!verificationModel.peerSupportsUWB(for: peerID))
+
+        let revisionBeforeEnable = viewModel.peerCapabilitiesRevision
+        let enableChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = verificationModel.peerSupportsUWB(for: peerID)
+        } onChange: {
+            enableChanges.withLock { $0 += 1 }
+        }
+
+        // Peer enables UWB while staying connected (no nickname, roster, or encryption change).
+        transport.peerCapabilitiesByID[peerID] = [.uwbRanging]
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(viewModel.peerCapabilitiesRevision == revisionBeforeEnable &+ 1)
+        #expect(enableChanges.withLock { $0 } == 1)
+        #expect(verificationModel.peerSupportsUWB(for: peerID))
+
+        // Unchanged keepalive announce must not bump peerCapabilitiesRevision.
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(viewModel.peerCapabilitiesRevision == revisionBeforeEnable &+ 1)
+
+        // Peer disabling UWB while still connected invalidates again.
+        let disableChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = verificationModel.peerSupportsUWB(for: peerID)
+        } onChange: {
+            disableChanges.withLock { $0 += 1 }
+        }
+        transport.peerCapabilitiesByID[peerID] = []
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(viewModel.peerCapabilitiesRevision == revisionBeforeEnable &+ 2)
+        #expect(disableChanges.withLock { $0 } == 1)
+        #expect(!verificationModel.peerSupportsUWB(for: peerID))
+
+        // Pre-existing peer already advertising UWB at ChatViewModel init must invalidate on first downgrade.
+        let bobNoiseKey = Data((0..<32).map { UInt8($0 + 0x30) })
+        let bobPeer = PeerID(hexData: bobNoiseKey).toShort()
+        let preSeeded = makeChatViewModelUWBTestFixture { mock in
+            mock.connectedPeers.insert(bobPeer)
+            mock.peerNicknames[bobPeer] = "bob"
+            mock.peerFingerprints[bobPeer] = bobNoiseKey.sha256Fingerprint()
+            mock.peerCapabilitiesByID[bobPeer] = [.uwbRanging]
+            mock.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: bobPeer,
+                    nickname: "bob",
+                    isConnected: true,
+                    noisePublicKey: bobNoiseKey,
+                    lastSeen: Date(),
+                    isVerified: true
+                )
+            ])
+        }
+        let preSeededRevBefore = preSeeded.viewModel.peerCapabilitiesRevision
+        let preSeededChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = preSeeded.verificationModel.peerSupportsUWB(for: bobPeer)
+        } onChange: {
+            preSeededChanges.withLock { $0 += 1 }
+        }
+        preSeeded.transport.peerCapabilitiesByID[bobPeer] = []
+        preSeeded.viewModel.didReceiveTransportEvent(.peerListUpdated([bobPeer]))
+        #expect(preSeeded.viewModel.peerCapabilitiesRevision == preSeededRevBefore &+ 1)
+        #expect(preSeededChanges.withLock { $0 } == 1)
+        #expect(!preSeeded.verificationModel.peerSupportsUWB(for: bobPeer))
     }
 }

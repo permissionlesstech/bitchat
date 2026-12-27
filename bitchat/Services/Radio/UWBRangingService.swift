@@ -300,6 +300,7 @@ final class UWBRangingService {
     static let shared = UWBRangingService()
 
     static let maxActiveSessions = 6
+    static let maxPendingCrewOffers = 32
     static let defaultTokenExchangeTimeoutSeconds: TimeInterval = 8.0
     static let defaultPostConfirmSessionGraceSeconds: TimeInterval = 5.0
 
@@ -308,7 +309,15 @@ final class UWBRangingService {
         let localTokenData: Data
         var localNonce: Data?
         var remoteTokenData: Data?
+        var remoteTimestampMs: UInt64
         let startedAt: Date
+    }
+
+    private struct PendingCrewRadarOffer {
+        let groupID: Data
+        let discoveryTokenData: Data
+        let timestampMs: UInt64
+        let receivedAt: Date
     }
 
     private struct VerificationProgress {
@@ -333,6 +342,7 @@ final class UWBRangingService {
     @ObservationIgnored private let tokenExchangeTimeoutSeconds: TimeInterval
     @ObservationIgnored private let postConfirmSessionGraceSeconds: TimeInterval
     @ObservationIgnored private var sessions: [PeerID: PeerSessionMeta] = [:]
+    @ObservationIgnored private var pendingCrewOffers: [PeerID: PendingCrewRadarOffer] = [:]
     @ObservationIgnored private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
     private static let crewRadarPublishMinInterval: TimeInterval = 0.10
     @ObservationIgnored private var verificationProgress: VerificationProgress?
@@ -351,10 +361,19 @@ final class UWBRangingService {
     @ObservationIgnored var peerFingerprintProvider: (@MainActor (_ peerID: PeerID) -> String?)?
     /// Checks whether a peer has an active Noise XX session right now.
     @ObservationIgnored var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Checks whether a peer advertises `.uwbRanging` in its mesh capabilities.
+    /// Fails closed (`false`) when unwired.
+    @ObservationIgnored var peerSupportsUWB: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Checks whether the peer is blocked.
     @ObservationIgnored var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Checks whether `peerID` is a non-blocked active member of `groupID` over
+    /// an established Noise session (even before local consent is granted).
+    /// Used to hold that member's latest refused `.crewRadar` discovery token in
+    /// RAM so a later Crew Radar open converges in one round trip.
+    @ObservationIgnored var isCrewGroupMember: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
     /// Fail-closed authorization gate for inbound `.crewRadar` handshakes: verifies
-    /// the peer is a member of `groupID` and Crew Mode is enabled on that group.
+    /// the peer is a non-blocked active member of `groupID` and that local consent
+    /// or sender trust holds.
     @ObservationIgnored var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
     /// Optional explicit authorization hook for inbound `.proximityVerify` handshakes.
     @ObservationIgnored var isPeerAuthorizedForProximityVerify: (@MainActor (_ peerID: PeerID) -> Bool)?
@@ -436,10 +455,29 @@ final class UWBRangingService {
         let shortPeer = peerID.toShort()
         guard shouldAdvertiseCapability else { return false }
         guard !(isPeerBlocked?(shortPeer) ?? false) else { return false }
+        guard peerSupportsUWB?(shortPeer) ?? false else { return false }
         guard hasEstablishedNoiseSession?(shortPeer) ?? true else { return false }
+
+        // If this member already sent a `.crewRadar` token before we had consented,
+        // re-check authorization for `groupID` now and consume it so both phones
+        // converge immediately without waiting for another handshake cycle (including
+        // when the peer initiated for another shared group before we opened this one).
+        let cachedOffer: PendingCrewRadarOffer?
+        if let pending = pendingCrewOffers.removeValue(forKey: shortPeer) {
+            cachedOffer = (isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true) ? pending : nil
+        } else {
+            cachedOffer = nil
+        }
 
         guard let prepared = prepareSession(for: shortPeer, purpose: .crewRadar, groupID: groupID, challengeNonce: nil) else {
             return false
+        }
+        if let cachedOffer,
+           var meta = sessions[shortPeer],
+           backend.runSession(for: shortPeer, remoteTokenData: cachedOffer.discoveryTokenData) {
+            meta.remoteTokenData = cachedOffer.discoveryTokenData
+            meta.remoteTimestampMs = cachedOffer.timestampMs
+            sessions[shortPeer] = meta
         }
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
         return true
@@ -470,6 +508,14 @@ final class UWBRangingService {
                 localized: "verification.uwb.error.need_ble_session",
                 defaultValue: "Establish an encrypted BLE session with this peer first.",
                 comment: "Error message when UWB verification is attempted without an active Noise BLE session"
+            ))
+            return false
+        }
+        guard peerSupportsUWB?(shortPeer) ?? false else {
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.peer_unavailable",
+                defaultValue: "Peer declined or does not have Ultra Wideband enabled.",
+                comment: "Error message when the remote peer declines or has UWB disabled during proximity verification"
             ))
             return false
         }
@@ -618,6 +664,7 @@ final class UWBRangingService {
         }
         backend.invalidateAll()
         sessions.removeAll()
+        pendingCrewOffers.removeAll()
         activeSessionPeers.removeAll()
         activeSamples.removeAll()
         lastCrewRadarPublishByPeer.removeAll()
@@ -626,7 +673,17 @@ final class UWBRangingService {
     }
 
     func handlePeerDisconnected(_ peerID: PeerID) {
-        stopSession(for: peerID, notifyPeer: false)
+        let shortPeer = peerID.toShort()
+        pendingCrewOffers.removeValue(forKey: shortPeer)
+        stopSession(for: shortPeer, notifyPeer: false)
+    }
+
+    func clearPendingCrewOffers(forGroupID groupID: Data) {
+        pendingCrewOffers = pendingCrewOffers.filter { $0.value.groupID != groupID }
+    }
+
+    func prunePendingCrewOffers(activeGroupIDs: Set<Data>) {
+        pendingCrewOffers = pendingCrewOffers.filter { activeGroupIDs.contains($0.value.groupID) }
     }
 
     func setProximityVerifySheetPeer(_ peerID: PeerID) {
@@ -641,6 +698,7 @@ final class UWBRangingService {
 
     func handlePeerBlocked(_ peerID: PeerID) {
         let shortPeer = peerID.toShort()
+        pendingCrewOffers.removeValue(forKey: shortPeer)
         if authorizedProximityVerifyPeer == shortPeer {
             authorizedProximityVerifyPeer = nil
         }
@@ -669,6 +727,7 @@ final class UWBRangingService {
         }
 
         if payload.purpose == .stop {
+            pendingCrewOffers.removeValue(forKey: shortPeer)
             let wasAwaitingToken = (verificationState == .awaitingToken(peerID: shortPeer))
             stopSession(for: shortPeer, notifyPeer: false)
             if wasAwaitingToken {
@@ -699,8 +758,19 @@ final class UWBRangingService {
 
         switch payload.purpose {
         case .crewRadar:
-            guard let groupID = payload.groupID,
-                  isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true else {
+            guard let groupID = payload.groupID else {
+                SecureLogger.warning("UWB: dropped crewRadar handshake missing groupID from \(shortPeer.id.prefix(8))…", category: .security)
+                return
+            }
+            guard isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true else {
+                if isCrewGroupMember?(shortPeer, groupID) == true {
+                    storePendingCrewOffer(
+                        from: shortPeer,
+                        groupID: groupID,
+                        discoveryTokenData: payload.discoveryTokenData,
+                        timestampMs: payload.timestampMs
+                    )
+                }
                 SecureLogger.warning("UWB: dropped unauthorized crewRadar handshake from \(shortPeer.id.prefix(8))…", category: .security)
                 return
             }
@@ -731,16 +801,42 @@ final class UWBRangingService {
         }
 
         if var existing = sessions[shortPeer] {
+            // Protect active Point-to-Verify sessions from background/reordered
+            // Crew Radar handshakes while still allowing a genuinely newer Crew
+            // Radar session to recover if the peer's `.stop` was dropped on BLE
+            // (or during the post-confirm grace window after we already confirmed).
+            if existing.purpose == .proximityVerify && payload.purpose == .crewRadar {
+                let isReadyToConfirm: Bool = {
+                    if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
+                        return true
+                    }
+                    return false
+                }()
+                let isAwaitingReply = existing.remoteTokenData == nil
+                let isStaleOrSameToken = existing.remoteTokenData == payload.discoveryTokenData
+                    || payload.timestampMs < existing.remoteTimestampMs
+                if isAwaitingReply || isReadyToConfirm || isStaleOrSameToken {
+                    return
+                }
+            }
+
+            pendingCrewOffers.removeValue(forKey: shortPeer)
+
             // Subcase A: We initiated or replaced this session (`remoteTokenData == nil`)
             // and this is the peer's reciprocal reply -> run our session without replying
             // again so the exchange terminates in exactly two messages.
-            if existing.remoteTokenData == nil {
+            // Require matching purpose so an awaiting Crew Radar session does not
+            // swallow an inbound Point-to-Verify upgrade; for `.crewRadar`, both sides
+            // have already authorized `payload.groupID` above and UWB ranging is
+            // per-peer, so simultaneous cross-group starts converge in two messages.
+            if existing.remoteTokenData == nil, existing.purpose == payload.purpose {
                 guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
                     SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
                     stopSession(for: shortPeer, notifyPeer: false)
                     return
                 }
                 existing.remoteTokenData = payload.discoveryTokenData
+                existing.remoteTimestampMs = payload.timestampMs
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
 
@@ -810,6 +906,7 @@ final class UWBRangingService {
             existing.purpose = payload.purpose
             existing.localNonce = replyNonce
             existing.remoteTokenData = payload.discoveryTokenData
+            existing.remoteTimestampMs = payload.timestampMs
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -875,6 +972,7 @@ final class UWBRangingService {
             return
         }
         meta.remoteTokenData = payload.discoveryTokenData
+        meta.remoteTimestampMs = payload.timestampMs
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
@@ -922,6 +1020,28 @@ final class UWBRangingService {
 
     // MARK: - Internal Session Orchestration
 
+    private func storePendingCrewOffer(
+        from shortPeer: PeerID,
+        groupID: Data,
+        discoveryTokenData: Data,
+        timestampMs: UInt64
+    ) {
+        if let existing = pendingCrewOffers[shortPeer], timestampMs < existing.timestampMs {
+            return
+        }
+        if pendingCrewOffers[shortPeer] == nil, pendingCrewOffers.count >= Self.maxPendingCrewOffers {
+            if let oldestPeer = pendingCrewOffers.min(by: { $0.value.receivedAt < $1.value.receivedAt })?.key {
+                pendingCrewOffers.removeValue(forKey: oldestPeer)
+            }
+        }
+        pendingCrewOffers[shortPeer] = PendingCrewRadarOffer(
+            groupID: groupID,
+            discoveryTokenData: discoveryTokenData,
+            timestampMs: timestampMs,
+            receivedAt: now()
+        )
+    }
+
     private func recordRetiredNonce(_ nonce: Data, for peerID: PeerID) {
         var set = retiredAttemptNonces[peerID, default: []]
         if set.count >= 16 {
@@ -955,6 +1075,7 @@ final class UWBRangingService {
         challengeNonce: Data?,
         inReplyToNonce: Data? = nil
     ) -> (localToken: Data, handshakeData: Data)? {
+        pendingCrewOffers.removeValue(forKey: peerID)
         postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
@@ -993,6 +1114,7 @@ final class UWBRangingService {
             localTokenData: localToken,
             localNonce: challengeNonce,
             remoteTokenData: nil,
+            remoteTimestampMs: 0,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)

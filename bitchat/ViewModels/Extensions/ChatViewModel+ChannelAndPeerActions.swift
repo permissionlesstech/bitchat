@@ -498,4 +498,70 @@ extension ChatViewModel {
         return false
     }
 
+    /// Resolves an authenticated active group membership for an inbound Crew
+    /// Radar handshake: requires an established Noise session, a non-blocked
+    /// peer and fingerprint, and both devices present in `groupStore`'s roster.
+    @MainActor
+    private func authenticatedCrewGroupMembership(
+        for peerID: PeerID,
+        inGroupID groupID: Data
+    ) -> (group: BitchatGroup, sessionKey: Data, senderFingerprint: String)? {
+        let shortPeer = peerID.toShort()
+        guard !isPeerBlocked(shortPeer),
+              hasEstablishedNoiseSession(with: shortPeer),
+              let sessionKey = meshService.noiseSessionPublicKeyData(for: shortPeer),
+              !sessionKey.isEmpty,
+              let group = groupStore.group(withID: groupID) else {
+            return nil
+        }
+        let senderFingerprint = sessionKey.sha256Fingerprint()
+        guard !identityManager.isBlocked(fingerprint: senderFingerprint) else {
+            return nil
+        }
+        let myFingerprint = myNoiseFingerprint()
+        guard !myFingerprint.isEmpty,
+              senderFingerprint != myFingerprint,
+              group.isMember(fingerprint: myFingerprint),
+              group.isMember(fingerprint: senderFingerprint) else {
+            return nil
+        }
+        return (group, sessionKey, senderFingerprint)
+    }
+
+    /// True when `peerID` is a non-blocked current member of `groupID` over an
+    /// established Noise session (regardless of local consent status).
+    @MainActor
+    func isActiveCrewGroupMember(
+        _ peerID: PeerID,
+        inGroupID groupID: Data
+    ) -> Bool {
+        authenticatedCrewGroupMembership(for: peerID, inGroupID: groupID) != nil
+    }
+
+    /// Verifies that an inbound Crew Radar UWB handshake from `peerID` belongs
+    /// to an active local group `groupID` where both this device and the live
+    /// Noise-authenticated peer are current members. Rejects unsolicited
+    /// zero-click group invites from untrusted strangers (including invites that
+    /// set `crewModeEnabled` or spoof `creatorFingerprint`) unless this device
+    /// locally created/participated in the group, explicitly opened Crew Radar
+    /// or enabled Crew Radar location sharing for it, or has verified or
+    /// favorited the live sender.
+    @MainActor
+    func isAuthorizedCrewRangingPeer(
+        _ peerID: PeerID,
+        inGroupID groupID: Data,
+        locallyInitiated: Bool = false
+    ) -> Bool {
+        guard let membership = authenticatedCrewGroupMembership(for: peerID, inGroupID: groupID) else {
+            return false
+        }
+        if locallyInitiated
+            || groupStore.isLocallyParticipated(groupID: membership.group.groupID)
+            || CrewRadarStore.shared.isSharingLocation(for: membership.group.groupID) {
+            return true
+        }
+        return isVerifiedFingerprint(membership.senderFingerprint)
+            || favoriteRelationship(forNoiseKey: membership.sessionKey)?.isFavorite == true
+    }
+
 }

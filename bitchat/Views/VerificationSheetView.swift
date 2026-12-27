@@ -142,14 +142,17 @@ struct VerificationSheetView: View {
             }
 
             // Band 1: Speed-of-light UWB "Point to Verify" when a peer is
-            // selected, unverified, and UWB hardware is active — or when an
-            // inbound UWB proximity session is already active while the sheet
-            // was opened from #mesh or Chats (`selectedPeerID == nil`).
+            // selected, unverified, local UWB hardware is active, and the peer
+            // advertises `.uwbRanging` — or when an active UWB verification
+            // session is already underway (including when opened from #mesh or
+            // Chats with `selectedPeerID == nil`).
             if let uwbPeerID = Self.resolvedUWBVerificationPeerID(
                 selectedPeerID: verificationModel.selectedPeerID,
                 verificationState: uwbService.verificationState,
                 isHardwareActive: uwbService.shouldAdvertiseCapability,
-                isPeerVerified: { verificationModel.isVerified(peerID: $0) }
+                resolveUWBPeerID: { verificationModel.uwbPeerID(for: $0) },
+                isPeerVerified: { verificationModel.isVerified(peerID: $0) },
+                peerSupportsUWB: { verificationModel.peerSupportsUWB(for: $0) }
             ) {
                 uwbProximityVerificationCard(for: uwbPeerID)
             }
@@ -372,19 +375,30 @@ struct VerificationSheetView: View {
         selectedPeerID: PeerID?,
         verificationState: UWBProximityVerificationState,
         isHardwareActive: Bool,
-        isPeerVerified: (PeerID) -> Bool
+        resolveUWBPeerID: (PeerID) -> PeerID = { $0.toShort() },
+        isPeerVerified: (PeerID) -> Bool,
+        peerSupportsUWB: (PeerID) -> Bool = { _ in true }
     ) -> PeerID? {
         guard isHardwareActive else { return nil }
+        let activeVerificationPeer: PeerID? = {
+            switch verificationState {
+            case .awaitingToken(let activePeer),
+                 .ranging(let activePeer, _, _, _),
+                 .readyToConfirm(let activePeer, _, _, _):
+                return activePeer
+            case .idle, .failed:
+                return nil
+            }
+        }()
         if let selectedPeerID {
-            return isPeerVerified(selectedPeerID) ? nil : selectedPeerID
+            guard !isPeerVerified(selectedPeerID) else { return nil }
+            let targetPeer = resolveUWBPeerID(selectedPeerID)
+            if peerSupportsUWB(selectedPeerID) {
+                return targetPeer
+            }
+            return activeVerificationPeer == targetPeer ? targetPeer : nil
         }
-        switch verificationState {
-        case .awaitingToken(let activePeer),
-             .ranging(let activePeer, _, _, _),
-             .readyToConfirm(let activePeer, _, _, _):
-            return isPeerVerified(activePeer) ? nil : activePeer
-        case .idle, .failed:
-            return nil
-        }
+        guard let activePeer = activeVerificationPeer else { return nil }
+        return isPeerVerified(activePeer) ? nil : activePeer
     }
 }
