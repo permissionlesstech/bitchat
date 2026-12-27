@@ -83,7 +83,7 @@ struct ChessBoardView: View {
                                     VStack {
                                         HStack {
                                             Text(verbatim: "\(rank + 1)")
-                                                .font(.system(size: max(9, cell * 0.2), weight: .bold))
+                                                .font(.bitchatSystem(size: max(9, cell * 0.2), weight: .bold))
                                                 .foregroundColor(sq.isLightSquare ? ChessTheme.darkSquare : ChessTheme.lightSquare)
                                                 .padding(.leading, 2)
                                                 .padding(.top, 1)
@@ -101,7 +101,7 @@ struct ChessBoardView: View {
                                             Spacer()
                                             let fChar = Character(UnicodeScalar(97 + file)!)
                                             Text(String(fChar))
-                                                .font(.system(size: max(9, cell * 0.2), weight: .bold))
+                                                .font(.bitchatSystem(size: max(9, cell * 0.2), weight: .bold))
                                                 .foregroundColor(sq.isLightSquare ? ChessTheme.darkSquare : ChessTheme.lightSquare)
                                                 .padding(.trailing, 2)
                                                 .padding(.bottom, 1)
@@ -182,7 +182,7 @@ struct ChessPieceGlyph: View {
 
     var body: some View {
         Text(filledSymbol)
-            .font(.system(size: size, weight: .regular))
+            .font(.bitchatSystem(size: size, weight: .regular))
             .foregroundColor(piece.color == .white ? Color(white: 0.98) : Color(white: 0.11))
             .shadow(
                 color: piece.color == .white ? Color.black.opacity(0.75) : Color.white.opacity(0.25),

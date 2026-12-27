@@ -54,6 +54,8 @@ public final class ChessSessionManager {
     private var clockTask: Task<Void, Never>?
     private var processedMessageIDs: Set<String> = []
     private var pendingEarlyMoveByGameID: [String: ChessWireMessage] = [:]
+    private var pendingDrawOfferByGameID: [String: Int] = [:]
+    private var pendingResignByGameID: [String: Int] = [:]
 
     private static let minValidRating = 100
     private static let maxValidRating = 4_000
@@ -76,6 +78,8 @@ public final class ChessSessionManager {
         activeMatchID = nil
         processedMessageIDs.removeAll()
         pendingEarlyMoveByGameID.removeAll()
+        pendingDrawOfferByGameID.removeAll()
+        pendingResignByGameID.removeAll()
         onSendWireMessage = nil
         ratingStore.clear()
         ratingProfile = FideRatingProfile()
@@ -317,7 +321,7 @@ public final class ChessSessionManager {
         finalizeSession(&session)
         matches[gameId] = session
         if !session.isComputerGame {
-            send(ChessWireMessage(t: .resign, g: gameId), to: session.peerKey)
+            send(ChessWireMessage(t: .resign, g: gameId, ply: session.state.moveHistory.count), to: session.peerKey)
         }
     }
 
@@ -424,7 +428,12 @@ public final class ChessSessionManager {
                   session.status == .active else { return true }
             let currentPly = session.state.moveHistory.count
             let offerPly = wire.ply ?? currentPly
-            guard offerPly >= 0, offerPly <= currentPly else { return true }
+            guard offerPly >= 0 else { return true }
+            if offerPly > currentPly {
+                // Buffer future-ply draw offer arriving ahead of its prerequisite move.
+                pendingDrawOfferByGameID[wire.g] = max(pendingDrawOfferByGameID[wire.g] ?? -1, offerPly)
+                return true
+            }
             // Reject stale/out-of-order offers if the recipient (local player) already moved since offerPly.
             let recipientMoved = (offerPly..<currentPly).contains { ply in
                 let mover: ChessColor = (ply % 2 == 0) ? .white : .black
@@ -450,7 +459,9 @@ public final class ChessSessionManager {
         case .drawDecline:
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
-                  session.status == .active else { return true }
+                  session.status == .active,
+                  let offeredPly = session.outgoingDrawOfferPly else { return true }
+            if let wirePly = wire.ply, wirePly != offeredPly { return true }
             session.outgoingDrawOfferPly = nil
             session.updatedAt = now
             matches[wire.g] = session
@@ -459,6 +470,12 @@ public final class ChessSessionManager {
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
                   session.status == .active else { return true }
+            let currentPly = session.state.moveHistory.count
+            if let resignPly = wire.ply, resignPly > currentPly {
+                // Defer resignation adjudication until prerequisite moves arrive.
+                pendingResignByGameID[wire.g] = resignPly
+                return true
+            }
             session.state = session.state.resigned(by: session.localColor.opposite)
             finalizeSession(&session)
             matches[wire.g] = session
@@ -529,7 +546,17 @@ public final class ChessSessionManager {
         session.lastClockTickAt = now
         session.outgoingDrawOfferPly = nil
         session.updatedAt = now
+        let newPly = nextState.moveHistory.count
+        if let pendingOfferPly = pendingDrawOfferByGameID[gameId], newPly >= pendingOfferPly {
+            pendingDrawOfferByGameID.removeValue(forKey: gameId)
+            session.incomingDrawOfferPly = pendingOfferPly
+        }
         if nextState.outcome.isFinished {
+            pendingResignByGameID.removeValue(forKey: gameId)
+            finalizeSession(&session)
+        } else if let pendingResignPly = pendingResignByGameID[gameId], newPly >= pendingResignPly {
+            pendingResignByGameID.removeValue(forKey: gameId)
+            session.state = session.state.resigned(by: session.localColor.opposite)
             finalizeSession(&session)
         }
         matches[gameId] = session

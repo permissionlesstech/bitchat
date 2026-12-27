@@ -829,12 +829,10 @@ public struct ChessGameState: Codable, Hashable, Sendable {
                 break
             }
         }
-        let total = whiteMinors.count + blackMinors.count
-        if total <= 1 { return true }
-        if total == 2,
-           whiteMinors.count == 1, blackMinors.count == 1,
-           whiteMinors[0].0 == .bishop, blackMinors[0].0 == .bishop,
-           whiteMinors[0].1 == blackMinors[0].1 {
+        let allMinors = whiteMinors + blackMinors
+        if allMinors.count <= 1 { return true }
+        // Any number of bishops across both sides on the exact same square color (and no knights) is a dead position.
+        if allMinors.allSatisfy({ $0.0 == .bishop }) && Set(allMinors.map(\.1)).count == 1 {
             return true
         }
         return false
