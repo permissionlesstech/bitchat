@@ -858,13 +858,6 @@ final class UWBRangingService {
                           !(isPeerBlocked?(shortPeer) ?? false),
                           peerSupportsUWB?(shortPeer) ?? false,
                           hasEstablishedNoiseSession?(shortPeer) ?? true {
-                    let isReadyToConfirm: Bool = {
-                        if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
-                            return true
-                        }
-                        return false
-                    }()
-                    guard !isReadyToConfirm else { return }
                     if !existing.remoteMatchedLocalNonce {
                         // Our active retry (`M2`) has not yet been acknowledged by
                         // a reply echoing `existing.localNonce`, so `M2` may still
@@ -882,6 +875,15 @@ final class UWBRangingService {
                         sessions[shortPeer] = existing
                         if var progress = verificationProgress, progress.peerID == shortPeer {
                             progress.localNonce = repairNonce
+                            if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
+                                progress.closeSampleTimestamps.removeAll()
+                                verificationState = .ranging(
+                                    peerID: shortPeer,
+                                    distanceMeters: nil,
+                                    consecutiveCloseSamples: 0,
+                                    requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
+                                )
+                            }
                             verificationProgress = progress
                         }
                         if let repair = UWBHandshakePayload(

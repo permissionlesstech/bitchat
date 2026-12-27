@@ -2795,7 +2795,129 @@ struct UWBRangingServiceTests {
             updated.stopAllSessions(notifyPeers: false)
         }
 
-        // 7. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
+        // 7. M2 is acknowledged and 3 close samples reach `.readyToConfirm` BEFORE obsolete M1
+        //    reaches the legacy peer: legacy installs M1's invalidated token and echoes retired n1.
+        //    Updated peer must invalidate readiness, rotate once to fresh M3, and reconverge with
+        //    matching tokens and SAS codes.
+        do {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+            var tokIdx = 0
+            let updatedBackend = MockUWBBackend()
+            updatedBackend.tokenGenerator = {
+                tokIdx += 1
+                return Data("updated-ready-repair-\(tokIdx)".utf8)
+            }
+            let updated = UWBRangingService(
+                backend: updatedBackend,
+                now: { currentTime },
+                userDefaults: defaults,
+                tokenExchangeTimeoutSeconds: 10.0,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            updated.setEnabled(true)
+            updated.localFingerprintProvider = { updatedFP }
+            updated.peerFingerprintProvider = { _ in legacyFP }
+            updated.hasEstablishedNoiseSession = { _ in true }
+            updated.peerSupportsUWB = { _ in true }
+            updated.isPeerAuthorizedForCrewRanging = { _, _ in false }
+
+            let legacyToken = Data("legacy-ready-repair-tok".utf8)
+            var legacyRemoteToken: Data?
+            var legacyLocalNonce: Data?
+            var legacyRemoteNonce: Data?
+            var seq: UInt8 = 0x70
+            var toLegacy: [Data] = []
+            var toUpdated: [Data] = []
+            updated.sendHandshakePayload = { payload, _ in toLegacy.append(payload) }
+
+            let deliverLegacy: (Data) -> Void = { raw in
+                guard let payload = UWBHandshakePayload.decode(raw),
+                      payload.purpose == .proximityVerify,
+                      let remoteNonce = payload.challengeNonce,
+                      payload.inReplyToNonce == nil,
+                      legacyRemoteToken != payload.discoveryTokenData else {
+                    return
+                }
+                seq &+= 1
+                let fresh = Data(repeating: seq, count: 16)
+                legacyRemoteToken = payload.discoveryTokenData
+                legacyLocalNonce = fresh
+                legacyRemoteNonce = remoteNonce
+                if let reply = UWBHandshakePayload(
+                    purpose: .proximityVerify,
+                    discoveryTokenData: legacyToken,
+                    challengeNonce: fresh,
+                    inReplyToNonce: remoteNonce,
+                    groupID: nil,
+                    timestampMs: 1_765_000_400_000
+                ) {
+                    toUpdated.append(reply.encode())
+                }
+            }
+
+            let legacyOffer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: legacyToken,
+                challengeNonce: nil,
+                groupID: groupID,
+                timestampMs: 1_765_000_000_000
+            ))
+            updated.handleInboundHandshakePayload(legacyOffer.encode(), from: legacyID)
+            #expect(updated.startProximityVerification(with: legacyID))
+            let rotated = await TestHelpers.waitUntil { toLegacy.count == 2 }
+            #expect(rotated)
+            let m1 = toLegacy.removeFirst()
+            let m2 = toLegacy.removeFirst()
+
+            // M2 is delivered & acknowledged first, and 3 close readings lock `.readyToConfirm`.
+            deliverLegacy(m2)
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: legacyID, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case .readyToConfirm(peerID: legacyID, _, _, _) = updated.verificationState else {
+                Issue.record("Expected initial .readyToConfirm on M2, got \(updated.verificationState)")
+                return
+            }
+
+            // Now obsolete M1 reaches legacy, overwriting legacy with invalidated token-1 and replying R1.
+            deliverLegacy(m1)
+            #expect(legacyRemoteToken == Data("updated-ready-repair-1".utf8))
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+
+            // Updated invalidates readiness and rotates once to fresh M3 (token-3).
+            #expect(updated.verificationState == .awaitingToken(peerID: legacyID))
+            #expect(tokIdx == 3)
+            #expect(toLegacy.count == 1)
+            deliverLegacy(toLegacy.removeFirst())
+            #expect(legacyRemoteToken == Data("updated-ready-repair-3".utf8))
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+            #expect(toLegacy.isEmpty && toUpdated.isEmpty)
+
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: legacyID, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(_, _, _, repairedSAS) = updated.verificationState else {
+                Issue.record("Expected reconverged .readyToConfirm on M3, got \(updated.verificationState)")
+                return
+            }
+            let expectedLegacySAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+                localFingerprint: legacyFP,
+                remoteFingerprint: updatedFP,
+                localNonce: try #require(legacyLocalNonce),
+                remoteNonce: try #require(legacyRemoteNonce),
+                localTokenData: legacyToken,
+                remoteTokenData: try #require(legacyRemoteToken)
+            )
+            #expect(repairedSAS == expectedLegacySAS)
+            updated.stopAllSessions(notifyPeers: false)
+        }
+
+        // 8. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
         let cancelDefaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: cancelDefaults)
         let cancelService = UWBRangingService(
