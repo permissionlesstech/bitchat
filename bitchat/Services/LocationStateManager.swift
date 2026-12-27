@@ -373,8 +373,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         if force {
             liveRefreshOwners.removeAll()
         } else {
-            liveRefreshOwners.remove(owner)
-            guard liveRefreshOwners.isEmpty else { return }
+            guard liveRefreshOwners.remove(owner) != nil, liveRefreshOwners.isEmpty else { return }
         }
         cl.stopUpdatingLocation()
         cl.desiredAccuracy = kCLLocationAccuracyHundredMeters
