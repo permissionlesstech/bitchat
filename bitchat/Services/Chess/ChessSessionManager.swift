@@ -292,7 +292,11 @@ public final class ChessSessionManager {
             let cpuAdv = session.state.materialAdvantage(for: session.localColor.opposite)
             if cpuAdv <= 0 {
                 session.state = session.state.agreedDraw()
+                session.outgoingDrawOfferPly = nil
                 finalizeSession(&session)
+                matches[gameId] = session
+            } else {
+                session.outgoingDrawOfferPly = nil
                 matches[gameId] = session
             }
         } else {
@@ -408,6 +412,14 @@ public final class ChessSessionManager {
             }
             if var postAccept = matches[wire.g],
                postAccept.status == .active,
+               let pendingOfferPly = pendingDrawOfferByGameID[wire.g],
+               postAccept.state.moveHistory.count >= pendingOfferPly {
+                pendingDrawOfferByGameID.removeValue(forKey: wire.g)
+                postAccept.incomingDrawOfferPly = pendingOfferPly
+                matches[wire.g] = postAccept
+            }
+            if var postAccept = matches[wire.g],
+               postAccept.status == .active,
                let pendingResignPly = pendingResignByGameID[wire.g],
                postAccept.state.moveHistory.count >= pendingResignPly {
                 pendingResignByGameID.removeValue(forKey: wire.g)
@@ -446,16 +458,16 @@ public final class ChessSessionManager {
 
         case .drawOffer:
             guard var session = matches[wire.g],
-                  session.peerKey == peerKey,
-                  session.status == .active else { return true }
+                  session.peerKey == peerKey else { return true }
             let currentPly = session.state.moveHistory.count
             let offerPly = wire.ply ?? currentPly
             guard offerPly >= 0 else { return true }
-            if offerPly > currentPly {
-                // Buffer future-ply draw offer arriving ahead of its prerequisite move.
+            if session.status == .awaitingAccept || offerPly > currentPly {
+                // Buffer draw offers arriving before acceptance or ahead of their prerequisite move.
                 pendingDrawOfferByGameID[wire.g] = max(pendingDrawOfferByGameID[wire.g] ?? -1, offerPly)
                 return true
             }
+            guard session.status == .active else { return true }
             // Reject stale/out-of-order offers if the recipient (local player) already moved since offerPly.
             let recipientMoved = (offerPly..<currentPly).contains { ply in
                 let mover: ChessColor = (ply % 2 == 0) ? .white : .black
