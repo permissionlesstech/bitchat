@@ -2833,6 +2833,169 @@ struct ChatViewModelEncryptedHistoryTests {
             #expect(vm.hasUnreadMessages(for: bobStable))
         }
     }
+
+    @Test("Mark unread on offline 64-hex rows flags the non-empty alias thread and survives restart")
+    func setInboxConversationUnreadOfflineRowFlagsNonEmptyAliasAndPersistsAcrossRestart() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-unread-offline-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+
+            let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+
+            let bobKey = TestHelpers.generateRandomData(length: 32)
+            let bobFP = bobKey.sha256Fingerprint()
+            let bobStable = PeerID(hexData: bobKey)
+            let bobShort = PeerID(publicKey: bobKey)
+            let bobNostr = try NostrIdentity.generate()
+            let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
+
+            let carolKey = TestHelpers.generateRandomData(length: 32)
+            let carolFP = carolKey.sha256Fingerprint()
+            let carolStable = PeerID(hexData: carolKey)
+            let carolShort = PeerID(publicKey: carolKey)
+
+            let daveKey = TestHelpers.generateRandomData(length: 32)
+            let daveFP = daveKey.sha256Fingerprint()
+            let daveStable = PeerID(hexData: daveKey)
+            let daveShort = PeerID(publicKey: daveKey)
+
+            let eveKey = TestHelpers.generateRandomData(length: 32)
+            let eveFP = eveKey.sha256Fingerprint()
+            let eveStable = PeerID(hexData: eveKey)
+            let eveShort = PeerID(publicKey: eveKey)
+
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: aliceKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: carolKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: daveKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: eveKey)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                d1.removePersistentDomain(forName: s1)
+            }
+
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: aliceKey, peerNickname: "Alice"))
+            #expect(FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: bobKey,
+                peerNostrPublicKey: bobNostr.publicKeyHex,
+                peerNickname: "Bob"
+            ))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: carolKey, peerNickname: "Carol"))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: daveKey, peerNickname: "Dave"))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: eveKey, peerNickname: "Eve"))
+            vm1.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
+            vm1.unifiedPeerService.refreshPeers()
+
+            let now = Date()
+            let expired = now.addingTimeInterval(-25 * 60 * 60)
+
+            // 1. Offline 64-hex row with fresh BLE history in short and expired-only history in stable.
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "alice-offline-short-1", sender: "Alice", content: "from mesh", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: aliceShort),
+                to: .directPeer(aliceShort)
+            )
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "alice-stable-expired-1", sender: "Alice", content: "expired stable", timestamp: expired, isRelay: false, isPrivate: true, senderPeerID: aliceStable),
+                to: .directPeer(aliceStable)
+            )
+            vm1.encryptedHistoryStore.setTimer(.hours24, for: aliceStable)
+
+            // 2. Offline 64-hex row with history only in the account-DM thread.
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "bob-offline-account-1", sender: "Bob", content: "from nostr", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: bobAccount),
+                to: .directPeer(bobAccount)
+            )
+            _ = vm1.conversations.conversation(for: .directPeer(bobStable))
+            _ = vm1.conversations.conversation(for: .directPeer(bobShort))
+
+            // 3. Offline 64-hex row with expired-only short history -> skip short, fall back to stable.
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "carol-short-expired-1", sender: "Carol", content: "expired carol", timestamp: expired, isRelay: false, isPrivate: true, senderPeerID: carolShort),
+                to: .directPeer(carolShort)
+            )
+            vm1.encryptedHistoryStore.setTimer(.hours24, for: carolShort)
+
+            // 4. Ephemeral original row -> keep mark on original row (RAM only) even if short has history.
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "dave-ephemeral-1", sender: "Dave", content: "ram only", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: daveStable),
+                to: .directPeer(daveStable)
+            )
+            vm1.encryptedHistoryStore.setTimer(.ephemeral, for: daveStable)
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "dave-short-persist-1", sender: "Dave", content: "mesh copy", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: daveShort),
+                to: .directPeer(daveShort)
+            )
+
+            // 5. Empty original row with only ephemeral alias history -> flag ephemeral alias (RAM only).
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "eve-short-ephemeral-1", sender: "Eve", content: "ram alias", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: eveShort),
+                to: .directPeer(eveShort)
+            )
+            vm1.encryptedHistoryStore.setTimer(.ephemeral, for: eveShort)
+
+            // Mark all five offline 64-hex rows unread; each flags exactly one ID.
+            vm1.setInboxConversationUnread(true, for: aliceStable, pinKey: aliceFP)
+            vm1.setInboxConversationUnread(true, for: bobStable, pinKey: bobFP)
+            vm1.setInboxConversationUnread(true, for: carolStable, pinKey: carolFP)
+            vm1.setInboxConversationUnread(true, for: daveStable, pinKey: daveFP)
+            vm1.setInboxConversationUnread(true, for: eveStable, pinKey: eveFP)
+
+            let expectedInMemoryUnread: Set<PeerID> = [aliceShort, bobAccount, carolStable, daveStable, eveShort]
+            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
+            #expect(vm1.hasUnreadMessages(for: aliceStable))
+            #expect(vm1.hasUnreadMessages(for: bobStable))
+            #expect(vm1.hasUnreadMessages(for: carolStable))
+            #expect(vm1.hasUnreadMessages(for: daveStable))
+            #expect(vm1.hasUnreadMessages(for: eveStable))
+
+            vm1.peerListCoordinator.didUpdatePeerListSynchronously([])
+            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
+
+            // If bobShort holds only an expired message awaiting cleanup while bobAccount is
+            // persistable, re-marking bobStable unread skips bobShort and picks bobAccount.
+            vm1.setInboxConversationUnread(false, for: bobStable, pinKey: bobFP)
+            _ = vm1.conversations.append(
+                BitchatMessage(id: "bob-short-expired-1", sender: "Bob", content: "expired mesh", timestamp: expired, isRelay: false, isPrivate: true, senderPeerID: bobShort),
+                to: .directPeer(bobShort)
+            )
+            vm1.encryptedHistoryStore.setTimer(.hours24, for: bobShort)
+            vm1.setInboxConversationUnread(true, for: bobStable, pinKey: bobFP)
+            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
+
+            vm1.pruneAllExpiredPrivateMessages(now: now)
+            vm1.peerListCoordinator.didUpdatePeerListSynchronously([])
+            #expect(vm1.conversations.conversationsByID[.directPeer(aliceStable)]?.messages.isEmpty != false)
+            #expect(vm1.conversations.conversationsByID[.directPeer(bobShort)]?.messages.isEmpty != false)
+            #expect(vm1.conversations.conversationsByID[.directPeer(carolShort)]?.messages.isEmpty != false)
+            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
+
+            // Reload from encrypted history: persistable alias marks survive; empty/ephemeral marks do not.
+            let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+            defer { d2.removePersistentDomain(forName: s2) }
+            #expect(await TestHelpers.waitUntil(
+                {
+                    vm2.conversations.conversationsByID[.directPeer(aliceShort)]?.messages.map(\.id) == ["alice-offline-short-1"]
+                        && vm2.conversations.conversationsByID[.directPeer(bobAccount)]?.messages.map(\.id) == ["bob-offline-account-1"]
+                },
+                timeout: TestConstants.settleTimeout
+            ))
+            vm2.unifiedPeerService.refreshPeers()
+
+            #expect(vm2.unreadPrivateMessages == [aliceShort, bobAccount])
+            #expect(vm2.hasUnreadMessages(for: aliceStable))
+            #expect(vm2.hasUnreadMessages(for: bobStable))
+            #expect(!vm2.hasUnreadMessages(for: carolStable))
+            #expect(!vm2.hasUnreadMessages(for: daveStable))
+            #expect(!vm2.hasUnreadMessages(for: eveStable))
+        }
+    }
 }
 
 private actor AsyncSignalGate {

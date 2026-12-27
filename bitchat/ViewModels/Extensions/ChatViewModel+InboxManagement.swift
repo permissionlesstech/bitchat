@@ -62,16 +62,47 @@ extension ChatViewModel {
         completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         if unread {
             // Flag a single conversation ID so the Chats unread badge stays at 1.
-            // When a connected short-ID thread has no messages yet, mark the
-            // canonical 64-hex Noise ID so the badge survives disconnect.
+            // Ignore expired-only threads awaiting cleanup. Prefer persistable
+            // history over ephemeral-only threads, and fall back to the
+            // canonical 64-hex Noise ID for an empty short-ID row so the badge
+            // survives disconnect.
             let targetPeerID: PeerID
-            if peerID.prefix == .empty,
-               peerID.isShort,
-               conversations.conversationsByID[.directPeer(peerID)]?.messages.isEmpty != false,
-               let stableAlias = peerIdentityCoordinator.peerUnreadAliases(for: peerID).noiseKeyPeerID {
-                targetPeerID = stableAlias
-            } else {
+            if peerID.isGroup {
                 targetPeerID = peerID
+            } else {
+                let now = Date()
+                func threadState(_ candidate: PeerID) -> (persistable: Bool, ephemeral: Bool) {
+                    guard let last = conversations.conversationsByID[.directPeer(candidate)]?.messages.last else {
+                        return (false, false)
+                    }
+                    let timer = encryptedHistoryStore.timer(for: candidate)
+                    if timer == .ephemeral {
+                        return (false, true)
+                    }
+                    return (!EncryptedHistoryStore.filterMessages([last], timer: timer, now: now).isEmpty, false)
+                }
+                let own = threadState(peerID)
+                if own.persistable || own.ephemeral {
+                    targetPeerID = peerID
+                } else {
+                    let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+                    let candidateAliases = [
+                        aliases.noiseKeyPeerID,
+                        aliases.noiseKeyPeerID?.toShort(),
+                        aliases.nostrPeerID
+                    ].compactMap { $0 }.filter { $0 != peerID }
+                    if let persistableAlias = candidateAliases.first(where: { threadState($0).persistable }) {
+                        targetPeerID = persistableAlias
+                    } else if let ephemeralAlias = candidateAliases.first(where: { threadState($0).ephemeral }) {
+                        targetPeerID = ephemeralAlias
+                    } else if peerID.prefix == .empty,
+                              peerID.isShort,
+                              let stableAlias = aliases.noiseKeyPeerID {
+                        targetPeerID = stableAlias
+                    } else {
+                        targetPeerID = peerID
+                    }
+                }
             }
             markPrivateChatUnread(targetPeerID)
             flushPersistedPrivateHistorySynchronously()
