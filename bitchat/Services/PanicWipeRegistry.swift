@@ -260,7 +260,8 @@ extension FavoritesPersistenceService: PanicWipeable {
 extension CourierStore: PanicWipeable {
     nonisolated var panicWipeID: String { "CourierStore" }
     nonisolated var panicWipePhase: PanicWipePhase { .persistentStores }
-    @MainActor func wipeForPanic() { wipe() }
+    @MainActor func wipeForPanic() { _ = wipe() }
+    @MainActor func wipeForPanicVerified() -> Bool { wipe() }
 }
 
 extension BridgeCourierService: PanicWipeable {

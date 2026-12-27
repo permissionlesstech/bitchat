@@ -520,14 +520,17 @@ final class CourierStore: @unchecked Sendable {
 
     // MARK: - Maintenance
 
-    /// Panic wipe: drop all carried mail from memory and disk.
-    func wipe() {
+    /// Panic wipe: drop all carried mail from memory and disk, returning `true`
+    /// only when any persisted file is confirmed absent.
+    @discardableResult
+    func wipe() -> Bool {
         queue.sync {
             envelopes.removeAll()
             diskLoadDeferred = false
             lastPersistenceEnabled = shouldPersistToDisk
-            removeDurableFileLocked()
+            let removed = removeDurableFileLocked()
             publishCountLocked()
+            return removed
         }
     }
 
@@ -566,8 +569,11 @@ final class CourierStore: @unchecked Sendable {
         }
     }
 
-    private func removeDurableFileLocked() {
-        fileScrubPending = !fileStore.removeVerifyingAbsence()
+    @discardableResult
+    private func removeDurableFileLocked() -> Bool {
+        let removed = fileStore.removeVerifyingAbsence()
+        fileScrubPending = !removed
+        return removed
     }
 
     private func handlePrivacyModeChangedLocked(persistenceEnabled: Bool) {
@@ -576,12 +582,10 @@ final class CourierStore: @unchecked Sendable {
             return
         }
         guard !lastPersistenceEnabled || fileScrubPending else { return }
-        lastPersistenceEnabled = true
-        if pruneExpiredLocked(at: now()) {
-            publishCountLocked()
-        }
         if !envelopes.isEmpty || fileScrubPending {
             persistLocked()
+        } else {
+            lastPersistenceEnabled = true
         }
     }
 
@@ -599,13 +603,20 @@ final class CourierStore: @unchecked Sendable {
     }
 
     private func persistLocked() {
-        publishCountLocked()
-        guard fileStore.fileURL != nil else { return }
+        guard fileStore.fileURL != nil else {
+            publishCountLocked()
+            return
+        }
         guard shouldPersistToDisk else {
+            publishCountLocked()
             handleRamOnlyModeLocked()
             return
         }
-        lastPersistenceEnabled = true
+        if !lastPersistenceEnabled || fileScrubPending {
+            pruneExpiredLocked(at: now())
+            lastPersistenceEnabled = true
+        }
+        publishCountLocked()
         // Never turn a transient protected-data read failure into an
         // authoritative empty/new file. Once readable, resolve first by
         // merging the durable and in-memory snapshots.

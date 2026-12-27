@@ -597,7 +597,7 @@ struct CourierStoreTests {
         #expect(!FileManager.default.fileExists(atPath: h.fileURL.deletingLastPathComponent().path))
     }
 
-    @MainActor @Test func togglingHistoryPersistenceScrubsDiskAndFlushesUnexpiredSessionMail() async {
+    @MainActor @Test func togglingHistoryPersistenceScrubsDiskAndFlushesUnexpiredSessionMail() async throws {
         let h = DiskStoreHarness()
         defer { h.cleanup() }
         let clock = Clock(Self.baseDate)
@@ -619,9 +619,37 @@ struct CourierStoreTests {
         PrivacyModeSettings.setPersistPrivateHistory(true, in: h.defaults, notificationCenter: h.notificationCenter)
         #expect(await h.waitForFile(exists: true))
 
+        let persisted = try JSONDecoder().decode([CourierStore.StoredEnvelope].self, from: Data(contentsOf: h.fileURL))
+        #expect(persisted.map(\.envelope) == [longLived])
+
         let reloaded = h.makeStore(now: { clock.now }, isolatedObserver: true)
         #expect(reloaded.takeEnvelopes(for: shortRecipient).isEmpty)
         #expect(reloaded.takeEnvelopes(for: longRecipient) == [longLived])
+    }
+
+    @MainActor @Test func markBridgePublishedBeforeDeferredObserverPrunesExpiredMail() async throws {
+        let h = DiskStoreHarness()
+        defer { h.cleanup() }
+        let clock = Clock(Self.baseDate)
+        let shortRecipient = Data(repeating: 0xEE, count: 32), longRecipient = Data(repeating: 0xEF, count: 32)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: NotificationCenter())
+        let store = h.makeStore(now: { clock.now })
+        let shortLived = makeEnvelope(recipientKey: shortRecipient, lifetime: 600)
+        let longLived = makeEnvelope(recipientKey: longRecipient, lifetime: 7200)
+        #expect(store.deposit(shortLived, from: depositorA))
+        #expect(store.deposit(longLived, from: depositorB))
+        #expect(!h.fileExists)
+
+        clock.now = Self.baseDate.addingTimeInterval(1200)
+        // Re-enable persistence on MainActor and write before the deferred observer runs.
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: h.defaults, notificationCenter: h.notificationCenter)
+        store.markBridgePublished(longLived)
+        #expect(await h.waitForFile(exists: true))
+
+        let persisted = try JSONDecoder().decode([CourierStore.StoredEnvelope].self, from: Data(contentsOf: h.fileURL))
+        #expect(persisted.map(\.envelope) == [longLived])
+        #expect(persisted.first?.lastBridgePublishAt == clock.now)
+        #expect(await TestHelpers.waitUntil { store.carriedCount == 1 })
     }
 
     @MainActor @Test func everydayRamOnlyPanicWipeDoesNotFlushBeforeWipe() async {
@@ -666,5 +694,62 @@ struct CourierStoreTests {
         h.notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
         #expect(await h.waitForFile(exists: false))
         #expect(store.isEmpty)
+    }
+
+    @MainActor @Test func wipeForPanicVerifiedReportsRemovalFailureAndSuccess() async throws {
+        let h = DiskStoreHarness()
+        defer { h.cleanup() }
+        let store = h.makeStore()
+        #expect(store.wipeForPanicVerified())
+
+        #expect(store.deposit(makeEnvelope(recipientKey: Data(repeating: 0xED, count: 32)), from: depositorA))
+        #expect(await h.waitForFile(exists: true))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: h.rootDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.rootDir.path) }
+        #expect(!store.wipeForPanicVerified())
+        #expect(store.isEmpty)
+        #expect(h.fileExists)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.rootDir.path)
+        #expect(store.wipeForPanicVerified())
+        #expect(!h.fileExists)
+    }
+
+    @MainActor @Test func retryAfterFailedScrubAndFailedSavePrunesExpiredMail() async throws {
+        let h = DiskStoreHarness()
+        defer { h.cleanup() }
+        let clock = Clock(Self.baseDate)
+        let shortRecipient = Data(repeating: 0xF0, count: 32), longRecipient = Data(repeating: 0xF1, count: 32)
+        let store = h.makeStore(now: { clock.now })
+        let shortLived = makeEnvelope(recipientKey: shortRecipient, lifetime: 600)
+        let longLived = makeEnvelope(recipientKey: longRecipient, lifetime: 7200)
+        #expect(store.deposit(shortLived, from: depositorA))
+        #expect(store.deposit(longLived, from: depositorB))
+        #expect(await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            let saved = try? JSONDecoder().decode([CourierStore.StoredEnvelope].self, from: Data(contentsOf: h.fileURL))
+            return saved?.count == 2
+        })
+
+        // Fail both the Stealth scrub and the re-enabled Everyday save.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: h.rootDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.rootDir.path) }
+        h.enterStealth()
+        _ = store.isEmpty
+        PrivacyModeSettings.setMode(.everyday, in: h.defaults, notificationCenter: h.notificationCenter)
+        await TestHelpers.waitForMainQueueTurn()
+        _ = store.isEmpty
+
+        // Expire short-lived mail before write access returns and the retry runs.
+        clock.now = Self.baseDate.addingTimeInterval(1200)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: h.rootDir.path)
+        h.notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        _ = store.isEmpty
+        AppSupportFileStore.drainPendingWrites()
+
+        let persisted = try JSONDecoder().decode([CourierStore.StoredEnvelope].self, from: Data(contentsOf: h.fileURL))
+        #expect(persisted.map(\.envelope) == [longLived])
+        #expect(await TestHelpers.waitUntil { store.carriedCount == 1 })
     }
 }
