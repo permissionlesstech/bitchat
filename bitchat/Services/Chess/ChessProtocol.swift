@@ -117,31 +117,4 @@ public struct ChessWireMessage: Codable, Hashable, Sendable {
             return (hash & 1) == 0 ? .white : .black
         }
     }
-
-    public func chatSummary(senderName: String) -> String {
-        switch t {
-        case .invite:
-            let control = ChessTimeControl(initialSeconds: tc ?? 600, incrementSeconds: inc ?? 0)
-            let eloStr = elo.map { " (\($0))" } ?? ""
-            return "♟️ \(senderName)\(eloStr) challenged you to Chess (\(control.displayLabel))"
-        case .accept:
-            return "♟️ \(senderName) accepted the Chess challenge"
-        case .decline:
-            return "♟️ \(senderName) declined the Chess challenge"
-        case .move:
-            return "♟️ Chess move: \(u ?? "")"
-        case .drawOffer:
-            return "♟️ \(senderName) offered a draw"
-        case .drawAccept:
-            return "♟️ \(senderName) accepted the draw"
-        case .drawDecline:
-            return "♟️ \(senderName) declined the draw"
-        case .resign:
-            return "♟️ \(senderName) resigned the Chess match"
-        case .timeout:
-            return "♟️ Chess match ended on time"
-        case .rematch:
-            return "♟️ \(senderName) wants a Chess rematch"
-        }
-    }
 }

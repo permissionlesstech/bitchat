@@ -82,7 +82,7 @@ struct ChessBoardView: View {
                                 if colIdx == 0 {
                                     VStack {
                                         HStack {
-                                            Text("\(rank + 1)")
+                                            Text(verbatim: "\(rank + 1)")
                                                 .font(.system(size: max(9, cell * 0.2), weight: .bold))
                                                 .foregroundColor(sq.isLightSquare ? ChessTheme.darkSquare : ChessTheme.lightSquare)
                                                 .padding(.leading, 2)

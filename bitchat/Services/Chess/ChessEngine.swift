@@ -185,20 +185,6 @@ public struct CastlingRights: Codable, Hashable, Sendable {
     public var blackKingside: Bool
     public var blackQueenside: Bool
 
-    public static let all = CastlingRights(
-        whiteKingside: true,
-        whiteQueenside: true,
-        blackKingside: true,
-        blackQueenside: true
-    )
-
-    public static let none = CastlingRights(
-        whiteKingside: false,
-        whiteQueenside: false,
-        blackKingside: false,
-        blackQueenside: false
-    )
-
     public var fenString: String {
         var s = ""
         if whiteKingside { s.append("K") }
@@ -981,8 +967,8 @@ public enum ChessAIDifficulty: String, CaseIterable, Codable, Sendable {
     }
 }
 
-public enum ChessAI {
-    public static func bestMove(in state: ChessGameState, difficulty: ChessAIDifficulty) -> ChessMove? {
+enum ChessAI {
+    static func bestMove(in state: ChessGameState, difficulty: ChessAIDifficulty) -> ChessMove? {
         let moves = state.legalMoves()
         guard !moves.isEmpty else { return nil }
         if difficulty == .beginner && moves.count > 1 && Int.random(in: 0..<3) == 0 {

@@ -67,7 +67,7 @@ struct ChessSheetView: View {
                         Text(localNickname)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(ChessTheme.textPrimary)
-                        Text("FIDE Mesh Rating")
+                        Text(verbatim: "FIDE Mesh Rating")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(ChessTheme.textSecondary)
                     }
@@ -155,7 +155,7 @@ struct ChessSheetView: View {
                             openMatchID = session.id
                         }) {
                             HStack(spacing: 8) {
-                                Text("Play \(opponentName)!")
+                                Text(verbatim: "Play \(opponentName)!")
                                     .font(.system(size: 18, weight: .heavy))
                                     .foregroundColor(.white)
                             }
@@ -173,7 +173,7 @@ struct ChessSheetView: View {
                     let peerGames = manager.allMatchesSorted.filter { $0.status != .declined }
                     if !peerGames.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Active & Recent Games")
+                            Text(verbatim: "Active & Recent Games")
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(ChessTheme.textSecondary)
                                 .padding(.horizontal, 16)
@@ -200,7 +200,7 @@ struct ChessSheetView: View {
                                 Image(systemName: "cpu")
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundColor(ChessTheme.textSecondary)
-                                Text("Play Computer")
+                                Text(verbatim: "Play Computer")
                                     .font(.system(size: 16, weight: .bold))
                                     .foregroundColor(ChessTheme.textPrimary)
                                 Spacer()
@@ -235,7 +235,7 @@ struct ChessSheetView: View {
                                                 Text(level.rawValue)
                                                     .font(.system(size: 15, weight: .bold))
                                                     .foregroundColor(ChessTheme.textPrimary)
-                                                Text("Est. FIDE \(level.displayRating)")
+                                                Text(verbatim: "Est. FIDE \(level.displayRating)")
                                                     .font(.system(size: 12))
                                                     .foregroundColor(ChessTheme.textSecondary)
                                             }
@@ -276,10 +276,10 @@ struct ChessSheetView: View {
                     Image(systemName: iconForCategory(cat))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(colorForCategory(cat))
-                    Text("\(stats.rating)\(stats.isProvisional ? "?" : "")")
+                    Text(verbatim: "\(stats.rating)\(stats.isProvisional ? "?" : "")")
                         .font(.system(size: 16, weight: .heavy, design: .rounded))
                         .foregroundColor(ChessTheme.textPrimary)
-                    Text("\(stats.wins)W-\(stats.draws)D-\(stats.losses)L")
+                    Text(verbatim: "\(stats.wins)W-\(stats.draws)D-\(stats.losses)L")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundColor(ChessTheme.textSecondary)
                 }
@@ -295,7 +295,7 @@ struct ChessSheetView: View {
     private func incomingInviteCard(_ invite: ChessMatchSession) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("♟️ \(invite.opponentName) (\(invite.opponentRating)) challenged you!")
+                Text(verbatim: "♟️ \(invite.opponentName) (\(invite.opponentRating)) challenged you!")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(ChessTheme.textPrimary)
                 Spacer()
@@ -308,7 +308,7 @@ struct ChessSheetView: View {
                     manager.acceptInvite(gameId: invite.id)
                     openMatchID = invite.id
                 }) {
-                    Text("Accept")
+                    Text(verbatim: "Accept")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -321,7 +321,7 @@ struct ChessSheetView: View {
                 Button(action: {
                     manager.declineInvite(gameId: invite.id)
                 }) {
-                    Text("Decline")
+                    Text(verbatim: "Decline")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(ChessTheme.textSecondary)
                         .frame(maxWidth: .infinity)
@@ -354,7 +354,7 @@ struct ChessSheetView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(ChessTheme.textPrimary)
                             .lineLimit(1)
-                        Text("\(game.opponentRating) • \(game.timeControl.displayLabel)")
+                        Text(verbatim: "\(game.opponentRating) • \(game.timeControl.displayLabel)")
                             .font(.system(size: 11))
                             .foregroundColor(ChessTheme.textSecondary)
                     }
@@ -449,7 +449,7 @@ struct ChessMatchView: View {
                     Button(action: onBackToLobby) {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.left")
-                            Text("Chess")
+                            Text(verbatim: "Chess")
                         }
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(ChessTheme.textSecondary)
@@ -458,7 +458,7 @@ struct ChessMatchView: View {
 
                     Spacer()
 
-                    Text("bitchat chess")
+                    Text(verbatim: "bitchat chess")
                         .font(.system(size: 15, weight: .heavy))
                         .foregroundColor(ChessTheme.textPrimary)
 
@@ -477,12 +477,14 @@ struct ChessMatchView: View {
             // Incoming draw offer banner
             if session.incomingDrawOfferPly != nil && session.status == .active {
                 HStack(spacing: 10) {
-                    Text("\(session.opponentName) offered a draw")
+                    Text(verbatim: "\(session.opponentName) offered a draw")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                     Spacer()
-                    Button("Accept") {
+                    Button {
                         manager.respondToDrawOffer(in: session.id, accept: true)
+                    } label: {
+                        Text(verbatim: "Accept")
                     }
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(.white)
@@ -491,8 +493,10 @@ struct ChessMatchView: View {
                     .background(ChessTheme.primaryGreen)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
 
-                    Button("Decline") {
+                    Button {
                         manager.respondToDrawOffer(in: session.id, accept: false)
+                    } label: {
+                        Text(verbatim: "Decline")
                     }
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(ChessTheme.textSecondary)
@@ -565,7 +569,7 @@ struct ChessMatchView: View {
                         Button(action: { viewingPly = rec.ply }) {
                             HStack(spacing: 2) {
                                 if isWhiteMove {
-                                    Text("\(moveNum).")
+                                    Text(verbatim: "\(moveNum).")
                                         .foregroundColor(ChessTheme.textSecondary)
                                 }
                                 Text(rec.san)
@@ -615,7 +619,7 @@ struct ChessMatchView: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(ChessTheme.textPrimary)
                         .lineLimit(1)
-                    Text("(\(rating))")
+                    Text(verbatim: "(\(rating))")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(ChessTheme.textSecondary)
                 }
@@ -627,7 +631,7 @@ struct ChessMatchView: View {
                             .foregroundColor(ChessTheme.textSecondary)
                     }
                     if advantage > 0 {
-                        Text("+\(advantage)")
+                        Text(verbatim: "+\(advantage)")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(ChessTheme.primaryGreen)
                             .padding(.leading, 3)
@@ -665,23 +669,25 @@ struct ChessMatchView: View {
     private var bottomActionBar: some View {
         HStack {
             Menu {
-                Button("Flip Board") { isBoardFlipped.toggle() }
+                Button { isBoardFlipped.toggle() } label: { Text(verbatim: "Flip Board") }
                 if session.status == .active && !session.state.outcome.isFinished {
-                    Button("Offer Draw") { manager.offerDraw(in: session.id) }
-                    Button("Resign", role: .destructive) { manager.resign(in: session.id) }
+                    Button { manager.offerDraw(in: session.id) } label: { Text(verbatim: "Offer Draw") }
+                    Button(role: .destructive) { manager.resign(in: session.id) } label: { Text(verbatim: "Resign") }
                 }
                 if session.status == .finished {
-                    Button("Rematch") {
+                    Button {
                         if let next = manager.requestRematch(from: session.id) {
                             onOpenMatch(next.id)
                         }
+                    } label: {
+                        Text(verbatim: "Rematch")
                     }
                 }
             } label: {
                 VStack(spacing: 2) {
                     Image(systemName: "line.3.horizontal")
                         .font(.system(size: 18, weight: .semibold))
-                    Text("Options")
+                    Text(verbatim: "Options")
                         .font(.system(size: 10))
                 }
                 .foregroundColor(ChessTheme.textSecondary)
@@ -692,7 +698,7 @@ struct ChessMatchView: View {
                 VStack(spacing: 2) {
                     Image(systemName: "bubble.left.fill")
                         .font(.system(size: 18, weight: .semibold))
-                    Text("Chat")
+                    Text(verbatim: "Chat")
                         .font(.system(size: 10))
                 }
                 .foregroundColor(ChessTheme.textSecondary)
@@ -704,7 +710,7 @@ struct ChessMatchView: View {
                 VStack(spacing: 2) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 18, weight: .bold))
-                    Text("Back")
+                    Text(verbatim: "Back")
                         .font(.system(size: 10))
                 }
                 .foregroundColor(canStepBackward ? ChessTheme.textPrimary : ChessTheme.textSecondary.opacity(0.4))
@@ -717,7 +723,7 @@ struct ChessMatchView: View {
                 VStack(spacing: 2) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 18, weight: .bold))
-                    Text("Forward")
+                    Text(verbatim: "Forward")
                         .font(.system(size: 10))
                 }
                 .foregroundColor(canStepForward ? ChessTheme.textPrimary : ChessTheme.textSecondary.opacity(0.4))
@@ -732,7 +738,7 @@ struct ChessMatchView: View {
 
     private func promotionOverlay(from: ChessSquare, to: ChessSquare) -> some View {
         VStack(spacing: 12) {
-            Text("Promote Pawn")
+            Text(verbatim: "Promote Pawn")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(.white)
             HStack(spacing: 12) {
@@ -784,7 +790,7 @@ struct ChessMatchView: View {
 
             if let upd = session.localRatingUpdate {
                 let sign = upd.delta >= 0 ? "+" : ""
-                Text("FIDE \(upd.oldRating) → \(upd.newRating) (\(sign)\(upd.delta)) • K=\(upd.kFactor)")
+                Text(verbatim: "FIDE \(upd.oldRating) → \(upd.newRating) (\(sign)\(upd.delta)) • K=\(upd.kFactor)")
                     .font(.system(size: 14, weight: .bold, design: .rounded))
                     .foregroundColor(upd.delta >= 0 ? ChessTheme.primaryGreen : ChessTheme.checkRed)
                     .padding(.horizontal, 12)
@@ -799,7 +805,7 @@ struct ChessMatchView: View {
                         onOpenMatch(next.id)
                     }
                 }) {
-                    Text("Rematch")
+                    Text(verbatim: "Rematch")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 20)
@@ -810,7 +816,7 @@ struct ChessMatchView: View {
                 .buttonStyle(.plain)
 
                 Button(action: onBackToLobby) {
-                    Text("Lobby")
+                    Text(verbatim: "Lobby")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(ChessTheme.textPrimary)
                         .padding(.horizontal, 16)
