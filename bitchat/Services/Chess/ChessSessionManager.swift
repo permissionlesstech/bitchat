@@ -422,7 +422,16 @@ public final class ChessSessionManager {
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
                   session.status == .active else { return true }
-            session.incomingDrawOfferPly = wire.ply ?? session.state.moveHistory.count
+            let currentPly = session.state.moveHistory.count
+            let offerPly = wire.ply ?? currentPly
+            guard offerPly >= 0, offerPly <= currentPly else { return true }
+            // Reject stale/out-of-order offers if the recipient (local player) already moved since offerPly.
+            let recipientMoved = (offerPly..<currentPly).contains { ply in
+                let mover: ChessColor = (ply % 2 == 0) ? .white : .black
+                return mover == session.localColor
+            }
+            guard !recipientMoved else { return true }
+            session.incomingDrawOfferPly = offerPly
             session.updatedAt = now
             matches[wire.g] = session
 

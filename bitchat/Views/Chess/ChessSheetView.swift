@@ -35,6 +35,7 @@ struct ChessSheetView: View {
                     onBackToLobby: { openMatchID = nil },
                     onBackToChat: { dismiss() }
                 )
+                .id(matchID)
             } else {
                 lobbyView
             }

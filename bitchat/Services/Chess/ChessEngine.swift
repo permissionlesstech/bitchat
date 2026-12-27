@@ -846,9 +846,9 @@ public struct ChessGameState: Codable, Hashable, Sendable {
         let loser = winner.opposite
         var winnerBishops: [Bool] = []
         var winnerKnights = 0
-        var loserHasAnyNonKing = false
+        var loserHasKnightSupport = false // pawn, knight, bishop, or rook (not queen)
+        var loserHasBishopSupport = false // pawn or knight (not rook or queen)
         var loserBishops: [Bool] = []
-        var loserHasNonBishopPiece = false
 
         for idx in 0..<64 {
             guard let p = board[idx], p.type != .king else { continue }
@@ -865,11 +865,17 @@ public struct ChessGameState: Codable, Hashable, Sendable {
                     break
                 }
             } else if p.color == loser {
-                loserHasAnyNonKing = true
-                if p.type == .bishop {
+                switch p.type {
+                case .pawn, .knight:
+                    loserHasKnightSupport = true
+                    loserHasBishopSupport = true
+                case .bishop:
+                    loserHasKnightSupport = true
                     loserBishops.append(isLight)
-                } else {
-                    loserHasNonBishopPiece = true
+                case .rook:
+                    loserHasKnightSupport = true
+                case .queen, .king:
+                    break
                 }
             }
         }
@@ -884,13 +890,13 @@ public struct ChessGameState: Codable, Hashable, Sendable {
             return true
         }
         if winnerKnights == 1 {
-            // A lone knight can mate if the opponent has any piece that can block escape squares.
-            return loserHasAnyNonKing
+            // A lone knight can mate against P/N/B/R (not lone K or K+Q).
+            return loserHasKnightSupport
         }
         if let bishopColor = winnerBishops.first {
-            // A bishop (or same-colored bishops) can mate if the opponent has any non-bishop piece
-            // or a bishop on the opposite square color.
-            if loserHasNonBishopPiece { return true }
+            // A bishop (or same-colored bishops) can mate against P/N or an opposite-colored bishop
+            // (not lone K, K+R, K+Q, or K+same-color B).
+            if loserHasBishopSupport { return true }
             return loserBishops.contains { $0 != bishopColor }
         }
         return false
@@ -899,7 +905,12 @@ public struct ChessGameState: Codable, Hashable, Sendable {
     public func resigned(by loser: ChessColor) -> ChessGameState {
         guard !outcome.isFinished else { return self }
         var copy = self
-        copy.outcome = .win(winner: loser.opposite, reason: .resignation)
+        let winner = loser.opposite
+        if copy.hasMatingMaterial(for: winner) {
+            copy.outcome = .win(winner: winner, reason: .resignation)
+        } else {
+            copy.outcome = .draw(reason: .insufficientMaterial)
+        }
         return copy
     }
 
