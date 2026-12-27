@@ -2196,6 +2196,200 @@ struct UWBRangingServiceTests {
         #expect(repliesToLegacy.count == 2)
     }
 
+    @Test func mixedVersionPointToVerifyRecoversAfterRefusedLegacyCrewRadarOffer() async throws {
+        // Simulates a legacy (`18cfe41`) peer that opened Crew Radar first (leaving its session
+        // with `purpose == .crewRadar, remoteToken == nil`), where its awaiting Subcase A consumes
+        // an inbound `.proximityVerify` token without replying and only Subcase B upgrades and replies.
+        let legacyID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let legacyFP = String(repeating: "a", count: 64)
+        let updatedFP = String(repeating: "b", count: 64)
+        let groupID = Data(repeating: 0x47, count: 16)
+
+        for reverseDeliveryOrder in [false, true] {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+            var tokIdx = 0
+            let updatedBackend = MockUWBBackend()
+            updatedBackend.tokenGenerator = {
+                tokIdx += 1
+                return Data("updated-pv-\(reverseDeliveryOrder)-\(tokIdx)".utf8)
+            }
+            let updated = UWBRangingService(
+                backend: updatedBackend,
+                now: { currentTime },
+                userDefaults: defaults,
+                tokenExchangeTimeoutSeconds: 10.0,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            updated.setEnabled(true)
+            updated.localFingerprintProvider = { updatedFP }
+            updated.peerFingerprintProvider = { _ in legacyFP }
+            updated.hasEstablishedNoiseSession = { _ in true }
+            updated.peerSupportsUWB = { _ in true }
+            // Updated user has no Crew Radar consent for this group -> refuses legacy Crew Radar offer.
+            updated.isPeerAuthorizedForCrewRanging = { _, _ in false }
+
+            let legacyLocalToken = Data("legacy-crew-pv-tok-\(reverseDeliveryOrder)".utf8)
+            var legacyPurpose: UWBRangingPurpose = .crewRadar
+            var legacyRemoteToken: Data?
+            var legacyLocalNonce: Data?
+            var legacyRemoteNonce: Data?
+            var legacyReplySeq: UInt8 = 0
+            var toLegacy: [Data] = []
+            var toUpdated: [Data] = []
+
+            let deliverToLegacy: (Data) -> Void = { raw in
+                guard let payload = UWBHandshakePayload.decode(raw),
+                      payload.purpose == .proximityVerify,
+                      let remoteNonce = payload.challengeNonce else {
+                    return
+                }
+                if legacyRemoteToken == nil {
+                    // Legacy (`18cfe41`) awaiting Subcase A consumes `.proximityVerify` silently.
+                    legacyRemoteToken = payload.discoveryTokenData
+                    return
+                }
+                // Legacy Subcase B upgrades to `.proximityVerify` and replies echoing `challengeNonce`.
+                guard payload.inReplyToNonce == nil,
+                      legacyRemoteToken != payload.discoveryTokenData || legacyPurpose != payload.purpose else {
+                    return
+                }
+                legacyReplySeq &+= 1
+                let freshNonce = Data(repeating: legacyReplySeq, count: 16)
+                legacyPurpose = .proximityVerify
+                legacyLocalNonce = freshNonce
+                legacyRemoteNonce = remoteNonce
+                legacyRemoteToken = payload.discoveryTokenData
+                if let reply = UWBHandshakePayload(
+                    purpose: .proximityVerify,
+                    discoveryTokenData: legacyLocalToken,
+                    challengeNonce: freshNonce,
+                    inReplyToNonce: remoteNonce,
+                    groupID: nil,
+                    timestampMs: 1_765_000_100_000
+                ) {
+                    toUpdated.append(reply.encode())
+                }
+            }
+
+            updated.sendHandshakePayload = { payload, _ in
+                if reverseDeliveryOrder {
+                    toLegacy.append(payload)
+                } else {
+                    deliverToLegacy(payload)
+                    while !toUpdated.isEmpty {
+                        updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+                    }
+                }
+            }
+
+            // 1. Legacy peer sends Crew Radar offer; updated peer refuses it.
+            let legacyCrewOffer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: legacyLocalToken,
+                challengeNonce: nil,
+                groupID: groupID,
+                timestampMs: 1_765_000_000_000
+            ))
+            updated.handleInboundHandshakePayload(legacyCrewOffer.encode(), from: legacyID)
+            #expect(updatedBackend.ranPeers.isEmpty)
+
+            // 2. Updated peer starts Point-to-Verify instead of Crew Radar.
+            #expect(updated.startProximityVerification(with: legacyID))
+
+            if reverseDeliveryOrder {
+                let rotated = await TestHelpers.waitUntil { toLegacy.count == 2 }
+                #expect(rotated)
+                let obsoleteM1 = toLegacy.removeFirst()
+                let freshM2 = toLegacy.removeFirst()
+                // Deliver fresh M2 FIRST (swallowed by legacy Subcase A), then obsolete M1 SECOND
+                // (upgrades legacy to obsolete token and replies echoing retired n1 -> triggers repair).
+                deliverToLegacy(freshM2)
+                deliverToLegacy(obsoleteM1)
+                var steps = 0
+                while (!toUpdated.isEmpty || !toLegacy.isEmpty) && steps < 10 {
+                    steps += 1
+                    if !toUpdated.isEmpty {
+                        updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+                    }
+                    if !toLegacy.isEmpty {
+                        deliverToLegacy(toLegacy.removeFirst())
+                    }
+                }
+                #expect(toUpdated.isEmpty && toLegacy.isEmpty)
+            } else {
+                let reachedRanging = await TestHelpers.waitUntil {
+                    if case .ranging(peerID: legacyID, _, _, _) = updated.verificationState {
+                        return true
+                    }
+                    return false
+                }
+                #expect(reachedRanging)
+            }
+
+            // Both sides are now in `.proximityVerify` ranging on matching live tokens & nonces.
+            guard case .ranging(peerID: legacyID, _, _, _) = updated.verificationState else {
+                Issue.record("Expected updated peer to reach .ranging (reverse=\(reverseDeliveryOrder)), got \(updated.verificationState)")
+                return
+            }
+            #expect(legacyPurpose == .proximityVerify)
+            let finalLegacyLocalNonce = try #require(legacyLocalNonce)
+            let finalLegacyRemoteNonce = try #require(legacyRemoteNonce)
+            let finalLegacyRemoteToken = try #require(legacyRemoteToken)
+            let expectedFinalUpdatedToken = Data("updated-pv-\(reverseDeliveryOrder)-\(tokIdx)".utf8)
+            #expect(finalLegacyRemoteToken == expectedFinalUpdatedToken)
+            #expect(updatedBackend.ranPeers.last?.1 == legacyLocalToken)
+
+            // 3 close samples yield the EXACT same Noise-bound 6-digit SAS code on both sides.
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: legacyID, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(_, _, _, updatedSAS) = updated.verificationState else {
+                Issue.record("Expected .readyToConfirm (reverse=\(reverseDeliveryOrder)), got \(updated.verificationState)")
+                return
+            }
+            let legacySAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+                localFingerprint: legacyFP,
+                remoteFingerprint: updatedFP,
+                localNonce: finalLegacyLocalNonce,
+                remoteNonce: finalLegacyRemoteNonce,
+                localTokenData: legacyLocalToken,
+                remoteTokenData: finalLegacyRemoteToken
+            )
+            #expect(updatedSAS == legacySAS)
+            updated.stopAllSessions(notifyPeers: false)
+        }
+
+        // 3. Cancelling Point-to-Verify before the retry delay cancels the pending retry cleanly.
+        let cancelDefaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: cancelDefaults)
+        let cancelService = UWBRangingService(
+            backend: MockUWBBackend(),
+            userDefaults: cancelDefaults,
+            tokenExchangeTimeoutSeconds: 10.0,
+            crewRadarRetryDelaySeconds: 0.03
+        )
+        cancelService.setEnabled(true)
+        cancelService.localFingerprintProvider = { updatedFP }
+        cancelService.peerFingerprintProvider = { _ in legacyFP }
+        cancelService.hasEstablishedNoiseSession = { _ in true }
+        cancelService.peerSupportsUWB = { _ in true }
+        var sentPayloads: [UWBHandshakePayload] = []
+        cancelService.sendHandshakePayload = { raw, _ in
+            if let decoded = UWBHandshakePayload.decode(raw) {
+                sentPayloads.append(decoded)
+            }
+        }
+        #expect(cancelService.startProximityVerification(with: legacyID))
+        #expect(sentPayloads.count == 1)
+        cancelService.cancelProximityVerification()
+        #expect(sentPayloads.count == 2) // initial `.proximityVerify` + `.stop`
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(sentPayloads.count == 2)
+    }
+
     @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {
         let defaultsA = makeIsolatedDefaults()
         let defaultsB = makeIsolatedDefaults()
