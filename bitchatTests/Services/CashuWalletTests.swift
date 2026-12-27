@@ -2940,8 +2940,10 @@ struct CashuWalletTests {
         sheet.copyToClipboard = { copied = $0 }
         sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
         #expect(sheet.showsUnitPicker)
-        #expect(sheet.sendUnit == nil)
-        sheet.selectSendUnit("usd")
+        #expect(sheet.sendUnit == (withSats ? nil : "usd"))
+        if withSats {
+            sheet.selectSendUnit("usd")
+        }
         sheet.sendAmountInput = "8"
         sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
         let finished = await TestHelpers.waitUntil { !sheet.isBusy }
@@ -2956,7 +2958,7 @@ struct CashuWalletTests {
 
         guard withSats else { return }
         sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
-        #expect(sheet.sendUnit == nil)
+        #expect(sheet.sendUnit == "usd")
         sheet.selectSendUnit("sat")
         sheet.sendAmountInput = "9"
         copied = nil
@@ -2971,7 +2973,7 @@ struct CashuWalletTests {
         #expect(copied == token)
     }
 
-    @Test @MainActor func walletSheetRequiresFreshChoiceWhenFundsBecomeLocked() throws {
+    @Test @MainActor func walletSheetKeepsSelectedUnitWhenFundsBecomeLocked() async throws {
         let mint = try MockCashuMint()
         let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
         defer { cleanup() }
@@ -3002,20 +3004,22 @@ struct CashuWalletTests {
         sheet.selectSendUnit("usd")
         #expect(sheet.sendAmountInput.isEmpty)
 
-        // The balance can change between the last render and tapping Create.
+        // When selected funds lock before Create, keep the unit and amount and report insufficient balance.
         sheet.sendAmountInput = "8"
         store.reservedProofIDs.insert(usd.id)
         var copied = false
         sheet.copyToClipboard = { _ in copied = true }
         sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
-        #expect(!sheet.isBusy)
-        #expect(sheet.sendUnit == nil)
-        #expect(sheet.sendAmountInput.isEmpty)
+        try #require(await TestHelpers.waitUntil { !sheet.isBusy })
+        #expect(sheet.sendUnit == "usd")
+        #expect(sheet.sendAmountInput == "8")
+        #expect(sheet.errorBanner == CashuWalletError.insufficientBalance(available: 0, requested: 8).localizedDescription)
         #expect(!copied)
         #expect(store.spendableBalance(unit: "sat") == 8)
         store.reservedProofIDs.remove(usd.id)
         sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
-        #expect(sheet.sendUnit == nil)
+        #expect(sheet.sendUnit == "usd")
+        #expect(sheet.sendAmountInput == "8")
     }
 
     @Test @MainActor func walletSheetSplitsAndReclaimsInSelectedUnitAfterFees() async throws {
@@ -3033,10 +3037,13 @@ struct CashuWalletTests {
         var copied: String?
         sheet.copyToClipboard = { copied = $0 }
         sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: store))
-        sheet.selectSendUnit("eur")
+        #expect(sheet.showsUnitPicker)
+        #expect(sheet.sendUnit == "eur")
         sheet.sendAmountInput = "10"
         sheet.createSendToken(wallet: store, onSendTokenToActiveChat: nil, onDismiss: {})
         sheet.updateSendUnits([:])
+        #expect(sheet.sendUnit == "eur")
+        #expect(sheet.sendAmountInput == "10")
         let sent = await TestHelpers.waitUntil { !sheet.isBusy }
         try #require(sent)
         let token = try #require(copied)

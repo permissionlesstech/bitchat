@@ -309,11 +309,17 @@ struct CashuWalletSheetView: View {
                             }
                         }
                     } label: {
-                        HStack {
+                        HStack(spacing: 4) {
                             Text(verbatim: amountLabel)
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.primary)
                             Image(systemName: "chevron.up.chevron.down")
+                                .font(.bitchatSystem(size: 10, weight: .semibold))
+                                .foregroundColor(palette.secondary)
                         }
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .disabled(balances.isEmpty || controller.isBusy)
                 }
 
@@ -497,12 +503,18 @@ struct CashuWalletSheetView: View {
             let mintURLs: [String]
         }
 
+        struct GeneratedToken: Equatable {
+            let value: String
+            let amount: Int
+            let unit: String
+        }
+
         var receiveTokenInput = ""
         var sendAmountInput = ""
         var sendMemoInput = ""
         private(set) var showsUnitPicker = false
         private(set) var sendUnit: String? = "sat"
-        private(set) var generatedToken: (value: String, amount: Int, unit: String)?
+        private(set) var generatedToken: GeneratedToken?
         private(set) var statusBanner: String?
         private(set) var errorBanner: String?
         private(set) var pendingUntrustedMintClaim: PendingUntrustedMintClaim?
@@ -621,17 +633,15 @@ struct CashuWalletSheetView: View {
         }
 
         func updateSendUnits(_ balances: [String: Int]) {
-            // Once the sheet has offered a choice, never fall back to sats on a balance change.
-            if !showsUnitPicker {
-                guard balances.contains(where: { $0.key != "sat" && $0.value > 0 }) else { return }
-                showsUnitPicker = true
-                if errorBanner == CashuWalletError.storageUnavailable.localizedDescription {
-                    errorBanner = nil
-                }
-            } else if let sendUnit, balances[sendUnit, default: 0] > 0 {
-                return
+            // Once the sheet has offered a choice, keep the selected unit until the user changes it.
+            guard !showsUnitPicker else { return }
+            guard balances.contains(where: { $0.key != "sat" && $0.value > 0 }) else { return }
+            showsUnitPicker = true
+            if errorBanner == CashuWalletError.storageUnavailable.localizedDescription {
+                errorBanner = nil
             }
-            selectSendUnit(nil)
+            let spendableUnits = balances.compactMap { $0.value > 0 ? $0.key : nil }
+            selectSendUnit(spendableUnits.count == 1 ? spendableUnits[0] : nil)
         }
 
         func selectSendUnit(_ unit: String?) {
@@ -646,9 +656,13 @@ struct CashuWalletSheetView: View {
             onDismiss: @escaping () -> Void
         ) {
             guard isPresented, !isBusy else { return }
+            guard wallet.reloadIfNeeded() else {
+                statusBanner = nil
+                errorBanner = CashuWalletError.storageUnavailable.localizedDescription
+                return
+            }
             updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: wallet))
             guard let unit = sendUnit else { return }
-            let usesDefaultSat = !showsUnitPicker
             guard let amount = Int(sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)), amount > 0 else { return }
             let memo = sendMemoInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let actionID = beginAction(isSend: true)
@@ -657,12 +671,6 @@ struct CashuWalletSheetView: View {
                 guard self?.isPresented == true,
                       self?.activeSendActionID == actionID else { return }
                 do {
-                    if usesDefaultSat {
-                        // Recovery or a sync can reveal another unit after the tap.
-                        guard wallet.reloadIfNeeded() else { throw CashuWalletError.storageUnavailable }
-                        self?.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: wallet))
-                        guard self?.showsUnitPicker == false else { return }
-                    }
                     let token = try await wallet.prepareSendToken(
                         amount: amount,
                         unit: unit,
@@ -675,7 +683,7 @@ struct CashuWalletSheetView: View {
                     guard let self,
                           self.isPresented,
                           self.activeSendActionID == actionID else { return }
-                    self.generatedToken = (token, amount, unit)
+                    self.generatedToken = GeneratedToken(value: token, amount: amount, unit: unit)
                     self.sendAmountInput = ""
                     self.sendMemoInput = ""
                     if let onSendTokenToActiveChat {

@@ -511,12 +511,14 @@ struct CashuAuditFixTests {
         #expect(sheet.errorBanner == nil)
         if units.contains("usd") {
             #expect(copied.isEmpty && sheet.generatedToken == nil)
-            #expect(wallet.transactions.count == 0)
+            #expect(wallet.transactions.isEmpty)
             #expect(wallet.spendableBalance(unit: "sat") == (units.contains("sat") ? 8 : 0))
             #expect(wallet.spendableBalance(unit: "usd") == 8)
-            #expect(sheet.showsUnitPicker && sheet.sendUnit == nil)
+            #expect(sheet.showsUnitPicker && sheet.sendUnit == (units.count == 1 ? "usd" : nil))
             #expect(sheet.sendAmountInput.isEmpty)
-            sheet.selectSendUnit("usd")
+            if units.count > 1 {
+                sheet.selectSendUnit("usd")
+            }
             sheet.sendAmountInput = "8"
             try await create()
         }
@@ -530,37 +532,25 @@ struct CashuAuditFixTests {
         #expect(mint.totalNetworkCalls == 0)
     }
 
-    enum USDSpendable { case atTap, beforePreparation, onlyBetweenChecks }
-
-    @Test(arguments: [USDSpendable.atTap, .beforePreparation, .onlyBetweenChecks]) @MainActor
-    func walletSheetHonorsUnitChoiceAcrossQueuedSend(when: USDSpendable) async throws {
+    @Test @MainActor
+    func walletSheetHonorsUnitChoiceAtTap() async throws {
         let mint = try AuditTestMint()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let wallet = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: directory), mintClient: mint)
-        let usd = try holding("usd", mint: mint)
-        wallet.proofs = [try holding("sat", mint: mint), usd]
-        if when != .atTap { wallet.reservedProofIDs.insert(usd.id) }
+        wallet.proofs = [try holding("sat", mint: mint), try holding("usd", mint: mint)]
 
         let sheet = CashuWalletSheetView.ActionCoordinator()
         var copied = false
         sheet.copyToClipboard = { _ in copied = true }
         sheet.sendAmountInput = "8"
         sheet.createSendToken(wallet: wallet, onSendTokenToActiveChat: nil, onDismiss: {})
-
-        // Change availability before yielding the main actor to the queued send.
-        wallet.reservedProofIDs.remove(usd.id)
-        if when == .onlyBetweenChecks {
-            sheet.updateSendUnits(CashuWalletSheetView.spendableBalancesByUnit(from: wallet))
-        }
-        if when != .beforePreparation { wallet.reservedProofIDs.insert(usd.id) }
         try #require(await TestHelpers.waitUntil { !sheet.isBusy })
         #expect(sheet.showsUnitPicker && sheet.sendUnit == nil)
         #expect(sheet.sendAmountInput.isEmpty && sheet.errorBanner == nil)
         #expect(!copied && sheet.generatedToken == nil)
-        #expect(wallet.transactions.count == 0)
+        #expect(wallet.transactions.isEmpty)
         #expect(wallet.spendableBalance(unit: "sat") == 8)
-        wallet.reservedProofIDs.remove(usd.id)
         #expect(wallet.spendableBalance(unit: "usd") == 8)
         #expect(mint.totalNetworkCalls == 0)
     }
