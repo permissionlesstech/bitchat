@@ -2152,6 +2152,48 @@ struct UWBRangingServiceTests {
             #expect(bA.ranPeers.last?.1 == legacyLocalToken)
             sender.stopAllSessions(notifyPeers: false)
         }
+
+        // 3. Legacy (`18cfe41`) peer without monotonic timestamps corrects its wall clock backwards
+        //    while Noise stays established and reopens Crew Radar with a fresh token: updated
+        //    receiver must NOT drop the replacement (since legacy `.crewRadar` omits challengeNonce).
+        let clockDefaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: clockDefaults)
+        let receiverBackend = MockUWBBackend()
+        receiverBackend.tokenToReturn = Data("updated-receiver-tok".utf8)
+        let receiver = UWBRangingService(backend: receiverBackend, now: { fixedDate }, userDefaults: clockDefaults)
+        receiver.setEnabled(true)
+        receiver.hasEstablishedNoiseSession = { _ in true }
+        receiver.peerSupportsUWB = { _ in true }
+        receiver.isPeerAuthorizedForCrewRanging = { peer, gid in peer == aliceID && gid == groupID }
+        var repliesToLegacy: [Data] = []
+        receiver.sendHandshakePayload = { payload, _ in repliesToLegacy.append(payload) }
+
+        let legacyFirst = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("legacy-clock-tok-1".utf8),
+            challengeNonce: nil,
+            inReplyToNonce: nil,
+            groupID: groupID,
+            timestampMs: 1_765_000_050_000
+        ))
+        receiver.handleInboundHandshakePayload(legacyFirst.encode(), from: aliceID)
+        #expect(receiverBackend.ranPeers.count == 1)
+        #expect(receiverBackend.ranPeers.last?.1 == Data("legacy-clock-tok-1".utf8))
+        #expect(repliesToLegacy.count == 1)
+
+        // Legacy peer's clock steps backwards 60 seconds and it reopens Crew Radar with a fresh NISession token.
+        let legacyAfterClockStepBack = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("legacy-clock-tok-2".utf8),
+            challengeNonce: nil,
+            inReplyToNonce: nil,
+            groupID: groupID,
+            timestampMs: 1_764_999_990_000
+        ))
+        receiver.handleInboundHandshakePayload(legacyAfterClockStepBack.encode(), from: aliceID)
+        #expect(receiverBackend.ranPeers.count == 2)
+        #expect(receiverBackend.ranPeers.last?.1 == Data("legacy-clock-tok-2".utf8))
+        #expect(repliesToLegacy.count == 2)
     }
 
     @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {

@@ -316,6 +316,7 @@ final class UWBRangingService {
         var supersededRetryNonce: Data?
         var remoteTokenData: Data?
         var remoteTimestampMs: UInt64
+        var remoteHasMonotonicTimestamp: Bool
         let startedAt: Date
     }
 
@@ -865,6 +866,7 @@ final class UWBRangingService {
                 crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
                 existing.remoteTokenData = payload.discoveryTokenData
                 existing.remoteTimestampMs = payload.timestampMs
+                existing.remoteHasMonotonicTimestamp = (payload.purpose == .crewRadar && payload.challengeNonce != nil)
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
 
@@ -907,7 +909,16 @@ final class UWBRangingService {
             // out-of-order obsolete initiation, or nonce-only update for the same token —
             // preventing both stale-token regressions and unbounded nonce ping-pong.
             guard payload.inReplyToNonce == nil else { return }
-            if existing.purpose == payload.purpose, payload.timestampMs < existing.remoteTimestampMs {
+            // Only fence same-purpose `.crewRadar` initiations when both the active remote
+            // token and the incoming initiation carry `challengeNonce` (updated senders
+            // guaranteeing monotonic `nextOutboundTimestampMs()`). Legacy (`18cfe41`) peers
+            // omit `challengeNonce` on `.crewRadar` and send raw wall-clock timestamps that
+            // can step backwards on NTP correction, so their replacements must not be dropped.
+            if existing.purpose == .crewRadar,
+               payload.purpose == .crewRadar,
+               existing.remoteHasMonotonicTimestamp,
+               payload.challengeNonce != nil,
+               payload.timestampMs < existing.remoteTimestampMs {
                 return
             }
             let tokenOrPurposeChanged = existing.remoteTokenData != payload.discoveryTokenData
@@ -953,6 +964,7 @@ final class UWBRangingService {
             existing.supersededRetryNonce = nil
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteTimestampMs = payload.timestampMs
+            existing.remoteHasMonotonicTimestamp = (payload.purpose == .crewRadar && payload.challengeNonce != nil)
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -1019,6 +1031,7 @@ final class UWBRangingService {
         }
         meta.remoteTokenData = payload.discoveryTokenData
         meta.remoteTimestampMs = payload.timestampMs
+        meta.remoteHasMonotonicTimestamp = (payload.purpose == .crewRadar && payload.challengeNonce != nil)
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
@@ -1184,6 +1197,7 @@ final class UWBRangingService {
             supersededRetryNonce: nil,
             remoteTokenData: nil,
             remoteTimestampMs: 0,
+            remoteHasMonotonicTimestamp: false,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)
