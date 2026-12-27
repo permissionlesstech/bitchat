@@ -52,7 +52,7 @@ final class AppRuntime {
     /// that members out of Bluetooth range still get our pins.
     private var holdsNetworkForCrewShare = false
     #if os(iOS)
-    private let crewShareActivity = CrewShareActivityController()
+    let crewShareActivity = CrewShareActivityController()
     #endif
     private var foregroundTorReconnectTask: Task<Void, Never>?
     private var foregroundTorReconnectGeneration: UInt64 = 0
@@ -296,16 +296,20 @@ final class AppRuntime {
         environmentModels.viewServices.crewLocationSharer
     }
 
-    private func crewSharesDidChange(_ shares: [Data: CrewShare], health: CrewShareHealth) {
+    private func showCrewShareActivity(_ shares: [Data: CrewShare], health: CrewShareHealth) {
         #if os(iOS)
         crewShareActivity.show(shares, health: health) { [weak self] groupID in
             self?.chatViewModel.groupStore.group(withID: groupID)?.name
         }
         #endif
-        if shares.isEmpty, holdsNetworkForCrewShare {
+    }
+
+    private func crewSharesDidChange(_ shares: [Data: CrewShare], health: CrewShareHealth) {
+        showCrewShareActivity(shares, health: health)
+        if holdsNetworkForCrewShare, !crewLocationSharer.needsNetwork {
             holdsNetworkForCrewShare = false
-            // The share ended while the app is in the background: now do what
-            // going there would have done without it.
+            // The share ended, or lost its location access, while the app is in
+            // the background: now do what going there would have done without it.
             if didEnterBackground, backgroundWakeLeaseCount == 0 {
                 suspendNetworkForBackground()
             }
@@ -903,7 +907,7 @@ final class AppRuntime {
             chatViewModel.setAppActive(false)
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
-            holdsNetworkForCrewShare = crewLocationSharer.isSharing
+            holdsNetworkForCrewShare = crewLocationSharer.needsNetwork
             if !holdsNetworkForCrewShare {
                 suspendNetworkForBackground()
             }
@@ -1086,6 +1090,16 @@ private extension AppRuntime {
             .store(in: &cancellables)
 
         #if os(iOS)
+        // The Live Activity names the crews only while previews are allowed.
+        dependencies.notificationCenter.publisher(for: NotificationPrivacySettings.didChangeNotification)
+            .merge(with: dependencies.notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                showCrewShareActivity(crewLocationSharer.shares, health: crewLocationSharer.health)
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in

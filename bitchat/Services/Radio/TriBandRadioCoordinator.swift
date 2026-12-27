@@ -265,6 +265,11 @@ final class TriBandRadioCoordinator {
         return startedCount
     }
 
+    /// Ends the ranging that `startCrewUWBRanging` started.
+    func stopCrewUWBRanging(for group: BitchatGroup) {
+        uwbService.stopCrewRanging(groupID: group.groupID)
+    }
+
     /// Commits a converged speed-of-light UWB proximity verification ONLY after
     /// the user confirms the Noise-bound 6-digit SAS code matches on both phones.
     @discardableResult

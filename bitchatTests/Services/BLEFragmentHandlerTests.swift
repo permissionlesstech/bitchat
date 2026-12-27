@@ -14,6 +14,7 @@ struct BLEFragmentHandlerTests {
         var ingressChecks: [(packet: BitchatPacket, validationPeer: PeerID)] = []
         var reinjectedPackets: [(packet: BitchatPacket, from: PeerID)] = []
         var purgedStreamKeys: [BLEFragmentKey] = []
+        var uncarriedStreamKeys: [BLEFragmentKey] = []
     }
 
     private let localPeerID = PeerID(str: "0102030405060708")
@@ -38,6 +39,9 @@ struct BLEFragmentHandlerTests {
             },
             purgeCorruptedBroadcastStream: { key in
                 recorder.purgedStreamKeys.append(key)
+            },
+            stopCarryingBroadcastStream: { key in
+                recorder.uncarriedStreamKeys.append(key)
             }
         )
         return BLEFragmentHandler(environment: environment)
@@ -946,6 +950,41 @@ struct BLEFragmentHandlerTests {
         )
         #expect(!handler.handle(foreignSync, from: remotePeerID))
         #expect(recorder.appendedHeaders.isEmpty)
+    }
+
+    @Test
+    func onlyALiveCrewPinTakesItsPartsOutOfSync() throws {
+        for isLivePin in [true, false] {
+            let inner = BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: remotePeerID.routingData ?? Data(),
+                recipientID: nil,
+                timestamp: 900_000,
+                payload: try GroupMessageEnvelope(
+                    groupID: Data(repeating: 1, count: 16),
+                    epoch: 1,
+                    nonce: Data(repeating: 2, count: 12),
+                    ciphertext: Data(repeating: 3, count: 64),
+                    isSilentTelemetry: isLivePin
+                ).encode(),
+                signature: nil,
+                ttl: 3
+            )
+            let bytes = try #require(inner.toBinaryData(padding: false))
+            let recorder = Recorder()
+            recorder.appendResult = { .complete(header: $0, reassembledData: bytes, started: false) }
+            let packet = makeFragmentPacket(
+                sender: remotePeerID,
+                index: 1,
+                total: 2,
+                originalType: MessageType.groupMessage.rawValue,
+                recipientID: nil
+            )
+            #expect(makeHandler(recorder: recorder).handle(packet, from: remotePeerID))
+            let key = try #require(BLEFragmentHeader.fragmentKey(for: packet))
+            #expect(recorder.uncarriedStreamKeys == (isLivePin ? [key] : []))
+            #expect(recorder.reinjectedPackets.count == 1)
+        }
     }
 
     @Test

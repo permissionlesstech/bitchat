@@ -21,6 +21,8 @@ struct BLEFragmentHandlerEnvironment {
     let processReassembledPacket: (_ packet: BitchatPacket, _ from: PeerID) -> Void
     /// Purges cached gossip fragments for a broadcast stream whose completed reassembly is corrupt or forged.
     var purgeCorruptedBroadcastStream: (BLEFragmentKey) -> Void = { _ in }
+    /// Takes the parts of a live crew pin out of gossip sync.
+    var stopCarryingBroadcastStream: (BLEFragmentKey) -> Void = { _ in }
 }
 
 /// Orchestrates inbound fragments: self-fragment suppression, gossip tracking,
@@ -170,6 +172,12 @@ final class BLEFragmentHandler {
                     category: .security
                 )
                 return false
+            }
+
+            // Only the whole packet tells a live pin from other group messages,
+            // so its parts were carried until now.
+            if completedHeader.isBroadcastFragment, originalPacket.isLiveCrewPin {
+                env.stopCarryingBroadcastStream(completedHeader.key)
             }
 
             if originalPacket.type == MessageType.requestSync.rawValue {

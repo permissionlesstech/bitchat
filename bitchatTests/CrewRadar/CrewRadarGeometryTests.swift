@@ -342,6 +342,8 @@ struct CrewRadarGlideTests {
     }
 }
 
+/// The expected texts are English.
+@Suite(.enabled(if: Locale.current.language.languageCode == .english))
 struct CrewRadarTextTests {
     @Test func timeLeftCountsDown() {
         let share = CrewShare(duration: .threeHours, startedAt: start)

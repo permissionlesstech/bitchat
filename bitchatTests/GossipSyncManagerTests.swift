@@ -1264,6 +1264,117 @@ struct GossipSyncManagerTests {
         #expect(!servesGroupPacket(manager, pin, requester: "BBBBBBBBBBBBBBBB"))
     }
 
+    /// Over a link with small packets a pin comes in parts.
+    @Test func partsOfLiveCrewPinsAreNotCarried() throws {
+        let parts = try livePinParts()
+        let key = try #require(BLEFragmentHeader.fragmentKey(for: parts[0]))
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: silentSyncConfig(),
+            requestSyncManager: RequestSyncManager()
+        )
+        parts.forEach(manager.onPublicPacketSeen)
+        #expect(servedFragments(manager, requester: "AAAAAAAAAAAAAAAA") == parts.count)
+
+        manager.stopCarryingFragments(forKey: key)
+        #expect(servedFragments(manager, requester: "BBBBBBBBBBBBBBBB") == 0)
+        // Nor do later copies come back in.
+        parts.forEach(manager.onPublicPacketSeen)
+        #expect(servedFragments(manager, requester: "CCCCCCCCCCCCCCCC") == 0)
+    }
+
+    /// Older versions carry live pins for hours, and send every packet that our
+    /// request does not list.
+    @Test func pinsAndPartsOfferedByAPeerAreListedInOurRequests() throws {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        var pin = try livePin(nowMs: nowMs)
+        var parts = try livePinParts()
+        let key = try #require(BLEFragmentHeader.fragmentKey(for: parts[0]))
+        var config = silentSyncConfig()
+        config.messageSyncIntervalSeconds = 1
+        config.fragmentSyncIntervalSeconds = 1
+
+        func listed(_ packets: [BitchatPacket], in manager: GossipSyncManager) throws -> Int {
+            let delegate = RecordingDelegate()
+            delegate.connectedPeers = [PeerID(str: "AAAAAAAAAAAAAAAA")]
+            manager.delegate = delegate
+            manager._performMaintenanceSynchronously(now: Date())
+            let requests = delegate.packets
+                .filter { $0.type == MessageType.requestSync.rawValue }
+                .compactMap { RequestSyncPacket.decode(from: $0.payload) }
+            #expect(!requests.isEmpty)
+            return packets.filter { packet in
+                let hash = GCSFilter.hash64(PacketIdUtil.computeId(packet))
+                return requests.contains { request in
+                    guard let type = MessageType(rawValue: packet.type), request.types?.contains(type) == true,
+                          !request.data.isEmpty else { return false }
+                    return GCSFilter.contains(
+                        sortedValues: GCSFilter.decodeToSortedSet(p: request.p, m: request.m, data: request.data),
+                        candidate: GCSFilter.FastMod(modulo: request.m).bucket(forHash64: hash)
+                    )
+                }
+            }.count
+        }
+
+        // Heard live, no peer offers them: they take no room in the request.
+        let quiet = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: RequestSyncManager())
+        quiet.onPublicPacketSeen(pin)
+        quiet.stopCarryingFragments(forKey: key)
+        parts.forEach(quiet.onPublicPacketSeen)
+        #expect(try listed([pin] + parts, in: quiet) == 0)
+
+        pin.isRSR = true
+        for index in parts.indices { parts[index].isRSR = true }
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: RequestSyncManager())
+        manager.onPublicPacketSeen(pin)
+        parts.forEach(manager.onPublicPacketSeen)
+        manager.stopCarryingFragments(forKey: key)
+        #expect(try listed([pin] + parts, in: manager) == 1 + parts.count)
+        #expect(!servesGroupPacket(manager, pin, requester: "BBBBBBBBBBBBBBBB"))
+        #expect(servedFragments(manager, requester: "CCCCCCCCCCCCCCCC") == 0)
+    }
+
+    private func livePin(nowMs: UInt64) throws -> BitchatPacket {
+        BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data(repeating: 9, count: 8),
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: try GroupMessageEnvelope(
+                groupID: Data(repeating: 1, count: 16),
+                epoch: 1,
+                nonce: Data(repeating: 2, count: 12),
+                ciphertext: Data((0..<330).map { UInt8(truncatingIfNeeded: $0 &* 151 &+ $0 / 7) }),
+                isSilentTelemetry: true
+            ).encode(),
+            signature: nil,
+            ttl: 1
+        )
+    }
+
+    private func livePinParts() throws -> [BitchatPacket] {
+        let pin = try livePin(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+        let parts = try #require(BLEOutboundFragmentPlanner.makePlan(
+            packet: pin,
+            pad: false,
+            maxChunk: BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 182),
+            directedPeer: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512
+        )).fragmentPackets
+        #expect(parts.count > 1)
+        return parts
+    }
+
+    private func servedFragments(_ manager: GossipSyncManager, requester: String) -> Int {
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.fragment])
+        manager.handleRequestSync(from: PeerID(str: requester), request: request)
+        manager._performMaintenanceSynchronously(now: Date())
+        return delegate.packets.count { $0.type == MessageType.fragment.rawValue }
+    }
+
     /// Group packets can carry Crew Radar coordinates, which the privacy
     /// policy keeps in RAM: they are served from memory but never archived.
     @Test func groupMessagePacketsAreServedFromMemoryButNeverArchived() throws {

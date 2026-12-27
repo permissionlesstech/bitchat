@@ -40,6 +40,7 @@ struct CrewRadarSheetView: View {
     @State private var duration: CrewShareDuration = .oneHour
     @State private var statusToConfirm: CrewCheckInStatus?
     @State private var checkInFailedAt: Date?
+    @State private var isRanging = false
 
     /// How long "Check-in not sent" stays.
     private static let failureSeconds: TimeInterval = 60
@@ -76,7 +77,6 @@ struct CrewRadarSheetView: View {
         .privacySensitiveSurface()
         .onAppear {
             radarStore.pruneExpired()
-            if !isStealthMode { _ = triBandRadio.startCrewUWBRanging(for: group) }
             startReading()
         }
         .onDisappear(perform: stopReading)
@@ -88,6 +88,7 @@ struct CrewRadarSheetView: View {
             }
         }
         .onChange(of: locationManager.permissionState) { startReading() }
+        .onChange(of: locationManager.isPreciseLocationDenied) { startReading() }
         .alert(
             statusToConfirm.map(CrewRadarText.confirmTitle) ?? "",
             isPresented: Binding(
@@ -255,11 +256,19 @@ struct CrewRadarSheetView: View {
 
     private func startReading() {
         guard !isStealthMode else { return }
+        if !isRanging {
+            isRanging = true
+            _ = triBandRadio.startCrewUWBRanging(for: group)
+        }
         compass.start()
         locationManager.beginCrewTracking(.radar)
     }
 
     private func stopReading() {
+        if isRanging {
+            isRanging = false
+            triBandRadio.stopCrewUWBRanging(for: group)
+        }
         compass.stop()
         locationManager.endCrewTracking(.radar)
     }
@@ -268,14 +277,16 @@ struct CrewRadarSheetView: View {
         radarStore.startSharing(for: duration, with: group.groupID)
         // Asks for the permission, the first time.
         if locationManager.permissionState == .notDetermined {
-            locationManager.enableLocationChannels()
+            locationManager.requestCrewAccess()
         }
     }
 
     private func resolve(_ blocker: CrewLocationBlocker?) {
         switch blocker {
-        case .notAsked: locationManager.enableLocationChannels()
-        case .denied, .imprecise: SystemSettings.location.open()
+        case .notAsked: locationManager.requestCrewAccess()
+        case .denied, .imprecise:
+            locationManager.requestCrewAccess()
+            SystemSettings.location.open()
         case nil: break
         }
     }

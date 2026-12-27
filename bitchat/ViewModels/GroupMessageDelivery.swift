@@ -169,7 +169,9 @@ final class GroupMessageDelivery {
             messageID: messageID,
             senderNickname: context.nickname,
             senderSigningKey: signingKey,
-            senderNostrBinding: currentSignedNostrBinding(),
+            // Its 169 bytes would push a pin over what fits one Bluetooth packet.
+            // Messages and check-ins without a location carry it.
+            senderNostrBinding: nil,
             crewLocation: beacon,
             crewCheckIn: nil,
             timestampMs: timestampMs,
@@ -243,7 +245,8 @@ final class GroupMessageDelivery {
             messageID: messageID,
             senderNickname: context.nickname,
             senderSigningKey: signingKey,
-            senderNostrBinding: currentSignedNostrBinding(),
+            // With a location there is no room for it in one Bluetooth packet.
+            senderNostrBinding: safeLocation == nil ? currentSignedNostrBinding() : nil,
             crewLocation: safeLocation,
             crewCheckIn: checkIn,
             timestampMs: timestampMs,

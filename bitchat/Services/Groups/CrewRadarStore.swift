@@ -151,7 +151,8 @@ final class CrewRadarStore {
         sleepForInterval: @escaping @Sendable (TimeInterval) async -> Void = { interval in
             guard interval > 0 else { return }
             let clamped = min(interval + 0.01, 3600.0)
-            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+            // Counts on while the phone sleeps, as the end of a share is hours away.
+            try? await Task.sleep(for: .seconds(clamped), clock: .continuous)
         },
         onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)? = nil
     ) {
@@ -448,14 +449,14 @@ final class CrewRadarStore {
     }
 
     func share(with groupID: Data) -> CrewShare? {
-        sharesByGroupID[groupID]
+        sharesByGroupID[groupID].flatMap { $0.isActive(at: now()) ? $0 : nil }
     }
 
     func isSharingLocation(for groupID: Data) -> Bool {
-        sharesByGroupID[groupID] != nil
+        share(with: groupID) != nil
     }
 
-    private func endExpiredShares() {
+    func endExpiredShares() {
         let current = now()
         let running = sharesByGroupID.filter { $0.value.isActive(at: current) }
         guard running.count != sharesByGroupID.count else { return }

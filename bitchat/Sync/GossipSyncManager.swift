@@ -173,6 +173,14 @@ final class GossipSyncManager: @unchecked Sendable {
     private var fragments = PacketStore()
     private var fileTransfers = PacketStore()
     private var groupMessages = PacketStore()
+    /// Live crew pins, and parts of them, that a peer sent us in a sync reply.
+    /// Older versions carry them for hours. We do not, but list them in our
+    /// requests so that such a peer sends each only once. Without payloads.
+    private var declined = PacketStore()
+    /// Broadcast fragment streams that turned out to be live crew pins, with
+    /// the time of the pin.
+    private var declinedFragmentStreams: [BLEFragmentKey: UInt64] = [:]
+    private static let declinedCapacity = 400
     private var latestAnnouncementByPeer: [PeerID: StoredEntry] = [:]
     // Latest verified prekey bundle per owner. Unlike announces, bundles are
     // NOT dropped on leave/stale peer: their whole purpose is reaching a
@@ -277,6 +285,8 @@ final class GossipSyncManager: @unchecked Sendable {
             fragments.remove { _ in true }
             fileTransfers.remove { _ in true }
             groupMessages.remove { _ in true }
+            declined.remove { _ in true }
+            declinedFragmentStreams.removeAll()
             latestAnnouncementByPeer.removeAll()
             latestPrekeyBundleByPeer.removeAll()
             archiveDirty = false
@@ -350,6 +360,7 @@ final class GossipSyncManager: @unchecked Sendable {
         if coreTypes.contains(.groupMessage) {
             coreCount += groupMessages.freshCount(isFresh: isFresh)
         }
+        coreCount += declined.freshCount(isFresh: isFresh)
         if coreTypes.contains(.prekeyBundle) {
             for (_, entry) in latestPrekeyBundleByPeer where isFresh(entry.packet) {
                 coreCount += 1
@@ -448,6 +459,10 @@ final class GossipSyncManager: @unchecked Sendable {
         case .fragment:
             guard let originalType = BLEFragmentHeader.originalType(in: packet.payload),
                   SyncTypeFlags.isGossipServedPayloadType(originalType) else { return }
+            if let key = BLEFragmentHeader.fragmentKey(for: packet), declinedFragmentStreams[key] != nil {
+                decline(packet)
+                return
+            }
             let (idHex, entry) = Self.makeEntry(packet)
             fragments.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fragmentCapacity), byteBudget: config.fragmentByteBudget)
         case .fileTransfer:
@@ -459,7 +474,10 @@ final class GossipSyncManager: @unchecked Sendable {
             // located check-ins carry exact coordinates, which the privacy policy keeps in RAM.
             // Live pins are not carried at all: one comes every 10 seconds and is out of
             // date within two minutes, so they would only push the crew's chat out of here.
-            if GroupMessageEnvelope.decode(packet.payload)?.isSilentTelemetry == true { return }
+            if packet.isLiveCrewPin {
+                decline(packet)
+                return
+            }
             let (idHex, entry) = Self.makeEntry(packet)
             groupMessages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.groupMessageCapacity), byteBudget: config.groupMessageByteBudget)
         case .prekeyBundle:
@@ -485,6 +503,22 @@ final class GossipSyncManager: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// Leaves `packet` out of sync, and remembers it if a peer offers it.
+    private func decline(_ packet: BitchatPacket) {
+        guard packet.isRSR else { return }
+        let (idHex, entry) = Self.makeEntry(packet)
+        let stub = BitchatPacket(
+            type: packet.type,
+            senderID: packet.senderID,
+            recipientID: nil,
+            timestamp: packet.timestamp,
+            payload: Data(),
+            signature: nil,
+            ttl: 0
+        )
+        declined.insert(idHex: idHex, hash64: entry.hash64, packet: stub, capacity: Self.declinedCapacity, byteBudget: 0)
     }
 
     private func sendPeriodicSync(for types: SyncTypeFlags) {
@@ -700,6 +734,10 @@ final class GossipSyncManager: @unchecked Sendable {
                 candidates.append((entry.packet.timestamp, entry.hash64))
             }
         }
+        declined.forEachFreshEntry(isFresh: isFresh) { entry in
+            guard let type = MessageType(rawValue: entry.packet.type), types.contains(type) else { return }
+            candidates.append((entry.packet.timestamp, entry.hash64))
+        }
         if types.contains(.prekeyBundle) {
             for (_, entry) in latestPrekeyBundleByPeer where isFresh(entry.packet) {
                 candidates.append((entry.packet.timestamp, entry.hash64))
@@ -821,6 +859,13 @@ final class GossipSyncManager: @unchecked Sendable {
         }
         if !groupMessages.packets.isEmpty {
             groupMessages.removeExpired(isFresh: isFresh)
+        }
+        if !declined.packets.isEmpty {
+            declined.removeExpired(isFresh: isFresh)
+        }
+        if !declinedFragmentStreams.isEmpty {
+            let cutoffMs = nowMs - min(nowMs, UInt64(config.maxMessageAgeSeconds * 1000))
+            declinedFragmentStreams = declinedFragmentStreams.filter { $0.value >= cutoffMs }
         }
         if !latestPrekeyBundleByPeer.isEmpty {
             latestPrekeyBundleByPeer = latestPrekeyBundleByPeer.filter { _, entry in
@@ -1038,6 +1083,26 @@ final class GossipSyncManager: @unchecked Sendable {
         }
     }
 
+    /// Takes the parts of a live crew pin out of the store, and keeps later
+    /// copies of them out.
+    func stopCarryingFragments(forKey key: BLEFragmentKey) {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            var parts: [BitchatPacket] = []
+            self.fragments.remove { packet in
+                guard BLEFragmentHeader.fragmentKey(for: packet) == key else { return false }
+                parts.append(packet)
+                return true
+            }
+            if self.declinedFragmentStreams.count >= Self.declinedCapacity,
+               let oldest = self.declinedFragmentStreams.min(by: { $0.value < $1.value })?.key {
+                self.declinedFragmentStreams.removeValue(forKey: oldest)
+            }
+            self.declinedFragmentStreams[key] = parts.first?.timestamp ?? UInt64(Date().timeIntervalSince1970 * 1000)
+            parts.forEach(self.decline)
+        }
+    }
+
     private func expireStalePresence(for peerID: PeerID) {
         _ = latestAnnouncementByPeer.removeValue(forKey: peerID)
         fragments.remove { PeerID(hexData: $0.senderID) == peerID }
@@ -1075,6 +1140,8 @@ extension GossipSyncManager {
             latestAnnouncementByPeer[peerID] != nil
         }
     }
+
+    var _declinedCount: Int { queue.sync { declined.packets.count } }
 
     func _hasPrekeyBundle(for peerID: PeerID) -> Bool {
         queue.sync {

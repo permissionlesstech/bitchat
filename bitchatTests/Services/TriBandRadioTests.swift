@@ -815,6 +815,57 @@ struct UWBRangingServiceTests {
         #expect(sasAlice == sasBob)
     }
 
+    /// Closing the crew radar ends its ranging, but not for a peer whose radar is
+    /// still open: that one asks again, once.
+    @Test func closingTheCrewRadarEndsItsRangingUnlessThePeersIsOpen() {
+        let group = Data(repeating: 0x09, count: 16)
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        func makeService(_ backend: MockUWBBackend) -> UWBRangingService {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            let service = UWBRangingService(backend: backend, userDefaults: defaults)
+            service.setEnabled(true)
+            service.isPeerAuthorizedForCrewRanging = { _, _ in true }
+            return service
+        }
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        let alice = makeService(backendA)
+        let bob = makeService(backendB)
+        var messages = 0
+        alice.sendHandshakePayload = { payload, _ in
+            messages += 1
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            messages += 1
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        // Only Alice's radar is open.
+        #expect(alice.startCrewRanging(with: bobID, groupID: group))
+        #expect(bob.activeSessionPeers == [aliceID])
+        alice.stopCrewRanging(groupID: Data(repeating: 0x0A, count: 16))
+        #expect(alice.activeSessionPeers == [bobID])
+        alice.stopCrewRanging(groupID: group)
+        #expect(alice.activeSessionPeers.isEmpty)
+        #expect(bob.activeSessionPeers.isEmpty)
+
+        // Both are open, and Alice closes hers.
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group))
+        #expect(alice.startCrewRanging(with: bobID, groupID: group))
+        alice.stopCrewRanging(groupID: group)
+        #expect(bob.activeSessionPeers == [aliceID])
+        #expect(alice.activeSessionPeers == [bobID])
+
+        // A second stop is final, so that two phones cannot go on forever.
+        alice.stopSession(for: bobID)
+        #expect(bob.activeSessionPeers.isEmpty)
+        #expect(alice.activeSessionPeers.isEmpty)
+        #expect(messages < 20)
+    }
+
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
         let defaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaults)
@@ -2423,8 +2474,8 @@ struct LoRaBridgeServiceTests {
         now = now.addingTimeInterval(51)
         #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 61_000)))
 
-        #expect(LoRaRelayPolicy.isLivePin(try pin(from: 1, at: 0)))
-        #expect(!LoRaRelayPolicy.isLivePin(try pin(from: 1, at: 0, isLive: false)))
+        #expect(try pin(from: 1, at: 0).isLiveCrewPin)
+        #expect(try !pin(from: 1, at: 0, isLive: false).isLiveCrewPin)
     }
 
     @Test func loraReassemblySurvivesMultiWindowLongFastAirtimeSchedule() throws {

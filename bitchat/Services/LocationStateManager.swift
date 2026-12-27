@@ -137,7 +137,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     /// radar. While one is active, fixes keep coming on a phone that lies still.
     @ObservationIgnored private var crewTrackers: Set<CrewTracker> = []
     @ObservationIgnored private lazy var crewFixRequester = CrewFixRequester { [weak self] in
-        self?.handleUpdatedLocations($0)
+        self?.handleCrewFix($0)
     }
     @ObservationIgnored lazy var requestCrewFix: @MainActor () -> Void = { [weak self] in
         guard !TestEnvironment.isRunningTests else { return }
@@ -145,6 +145,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     }
     /// A surface asked for one fix, for the geohash channels.
     @ObservationIgnored private var isOneShotPending = false
+    /// The crew radar asked for location access, and nothing else has since.
+    @ObservationIgnored private var isAccessForCrew = false
+    /// Tracking for the crew ended, and nothing asked for our location since. A
+    /// fix that still comes was meant for the crew.
+    @ObservationIgnored private var dropsLateCrewFix = false
     /// The last fix the geohash channels were computed from.
     @ObservationIgnored private var lastChannelFix: CLLocation?
 
@@ -180,6 +185,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     }
 
     /// iOS only gives an area of some kilometers, which is no use on a radar.
+    /// The crew then gets no location at all.
     private(set) var isPreciseLocationDenied = false
 
     func setCrewCoordinateCaptureEnabled(_ enabled: Bool) {
@@ -201,9 +207,10 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     }
 
     /// Reads our position until `endCrewTracking`. Does nothing when `tracker`
-    /// already runs, location is not allowed, or in Stealth Mode.
+    /// already runs, the exact location is not allowed, or in Stealth Mode.
     func beginCrewTracking(_ tracker: CrewTracker) {
         guard permissionState == .authorized,
+              !isPreciseLocationDenied,
               PrivacyModeSettings.currentMode(in: storage) != .stealth,
               !crewTrackers.contains(tracker) else { return }
         crewTrackers.insert(tracker)
@@ -217,6 +224,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     func endCrewTracking(_ tracker: CrewTracker) {
         guard crewTrackers.remove(tracker) != nil else { return }
+        if crewTrackers.isEmpty { dropsLateCrewFix = true }
         if !keepsCrewCoordinate {
             delegateFenceLock.withLock { $0.crewCaptureGeneration &+= 1 }
             clearCrewCoordinate()
@@ -253,6 +261,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         now: Date = Date()
     ) -> (coordinate: CLLocationCoordinate2D, accuracyMeters: Double)? {
         guard keepsCrewCoordinate,
+              !isPreciseLocationDenied,
               PrivacyModeSettings.currentMode(in: storage) != .stealth,
               let coord = latestCrewCoordinate,
               let fixTime = latestCrewFixTimestamp,
@@ -459,7 +468,20 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     // MARK: - Public API (Permissions & Location)
 
+    /// Asks for location access for the crew radar only: granting it must not
+    /// start geohash work or send our position to the geocoder.
+    func requestCrewAccess() {
+        isAccessForCrew = true
+        let status = cl.authorizationStatus
+        if status == .notDetermined {
+            cl.requestWhenInUseAuthorization()
+        } else {
+            updatePermissionState(from: status)
+        }
+    }
+
     func enableLocationChannels() {
+        isAccessForCrew = false
         let status = cl.authorizationStatus
         if status == .notDetermined {
             cl.requestWhenInUseAuthorization()
@@ -497,6 +519,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     func endLiveRefresh(owner: String = "default", force: Bool = false) {
         if force {
+            if !crewTrackers.isEmpty { dropsLateCrewFix = true }
             liveRefreshOwners.removeAll()
             crewTrackers.removeAll()
         } else {
@@ -506,7 +529,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
                 return
             }
         }
+        // This also cancels a pending request for one fix.
         cl.stopUpdatingLocation()
+        isOneShotPending = false
         cl.setBackgroundUpdatesEnabled(false)
         cl.desiredAccuracy = kCLLocationAccuracyHundredMeters
         cl.distanceFilter = TransportConfig.locationDistanceFilterMeters
@@ -616,6 +641,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     private func requestOneShotLocation() {
         locationLookupFailed = false
+        isAccessForCrew = false
+        dropsLateCrewFix = false
         isOneShotPending = true
         cl.requestLocation()
     }
@@ -674,6 +701,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     private func handleLocationError(_ description: String) {
         SecureLogger.error("LocationStateManager: location error: \(description)", category: .session)
+        // The request is over. A later fix for the crew must not answer it.
+        isOneShotPending = false
         if permissionState == .authorized && availableChannels.isEmpty {
             locationLookupFailed = true
         }
@@ -681,9 +710,32 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     private func handleAuthorizationChange(_ status: CLAuthorizationStatus) {
         let newState = updatePermissionState(from: status)
-        if newState == .authorized {
+        if newState == .authorized, !isLocationOnlyForCrew {
             requestOneShotLocation()
         }
+    }
+
+    /// Whether just the crew radar wants our location.
+    private var isLocationOnlyForCrew: Bool {
+        guard liveRefreshOwners.count == crewTrackers.count else { return false }
+        return isAccessForCrew || crewCoordinateCaptureEnabled || !crewTrackers.isEmpty
+    }
+
+    /// A fix that only the crew radar asked for. It can come after tracking
+    /// ended, and then nobody may use it.
+    func handleCrewFix(_ locations: [CLLocation]) {
+        guard isAuthorizedNow, permissionState == .authorized, !crewTrackers.isEmpty,
+              let location = locations.last else { return }
+        keepForCrew(location)
+    }
+
+    private func keepForCrew(_ location: CLLocation) {
+        guard keepsCrewCoordinate,
+              !isPreciseLocationDenied,
+              PrivacyModeSettings.currentMode(in: storage) != .stealth else { return }
+        latestCrewCoordinate = location.coordinate
+        latestCrewAccuracyMeters = location.horizontalAccuracy > 0 ? location.horizontalAccuracy : 15
+        latestCrewFixTimestamp = location.timestamp
     }
 
     private func handleUpdatedLocations(
@@ -702,13 +754,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         let crewFenceMatches = expectedFence.map {
             $0.crewCaptureGeneration == currentFence.crewCaptureGeneration
         } ?? true
-        if keepsCrewCoordinate
-            && crewFenceMatches
-            && PrivacyModeSettings.currentMode(in: storage) != .stealth {
-            latestCrewCoordinate = loc.coordinate
-            latestCrewAccuracyMeters = loc.horizontalAccuracy > 0 ? loc.horizontalAccuracy : 15
-            latestCrewFixTimestamp = loc.timestamp
-        }
+        if crewFenceMatches { keepForCrew(loc) }
         guard feedsChannels(loc) else { return }
         isOneShotPending = false
         lastChannelFix = loc
@@ -720,7 +766,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     /// for the crew alone: they must not start geohash work or send our position
     /// to the geocoder, unless another surface reads the location as well.
     private func feedsChannels(_ location: CLLocation) -> Bool {
-        guard !crewTrackers.isEmpty, !isOneShotPending else { return true }
+        if isOneShotPending { return true }
+        guard !crewTrackers.isEmpty else { return !dropsLateCrewFix }
         guard liveRefreshOwners.count > crewTrackers.count else { return false }
         guard let lastChannelFix else { return true }
         return location.distance(from: lastChannelFix) >= TransportConfig.locationDistanceFilterLiveMeters
@@ -769,6 +816,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         }
         let isReduced = newState == .authorized && cl.accuracyAuthorization == .reducedAccuracy
         if isPreciseLocationDenied != isReduced { isPreciseLocationDenied = isReduced }
+        if isReduced {
+            // An area is no use to the crew, so stop reading it.
+            CrewTracker.allCases.forEach(endCrewTracking)
+            clearCrewCoordinate()
+        }
         permissionState = newState
         return newState
     }

@@ -66,6 +66,37 @@ struct BLEServiceCoreTests {
         #expect(collector.results.count == 1)
     }
 
+    /// An older version offers a live pin in every sync round until our request
+    /// lists it. We heard the pin before, so the offer is a duplicate.
+    @Test
+    func aLivePinOfferedAgainIsNotedForSync() async throws {
+        let ble = makeService()
+        let sender = PeerID(str: "1122334455667788")
+        var pin = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data(hexString: sender.id) ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: try GroupMessageEnvelope(
+                groupID: Data(repeating: 1, count: 16),
+                epoch: 1,
+                nonce: Data(repeating: 2, count: 12),
+                ciphertext: Data(repeating: 3, count: 64),
+                isSilentTelemetry: true
+            ).encode(),
+            signature: nil,
+            ttl: 0
+        )
+        ble._test_handlePacket(pin, fromPeerID: sender)
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_declinedSyncPacketCount() == 0)
+
+        pin.isRSR = true
+        ble._test_handlePacket(pin, fromPeerID: sender)
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_declinedSyncPacketCount() == 1)
+    }
+
     @Test
     func duplicatePacket_isDeduped() async throws {
         let ble = makeService()

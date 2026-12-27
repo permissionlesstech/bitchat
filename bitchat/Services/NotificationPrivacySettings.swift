@@ -19,6 +19,9 @@ import Foundation
 /// Defaults to hidden: a locked phone lying on a table or taken at a protest
 /// should not narrate conversations, and someone who wants previews can say so.
 enum NotificationPrivacySettings {
+    /// Posted when the setting changes, for what already shows on the lock screen.
+    static let didChangeNotification = Notification.Name("bitchat.notificationPrivacyDidChange")
+
     private static let hidePreviewsKey = "notifications.hideMessagePreviews"
 
     static var hideMessagePreviews: Bool {
@@ -38,8 +41,13 @@ enum NotificationPrivacySettings {
         return defaults.object(forKey: hidePreviewsKey) as? Bool ?? true
     }
 
-    static func setHideMessagePreviews(_ hide: Bool, in defaults: UserDefaults) {
+    static func setHideMessagePreviews(
+        _ hide: Bool,
+        in defaults: UserDefaults,
+        notificationCenter: NotificationCenter = .default
+    ) {
         defaults.set(hide, forKey: hidePreviewsKey)
+        notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
     /// Panic-wipe hook. Removing the key restores the hidden default, so a

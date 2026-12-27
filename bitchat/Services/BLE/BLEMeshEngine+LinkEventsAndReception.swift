@@ -811,7 +811,12 @@ extension BLEMeshEngine {
             context: context,
             messageID: messageID,
             isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
-        ) { return }
+        ) {
+            // A peer that still carries live pins sent us one again. Sync has
+            // to hear of it, or that peer sends it in every round.
+            if packet.isRSR, packet.isLiveCrewPin { gossipSyncManager?.onPublicPacketSeen(packet) }
+            return
+        }
         
         // Update peer info without verbose logging - update the peer we received from, not the original sender
         updatePeerLastSeen(peerID)

@@ -334,6 +334,11 @@ final class UWBRangingService {
     @ObservationIgnored private let postConfirmSessionGraceSeconds: TimeInterval
     @ObservationIgnored private var sessions: [PeerID: PeerSessionMeta] = [:]
     @ObservationIgnored private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
+    /// The peers our open crew radar asked to range with, and their group.
+    @ObservationIgnored private var crewRadarPeers: [PeerID: Data] = [:]
+    /// Those of them asked a second time. Never a third: phones at their session
+    /// limit would otherwise push each other out without end.
+    @ObservationIgnored private var crewRadarPeersAskedAgain: Set<PeerID> = []
     private static let crewRadarPublishMinInterval: TimeInterval = 0.10
     @ObservationIgnored private var verificationProgress: VerificationProgress?
     @ObservationIgnored private var authorizedProximityVerifyPeer: PeerID?
@@ -441,8 +446,20 @@ final class UWBRangingService {
         guard let prepared = prepareSession(for: shortPeer, purpose: .crewRadar, groupID: groupID, challengeNonce: nil) else {
             return false
         }
+        crewRadarPeers[shortPeer] = groupID
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
         return true
+    }
+
+    /// Ends the ranging that the crew radar of `groupID` started, once it closes.
+    /// A peer whose own radar is still open then asks again, see `.stop` below.
+    func stopCrewRanging(groupID: Data) {
+        for (peerID, group) in crewRadarPeers where group == groupID {
+            crewRadarPeers.removeValue(forKey: peerID)
+            crewRadarPeersAskedAgain.remove(peerID)
+            guard sessions[peerID]?.purpose == .crewRadar else { continue }
+            stopSession(for: peerID, notifyPeer: true)
+        }
     }
 
     /// Starts a speed-of-light physical proximity verification session with `peerID`.
@@ -619,6 +636,8 @@ final class UWBRangingService {
         backend.invalidateAll()
         sessions.removeAll()
         activeSessionPeers.removeAll()
+        crewRadarPeers.removeAll()
+        crewRadarPeersAskedAgain.removeAll()
         activeSamples.removeAll()
         lastCrewRadarPublishByPeer.removeAll()
         verificationProgress = nil
@@ -670,7 +689,16 @@ final class UWBRangingService {
 
         if payload.purpose == .stop {
             let wasAwaitingToken = (verificationState == .awaitingToken(peerID: shortPeer))
+            // Only a session that ran: a peer that just declines is not asked again.
+            let wasCrewRanging = sessions[shortPeer].map {
+                $0.purpose == .crewRadar && $0.remoteTokenData != nil
+            } ?? false
             stopSession(for: shortPeer, notifyPeer: false)
+            // The peer closed its radar, but ours is open and still wants the distance.
+            if wasCrewRanging, let groupID = crewRadarPeers[shortPeer],
+               crewRadarPeersAskedAgain.insert(shortPeer).inserted {
+                startCrewRanging(with: shortPeer, groupID: groupID)
+            }
             if wasAwaitingToken {
                 verificationState = .failed(reason: String(
                     localized: "verification.uwb.error.peer_unavailable",

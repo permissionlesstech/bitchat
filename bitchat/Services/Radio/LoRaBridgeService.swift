@@ -72,12 +72,6 @@ enum LoRaRelayPolicy {
     /// airtime for. One a minute keeps a pin, valid for two, on the radar.
     static let livePinIntervalSeconds: TimeInterval = 60
 
-    /// Whether this is a pin of a live share, rather than a message or check-in.
-    static func isLivePin(_ packet: BitchatPacket) -> Bool {
-        packet.type == MessageType.groupMessage.rawValue
-            && GroupMessageEnvelope.decode(packet.payload)?.isSilentTelemetry == true
-    }
-
     /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
     /// link and assigns its queue priority. Checks TTL and packet type BEFORE
     /// encoding/compressing so ineligible types (fragments, file transfers,
@@ -96,7 +90,7 @@ enum LoRaRelayPolicy {
         switch type {
         case .groupMessage:
             // Never ahead of someone's words or call for help.
-            priority = isLivePin(packet) ? .normal : .critical
+            priority = packet.isLiveCrewPin ? .normal : .critical
             maxEncodedBytes = min(maxGroupPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .courierEnvelope:
             priority = .high
@@ -881,7 +875,7 @@ final class LoRaBridgeService {
         let packetID = LoRaFrameCodec.stablePacketID(for: packet)
         // Loop prevention: never re-transmit a packet we already bridged in or out.
         guard !seenPacketIDSet.contains(packetID) else { return false }
-        let isLivePin = LoRaRelayPolicy.isLivePin(packet)
+        let isLivePin = packet.isLiveCrewPin
         if isLivePin, let last = lastLivePinAt[packet.senderID],
            (0..<LoRaRelayPolicy.livePinIntervalSeconds).contains(now().timeIntervalSince(last)) {
             return false

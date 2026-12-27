@@ -122,9 +122,9 @@ struct CrewLocationSharerTests {
         #expect(context.radarStore.share(with: crewA)?.endsAt == context.now.addingTimeInterval(3 * 3600))
 
         context.radarStore.startSharing(for: .untilStopped, with: crewB)
-        #expect(context.sharer.isSharing)
+        #expect(context.sharer.needsNetwork)
         context.radarStore.stopAllSharing()
-        #expect(!context.sharer.isSharing)
+        #expect(!context.sharer.needsNetwork)
     }
 
     // MARK: - Health
@@ -243,6 +243,88 @@ struct CrewLocationSharerTests {
         #expect(context.geocoder.lookups == 0)
     }
 
+    /// The store's timer never fires here, as on a phone that slept.
+    @Test func aShareEndsOnTimeEvenWhenTheTimerIsLate() {
+        let context = SharerContext()
+        context.startLiveShare(with: crewA)
+        context.now = context.now.addingTimeInterval(3_601)
+        #expect(context.radarStore.share(with: crewA) == nil)
+        #expect(!context.radarStore.isSharingLocation(for: crewA))
+
+        context.sharer.update()
+        #expect(context.sharer.health == .idle)
+        #expect(!context.sharer.needsNetwork)
+        #expect(context.radarStore.sharesByGroupID.isEmpty)
+        #expect(!context.manager.isCrewCoordinateCaptureEnabled)
+        #expect(!context.location.isUpdating)
+    }
+
+    @Test func aFixThatComesAfterTheShareStoppedIsDropped() {
+        let context = SharerContext()
+        context.startLiveShare(with: crewA)
+        context.radarStore.stopSharing(with: crewA)
+        context.sharer.update()
+
+        context.receiveFix()
+        context.manager.handleCrewFix([CLLocation(latitude: 37.7749, longitude: -122.4194)])
+        #expect(context.manager.latestCrewCoordinate == nil)
+        #expect(context.manager.availableChannels.isEmpty)
+        #expect(context.geocoder.lookups == 0)
+    }
+
+    @Test func accessGrantedForTheRadarStartsNoGeohashWork() {
+        let context = SharerContext(status: .notDetermined)
+        context.radarStore.startSharing(for: .oneHour, with: crewA)
+        context.manager.requestCrewAccess()
+        context.changeAccess(to: .authorizedAlways)
+        context.sharer.update()
+        context.receiveFix()
+        #expect(context.manager.latestCrewCoordinate != nil)
+        #expect(context.manager.availableChannels.isEmpty)
+        #expect(context.geocoder.lookups == 0)
+
+        // A surface that asks for the channels still gets them.
+        context.manager.refreshChannels()
+        context.receiveFix()
+        #expect(!context.manager.availableChannels.isEmpty)
+        #expect(context.geocoder.lookups == 1)
+    }
+
+    @Test func accessGrantedForTheChannelsStillFillsThem() {
+        let context = SharerContext(status: .notDetermined)
+        context.manager.enableLocationChannels()
+        context.changeAccess(to: .authorizedAlways)
+        context.receiveFix()
+        #expect(!context.manager.availableChannels.isEmpty)
+    }
+
+    @Test func turningOffPreciseLocationStopsReadingItUntilItIsBack() {
+        let context = SharerContext()
+        context.startLiveShare(with: crewA)
+        context.manager.beginCrewTracking(.radar)
+        let pins = context.sent.count
+
+        context.changeAccess(to: .authorizedAlways, accuracy: .reducedAccuracy)
+        #expect(!context.location.isUpdating)
+        #expect(!context.location.isBackgroundEnabled)
+        context.manager.beginCrewTracking(.radar)
+        context.receiveFix()
+        // A check-in would carry this.
+        #expect(context.manager.freshCrewCoordinate(now: context.now) == nil)
+        context.advance(by: 10)
+        #expect(context.sharer.health == .unavailable)
+        #expect(!context.sharer.needsNetwork)
+        #expect(context.sent.count == pins)
+        #expect(context.geocoder.lookups == 0)
+
+        context.changeAccess(to: .authorizedAlways, accuracy: .fullAccuracy)
+        context.sharer.update()
+        context.receiveFix()
+        context.sharer.update()
+        #expect(context.sharer.health == .live)
+        #expect(context.sent.count == pins + 1)
+    }
+
     @Test func stealthModeStartsNoTracking() {
         let context = SharerContext()
         PrivacyModeSettings.setMode(.stealth, in: context.storage)
@@ -337,9 +419,10 @@ private final class SharerContext {
     var dispatch = CrewPinDispatch(isAccepted: true, sentOverRelays: true)
     private(set) var sent: [Pin] = []
 
-    init(accuracy: CLAccuracyAuthorization = .fullAccuracy) {
+    init(accuracy: CLAccuracyAuthorization = .fullAccuracy, status: CLAuthorizationStatus = .authorizedAlways) {
         storage = UserDefaults(suiteName: "CrewLocationSharerTests-\(UUID().uuidString)")!
         location = FakeLocationManager(accuracy: accuracy)
+        location.authorizationStatus = status
         let manager = LocationStateManager(
             storage: storage,
             locationManager: location,
@@ -365,6 +448,12 @@ private final class SharerContext {
             },
             onChange: { _, _ in }
         )
+    }
+
+    func changeAccess(to status: CLAuthorizationStatus, accuracy: CLAccuracyAuthorization = .fullAccuracy) {
+        location.authorizationStatus = status
+        location.accuracyAuthorization = accuracy
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: status)
     }
 
     func startLiveShare(with groupID: Data) {
@@ -398,7 +487,7 @@ private final class FakeLocationManager: LocationStateManaging {
     var desiredAccuracy: CLLocationAccuracy = 0
     var distanceFilter: CLLocationDistance = 0
     var authorizationStatus: CLAuthorizationStatus = .authorizedAlways
-    let accuracyAuthorization: CLAccuracyAuthorization
+    var accuracyAuthorization: CLAccuracyAuthorization
     private(set) var isUpdating = false
     private(set) var isBackgroundEnabled = false
 

@@ -17,7 +17,8 @@ import Foundation
 @MainActor
 final class CrewShareActivityController {
     private var activity: Activity<CrewShareActivityAttributes>?
-    private var shown: CrewShareActivityAttributes.ContentState?
+    private(set) var shown: CrewShareActivityAttributes.ContentState?
+    var hidesCrews: () -> Bool = { NotificationPrivacySettings.hideMessagePreviews }
     /// Updates run one after another, so that an end never overtakes an update.
     private var work: Task<Void, Never>?
 
@@ -39,7 +40,6 @@ final class CrewShareActivityController {
         health: CrewShareHealth,
         groupName: (Data) -> String?
     ) {
-        guard !TestEnvironment.isRunningTests else { return }
         guard !shares.isEmpty else {
             end()
             return
@@ -47,15 +47,19 @@ final class CrewShareActivityController {
         let state = Self.contentState(
             for: shares,
             health: health,
-            hidesCrews: NotificationPrivacySettings.hideMessagePreviews,
+            hidesCrews: hidesCrews(),
             groupName: groupName
         )
         guard state != shown else { return }
-        shown = state
+        guard !TestEnvironment.isRunningTests else {
+            shown = state
+            return
+        }
         let content = ActivityContent(state: state, staleDate: state.endsAt)
         if let activity, activity.activityState == .active || activity.activityState == .stale {
             nonisolated(unsafe) let current = activity
             perform { await current.update(content) }
+            shown = state
             return
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
@@ -67,6 +71,7 @@ final class CrewShareActivityController {
                 ),
                 content: content
             )
+            shown = state
         } catch {
             // iOS starts one only while the app is in front. The share runs all the same.
             SecureLogger.debug("Crew share Live Activity did not start: \(error.localizedDescription)", category: .session)

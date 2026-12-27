@@ -80,7 +80,8 @@ final class CrewLocationSharer {
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private var send: Send?
     @ObservationIgnored private var onChange: (@MainActor ([Data: CrewShare], CrewShareHealth) -> Void)?
-    @ObservationIgnored private var lastShares: [Data: CrewShare] = [:]
+    /// The shares that run, as of the last update.
+    @ObservationIgnored private(set) var shares: [Data: CrewShare] = [:]
     @ObservationIgnored private var lastRelayAt: [Data: Date] = [:]
     @ObservationIgnored private var lastSentAt: Date?
     @ObservationIgnored private var locatingSince: Date?
@@ -103,7 +104,12 @@ final class CrewLocationSharer {
         tickTask?.cancel()
     }
 
-    var isSharing: Bool { !radarStore.sharesByGroupID.isEmpty }
+    /// Whether pins go out, or will once there is a fix.
+    var needsNetwork: Bool {
+        let current = now()
+        return health != .unavailable
+            && radarStore.sharesByGroupID.values.contains { $0.isActive(at: current) }
+    }
 
     /// Connects the sharer to the app. `send` puts a pin on the mesh and, when
     /// asked to, on the relays. `onChange` hears of every share that starts, ends
@@ -136,11 +142,13 @@ final class CrewLocationSharer {
     /// Sends the pins that are due and plans the next time to look.
     func update() {
         let current = now()
-        let shares = radarStore.sharesByGroupID.filter { $0.value.isActive(at: current) }
-        if shares != lastShares {
+        // The store's own timer can be late.
+        radarStore.endExpiredShares()
+        let running = radarStore.sharesByGroupID
+        if running != shares {
             // A new share gets its first pin at once.
-            if shares.contains(where: { lastShares[$0.key] == nil }) { lastSentAt = nil }
-            lastShares = shares
+            if running.contains(where: { shares[$0.key] == nil }) { lastSentAt = nil }
+            shares = running
             onChange?(shares, health)
         }
         tickTask?.cancel()
@@ -159,6 +167,7 @@ final class CrewLocationSharer {
         guard locationManager.permissionState == .authorized,
               !locationManager.isPreciseLocationDenied else {
             locatingSince = nil
+            locationManager.endCrewTracking(.share)
             // Before the user answers the system's question nothing is wrong yet.
             setHealth(locationManager.permissionState == .notDetermined ? .locating : .unavailable)
             planNextUpdate(in: Self.updateInterval)
@@ -234,7 +243,7 @@ final class CrewLocationSharer {
     private func setHealth(_ next: CrewShareHealth) {
         guard health != next else { return }
         health = next
-        onChange?(lastShares, next)
+        onChange?(shares, next)
     }
 
     private func planNextUpdate(in delay: TimeInterval) {

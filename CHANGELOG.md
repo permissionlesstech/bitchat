@@ -8,10 +8,10 @@ All notable changes to **bitchat** are documented in this file.
 - **New radar:** Shows names, member colors, and labelled, evenly spaced distance rings on a scale that fits the crew. It turns with the phone, with a Compass button for north-up. It also works without sharing: your own position then stays on your phone.
 - **Live location sharing:** Sends a new pin every 10 seconds for 1, 3, or 8 hours or until you stop, and continues in the background with a Live Activity that has a Stop button. After you stop, your pin leaves the radar within 2 minutes.
 - **Calls for help first:** A member who asks for help appears in a red card above the radar and in a red bar in the group chat. "Need help" and SOS are now separate, and SOS is sent by holding the button for 1.5 seconds.
-- **Ultra Wideband on the same radar:** Members in range get a ring, a dotted line, and a live distance.
+- **Ultra Wideband on the same radar:** Members in range get a ring, a dotted line, and a live distance. Ranging ends when the radar closes.
 - **One crew list:** Check-in, distance, direction, and battery in one row per member. The walkie-talkie moved to the header and the crew invite link to the group page.
 - **Fixed:** A check-in that arrived after a newer pin was dropped. A location could keep showing for up to 30 minutes after sharing stopped.
-- **Radio load:** BLE sync no longer carries live pins, and the LoRa bridge sends at most one per minute and sender, behind group chat.
+- **Radio load:** A pin, and an SOS with a location, fits one Bluetooth packet. BLE sync no longer carries live pins, and the LoRa bridge sends at most one per minute and sender, behind group chat.
 
 ## [2.2.5] - 2026-12-24
 

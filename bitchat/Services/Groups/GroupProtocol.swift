@@ -915,3 +915,12 @@ struct GroupKeySyncRequestPayload: Equatable, Sendable {
         return GroupCrypto.verify(signature: signature, for: content, publicKey: publicKey)
     }
 }
+
+extension BitchatPacket {
+    /// Whether this is a pin of a live location share, rather than a message or
+    /// a check-in. One comes every 10 seconds and is out of date within minutes.
+    var isLiveCrewPin: Bool {
+        type == MessageType.groupMessage.rawValue
+            && GroupMessageEnvelope.decode(payload)?.isSilentTelemetry == true
+    }
+}
