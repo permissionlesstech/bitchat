@@ -125,10 +125,10 @@ final class NostrFollowsStore {
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
-    /// True when the initial keychain read failed due to a transient error
-    /// (e.g. locked boot) rather than `.itemNotFound`. While true, writes are
-    /// deferred and replayed once the Keychain becomes readable so existing
-    /// follows are never clobbered.
+    /// True when the Keychain follow list could not be read (e.g. locked boot)
+    /// or failed JSON decoding, rather than `.itemNotFound`. While true, writes
+    /// are deferred and replayed once decoding succeeds so existing follows are
+    /// never clobbered.
     @ObservationIgnored private var loadUnavailable = false
     @ObservationIgnored private var pendingFollows: [String: FollowedAuthor] = [:]
     @ObservationIgnored private var pendingUnfollows: Set<String> = []
@@ -179,8 +179,8 @@ final class NostrFollowsStore {
     }
     #endif
 
-    /// Re-attempts reading the Keychain follow list after a locked-boot failure
-    /// and replays any queued follow/unfollow mutations without clobbering.
+    /// Re-attempts reading and decoding the Keychain follow list after a failed
+    /// load and replays any queued follow/unfollow mutations without clobbering.
     func retryDeferredLoad() {
         guard loadUnavailable else { return }
         loadExplicitFollows()
@@ -469,7 +469,6 @@ final class NostrFollowsStore {
         let data: Data
         switch keychain.loadWithResult(key: Self.storageKey, service: Self.keychainService) {
         case .success(let loadedData):
-            loadUnavailable = false
             data = loadedData
         case .itemNotFound:
             loadUnavailable = false
@@ -494,14 +493,16 @@ final class NostrFollowsStore {
                     sourceGeohashes: entry.sourceGeohashes
                 )
             }
+            loadUnavailable = false
         } catch {
-            SecureLogger.error("NostrFollowsStore: failed to decode follows: \(error)", category: .nostr)
+            loadUnavailable = true
+            SecureLogger.error("NostrFollowsStore: failed to decode follows; deferring writes to prevent overwrite: \(error)", category: .nostr)
         }
     }
 
     private func saveExplicitFollows() {
         guard !loadUnavailable else {
-            SecureLogger.warning("NostrFollowsStore: skipping keychain save while initial load is unavailable", category: .security)
+            SecureLogger.warning("NostrFollowsStore: skipping keychain save while stored follows are unavailable", category: .security)
             return
         }
         do {

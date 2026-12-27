@@ -195,6 +195,127 @@ struct Phase2StoresAndHomeFeedTests {
     }
 
     @Test
+    func followsStore_decodeFailureAtLaunchDefersWritesUntilClearedOrWiped() throws {
+        let keychain = MockKeychain()
+        let peer = try NostrIdentity.generate()
+        let corruptPayload = Data(#"{"unexpected":true}"#.utf8)
+        keychain.save(
+            key: "followed-authors",
+            data: corruptPayload,
+            service: "chat.bitchat.nostr.follows",
+            accessible: nil
+        )
+
+        let store = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(store.explicitFollows.isEmpty)
+
+        // Mutations after a launch decode failure must remain in-memory only.
+        #expect(store.follow(peer.publicKeyHex, alias: "added-after-decode-error"))
+        #expect(store.isExplicitlyFollowing(peer.publicKeyHex))
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        store.recordSourceGeohash("9q8yy", for: peer.publicKeyHex)
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        store.unfollow(peer.publicKeyHex)
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        // Identity-replacement clear resets the guard and deletes the unreadable item.
+        store.clearExplicitFollows()
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == nil)
+        #expect(store.follow(peer.publicKeyHex, alias: "after-clear"))
+        let reloadedAfterClear = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(reloadedAfterClear.explicitFollows.map(\.pubkeyHex) == [peer.publicKeyHex])
+
+        // Panic wipe likewise clears the guard when storage is undecodable.
+        keychain.save(
+            key: "followed-authors",
+            data: corruptPayload,
+            service: "chat.bitchat.nostr.follows",
+            accessible: nil
+        )
+        let panickedStore = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(panickedStore.follow(peer.publicKeyHex, alias: "blocked"))
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+        panickedStore.resetForPanic()
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == nil)
+        #expect(panickedStore.follow(peer.publicKeyHex, alias: "after-panic"))
+        let reloadedAfterPanic = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(reloadedAfterPanic.explicitFollows.map(\.pubkeyHex) == [peer.publicKeyHex])
+    }
+
+    @Test
+    func followsStore_lockedBootThenDecodeFailurePreservesPendingQueuesAndDefersWrites() throws {
+        let keychain = MockKeychain()
+        let existingPeer = try NostrIdentity.generate()
+        let firstPeer = try NostrIdentity.generate()
+        let secondPeer = try NostrIdentity.generate()
+        let removedPeer = try NostrIdentity.generate()
+        let corruptPayload = Data(#"[{"pubkeyHex":123}]"#.utf8)
+        keychain.save(
+            key: "followed-authors",
+            data: corruptPayload,
+            service: "chat.bitchat.nostr.follows",
+            accessible: nil
+        )
+
+        keychain.simulatedGenericReadError = .deviceLocked
+        let store = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(store.follow(firstPeer.publicKeyHex, alias: "first", sourceGeohash: "9q8yy"))
+
+        // Unlock exposes undecodable bytes; retryDeferredLoad must keep writes blocked
+        // and retain pending queues across every mutation path.
+        keychain.simulatedGenericReadError = nil
+        store.retryDeferredLoad()
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        #expect(store.follow(firstPeer.publicKeyHex, alias: "renamed"))
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        store.recordSourceGeohash("dr5ru", for: firstPeer.publicKeyHex)
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        #expect(store.follow(secondPeer.publicKeyHex, alias: "second"))
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        #expect(store.follow(removedPeer.publicKeyHex, alias: "temp"))
+        store.unfollow(removedPeer.publicKeyHex)
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        // Retry again while bytes are still undecodable to verify pendingFollows and
+        // pendingUnfollows are both retained across failed decode retries.
+        store.retryDeferredLoad()
+        #expect(keychain.load(key: "followed-authors", service: "chat.bitchat.nostr.follows") == corruptPayload)
+
+        // Once readable valid data is present, all retained mutations replay onto the
+        // decoded baseline without loss.
+        let baseline = [
+            NostrFollowsStore.FollowedAuthor(pubkeyHex: existingPeer.publicKeyHex, alias: "existing", followedAt: Date(timeIntervalSince1970: 100)),
+            NostrFollowsStore.FollowedAuthor(pubkeyHex: firstPeer.publicKeyHex, alias: "first", followedAt: Date(timeIntervalSince1970: 101)),
+            NostrFollowsStore.FollowedAuthor(pubkeyHex: removedPeer.publicKeyHex, alias: "removed", followedAt: Date(timeIntervalSince1970: 102))
+        ]
+        keychain.save(
+            key: "followed-authors",
+            data: try JSONEncoder().encode(baseline),
+            service: "chat.bitchat.nostr.follows",
+            accessible: nil
+        )
+        store.retryDeferredLoad()
+
+        let expected = Set([existingPeer.publicKeyHex, firstPeer.publicKeyHex, secondPeer.publicKeyHex])
+        #expect(Set(store.explicitFollows.map(\.pubkeyHex)) == expected)
+        #expect(store.localAlias(for: firstPeer.publicKeyHex) == "renamed")
+        #expect(store.localAlias(for: secondPeer.publicKeyHex) == "second")
+        #expect(Set(store.followedPubkeysByGeohash.keys) == Set(["9q8yy", "dr5ru"]))
+
+        let reloaded = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(Set(reloaded.explicitFollows.map(\.pubkeyHex)) == expected)
+        #expect(reloaded.localAlias(for: firstPeer.publicKeyHex) == "renamed")
+        #expect(reloaded.localAlias(for: secondPeer.publicKeyHex) == "second")
+        #expect(Set(reloaded.followedPubkeysByGeohash.keys) == Set(["9q8yy", "dr5ru"]))
+    }
+
+    @Test
     func profileStore_clearsCooldownWhenEOSEFiresBeforeTorConnects() throws {
         let keychain = MockKeychain()
         let remote = try NostrIdentity.generate()
