@@ -2917,7 +2917,126 @@ struct UWBRangingServiceTests {
             updated.stopAllSessions(notifyPeers: false)
         }
 
-        // 8. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
+        // 8. Post-confirm grace-period recovery: updated confirms on M2 and dismisses its sheet
+        //    (clearing `verificationProgress` and sheet authorization), then obsolete M1 overwrites
+        //    the legacy peer before its user confirms. Updated must re-send its still-live M2 token
+        //    once without reopening local UI so the legacy peer re-installs M2, and grace cleanup
+        //    still tears the session down cleanly afterward.
+        do {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+            var tokIdx = 0
+            let updatedBackend = MockUWBBackend()
+            updatedBackend.tokenGenerator = {
+                tokIdx += 1
+                return Data("updated-grace-repair-\(tokIdx)".utf8)
+            }
+            let updated = UWBRangingService(
+                backend: updatedBackend,
+                now: { currentTime },
+                userDefaults: defaults,
+                tokenExchangeTimeoutSeconds: 10.0,
+                postConfirmSessionGraceSeconds: 0.15,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            updated.setEnabled(true)
+            updated.localFingerprintProvider = { updatedFP }
+            updated.peerFingerprintProvider = { _ in legacyFP }
+            updated.hasEstablishedNoiseSession = { _ in true }
+            updated.peerSupportsUWB = { _ in true }
+            updated.isPeerAuthorizedForCrewRanging = { _, _ in false }
+
+            let legacyToken = Data("legacy-grace-repair-tok".utf8)
+            var legacyRemoteToken: Data?
+            var seq: UInt8 = 0x80
+            var toLegacy: [Data] = []
+            var toUpdated: [Data] = []
+            updated.sendHandshakePayload = { payload, _ in toLegacy.append(payload) }
+
+            let deliverLegacy: (Data) -> Void = { raw in
+                guard let payload = UWBHandshakePayload.decode(raw) else { return }
+                if payload.purpose == .stop {
+                    legacyRemoteToken = nil
+                    return
+                }
+                guard payload.purpose == .proximityVerify,
+                      let remoteNonce = payload.challengeNonce,
+                      payload.inReplyToNonce == nil,
+                      legacyRemoteToken != payload.discoveryTokenData else {
+                    return
+                }
+                seq &+= 1
+                let fresh = Data(repeating: seq, count: 16)
+                legacyRemoteToken = payload.discoveryTokenData
+                if let reply = UWBHandshakePayload(
+                    purpose: .proximityVerify,
+                    discoveryTokenData: legacyToken,
+                    challengeNonce: fresh,
+                    inReplyToNonce: remoteNonce,
+                    groupID: nil,
+                    timestampMs: 1_765_000_500_000
+                ) {
+                    toUpdated.append(reply.encode())
+                }
+            }
+
+            updated.setProximityVerifySheetPeer(legacyID)
+            let legacyOffer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: legacyToken,
+                challengeNonce: nil,
+                groupID: groupID,
+                timestampMs: 1_765_000_000_000
+            ))
+            updated.handleInboundHandshakePayload(legacyOffer.encode(), from: legacyID)
+            #expect(updated.startProximityVerification(with: legacyID))
+            let rotated = await TestHelpers.waitUntil { toLegacy.count == 2 }
+            #expect(rotated)
+            let m1 = toLegacy.removeFirst()
+            let m2 = toLegacy.removeFirst()
+
+            // M2 converges, updated reaches `.readyToConfirm`, user confirms, and sheet dismisses.
+            deliverLegacy(m2)
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: legacyID, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(_, _, _, sasCode) = updated.verificationState else {
+                Issue.record("Expected .readyToConfirm before post-confirm grace test, got \(updated.verificationState)")
+                return
+            }
+            #expect(updated.consumeConfirmedProximityVerification(confirmedSASCode: sasCode) != nil)
+            // Mirror `VerificationSheetView` `.onDisappear` callbacks on dismissal.
+            updated.clearProximityVerifySheetPeer(legacyID)
+            updated.cancelProximityVerification()
+            #expect(updated.verificationState == .idle)
+            #expect(updatedBackend.activeRunningPeers.contains(legacyID))
+
+            // Obsolete M1 arrives at legacy during the post-confirm grace period, overwriting legacy
+            // with invalidated token-1 and sending R1.
+            deliverLegacy(m1)
+            #expect(legacyRemoteToken == Data("updated-grace-repair-1".utf8))
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+
+            // Updated stays `.idle`, keeps live token-2 running, and re-sends token-2 once.
+            #expect(updated.verificationState == .idle)
+            #expect(tokIdx == 2)
+            #expect(toLegacy.count == 1)
+            deliverLegacy(toLegacy.removeFirst())
+            #expect(legacyRemoteToken == Data("updated-grace-repair-2".utf8))
+            // Legacy's reply to repaired M2 is silently ignored without reopening UI or cancelling grace cleanup.
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+            #expect(updated.verificationState == .idle)
+            #expect(toLegacy.isEmpty && toUpdated.isEmpty)
+
+            // Bounded grace cleanup tears down the live session cleanly after the grace window.
+            let cleanedUp = await TestHelpers.waitUntil { updated.activeSessionPeers.isEmpty }
+            #expect(cleanedUp)
+        }
+
+        // 9. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
         let cancelDefaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: cancelDefaults)
         let cancelService = UWBRangingService(

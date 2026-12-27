@@ -852,83 +852,106 @@ final class UWBRangingService {
                           var existing = sessions[shortPeer],
                           existing.purpose == .proximityVerify,
                           existing.supersededRetryNonce == replyTo,
-                          let currentProgress = verificationProgress,
-                          currentProgress.peerID == shortPeer,
                           shouldAdvertiseCapability,
                           !(isPeerBlocked?(shortPeer) ?? false),
                           peerSupportsUWB?(shortPeer) ?? false,
                           hasEstablishedNoiseSession?(shortPeer) ?? true {
-                    if !existing.remoteMatchedLocalNonce {
-                        // Our active retry (`M2`) has not yet been acknowledged by
-                        // a reply echoing `existing.localNonce`, so `M2` may still
-                        // be in flight. Re-send the same `localTokenData` once with
-                        // a fresh higher-generation `repairNonce`, retaining the
-                        // prior nonce in `priorSameTokenNonce` only until `repairNonce`
-                        // matches. If `M2` was still in flight, the peer drops the
-                        // duplicate token; if `M1` overwrote `M2` out of order,
-                        // `repairNonce` strictly outranks `priorSameTokenNonce` so an
-                        // obsolete `R2` arriving out of order cannot overwrite it.
-                        let repairNonce = Self.randomNonce()
-                        existing.priorSameTokenNonce = existing.localNonce
-                        existing.localNonce = repairNonce
+                    if let currentProgress = verificationProgress,
+                       currentProgress.peerID == shortPeer {
+                        if !existing.remoteMatchedLocalNonce {
+                            // Our active retry (`M2`) has not yet been acknowledged by
+                            // a reply echoing `existing.localNonce`, so `M2` may still
+                            // be in flight. Re-send the same `localTokenData` once with
+                            // a fresh higher-generation `repairNonce`, retaining the
+                            // prior nonce in `priorSameTokenNonce` only until `repairNonce`
+                            // matches. If `M2` was still in flight, the peer drops the
+                            // duplicate token; if `M1` overwrote `M2` out of order,
+                            // `repairNonce` strictly outranks `priorSameTokenNonce` so an
+                            // obsolete `R2` arriving out of order cannot overwrite it.
+                            let repairNonce = Self.randomNonce()
+                            existing.priorSameTokenNonce = existing.localNonce
+                            existing.localNonce = repairNonce
+                            existing.supersededRetryNonce = nil
+                            sessions[shortPeer] = existing
+                            if var progress = verificationProgress, progress.peerID == shortPeer {
+                                progress.localNonce = repairNonce
+                                if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
+                                    progress.closeSampleTimestamps.removeAll()
+                                    verificationState = .ranging(
+                                        peerID: shortPeer,
+                                        distanceMeters: nil,
+                                        consecutiveCloseSamples: 0,
+                                        requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
+                                    )
+                                }
+                                verificationProgress = progress
+                            }
+                            if let repair = UWBHandshakePayload(
+                                purpose: .proximityVerify,
+                                discoveryTokenData: existing.localTokenData,
+                                challengeNonce: repairNonce,
+                                inReplyToNonce: nil,
+                                groupID: nil,
+                                timestampMs: nextOutboundTimestampMs()
+                            ) {
+                                sendHandshakePayload?(repair.encode(), shortPeer)
+                            }
+                        } else {
+                            // `remoteMatchedLocalNonce == true` proves the peer already
+                            // processed our active retry (`M2`) as well as `M1`, so
+                            // neither initiation is still in flight. Rotate once to a
+                            // fresh token/nonce so both sides converge with matching SAS.
+                            let repairNonce = Self.randomNonce()
+                            guard let prepared = prepareSession(
+                                for: shortPeer,
+                                purpose: .proximityVerify,
+                                groupID: nil,
+                                challengeNonce: repairNonce
+                            ) else {
+                                return
+                            }
+                            if let previousNonce = existing.localNonce {
+                                recordRetiredNonce(previousNonce, for: shortPeer)
+                            }
+                            verificationProgress = VerificationProgress(
+                                peerID: shortPeer,
+                                localFingerprint: currentProgress.localFingerprint,
+                                remoteFingerprint: currentProgress.remoteFingerprint,
+                                localNonce: repairNonce,
+                                remoteNonce: nil,
+                                localTokenData: prepared.localToken,
+                                remoteTokenData: nil,
+                                closeSampleTimestamps: []
+                            )
+                            verificationState = .awaitingToken(peerID: shortPeer)
+                            tokenExchangeTimeoutTask?.cancel()
+                            tokenExchangeTimeoutTask = nil
+                            sendHandshakePayload?(prepared.handshakeData, shortPeer)
+                            if case .awaitingToken(shortPeer) = verificationState {
+                                scheduleTokenExchangeTimeout(for: shortPeer)
+                            }
+                        }
+                    } else if postConfirmCleanupTasks[shortPeer] != nil {
+                        // We already confirmed on `M2` and dismissed our sheet, keeping
+                        // `existing.localTokenData` alive through the post-confirm grace
+                        // window so the slower peer can finish ranging. If obsolete `M1`
+                        // overwrote the legacy peer during this grace window, re-send
+                        // our still-live token once (and refresh the grace window) without
+                        // reopening local verification UI so the peer can finish ranging;
+                        // if `R1` was merely delayed while the peer still holds `M2`, the
+                        // peer drops the identical token cleanly in Subcase B.
                         existing.supersededRetryNonce = nil
                         sessions[shortPeer] = existing
-                        if var progress = verificationProgress, progress.peerID == shortPeer {
-                            progress.localNonce = repairNonce
-                            if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
-                                progress.closeSampleTimestamps.removeAll()
-                                verificationState = .ranging(
-                                    peerID: shortPeer,
-                                    distanceMeters: nil,
-                                    consecutiveCloseSamples: 0,
-                                    requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
-                                )
-                            }
-                            verificationProgress = progress
-                        }
+                        schedulePostConfirmSessionCleanup(for: shortPeer)
                         if let repair = UWBHandshakePayload(
                             purpose: .proximityVerify,
                             discoveryTokenData: existing.localTokenData,
-                            challengeNonce: repairNonce,
+                            challengeNonce: existing.localNonce,
                             inReplyToNonce: nil,
                             groupID: nil,
                             timestampMs: nextOutboundTimestampMs()
                         ) {
                             sendHandshakePayload?(repair.encode(), shortPeer)
-                        }
-                    } else {
-                        // `remoteMatchedLocalNonce == true` proves the peer already
-                        // processed our active retry (`M2`) as well as `M1`, so
-                        // neither initiation is still in flight. Rotate once to a
-                        // fresh token/nonce so both sides converge with matching SAS.
-                        let repairNonce = Self.randomNonce()
-                        guard let prepared = prepareSession(
-                            for: shortPeer,
-                            purpose: .proximityVerify,
-                            groupID: nil,
-                            challengeNonce: repairNonce
-                        ) else {
-                            return
-                        }
-                        if let previousNonce = existing.localNonce {
-                            recordRetiredNonce(previousNonce, for: shortPeer)
-                        }
-                        verificationProgress = VerificationProgress(
-                            peerID: shortPeer,
-                            localFingerprint: currentProgress.localFingerprint,
-                            remoteFingerprint: currentProgress.remoteFingerprint,
-                            localNonce: repairNonce,
-                            remoteNonce: nil,
-                            localTokenData: prepared.localToken,
-                            remoteTokenData: nil,
-                            closeSampleTimestamps: []
-                        )
-                        verificationState = .awaitingToken(peerID: shortPeer)
-                        tokenExchangeTimeoutTask?.cancel()
-                        tokenExchangeTimeoutTask = nil
-                        sendHandshakePayload?(prepared.handshakeData, shortPeer)
-                        if case .awaitingToken(shortPeer) = verificationState {
-                            scheduleTokenExchangeTimeout(for: shortPeer)
                         }
                     }
                 }
