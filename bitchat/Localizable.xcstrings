@@ -155531,7 +155531,7 @@
       }
     },
     "crew.share.duration": {
-      "comment": "How long the live location is shared, before a value such as 1 h, 3 h or 52 min left",
+      "comment": "How long the live location is shared, before a value such as 1 hr, 4 hr or 52 min left",
       "extractionState": "manual",
       "localizations": {
         "am": {
@@ -159251,7 +159251,7 @@
       }
     },
     "crew.share.until_stopped": {
-      "comment": "Shares the live location until the user stops it, next to 1 h, 3 h and 8 h",
+      "comment": "Shares the live location until the user stops it, next to 1 hr, 4 hr, 8 hr and 24 hr",
       "extractionState": "manual",
       "localizations": {
         "am": {

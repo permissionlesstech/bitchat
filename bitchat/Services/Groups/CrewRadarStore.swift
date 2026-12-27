@@ -83,8 +83,9 @@ struct CrewMemberPin: Equatable, Identifiable, Sendable {
 /// How long a live location share lasts.
 enum CrewShareDuration: CaseIterable, Identifiable, Sendable {
     case oneHour
-    case threeHours
+    case fourHours
     case eightHours
+    case oneDay
     case untilStopped
 
     var id: Self { self }
@@ -92,8 +93,9 @@ enum CrewShareDuration: CaseIterable, Identifiable, Sendable {
     var seconds: TimeInterval? {
         switch self {
         case .oneHour: return 3600
-        case .threeHours: return 3 * 3600
+        case .fourHours: return 4 * 3600
         case .eightHours: return 8 * 3600
+        case .oneDay: return 24 * 3600
         case .untilStopped: return nil
         }
     }

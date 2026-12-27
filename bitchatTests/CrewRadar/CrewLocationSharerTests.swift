@@ -49,7 +49,7 @@ struct CrewLocationSharerTests {
         context.receiveFix()
         context.sharer.update()
 
-        context.radarStore.startSharing(for: .threeHours, with: crewB)
+        context.radarStore.startSharing(for: .fourHours, with: crewB)
         context.sharer.update()
         #expect(context.sent.contains { $0.groupID == crewB })
     }
@@ -117,9 +117,9 @@ struct CrewLocationSharerTests {
         let context = SharerContext()
         context.startLiveShare(with: crewA)
         context.now = context.now.addingTimeInterval(600)
-        context.radarStore.startSharing(for: .threeHours, with: crewA)
+        context.radarStore.startSharing(for: .fourHours, with: crewA)
         #expect(context.radarStore.share(with: crewA)?.startedAt == context.now)
-        #expect(context.radarStore.share(with: crewA)?.endsAt == context.now.addingTimeInterval(3 * 3600))
+        #expect(context.radarStore.share(with: crewA)?.endsAt == context.now.addingTimeInterval(4 * 3600))
 
         context.radarStore.startSharing(for: .untilStopped, with: crewB)
         #expect(context.sharer.needsNetwork)

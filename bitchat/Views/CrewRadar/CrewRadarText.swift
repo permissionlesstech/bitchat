@@ -38,14 +38,14 @@ enum CrewRadarText {
     }
 
     static var duration: String {
-        String(localized: "crew.share.duration", defaultValue: "Duration", comment: "How long the live location is shared, before a value such as 1 h, 3 h or 52 min left")
+        String(localized: "crew.share.duration", defaultValue: "Duration", comment: "How long the live location is shared, before a value such as 1 hr, 4 hr or 52 min left")
     }
 
     static func durationLabel(_ duration: CrewShareDuration) -> String {
         guard let seconds = duration.seconds else {
-            return String(localized: "crew.share.until_stopped", defaultValue: "Until I stop", comment: "Shares the live location until the user stops it, next to 1 h, 3 h and 8 h")
+            return String(localized: "crew.share.until_stopped", defaultValue: "Until I stop", comment: "Shares the live location until the user stops it, next to 1 hr, 4 hr, 8 hr and 24 hr")
         }
-        return Duration.seconds(seconds).formatted(.units(allowed: [.hours], width: .narrow))
+        return Duration.seconds(seconds).formatted(.units(allowed: [.hours], width: .abbreviated))
     }
 
     static func timeLeft(of share: CrewShare, at date: Date) -> String {

@@ -330,11 +330,16 @@ struct CrewRadarGlideTests {
 @Suite(.enabled(if: Locale.current.language.languageCode == .english))
 struct CrewRadarTextTests {
     @Test func timeLeftCountsDown() {
-        let share = CrewShare(duration: .threeHours, startedAt: start)
-        #expect(CrewRadarText.timeLeft(of: share, at: start) == "3 hr left")
-        #expect(CrewRadarText.timeLeft(of: share, at: start.addingTimeInterval(3 * 3600 - 52 * 60)) == "52 min left")
-        #expect(CrewRadarText.timeLeft(of: share, at: start.addingTimeInterval(3 * 3600)) == "1 min left")
+        let share = CrewShare(duration: .fourHours, startedAt: start)
+        #expect(CrewRadarText.timeLeft(of: share, at: start) == "4 hr left")
+        #expect(CrewRadarText.timeLeft(of: share, at: start.addingTimeInterval(4 * 3600 - 52 * 60)) == "52 min left")
+        #expect(CrewRadarText.timeLeft(of: share, at: start.addingTimeInterval(4 * 3600)) == "1 min left")
         #expect(CrewRadarText.timeLeft(of: CrewShare(duration: .untilStopped, startedAt: start), at: start) == "Until I stop")
+    }
+
+    @Test func sharesLastUpToADayOrUntilStopped() {
+        #expect(CrewShareDuration.allCases.map(CrewRadarText.durationLabel) == ["1 hr", "4 hr", "8 hr", "24 hr", "Until I stop"])
+        #expect(CrewRadarText.timeLeft(of: CrewShare(duration: .oneDay, startedAt: start), at: start) == "24 hr left")
     }
 
     @Test func distancesAreShort() {

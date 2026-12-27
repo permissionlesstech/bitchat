@@ -38,7 +38,7 @@ struct CrewRadarSheetView: View {
 
     @State private var compass = CrewHeadingProvider()
     @State private var turnsWithPhone = true
-    @State private var duration: CrewShareDuration = .oneHour
+    @State private var duration: CrewShareDuration = .fourHours
     @State private var statusToConfirm: CrewCheckInStatus?
     @State private var checkInFailedAt: Date?
     @State private var isRanging = false

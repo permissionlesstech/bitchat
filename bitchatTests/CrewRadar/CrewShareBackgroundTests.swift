@@ -79,7 +79,7 @@ struct CrewShareBackgroundTests {
         let other = Data(repeating: 0xE5, count: 16)
         let shares = [
             crew: CrewShare(duration: .oneHour, startedAt: start.addingTimeInterval(60)),
-            other: CrewShare(duration: .threeHours, startedAt: start)
+            other: CrewShare(duration: .fourHours, startedAt: start)
         ]
         let state = CrewShareActivityController.contentState(
             for: shares,
@@ -89,7 +89,7 @@ struct CrewShareBackgroundTests {
         )
         #expect(state.crews == "#climb, #hike")
         #expect(state.startsAt == start)
-        #expect(state.endsAt == start.addingTimeInterval(3 * 3600))
+        #expect(state.endsAt == start.addingTimeInterval(4 * 3600))
         #expect(!state.hasProblem)
     }
 
