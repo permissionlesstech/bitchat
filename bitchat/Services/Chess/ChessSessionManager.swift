@@ -296,21 +296,20 @@ public final class ChessSessionManager {
     }
 
     public func respondToDrawOffer(in gameId: String, accept: Bool) {
-        guard var session = matches[gameId], session.incomingDrawOfferPly != nil else { return }
-        let ply = session.state.moveHistory.count
+        guard var session = matches[gameId], let offeredPly = session.incomingDrawOfferPly else { return }
         session.incomingDrawOfferPly = nil
         if accept {
             session.state = session.state.agreedDraw()
             finalizeSession(&session)
             matches[gameId] = session
             if !session.isComputerGame {
-                send(ChessWireMessage(t: .drawAccept, g: gameId, ply: ply), to: session.peerKey)
+                send(ChessWireMessage(t: .drawAccept, g: gameId, ply: offeredPly), to: session.peerKey)
             }
         } else {
             session.updatedAt = Date()
             matches[gameId] = session
             if !session.isComputerGame {
-                send(ChessWireMessage(t: .drawDecline, g: gameId, ply: ply), to: session.peerKey)
+                send(ChessWireMessage(t: .drawDecline, g: gameId, ply: offeredPly), to: session.peerKey)
             }
         }
     }
@@ -402,6 +401,15 @@ public final class ChessSessionManager {
             if let buffered = pendingEarlyMoveByGameID.removeValue(forKey: wire.g) {
                 applyInboundMove(buffered, toGameID: wire.g, peerKey: peerKey, now: now)
             }
+            if var postAccept = matches[wire.g],
+               postAccept.status == .active,
+               let pendingResignPly = pendingResignByGameID[wire.g],
+               postAccept.state.moveHistory.count >= pendingResignPly {
+                pendingResignByGameID.removeValue(forKey: wire.g)
+                postAccept.state = postAccept.state.resigned(by: postAccept.localColor.opposite)
+                finalizeSession(&postAccept)
+                matches[wire.g] = postAccept
+            }
 
         case .decline:
             guard var session = matches[wire.g],
@@ -410,6 +418,7 @@ public final class ChessSessionManager {
             session.status = .declined
             session.updatedAt = now
             pendingEarlyMoveByGameID.removeValue(forKey: wire.g)
+            pendingResignByGameID.removeValue(forKey: wire.g)
             matches[wire.g] = session
 
         case .move:
@@ -468,8 +477,12 @@ public final class ChessSessionManager {
 
         case .resign:
             guard var session = matches[wire.g],
-                  session.peerKey == peerKey,
-                  session.status == .active else { return true }
+                  session.peerKey == peerKey else { return true }
+            if session.status == .awaitingAccept {
+                pendingResignByGameID[wire.g] = wire.ply ?? 0
+                return true
+            }
+            guard session.status == .active else { return true }
             let currentPly = session.state.moveHistory.count
             if let resignPly = wire.ply, resignPly > currentPly {
                 // Defer resignation adjudication until prerequisite moves arrive.
