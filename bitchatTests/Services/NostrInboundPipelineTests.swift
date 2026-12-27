@@ -65,13 +65,7 @@ struct NostrInboundPipelineTests {
             peerInteropStore: interopStore
         )
 
-        var state: UInt64 = 0xD1B5_4A32_D192_ED03
-        let groupPayload = Data((0..<48_000).map { _ in
-            state ^= state << 13
-            state ^= state >> 7
-            state ^= state << 17
-            return UInt8(truncatingIfNeeded: state)
-        })
+        let groupPayload = Data((0..<48_000).map { UInt8(truncatingIfNeeded: $0) })
         let embedded = try #require(
             NostrEmbeddedBitChat.encodeGroupMessageForNostr(
                 payload: groupPayload,
