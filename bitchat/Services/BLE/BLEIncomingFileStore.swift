@@ -206,6 +206,12 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// Caps the sanitized basename so `<uuid>_<sanitized>` stays within a
     /// 117-byte constructed filename budget (80 sanitized + 37-byte UUID prefix).
     private static let maxSanitizedFileNameUTF8Bytes = 80
+    /// Caps accepted path extensions so an oversized extension cannot starve
+    /// the stem budget, truncate `defaultName`, or drop the MIME fallback.
+    private static let maxAcceptedExtensionUTF8Bytes = 16
+    /// APFS rejects filenames containing more than 31 consecutive non-zero
+    /// canonical combining-class scalars in NFD form with `EILSEQ`.
+    private static let maxConsecutiveCombiningMarks = 31
     /// Name prefix of in-flight live voice captures (progressively written by
     /// `ChatLiveVoiceCoordinator`). Quota eviction skips them by pattern —
     /// deleting one mid-stream unlinks the inode under an open `FileHandle`
@@ -1114,32 +1120,44 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         }
 
         let maxUTF8Bytes = Self.maxSanitizedFileNameUTF8Bytes
+        let maxExtUTF8Bytes = Self.maxAcceptedExtensionUTF8Bytes
         let rawExt = (candidate as NSString).pathExtension
         let rawStem = (candidate as NSString).deletingPathExtension
 
         let selectedExt: String?
         let sourceStem: String
-        if !rawExt.isEmpty, rawExt.utf8.count + 1 < maxUTF8Bytes {
+        if !rawExt.isEmpty, rawExt.utf8.count <= maxExtUTF8Bytes {
             selectedExt = rawExt
             sourceStem = rawStem
         } else {
-            selectedExt = fallbackExtension.flatMap { !$0.isEmpty && $0.utf8.count + 1 < maxUTF8Bytes ? $0 : nil }
+            selectedExt = fallbackExtension.flatMap { !$0.isEmpty && $0.utf8.count <= maxExtUTF8Bytes ? $0 : nil }
             sourceStem = rawExt.isEmpty ? candidate : rawStem
         }
 
         let baseBudget = selectedExt.map { maxUTF8Bytes - ($0.utf8.count + 1) } ?? maxUTF8Bytes
         let stem = Self.trimTrailingWhitespaceAndDots(
-            Self.trimTrailingWhitespaceAndDots(sourceStem).truncatedToUTF8Bytes(baseBudget)
+            sourceStem.truncatedToUTF8Bytes(baseBudget)
         )
-        if !stem.isEmpty {
+        if !stem.isEmpty, !Self.exceedsAPFSCombiningMarkLimit(stem) {
             return selectedExt.map { "\(stem).\($0)" } ?? stem
         }
 
-        let fallbackStem = Self.trimTrailingWhitespaceAndDots(
-            Self.trimTrailingWhitespaceAndDots(defaultName).truncatedToUTF8Bytes(baseBudget)
-        )
-        guard !fallbackStem.isEmpty else { return "file" }
-        return selectedExt.map { "\(fallbackStem).\($0)" } ?? fallbackStem
+        return selectedExt.map { "\(defaultName).\($0)" } ?? defaultName
+    }
+
+    private static func exceedsAPFSCombiningMarkLimit(_ value: String) -> Bool {
+        var consecutiveMarks = 0
+        for scalar in value.decomposedStringWithCanonicalMapping.unicodeScalars {
+            if scalar.properties.canonicalCombiningClass == .notReordered {
+                consecutiveMarks = 0
+            } else {
+                consecutiveMarks += 1
+                if consecutiveMarks > maxConsecutiveCombiningMarks {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func trimTrailingWhitespaceAndDots(_ value: String) -> String {

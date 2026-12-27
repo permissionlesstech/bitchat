@@ -1196,6 +1196,32 @@ struct MediaRetentionTests {
         #expect(voiceCluster.sanitized.hasPrefix("audio_"))
         #expect(voiceCluster.sanitized.hasSuffix(".m4a"))
 
+        // APFS accepts up to 31 consecutive combining marks per run and rejects 32+ with EILSEQ.
+        #expect(try saveSanitized("a" + String(repeating: "\u{0301}", count: 31) + ".jpg", fallbackExtension: "png").sanitized == "\u{00E1}" + String(repeating: "\u{0301}", count: 30) + ".jpg")
+        for count in [32, 35, 38] {
+            let rejectedCluster = try saveSanitized("a" + String(repeating: "\u{0301}", count: count) + ".jpg", fallbackExtension: "png")
+            #expect(rejectedCluster.sanitized.hasPrefix("image_"))
+            #expect(rejectedCluster.sanitized.hasSuffix(".jpg"))
+        }
+        let greekCluster = try saveSanitized("\u{0390}" + String(repeating: "\u{0301}", count: 30) + ".jpg", fallbackExtension: "png")
+        #expect(greekCluster.sanitized.hasPrefix("image_"))
+        #expect(greekCluster.sanitized.hasSuffix(".jpg"))
+        let standaloneMarks = try saveSanitized(String(repeating: "\u{0301}", count: 32) + ".jpg", fallbackExtension: "png")
+        #expect(standaloneMarks.sanitized.hasPrefix("image_"))
+        #expect(standaloneMarks.sanitized.hasSuffix(".jpg"))
+        let maxExt = String(repeating: "x", count: 16)
+        let maxExtFallback = try saveSanitized("a" + String(repeating: "\u{0301}", count: 35) + "." + maxExt, fallbackExtension: "jpg")
+        #expect(maxExtFallback.sanitized.hasPrefix("image_"))
+        #expect(maxExtFallback.sanitized.hasSuffix("." + maxExt))
+        #expect(maxExtFallback.sanitized.utf8.count == 21 + 1 + maxExt.utf8.count)
+
+        // Extensions beyond 16 UTF-8 bytes are rejected so they cannot starve the stem or drop the MIME fallback.
+        #expect(try saveSanitized("😀." + String(repeating: "x", count: 78), fallbackExtension: "jpg").sanitized == "😀.jpg")
+        #expect(try saveSanitized("😀." + String(repeating: "x", count: 78), fallbackExtension: nil).sanitized == "😀")
+        #expect(try saveSanitized("a." + maxExt, fallbackExtension: "jpg").sanitized == "a." + maxExt)
+        #expect(try saveSanitized("a." + String(repeating: "x", count: 17), fallbackExtension: "jpg").sanitized == "a.jpg")
+        #expect(try saveSanitized("a." + String(repeating: "\u{0301}", count: 32), fallbackExtension: "jpg").sanitized == "a.jpg")
+
         // Trailing whitespace and dots are trimmed before measuring and after truncation.
         #expect(try saveSanitized("photo" + String(repeating: " ", count: 75) + "." + String(repeating: "x", count: 80), fallbackExtension: nil).sanitized == "photo")
         #expect(try saveSanitized("photo" + String(repeating: " ", count: 75) + "." + String(repeating: "x", count: 80), fallbackExtension: "jpg").sanitized == "photo.jpg")
