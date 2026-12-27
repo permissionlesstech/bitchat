@@ -1857,6 +1857,166 @@ struct GossipSyncManagerTests {
         #expect(quietManager._messageCount(for: PeerID(hexData: lateLeaver)) == 0)
     }
 
+    @Test func collectPublicMessagePacketsWaitsForDeferredUnlockAndResolvesEmptyOnStopOrClear() async throws {
+        final class CollectorBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var captured: [BitchatPacket]?
+            var packets: [BitchatPacket]? { lock.withLock { captured } }
+            func set(_ value: [BitchatPacket]) { lock.withLock { captured = value } }
+        }
+
+        let (dir, fileURL) = try makeArchiveDir()
+        defer { cleanupArchiveDir(dir, fileURL) }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let archivedSender = try #require(Data(hexString: "5656565656565656"))
+        let liveSender = try #require(Data(hexString: "7878787878787878"))
+        let archive = GossipMessageArchive(fileURL: fileURL)
+        archive.save([
+            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
+        ])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
+
+        let notificationCenter = NotificationCenter()
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            requestSyncManager: RequestSyncManager(),
+            archive: archive,
+            notificationCenter: notificationCenter
+        )
+        manager.onPublicPacketSeen(makePublicMessagePacket(sender: liveSender, timestamp: nowMs - 1_000, byte: 0x78))
+
+        let unlockBox = CollectorBox()
+        manager.collectPublicMessagePackets { unlockBox.set($0) }
+        // Draining the serial sync queue proves completion was deferred while locked.
+        _ = manager._messageCount(for: PeerID(hexData: liveSender))
+        #expect(unlockBox.packets == nil)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let deliveredOnUnlock = await TestHelpers.waitUntil(
+            { unlockBox.packets != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(deliveredOnUnlock)
+        #expect(unlockBox.packets?.map(\.senderID) == [archivedSender, liveSender])
+
+        // If stopped while still locked, the waiting collector resolves empty instead of hanging.
+        let (dir2, fileURL2) = try makeArchiveDir()
+        defer { cleanupArchiveDir(dir2, fileURL2) }
+        let archive2 = GossipMessageArchive(fileURL: fileURL2)
+        archive2.save([
+            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
+        ])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL2.path)
+        let stopLocked = GossipSyncManager(
+            myPeerID: myPeerID,
+            requestSyncManager: RequestSyncManager(),
+            archive: archive2,
+            notificationCenter: NotificationCenter()
+        )
+        let stopLockedBox = CollectorBox()
+        stopLocked.collectPublicMessagePackets { stopLockedBox.set($0) }
+        _ = stopLocked._messageCount(for: PeerID(hexData: archivedSender))
+        #expect(stopLockedBox.packets == nil)
+        stopLocked.stop()
+        let resolvedOnStop = await TestHelpers.waitUntil(
+            { stopLockedBox.packets != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(resolvedOnStop)
+        #expect(stopLockedBox.packets?.isEmpty == true)
+
+        // Clearing public history while locked also resolves waiting collectors empty.
+        let (dir3, fileURL3) = try makeArchiveDir()
+        defer { cleanupArchiveDir(dir3, fileURL3) }
+        let archive3 = GossipMessageArchive(fileURL: fileURL3)
+        archive3.save([
+            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
+        ])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL3.path)
+        let clearLocked = GossipSyncManager(
+            myPeerID: myPeerID,
+            requestSyncManager: RequestSyncManager(),
+            archive: archive3,
+            notificationCenter: NotificationCenter()
+        )
+        let clearLockedBox = CollectorBox()
+        clearLocked.collectPublicMessagePackets { clearLockedBox.set($0) }
+        _ = clearLocked._messageCount(for: PeerID(hexData: archivedSender))
+        #expect(clearLockedBox.packets == nil)
+        clearLocked.removeAllPublicMessages()
+        let resolvedOnClear = await TestHelpers.waitUntil(
+            { clearLockedBox.packets != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(resolvedOnClear)
+        #expect(clearLockedBox.packets?.isEmpty == true)
+
+        // Releasing a locked manager off the sync queue delivers [] once on
+        // the sync queue instead of inline on the releasing thread.
+        let (dir4, fileURL4) = try makeArchiveDir()
+        defer { cleanupArchiveDir(dir4, fileURL4) }
+        let archive4 = GossipMessageArchive(fileURL: fileURL4)
+        archive4.save([
+            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
+        ])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL4.path)
+        let releaseQueue = DispatchQueue(label: "test.gossip.deinit-release")
+        let releaseKey = DispatchSpecificKey<Bool>()
+        releaseQueue.setSpecific(key: releaseKey, value: true)
+        final class DeinitCollectorBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var state: (calls: Int, packets: [BitchatPacket]?, onReleaseQueue: Bool, queueLabel: String?) = (0, nil, false, nil)
+            var snapshot: (calls: Int, packets: [BitchatPacket]?, onReleaseQueue: Bool, queueLabel: String?) {
+                lock.withLock { state }
+            }
+            func record(_ packets: [BitchatPacket], onReleaseQueue: Bool, queueLabel: String) {
+                lock.withLock {
+                    state.calls += 1
+                    state.packets = packets
+                    state.onReleaseQueue = onReleaseQueue
+                    state.queueLabel = queueLabel
+                }
+            }
+        }
+        let deinitBox = DeinitCollectorBox()
+        let peerID = myPeerID
+        let pendingBeforeRelease = await withCheckedContinuation { continuation in
+            releaseQueue.async {
+                var expiring: GossipSyncManager? = GossipSyncManager(
+                    myPeerID: peerID,
+                    requestSyncManager: RequestSyncManager(),
+                    archive: GossipMessageArchive(fileURL: fileURL4),
+                    notificationCenter: NotificationCenter()
+                )
+                expiring?.collectPublicMessagePackets { packets in
+                    let label = String(cString: __dispatch_queue_get_label(nil))
+                    deinitBox.record(
+                        packets,
+                        onReleaseQueue: DispatchQueue.getSpecific(key: releaseKey) == true,
+                        queueLabel: label
+                    )
+                }
+                _ = expiring?._messageCount(for: PeerID(hexData: archivedSender))
+                let stillPending = deinitBox.snapshot.calls == 0
+                expiring = nil
+                continuation.resume(returning: stillPending)
+            }
+        }
+        #expect(pendingBeforeRelease)
+        let resolvedOnDeinit = await TestHelpers.waitUntil(
+            { deinitBox.snapshot.calls == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(resolvedOnDeinit)
+        let deinitSnapshot = deinitBox.snapshot
+        #expect(deinitSnapshot.calls == 1)
+        #expect(deinitSnapshot.packets?.isEmpty == true)
+        #expect(!deinitSnapshot.onReleaseQueue)
+        #expect(deinitSnapshot.queueLabel == "mesh.sync")
+    }
+
     @Test func handleRequestSyncSkipsRequestersOwnAnnounceAndPackets() async throws {
         var config = GossipSyncManager.Config()
         config.seenCapacity = 10

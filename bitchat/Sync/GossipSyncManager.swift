@@ -191,6 +191,7 @@ final class GossipSyncManager: @unchecked Sendable {
     private var diskLoadDeferred = false
     private var purgedSendersWhileDeferred: Set<PeerID> = []
     private var deferredLeavePurgesOverflowed = false
+    private var pendingPublicMessageCollectors: [@Sendable ([BitchatPacket]) -> Void] = []
     private var isStopped = false
 
     // Timer
@@ -265,6 +266,16 @@ final class GossipSyncManager: @unchecked Sendable {
         }
         periodicTimer?.cancel()
         periodicTimer = nil
+        let pending = pendingPublicMessageCollectors
+        pendingPublicMessageCollectors.removeAll()
+        if !pending.isEmpty {
+            let syncQueue = queue
+            syncQueue.async {
+                for completion in pending {
+                    completion([])
+                }
+            }
+        }
     }
 
     func start() {
@@ -299,6 +310,7 @@ final class GossipSyncManager: @unchecked Sendable {
         isStopped = true
         periodicTimer?.cancel()
         periodicTimer = nil
+        drainPendingPublicMessageCollectorsLocked(empty: true)
     }
 
     /// Synchronously stops periodic maintenance, drains in-flight sync-queue work,
@@ -879,6 +891,7 @@ final class GossipSyncManager: @unchecked Sendable {
     private func restoreArchivedMessages() -> Bool {
         guard !isStopped, let archive else {
             clearDeferredArchiveState()
+            drainPendingPublicMessageCollectorsLocked(empty: isStopped)
             return true
         }
         let archivedData: [Data]
@@ -889,6 +902,7 @@ final class GossipSyncManager: @unchecked Sendable {
             shouldRewrite = needsRewrite
         case .missing:
             clearDeferredArchiveState()
+            drainPendingPublicMessageCollectorsLocked()
             return true
         case .unavailable:
             diskLoadDeferred = true
@@ -898,6 +912,7 @@ final class GossipSyncManager: @unchecked Sendable {
         if deferredLeavePurgesOverflowed {
             clearDeferredArchiveState()
             archiveDirty = true
+            drainPendingPublicMessageCollectorsLocked()
             return true
         }
 
@@ -971,6 +986,7 @@ final class GossipSyncManager: @unchecked Sendable {
         if shouldRewrite {
             archiveDirty = true
         }
+        drainPendingPublicMessageCollectorsLocked()
         return true
     }
 
@@ -978,6 +994,22 @@ final class GossipSyncManager: @unchecked Sendable {
         diskLoadDeferred = false
         purgedSendersWhileDeferred.removeAll()
         deferredLeavePurgesOverflowed = false
+    }
+
+    private func drainPendingPublicMessageCollectorsLocked(empty: Bool = false) {
+        guard !pendingPublicMessageCollectors.isEmpty else { return }
+        let pending = pendingPublicMessageCollectors
+        pendingPublicMessageCollectors.removeAll()
+        let packets: [BitchatPacket]
+        if empty {
+            packets = []
+        } else {
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            packets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
+        }
+        for completion in pending {
+            completion(packets)
+        }
     }
 
     private func flushArchiveLocked() {
@@ -1007,14 +1039,20 @@ final class GossipSyncManager: @unchecked Sendable {
 
     /// Snapshot of the carried public-message packets (fresh window only),
     /// for the "heard here earlier" timeline echoes. Completion runs on the
-    /// sync queue.
+    /// sync queue; while a protected archive load is deferred before first
+    /// unlock, completion waits until the load resolves (or receives `[]` if
+    /// cleared, stopped, or released first).
     func collectPublicMessagePackets(completion: @escaping @Sendable ([BitchatPacket]) -> Void) {
         queue.async { [weak self] in
-            guard let self else {
+            guard let self, !self.isStopped else {
                 completion([])
                 return
             }
-            if self.diskLoadDeferred, self.restoreArchivedMessages() {
+            if self.diskLoadDeferred {
+                guard self.restoreArchivedMessages() else {
+                    self.pendingPublicMessageCollectors.append(completion)
+                    return
+                }
                 self.persistArchiveIfDirty()
             }
             let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
@@ -1150,6 +1188,7 @@ final class GossipSyncManager: @unchecked Sendable {
             guard let self else { return }
             self.messages.remove { _ in true }
             self.clearDeferredArchiveState()
+            self.drainPendingPublicMessageCollectorsLocked(empty: true)
             // Wipe the file now rather than waiting for maintenance: a
             // relaunch in the gap would restore the purged messages from disk.
             let wiped = self.archive?.wipe() ?? true
