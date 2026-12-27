@@ -74,25 +74,6 @@ struct IdentitySyncSheetView: View {
         return confirmed
     }
 
-    @MainActor
-    static func restoreOutcomeBanners(
-        favoritesPersistenceBlocked: Bool,
-        isDeviceLink: Bool
-    ) -> (status: String?, warning: String?) {
-        if favoritesPersistenceBlocked {
-            return (
-                nil,
-                isDeviceLink
-                    ? "Device linked. Imported favorites haven't been saved to this device. Keep your primary device."
-                    : "Identity restored. Imported favorites haven't been saved to this device. Keep your backup."
-            )
-        }
-        let success = isDeviceLink
-            ? String(localized: "identity.link.success", defaultValue: "Device linked! Shared keys and groups restored.", comment: "Confirmation after linking a secondary device")
-            : String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")
-        return (success, nil)
-    }
-
     private enum PendingDestructiveAction: Equatable {
         case adoptLinkedIdentity
         case restoreBackup
@@ -543,24 +524,17 @@ struct IdentitySyncSheetView: View {
         do {
             let (payload, source) = try linkingService.openLinkCode(incomingLinkCode, pin: incomingLinkPin)
             var didReplaceIdentity = false
-            var favoritesPersistenceBlocked = false
             let previousNostrIdentity = try IdentityRecoveryKit.restore(
                 payload: payload,
                 groupStore: groupStore,
                 onNicknameRestored: onNicknameRestored,
-                onDidReplaceIdentity: { didReplaceIdentity = $0 },
-                onFavoritesPersistenceBlocked: { favoritesPersistenceBlocked = true }
+                onDidReplaceIdentity: { didReplaceIdentity = $0 }
             )
             linkingService.addLinkedDevice(source)
             onIdentityReloaded(previousNostrIdentity, didReplaceIdentity)
             incomingLinkCode = ""
             incomingLinkPin = ""
-            let outcome = Self.restoreOutcomeBanners(
-                favoritesPersistenceBlocked: favoritesPersistenceBlocked,
-                isDeviceLink: true
-            )
-            statusBanner = outcome.status
-            errorBanner = outcome.warning
+            statusBanner = String(localized: "identity.link.success", defaultValue: "Device linked! Shared keys and groups restored.", comment: "Confirmation after linking a secondary device")
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -624,23 +598,16 @@ struct IdentitySyncSheetView: View {
                 }.value
                 guard !Task.isCancelled else { return }
                 var didReplaceIdentity = false
-                var favoritesPersistenceBlocked = false
                 let previousNostrIdentity = try IdentityRecoveryKit.restore(
                     payload: payload,
                     groupStore: groupStore,
                     onNicknameRestored: onNicknameRestored,
-                    onDidReplaceIdentity: { didReplaceIdentity = $0 },
-                    onFavoritesPersistenceBlocked: { favoritesPersistenceBlocked = true }
+                    onDidReplaceIdentity: { didReplaceIdentity = $0 }
                 )
                 onIdentityReloaded(previousNostrIdentity, didReplaceIdentity)
                 restoreBackupInput = ""
                 restorePassphrase = ""
-                let outcome = Self.restoreOutcomeBanners(
-                    favoritesPersistenceBlocked: favoritesPersistenceBlocked,
-                    isDeviceLink: false
-                )
-                statusBanner = outcome.status
-                errorBanner = outcome.warning
+                statusBanner = String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")
             } catch {
                 guard !Task.isCancelled else { return }
                 errorBanner = error.localizedDescription

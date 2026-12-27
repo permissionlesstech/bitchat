@@ -714,13 +714,14 @@ struct IdentityRecoveryAndLinkingTests {
         )
     }
 
-    @Test @MainActor func sameIdentityRestoreWithCorruptFavoritesReportsPartialRecovery() throws {
+    @Test @MainActor func sameIdentityRestoreWithCorruptFavoritesOverwritesAndPersistsImportedFavorites() throws {
         let keychain = MockKeychain()
         let bridge = NostrIdentityBridge(keychain: keychain)
         let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
         let basePayload = try makeTestPayload()
         let importedFavorite = makeFavorite("Alice", keyStart: 10)
         let peerKey = importedFavorite.peerNoisePublicKey
+        let laterPeerKey = Data((90..<122).map(UInt8.init))
         let payload = makePayload(from: basePayload, favorites: [importedFavorite])
 
         // Establish the same identity before seeding undecodable favorites data.
@@ -736,37 +737,32 @@ struct IdentityRecoveryAndLinkingTests {
 
         let favorites = FavoritesPersistenceService(keychain: keychain)
         var didReplaceIdentity: Bool?
-        var favoritesBlocked = false
         _ = try IdentityRecoveryKit.restore(
             payload: payload,
             keychain: keychain,
             idBridge: bridge,
             favorites: favorites,
             groupStore: groupStore,
-            onDidReplaceIdentity: { didReplaceIdentity = $0 },
-            onFavoritesPersistenceBlocked: { favoritesBlocked = true }
+            onDidReplaceIdentity: { didReplaceIdentity = $0 }
         )
 
         #expect(didReplaceIdentity == false)
-        #expect(favoritesBlocked)
         #expect(favorites.isMutualFavorite(peerKey))
         #expect(groupStore.groups.count == 1)
-        #expect(keychain.load(key: "chat.bitchat.favorites", service: "chat.bitchat.favorites") == corruptData)
-
-        let backupBanner = IdentitySyncSheetView.restoreOutcomeBanners(favoritesPersistenceBlocked: true, isDeviceLink: false)
-        #expect(backupBanner.status == nil)
-        #expect(backupBanner.warning == "Identity restored. Imported favorites haven't been saved to this device. Keep your backup.")
-
-        let linkBanner = IdentitySyncSheetView.restoreOutcomeBanners(favoritesPersistenceBlocked: true, isDeviceLink: true)
-        #expect(linkBanner.status == nil)
-        #expect(linkBanner.warning == "Device linked. Imported favorites haven't been saved to this device. Keep your primary device.")
 
         let reloaded = FavoritesPersistenceService(keychain: keychain)
-        #expect(reloaded.favorites.isEmpty)
-        #expect(keychain.load(key: "chat.bitchat.favorites", service: "chat.bitchat.favorites") == corruptData)
+        #expect(reloaded.favorites.count == 1)
+        #expect(reloaded.isMutualFavorite(peerKey))
+        #expect(reloaded.getFavoriteStatus(for: peerKey)?.peerNickname == "Alice")
+
+        // Decode-failure state must be cleared so subsequent mutations persist too.
+        #expect(favorites.addFavorite(peerNoisePublicKey: laterPeerKey, peerNickname: "Carol"))
+        let reloadedAfterAdd = FavoritesPersistenceService(keychain: keychain)
+        #expect(reloadedAfterAdd.favorites.count == 2)
+        #expect(reloadedAfterAdd.isFavorite(laterPeerKey))
     }
 
-    @Test @MainActor func sameIdentityRestoreDuringLockedBootWarnsThenRecoversOnUnlock() throws {
+    @Test @MainActor func sameIdentityRestoreDuringLockedBootMergesExistingAndImportedFavorites() throws {
         let keychain = MockKeychain()
         let bridge = NostrIdentityBridge(keychain: keychain)
         let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
@@ -787,24 +783,17 @@ struct IdentityRecoveryAndLinkingTests {
         keychain.simulatedGenericReadError = .deviceLocked
 
         let favorites = FavoritesPersistenceService(keychain: keychain)
-        // Clear the simulated lock fault after launch so restore writes identity
-        // and prekey items while `favorites` remains in its pending-read state.
+        // Clear the simulated lock fault before restore so retryDeferredLoad runs
+        // against the unlocked Keychain immediately inside importBackupRelationships.
         keychain.simulatedGenericReadError = nil
-        var favoritesBlocked = false
         _ = try IdentityRecoveryKit.restore(
             payload: payload,
             keychain: keychain,
             idBridge: bridge,
             favorites: favorites,
-            groupStore: groupStore,
-            onFavoritesPersistenceBlocked: { favoritesBlocked = true }
+            groupStore: groupStore
         )
 
-        #expect(favoritesBlocked)
-        #expect(favorites.isMutualFavorite(imported.peerNoisePublicKey))
-        #expect(keychain.load(key: "chat.bitchat.favorites", service: "chat.bitchat.favorites") == existingData)
-
-        favorites.retryDeferredLoad()
         #expect(favorites.favorites.count == 2)
         #expect(favorites.isFavorite(existing.peerNoisePublicKey))
         #expect(favorites.isMutualFavorite(imported.peerNoisePublicKey))
@@ -815,7 +804,7 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(reloaded.isMutualFavorite(imported.peerNoisePublicKey))
     }
 
-    @Test @MainActor func sameIdentityRestoreWithEmptyOrIneligibleFavoritesDoesNotWarn() throws {
+    @Test @MainActor func sameIdentityRestoreWithEmptyOrIneligibleFavoritesKeepsDecodeFailure() throws {
         let keychain = MockKeychain()
         let bridge = NostrIdentityBridge(keychain: keychain)
         let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
@@ -836,32 +825,23 @@ struct IdentityRecoveryAndLinkingTests {
             makeFavorite("NeitherSide", keyStart: 30, isFavorite: false, theyFavoritedUs: false)
         ]
 
-        var emptyBlocked = false
         _ = try IdentityRecoveryKit.restore(
             payload: basePayload,
             keychain: keychain,
             idBridge: bridge,
             favorites: favorites,
-            groupStore: groupStore,
-            onFavoritesPersistenceBlocked: { emptyBlocked = true }
+            groupStore: groupStore
         )
-        #expect(!emptyBlocked)
-
-        var ineligibleBlocked = false
         _ = try IdentityRecoveryKit.restore(
             payload: makePayload(from: basePayload, favorites: ineligible),
             keychain: keychain,
             idBridge: bridge,
             favorites: favorites,
-            groupStore: groupStore,
-            onFavoritesPersistenceBlocked: { ineligibleBlocked = true }
+            groupStore: groupStore
         )
-        #expect(!ineligibleBlocked)
-        #expect(keychain.load(key: "chat.bitchat.favorites", service: "chat.bitchat.favorites") == corruptData)
 
-        let banner = IdentitySyncSheetView.restoreOutcomeBanners(favoritesPersistenceBlocked: false, isDeviceLink: false)
-        #expect(banner.warning == nil)
-        #expect(banner.status == String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup"))
+        #expect(favorites.addFavorite(peerNoisePublicKey: Data((90..<122).map(UInt8.init)), peerNickname: "Carol"))
+        #expect(keychain.load(key: "chat.bitchat.favorites", service: "chat.bitchat.favorites") == corruptData)
     }
 
     @Test @MainActor func differentIdentityRestoreClearsCorruptFavoritesAndPersistsReplacement() throws {
@@ -883,19 +863,16 @@ struct IdentityRecoveryAndLinkingTests {
         keychain.save(key: "chat.bitchat.favorites", data: Data("corrupt-favorites-payload".utf8), service: "chat.bitchat.favorites", accessible: nil)
 
         var didReplaceIdentity: Bool?
-        var favoritesBlocked = false
         _ = try IdentityRecoveryKit.restore(
             payload: identityB,
             keychain: keychain,
             idBridge: bridge,
             favorites: FavoritesPersistenceService(keychain: keychain),
             groupStore: groupStore,
-            onDidReplaceIdentity: { didReplaceIdentity = $0 },
-            onFavoritesPersistenceBlocked: { favoritesBlocked = true }
+            onDidReplaceIdentity: { didReplaceIdentity = $0 }
         )
 
         #expect(didReplaceIdentity == true)
-        #expect(!favoritesBlocked)
 
         let reloaded = FavoritesPersistenceService(keychain: keychain)
         #expect(reloaded.favorites.count == 1)
