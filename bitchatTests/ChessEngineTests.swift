@@ -1,0 +1,135 @@
+//
+// ChessEngineTests.swift
+// bitchatTests
+//
+
+import Testing
+@testable import bitchat
+
+@Suite("Chess Engine, FIDE Rating & Protocol")
+struct ChessEngineTests {
+
+    @Test("Initial position has 20 legal moves and FEN roundtrips")
+    func initialPositionAndFEN() {
+        let state = ChessGameState()
+        #expect(state.legalMoves().count == 20)
+        #expect(state.toFEN() == ChessGameState.initialFEN)
+        let parsed = ChessGameState.fromFEN(state.toFEN())
+        #expect(parsed?.toFEN() == ChessGameState.initialFEN)
+    }
+
+    @Test("Scholar's mate ends in checkmate with # SAN")
+    func scholarsMate() {
+        var state = ChessGameState()
+        for uci in ["e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"] {
+            let move = ChessMove(uci: uci)!
+            state = state.applying(move)!
+        }
+        #expect(state.outcome == .win(winner: .white, reason: .checkmate))
+        #expect(state.moveHistory.last?.san == "Qxf7#")
+    }
+
+    @Test("Castling works when legal and is blocked when passing through check")
+    func castlingRules() {
+        // Legal kingside castling
+        let state = ChessGameState.fromFEN("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")!
+        let castleKS = ChessMove(uci: "e1g1")!
+        let after = state.applying(castleKS)!
+        #expect(after.piece(at: ChessSquare(algebraic: "g1")!) == ChessPiece(color: .white, type: .king))
+        #expect(after.piece(at: ChessSquare(algebraic: "f1")!) == ChessPiece(color: .white, type: .rook))
+        #expect(after.moveHistory.last?.san == "O-O")
+
+        // Blocked by rook attacking f1
+        let attacked = ChessGameState.fromFEN("5r2/8/8/8/8/8/8/R3K2R w KQ - 0 1")!
+        #expect(attacked.applying(castleKS) == nil)
+    }
+
+    @Test("En passant capture works and respects horizontal pin")
+    func enPassantRules() {
+        var state = ChessGameState.fromFEN("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")!
+        let ep = ChessMove(uci: "e5d6")!
+        state = state.applying(ep)!
+        #expect(state.piece(at: ChessSquare(algebraic: "d6")!) == ChessPiece(color: .white, type: .pawn))
+        #expect(state.piece(at: ChessSquare(algebraic: "d5")!) == nil)
+
+        // Horizontal pin: White king on a5, Black rook on h5, pawns on d5/e5 -> e5xd6 exposes king!
+        let pinned = ChessGameState.fromFEN("4k3/8/8/K2pP2r/8/8/8/8 w - d6 0 1")!
+        #expect(pinned.applying(ep) == nil)
+    }
+
+    @Test("Pawn promotion supports Q/R/B/N")
+    func pawnPromotion() {
+        let state = ChessGameState.fromFEN("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")!
+        let promoMoves = state.legalMoves(from: ChessSquare(algebraic: "a7")!)
+        #expect(promoMoves.count == 4)
+        let after = state.applying(ChessMove(uci: "a7a8q")!)!
+        #expect(after.piece(at: ChessSquare(algebraic: "a8")!) == ChessPiece(color: .white, type: .queen))
+        #expect(after.moveHistory.last?.san == "a8=Q+")
+    }
+
+    @Test("Stalemate and insufficient material detection")
+    func drawConditions() {
+        // Stalemate: Black king on h8, White king on f7, White queen on g6
+        let stale = ChessGameState.fromFEN("7k/5K2/6Q1/8/8/8/8/8 b - - 0 1")!
+        #expect(stale.legalMoves().isEmpty)
+        #expect(!stale.isInCheck(.black))
+
+        // Insufficient material: K+B vs K+B on same-colored squares
+        let insuff = ChessGameState.fromFEN("4k3/8/8/2b5/8/4B3/8/4K3 w - - 0 1")!
+        #expect(insuff.isInsufficientMaterial())
+
+        // FIDE timeout vs lone king is a draw
+        let loneKing = ChessGameState.fromFEN("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1")!
+        let flagged = loneKing.timedOut(loser: .white)
+        #expect(flagged.outcome == .draw(reason: .timeoutInsufficientMaterial))
+    }
+
+    @Test("FIDE Elo rating K-factors, 400-point cap, and 1400 floor")
+    func fideRatingRegulations() {
+        // Provisional player (< 30 games, < 2300): K = 40
+        let newPlayer = FideCategoryStats(rating: 1400, gamesPlayed: 0, peakRating: 1400)
+        #expect(FideRatingCalculator.kFactor(rating: 1400, gamesPlayed: 0, peakRating: 1400) == 40)
+
+        // Win against equal 1400 opponent: +20
+        let winUpdate = FideRatingCalculator.calculateUpdate(player: newPlayer, opponentRating: 1400, actualScore: 1.0)
+        #expect(winUpdate.delta == 20)
+        #expect(winUpdate.newRating == 1420)
+
+        // Loss at 1400 floor stays at 1400
+        let lossUpdate = FideRatingCalculator.calculateUpdate(player: newPlayer, opponentRating: 1400, actualScore: 0.0)
+        #expect(lossUpdate.newRating == 1400)
+
+        // Established < 2400: K = 20
+        #expect(FideRatingCalculator.kFactor(rating: 1850, gamesPlayed: 35, peakRating: 1900) == 20)
+
+        // Once peak >= 2400, K = 10 permanently even if current rating drops below 2400
+        #expect(FideRatingCalculator.kFactor(rating: 2350, gamesPlayed: 80, peakRating: 2410) == 10)
+
+        // 400-point difference cap: expected score vs 2400 is identical to vs 1800 for a 1400 player
+        let e1800 = FideRatingCalculator.expectedScore(playerRating: 1400, opponentRating: 1800)
+        let e2400 = FideRatingCalculator.expectedScore(playerRating: 1400, opponentRating: 2400)
+        #expect(abs(e1800 - e2400) < 1e-9)
+    }
+
+    @Test("Wire protocol roundtrip and deterministic random color resolution")
+    func wireProtocolRoundtrip() {
+        let msg = ChessWireMessage(
+            t: .invite,
+            g: "abc12345",
+            tc: 600,
+            inc: 0,
+            col: "r",
+            elo: 1520,
+            gms: 12,
+            pk: 1540
+        )
+        let encoded = msg.encode()!
+        #expect(encoded.hasPrefix(ChessWireMessage.prefix))
+        let decoded = ChessWireMessage.decode(encoded)
+        #expect(decoded == msg)
+
+        let c1 = ChessWireMessage.resolveChallengerColor(preference: .random, gameId: "abc12345")
+        let c2 = ChessWireMessage.resolveChallengerColor(preference: .random, gameId: "abc12345")
+        #expect(c1 == c2)
+    }
+}
