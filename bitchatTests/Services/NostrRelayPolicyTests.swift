@@ -231,6 +231,7 @@ struct NostrRelayPolicyTests {
     func webSocketAdapterBlocksHTTPRedirectsAndPreservesUpgrade() async throws {
         let redirectSpec = OSAllocatedUnfairLock(initialState: (status: 302, location: "/target"))
         let targetHits = OSAllocatedUnfairLock(initialState: 0)
+        let socksHits = OSAllocatedUnfairLock(initialState: 0)
         let queue = DispatchQueue(label: "bitchat.tests.ws-redirect-probe")
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -246,7 +247,7 @@ struct NostrRelayPolicyTests {
             }
             listener.newConnectionHandler = { conn in
                 conn.start(queue: queue)
-                Self.readHTTPHeader(on: conn, buffer: Data()) { text in
+                let respond: @Sendable (String) -> Void = { text in
                     let response: Data
                     if text.hasPrefix("GET /target ") {
                         targetHits.withLock { $0 += 1 }
@@ -262,6 +263,15 @@ struct NostrRelayPolicyTests {
                         response = Data("HTTP/1.1 \(spec.status) Redirect\r\nLocation: \(spec.location)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
                     }
                     conn.send(content: response, completion: .contentProcessed { _ in conn.cancel() })
+                }
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { first, _, _, err in
+                    guard err == nil, let first, !first.isEmpty else { conn.cancel(); return }
+                    if first[first.startIndex] == 0x05 {
+                        socksHits.withLock { $0 += 1 }
+                        Self.runSOCKS5(on: conn, buffer: first) { tail in Self.readHTTPHeader(on: conn, buffer: tail, onReady: respond) }
+                    } else {
+                        Self.readHTTPHeader(on: conn, buffer: first, onReady: respond)
+                    }
                 }
             }
             listener.start(queue: queue)
@@ -296,8 +306,11 @@ struct NostrRelayPolicyTests {
         }
 
         redirectSpec.withLock { $0 = (302, "ws://\(target)") }
-        let torManager = TorURLSession(socksHost: "127.0.0.1", socksPort: 1)
+        let torManager = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port))
         defer { torManager.rebuild() }
+        let socksURL = try #require(URL(string: "ws://example.invalid/start"))
+        _ = try await expectBlocked(TorURLSessionAdapter(torURLSession: torManager, context: .nostrDM).webSocketTask(with: socksURL), "TorURLSessionAdapter (SOCKS5)")
+        #expect(socksHits.withLock { $0 } == 1)
         torManager.setProxyMode(useTor: false)
         _ = try await expectBlocked(TorURLSessionAdapter(torURLSession: torManager, context: .nostrDM).webSocketTask(with: startURL), "TorURLSessionAdapter")
 
@@ -332,7 +345,30 @@ struct NostrRelayPolicyTests {
         }
     }
 
+    private static func runSOCKS5(on conn: NWConnection, step: Int = 0, buffer: Data = Data(), onReady: @escaping @Sendable (Data) -> Void) {
+        let b = Array(buffer)
+        let reply: (Int, Data, Int) -> Void = { next, bytes, drop in
+            let tail = Data(b.dropFirst(drop))
+            conn.send(content: bytes, completion: .contentProcessed { err in
+                guard err == nil else { conn.cancel(); return }
+                if next == 3 { onReady(tail) } else { runSOCKS5(on: conn, step: next, buffer: tail, onReady: onReady) }
+            })
+        }
+        if step == 0, b.count >= 2, b[0] == 0x05, b.count >= 2 + Int(b[1]) { reply(1, Data([0x05, 0x02]), 2 + Int(b[1])); return }
+        if step == 1, b.count >= 2, b[0] == 0x01, b.count > 2 + Int(b[1]), b.count >= 3 + Int(b[1]) + Int(b[2 + Int(b[1])]) { reply(2, Data([0x01, 0x00]), 3 + Int(b[1]) + Int(b[2 + Int(b[1])])); return }
+        if step == 2, b.count >= 5, b[0] == 0x05, b[1] == 0x01 {
+            let len = b[3] == 0x01 ? 10 : (b[3] == 0x03 ? 7 + Int(b[4]) : (b[3] == 0x04 ? 22 : -1))
+            guard len > 0 else { conn.cancel(); return }
+            if b.count >= len { reply(3, Data([0x05, 0, 0, 1, 0, 0, 0, 0, 0, 0]), len); return }
+        }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { chunk, _, _, err in
+            guard err == nil, let chunk, !chunk.isEmpty else { conn.cancel(); return }
+            runSOCKS5(on: conn, step: step, buffer: buffer + chunk, onReady: onReady)
+        }
+    }
+
     private static func readHTTPHeader(on conn: NWConnection, buffer: Data, onReady: @escaping @Sendable (String) -> Void) {
+        if buffer.range(of: Data("\r\n\r\n".utf8)) != nil { onReady(String(data: buffer, encoding: .utf8) ?? ""); return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { chunk, _, isComplete, error in
             guard error == nil else { conn.cancel(); return }
             let data = buffer + (chunk ?? Data())
