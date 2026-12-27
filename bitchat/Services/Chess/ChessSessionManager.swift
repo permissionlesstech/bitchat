@@ -56,6 +56,7 @@ public final class ChessSessionManager {
     private var pendingEarlyMoveByGameID: [String: ChessWireMessage] = [:]
     private var pendingDrawOfferByGameID: [String: Int] = [:]
     private var pendingResignByGameID: [String: Int] = [:]
+    private var pendingTimeoutByGameID: [String: ChessColor] = [:]
 
     private static let minValidRating = 100
     private static let maxValidRating = 4_000
@@ -80,6 +81,7 @@ public final class ChessSessionManager {
         pendingEarlyMoveByGameID.removeAll()
         pendingDrawOfferByGameID.removeAll()
         pendingResignByGameID.removeAll()
+        pendingTimeoutByGameID.removeAll()
         onSendWireMessage = nil
         ratingStore.clear()
         ratingProfile = FideRatingProfile()
@@ -277,7 +279,10 @@ public final class ChessSessionManager {
     }
 
     public func offerDraw(in gameId: String) {
-        guard var session = matches[gameId], session.status == .active, !session.state.outcome.isFinished else { return }
+        guard var session = matches[gameId],
+              session.status == .active,
+              !session.state.outcome.isFinished,
+              session.outgoingDrawOfferPly == nil else { return }
         let ply = session.state.moveHistory.count
         session.outgoingDrawOfferPly = ply
         session.updatedAt = Date()
@@ -410,6 +415,13 @@ public final class ChessSessionManager {
                 finalizeSession(&postAccept)
                 matches[wire.g] = postAccept
             }
+            if var postAccept = matches[wire.g],
+               postAccept.status == .active,
+               let pendingTimeoutLoser = pendingTimeoutByGameID.removeValue(forKey: wire.g) {
+                postAccept.state = postAccept.state.timedOut(loser: pendingTimeoutLoser)
+                finalizeSession(&postAccept)
+                matches[wire.g] = postAccept
+            }
 
         case .decline:
             guard var session = matches[wire.g],
@@ -419,6 +431,7 @@ public final class ChessSessionManager {
             session.updatedAt = now
             pendingEarlyMoveByGameID.removeValue(forKey: wire.g)
             pendingResignByGameID.removeValue(forKey: wire.g)
+            pendingTimeoutByGameID.removeValue(forKey: wire.g)
             matches[wire.g] = session
 
         case .move:
@@ -496,9 +509,13 @@ public final class ChessSessionManager {
         case .timeout:
             guard var session = matches[wire.g],
                   session.peerKey == peerKey,
-                  session.status == .active,
                   let loser = ChessColor(rawValue: wire.loser ?? ""),
                   loser == session.localColor.opposite else { return true }
+            if session.status == .awaitingAccept {
+                pendingTimeoutByGameID[wire.g] = loser
+                return true
+            }
+            guard session.status == .active else { return true }
             session.state = session.state.timedOut(loser: loser)
             finalizeSession(&session)
             matches[wire.g] = session
