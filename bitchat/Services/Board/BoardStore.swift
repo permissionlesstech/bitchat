@@ -28,8 +28,13 @@ enum BoardIngestResult {
 ///
 /// Posts are signed public notices designed to outlive chat: they stay on
 /// disk until their author-chosen expiry (max 7 days) and re-enter gossip
-/// sync after a restart. Tombstones are retained until the deleted post's
-/// original expiry so the delete keeps outrunning stale copies of the post.
+/// sync after a restart.
+///
+/// Tombstones are retained up to the deleted post's original expiry,
+/// or at most the max post lifetime plus clock skew for orphans.
+/// Matched and orphan pools have separate per-author and global caps.
+/// Each pool evicts its oldest entry first, with promoted orphans
+/// joining the matched pool as its newest entry.
 ///
 /// The on-disk format is the raw signed packets themselves (like
 /// `GossipMessageArchive`); state is rebuilt by re-verifying and re-ingesting
@@ -407,20 +412,20 @@ final class BoardStore: @unchecked Sendable {
     }
 
     private func promoteOrphanTombstoneLocked(at index: Int, retainUntilLimit: UInt64) {
-        let existing = tombstones[index]
-        tombstones[index] = StoredTombstone(
+        let existing = tombstones.remove(at: index)
+        tombstones.append(StoredTombstone(
             tombstone: existing.tombstone,
             packet: existing.packet,
             rawPacket: existing.rawPacket,
             retainUntil: min(existing.retainUntil, retainUntilLimit),
             isOrphan: false
-        )
+        ))
         enforceTombstoneCapsLocked(author: existing.tombstone.authorSigningKey, isOrphan: false)
     }
 
     /// Bounds tombstones per author and globally within their own pool
     /// (orphan vs matched) so a flood in one pool cannot evict entries from
-    /// the other. Evicts the oldest received first (array order).
+    /// the other. Evicts the oldest entry in each pool first (array order).
     private func enforceTombstoneCapsLocked(author: Data, isOrphan: Bool) {
         let perAuthorCap = isOrphan ? Limits.maxOrphanTombstonesPerAuthor : Limits.maxMatchedTombstonesPerAuthor
         let globalCap = isOrphan ? Limits.maxOrphanTombstones : Limits.maxMatchedTombstones

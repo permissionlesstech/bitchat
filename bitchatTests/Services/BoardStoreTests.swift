@@ -424,15 +424,39 @@ struct BoardStoreTests {
         let bobUnseen = try makePost(author: bob, createdAt: baseMs)
         let bobOrphan = try makeTombstone(for: bobUnseen.post, author: bob, deletedAt: baseMs + 1)
         #expect(matchedFloodStore.ingest(bobOrphan.wire, packet: bobOrphan.packet) == .accepted)
+        var oldestSurvivingMatched: (wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket)?
         var author = bob
         for index in 0..<(BoardStore.Limits.maxMatchedTombstones + 1) {
             if index > 0 && index % BoardStore.Limits.maxMatchedTombstonesPerAuthor == 0 {
                 author = Curve25519.Signing.PrivateKey()
             }
-            try ingestMatchedDelete(into: matchedFloodStore, author: author, createdAt: baseMs + UInt64(index + 1) * 1000)
+            let entry = try ingestMatchedDelete(into: matchedFloodStore, author: author, createdAt: baseMs + UInt64(index + 1) * 1000)
+            if index == 1 { oldestSurvivingMatched = entry }
         }
         #expect(matchedFloodStore.syncCandidates().count == BoardStore.Limits.maxMatchedTombstones + 1)
         #expect(matchedFloodStore.ingest(bobUnseen.wire, packet: bobUnseen.packet) == .rejected)
+        #expect(matchedFloodStore.syncCandidates().count == BoardStore.Limits.maxMatchedTombstones)
+        #expect(matchedFloodStore.ingest(bobUnseen.wire, packet: bobUnseen.packet) == .rejected)
+        let evictedMatched = try #require(oldestSurvivingMatched)
+        #expect(matchedFloodStore.ingest(evictedMatched.wire, packet: evictedMatched.packet) == .accepted)
+    }
+
+    @Test func promotedOrphanEvictsOldestPerAuthorMatchedTombstone() throws {
+        let store = makeStore(clock: MutableClock(now: baseDate))
+        let bob = Curve25519.Signing.PrivateKey()
+        let bobUnseen = try makePost(author: bob, createdAt: baseMs)
+        let bobOrphan = try makeTombstone(for: bobUnseen.post, author: bob, deletedAt: baseMs + 1)
+        #expect(store.ingest(bobOrphan.wire, packet: bobOrphan.packet) == .accepted)
+
+        let matched = try (0..<BoardStore.Limits.maxMatchedTombstonesPerAuthor).map {
+            try ingestMatchedDelete(into: store, author: bob, createdAt: baseMs + UInt64($0 + 1) * 1000)
+        }
+        #expect(store.syncCandidates().count == BoardStore.Limits.maxMatchedTombstonesPerAuthor + 1)
+        #expect(store.ingest(bobUnseen.wire, packet: bobUnseen.packet) == .rejected)
+        #expect(store.syncCandidates().count == BoardStore.Limits.maxMatchedTombstonesPerAuthor)
+        #expect(store.ingest(bobUnseen.wire, packet: bobUnseen.packet) == .rejected)
+        #expect(store.ingest(matched[0].wire, packet: matched[0].packet) == .accepted)
+        #expect(store.ingest(matched[1].wire, packet: matched[1].packet) == .rejected)
     }
 
     // MARK: - Persistence and wipe
