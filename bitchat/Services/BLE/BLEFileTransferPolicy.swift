@@ -68,7 +68,7 @@ enum BLEIncomingFileValidator {
             return .failure(.magicMismatch(
                 mime: mime,
                 bytes: filePacket.content.count,
-                prefixHex: filePacket.content.prefix(20).map { String(format: "%02x", $0) }.joined(separator: " ")
+                prefixHex: Self.spacedHexPrefix(filePacket.content, limit: 20)
             ))
         }
 
@@ -91,6 +91,22 @@ enum BLEIncomingFileValidator {
         }
 
         return .success(BLEIncomingFileAcceptance(filePacket: filePacket, mime: mime))
+    }
+
+    private static func spacedHexPrefix(_ data: Data, limit: Int) -> String {
+        let slice = data.prefix(limit)
+        guard !slice.isEmpty else { return "" }
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(slice.count * 3 - 1)
+        for (index, byte) in slice.enumerated() {
+            if index > 0 {
+                bytes.append(0x20)
+            }
+            bytes.append(digits[Int(byte >> 4)])
+            bytes.append(digits[Int(byte & 0x0F)])
+        }
+        return String(bytes: bytes, encoding: .utf8) ?? ""
     }
 }
 

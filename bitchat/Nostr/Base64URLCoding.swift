@@ -21,9 +21,9 @@ enum Base64URLCoding {
         return data.withUnsafeBytes { raw in
             guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return "" }
             return encodeTable.withUnsafeBufferPointer { tableBuf in
-                let table = tableBuf.baseAddress!
+                guard let table = tableBuf.baseAddress else { return "" }
                 return String(unsafeUninitializedCapacity: outLen) { dstBuf in
-                    let dst = dstBuf.baseAddress!
+                    guard let dst = dstBuf.baseAddress else { return 0 }
                     var i = 0
                     var o = 0
                     let fullTriples = count &- (count % 3)
@@ -77,7 +77,7 @@ enum Base64URLCoding {
             let ok = out.withUnsafeMutableBytes { outRaw -> Bool in
                 guard let dst = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
                 return decodeTable.withUnsafeBufferPointer { tableBuf -> Bool in
-                    let table = tableBuf.baseAddress!
+                    guard let table = tableBuf.baseAddress else { return false }
                     var i = 0
                     var o = 0
                     let fullQuads = len &- rem

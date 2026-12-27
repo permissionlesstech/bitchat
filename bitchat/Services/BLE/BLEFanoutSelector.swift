@@ -250,7 +250,8 @@ enum BLEFanoutSelector {
         scored.sort { lhs, rhs in
             let cmp: Int32 = lhs.digest.withUnsafeBytes { lRaw in
                 rhs.digest.withUnsafeBytes { rRaw in
-                    memcmp(lRaw.baseAddress!, rRaw.baseAddress!, SHA256.byteCount)
+                    guard let lBase = lRaw.baseAddress, let rBase = rRaw.baseAddress else { return 0 }
+                    return memcmp(lBase, rBase, SHA256.byteCount)
                 }
             }
             if cmp != 0 { return cmp < 0 }

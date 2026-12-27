@@ -94,7 +94,10 @@ struct NostrRelayEOSETracker {
     /// `didSend` if no other relay has an in-flight REQ or answered EOSE so
     /// remaining connecting targets still get a chance to reply.
     mutating func markSendFailed(relayURL: String) {
-        if holdsTargets { return awaitSendAgain(relayURL: relayURL) }
+        if holdsTargets {
+            awaitSendAgain(relayURL: relayURL)
+            return
+        }
         awaitingSend.remove(relayURL)
         awaitingEOSE.remove(relayURL)
         if awaitingEOSE.isEmpty && !receivedEOSE {
@@ -105,7 +108,10 @@ struct NostrRelayEOSETracker {
     /// Drops a relay that disconnected or failed before sending EOSE so it
     /// cannot stall initial-load callbacks.
     mutating func dropRelay(_ relayURL: String) {
-        if holdsTargets { return awaitSendAgain(relayURL: relayURL) }
+        if holdsTargets {
+            awaitSendAgain(relayURL: relayURL)
+            return
+        }
         awaitingSend.remove(relayURL)
         awaitingEOSE.remove(relayURL)
     }

@@ -532,9 +532,9 @@ extension RegistrationStore {
             }
 
             let response = ClusterSyncResponse(
-                devicesByPubkey: Dictionary(uniqueKeysWithValues: pTake),
-                tombstones: Dictionary(uniqueKeysWithValues: tTake),
-                seenEventIDs: Dictionary(uniqueKeysWithValues: sTake),
+                devicesByPubkey: Dictionary(pTake, uniquingKeysWith: { _, latest in latest }),
+                tombstones: Dictionary(tTake, uniquingKeysWith: { _, latest in latest }),
+                seenEventIDs: Dictionary(sTake, uniquingKeysWith: { _, latest in latest }),
                 nextCursor: nextCursor,
                 digests: responseDigests,
                 devicesCapacityRejected: devicesCapacityRejected

@@ -52,9 +52,9 @@ struct DeviceDeliveryCheck {
     struct Run: Codable {
         var runID = ""
         var buildAndCommit = ""
-        var phones = Dictionary(uniqueKeysWithValues: roles.map { ($0, Phone()) })
+        var phones = Dictionary(roles.map { ($0, Phone()) }, uniquingKeysWith: { _, latest in latest })
         var trials = cases.mapValues { _ in Observation() }
-        var confirmations = Dictionary(uniqueKeysWithValues: checks.map { ($0, false) })
+        var confirmations = Dictionary(checks.map { ($0, false) }, uniquingKeysWith: { _, latest in latest })
         var notes = ""
 
         func failures() -> [String] {

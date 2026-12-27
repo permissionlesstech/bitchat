@@ -19,7 +19,7 @@ import Testing
         var now = Date(timeIntervalSince1970: 1_000_000)
         var nextID = 0
         var rng = SplitMix64(seed: 7)
-        lazy var filter = SpamFilter(clock: { [unowned self] in self.now })
+        lazy var filter = SpamFilter(clock: { [weak self] in self?.now ?? Date(timeIntervalSince1970: 1_000_000) })
 
         func send(
             _ content: String? = nil,

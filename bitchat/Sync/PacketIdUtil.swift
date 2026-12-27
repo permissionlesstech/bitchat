@@ -15,7 +15,8 @@ enum PacketIdUtil {
         hasher.update(data: packet.payload)
         let digest = hasher.finalize()
         return digest.withUnsafeBytes { raw in
-            Data(bytes: raw.baseAddress!, count: 16)
+            guard let baseAddress = raw.baseAddress else { return Data(digest.prefix(16)) }
+            return Data(bytes: baseAddress, count: 16)
         }
     }
 }

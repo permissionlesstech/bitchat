@@ -579,7 +579,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         do {
             let data = try jsonEncoder.encode(snapshot)
             let sealedBox = try AES.GCM.seal(data, using: encryptionKey)
-            let saved = keychain.saveIdentityKey(sealedBox.combined!, forKey: cacheKey)
+            guard let combined = sealedBox.combined else {
+                SecureLogger.error("Failed to obtain combined AES.GCM sealed box", category: .security)
+                return false
+            }
+            let saved = keychain.saveIdentityKey(combined, forKey: cacheKey)
             if saved {
                 SecureLogger.debug("Identity cache saved to keychain", category: .security)
             }

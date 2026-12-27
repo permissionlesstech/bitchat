@@ -162,7 +162,8 @@ public enum NostrEventCrypto {
             }
             if scratchCount &+ count > 512 { flush() }
             scratch.withUnsafeMutableBufferPointer { buf in
-                buf.baseAddress!.advanced(by: scratchCount).update(from: ptr, count: count)
+                guard let base = buf.baseAddress else { return }
+                base.advanced(by: scratchCount).update(from: ptr, count: count)
             }
             scratchCount &+= count
         }
@@ -190,7 +191,7 @@ public enum NostrEventCrypto {
             )
             var len = 0
             withUnsafeMutableBytes(of: &digits) { raw in
-                let dst = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 while mag > 0 {
                     dst[len] = UInt8(48 &+ (mag % 10))
                     mag /= 10

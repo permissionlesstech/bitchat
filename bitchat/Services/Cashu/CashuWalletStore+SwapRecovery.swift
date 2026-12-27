@@ -642,7 +642,8 @@ extension CashuWalletStore {
                     // executed this swap (safe even when `/v1/restore` was unavailable). Unlock
                     // inputs, restore untracked claim inputs as `.pendingClaim`, and remove intent.
                     var indexByID = Dictionary(
-                        uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
+                        proofs.enumerated().map { ($0.element.id, $0.offset) },
+                        uniquingKeysWith: { _, latest in latest }
                     )
                     unlockUnspentInputs(
                         intent.inputProofs,
@@ -667,7 +668,8 @@ extension CashuWalletStore {
                     if !unspentInputs.isEmpty,
                        let intentIdx = pendingSwaps.firstIndex(where: { $0.id == intent.id }) {
                         var indexByID = Dictionary(
-                            uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
+                            proofs.enumerated().map { ($0.element.id, $0.offset) },
+                            uniquingKeysWith: { _, latest in latest }
                         )
                         unlockUnspentInputs(
                             unspentInputs,
@@ -700,7 +702,8 @@ extension CashuWalletStore {
                     // First restore/unlock any co-batched genuinely `.unspent` inputs so transaction
                     // reconciliation sees remaining unspent/pending proofs accurately.
                     var indexByID = Dictionary(
-                        uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
+                        proofs.enumerated().map { ($0.element.id, $0.offset) },
+                        uniquingKeysWith: { _, latest in latest }
                     )
                     unlockUnspentInputs(
                         unspentInputs,

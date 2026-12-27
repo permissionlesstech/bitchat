@@ -13,21 +13,20 @@ import XCTest
 final class PostExpiryTests: XCTestCase {
     private let legacyGeoKey = "bitchat.postExpiry.lastUsed"
     private let meshKey = "bitchat.postExpiry.lastUsedMesh"
-    private var suiteName: String!
-    private var defaults: UserDefaults!
+    private var suiteName = ""
+    private var defaults = UserDefaults(suiteName: "PostExpiryTests.placeholder") ?? .standard
 
     override func setUp() {
         super.setUp()
         suiteName = "PostExpiryTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        defaults = UserDefaults(suiteName: suiteName) ?? .standard
     }
 
     override func tearDown() {
-        if let suiteName {
-            defaults?.removePersistentDomain(forName: suiteName)
+        if !suiteName.isEmpty {
+            defaults.removePersistentDomain(forName: suiteName)
         }
-        defaults = nil
-        suiteName = nil
+        suiteName = ""
         super.tearDown()
     }
 
@@ -140,7 +139,8 @@ final class PostExpiryTests: XCTestCase {
         )
         let sixHourPayload = try XCTUnwrap(transport.sentBoardPayloads.last)
         guard case .post(let sixHourPost) = BoardWire.decode(from: sixHourPayload) else {
-            return XCTFail("Expected decodable 6h BoardPostPacket")
+            XCTFail("Expected decodable 6h BoardPostPacket")
+            return
         }
         XCTAssertEqual(sixHourPost.expiresAt - sixHourPost.createdAt, 6 * 60 * 60 * 1000)
 
@@ -156,7 +156,8 @@ final class PostExpiryTests: XCTestCase {
         )
         let clampedPayload = try XCTUnwrap(transport.sentBoardPayloads.last)
         guard case .post(let clampedPost) = BoardWire.decode(from: clampedPayload) else {
-            return XCTFail("Expected decodable clamped BoardPostPacket")
+            XCTFail("Expected decodable clamped BoardPostPacket")
+            return
         }
         XCTAssertEqual(clampedPost.expiresAt - clampedPost.createdAt, BoardWireConstants.maxLifetimeMs)
     }

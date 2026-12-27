@@ -125,7 +125,8 @@ enum GCSFilter {
             count = max(1, (count * 9) / 10)
             scratch.withUnsafeMutableBufferPointer { dst in
                 allMapped.withUnsafeBufferPointer { src in
-                    dst.baseAddress!.update(from: src.baseAddress!, count: count)
+                    guard let dstBase = dst.baseAddress, let srcBase = src.baseAddress else { return }
+                    dstBase.update(from: srcBase, count: count)
                 }
             }
             sortMapped(&scratch, count: count, modulo: modulo)
@@ -160,9 +161,9 @@ enum GCSFilter {
         values.withUnsafeMutableBufferPointer { valBuf in
             tmp.withUnsafeMutableBufferPointer { tmpBuf in
                 counts.withUnsafeMutableBufferPointer { cntBuf in
-                    let vPtr = valBuf.baseAddress!
-                    let tPtr = tmpBuf.baseAddress!
-                    let cPtr = cntBuf.baseAddress!
+                    guard let vPtr = valBuf.baseAddress,
+                          let tPtr = tmpBuf.baseAddress,
+                          let cPtr = cntBuf.baseAddress else { return }
 
                     // Pass 1: low byte (bits 0..7)
                     var i = 0
@@ -349,7 +350,7 @@ enum GCSFilter {
         var writeIdx = 0
         var last: UInt64 = 0
         values.withUnsafeMutableBufferPointer { buf in
-            let ptr = buf.baseAddress!
+            guard let ptr = buf.baseAddress else { return }
             var readIdx = 0
             while readIdx < count {
                 let raw = ptr[readIdx]
@@ -374,7 +375,7 @@ enum GCSFilter {
         let zeroPlusRemBits = p &+ 1
 
         sorted.withUnsafeBufferPointer { buf in
-            let ptr = buf.baseAddress!
+            guard let ptr = buf.baseAddress else { return }
             var i = 0
             while i < count {
                 let v = ptr[i]
@@ -409,7 +410,10 @@ enum GCSFilter {
         init(capacity: Int) {
             let cap = max(64, capacity)
             self.capacity = cap
-            self.buffer = malloc(cap)!.assumingMemoryBound(to: UInt8.self)
+            guard let raw = malloc(cap) else {
+                preconditionFailure("GCSFilter.BitWriter malloc(\(cap)) failed")
+            }
+            self.buffer = raw.assumingMemoryBound(to: UInt8.self)
         }
 
         @inline(__always)
@@ -417,7 +421,10 @@ enum GCSFilter {
             let needed = byteCount &+ additional
             guard needed > capacity else { return }
             let newCap = max(needed, capacity &* 2)
-            buffer = realloc(buffer, newCap)!.assumingMemoryBound(to: UInt8.self)
+            guard let resized = realloc(buffer, newCap) else {
+                preconditionFailure("GCSFilter.BitWriter realloc(\(newCap)) failed")
+            }
+            buffer = resized.assumingMemoryBound(to: UInt8.self)
             capacity = newCap
         }
 

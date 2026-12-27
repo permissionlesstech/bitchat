@@ -168,6 +168,8 @@ struct PlaceFeedPostCard: View {
                 onOpenThread()
             }
         }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityRemoveTraits(item.nostrNote != nil && onOpenThread != nil ? [] : .isButton)
         // Block adds this key to the shared Nostr blocklist, which also
         // filters its chats and DMs, so ask first, as Contact Detail does.
         .alert(

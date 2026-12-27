@@ -1264,8 +1264,9 @@ final class WiFiBulkTransferService {
 
     private static func randomBytes(count: Int) -> Data {
         var bytes = Data(count: count)
-        let status = bytes.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, count, ptr.baseAddress!)
+        let status = bytes.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, count, baseAddress)
         }
         if status != errSecSuccess {
             return Data((0..<count).map { _ in UInt8.random(in: 0...255) })

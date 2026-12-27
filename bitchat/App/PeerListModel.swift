@@ -387,7 +387,7 @@ final class PeerListModel {
                     trimmedQuery: query
                 )
             }) {
-                if bestMessage == nil || hit.timestamp > bestMessage!.timestamp {
+                if bestMessage.map({ hit.timestamp > $0.timestamp }) ?? true {
                     bestMessage = hit
                 }
             }

@@ -608,6 +608,7 @@ struct GlobeRenderer {
         in context: inout GraphicsContext
     ) {
         var resolved = context.resolve(
+            // swiftlint:disable:next no_fixed_font_size_in_views
             Text(verbatim: string).font(.system(size: size, weight: weight, design: fontDesign))
         )
         resolved.shading = .color(halo)

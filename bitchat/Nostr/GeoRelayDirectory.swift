@@ -64,6 +64,14 @@ private extension GeoRelayDirectoryDependencies {
 #endif
         let validationPolicy = GeoRelayDirectoryValidationPolicy.live
 
+        let defaultRemoteURL: URL = {
+            let urlString = "https://raw.githubusercontent.com/permissionlesstech/bitchat/refs/heads/main/relays/online_relays_gps.csv"
+            guard let url = URL(string: urlString) else {
+                preconditionFailure("Invalid bundled GeoRelayDirectory URL literal: \(urlString)")
+            }
+            return url
+        }()
+
         return Self(
             userDefaults: .standard,
             notificationCenter: .default,
@@ -71,7 +79,7 @@ private extension GeoRelayDirectoryDependencies {
             // Runtime refreshes only from bitchat's reviewed copy. Upstream
             // georelays/main is imported by a validator-backed pull request,
             // so an upstream mutation cannot immediately retarget clients.
-            remoteURL: URL(string: "https://raw.githubusercontent.com/permissionlesstech/bitchat/refs/heads/main/relays/online_relays_gps.csv")!,
+            remoteURL: defaultRemoteURL,
             fetchInterval: TransportConfig.geoRelayFetchIntervalSeconds,
             refreshCheckInterval: TransportConfig.geoRelayRefreshCheckIntervalSeconds,
             retryInitialSeconds: TransportConfig.geoRelayRetryInitialSeconds,
@@ -151,7 +159,7 @@ final class GeoRelayDirectory {
 
         deinit {
             observers.forEach { notificationCenter.removeObserver($0) }
-            refreshTimer?.invalidate()
+            MainThreadDeinit.invalidate(refreshTimer)
             retryTask?.cancel()
             fetchTask?.cancel()
             localLoadTask?.cancel()

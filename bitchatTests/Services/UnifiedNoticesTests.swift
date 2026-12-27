@@ -399,11 +399,12 @@ private final class BridgeFixture {
         BoardManager(
             transport: transport,
             store: store,
-            now: { [unowned self] in self.now },
-            publishToNostr: { [unowned self] content, geohash, nickname, expiresAtMs, urgent in
-                self.bridge(content: content, geohash: geohash, nickname: nickname, expiresAtMs: expiresAtMs, urgent: urgent)
+            now: { [weak self] in self?.now ?? Date() },
+            publishToNostr: { [weak self] content, geohash, nickname, expiresAtMs, urgent in
+                self?.bridge(content: content, geohash: geohash, nickname: nickname, expiresAtMs: expiresAtMs, urgent: urgent)
             },
-            deleteFromNostr: { [unowned self] eventID, geohash in
+            deleteFromNostr: { [weak self] eventID, geohash in
+                guard let self else { return }
                 self.deletedFromNostr.append((eventID: eventID, geohash: geohash))
                 if retractOnDelete {
                     self.notes.retractLocalEvent(id: eventID)

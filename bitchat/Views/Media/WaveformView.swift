@@ -93,6 +93,9 @@ struct WaveformView: View {
                 .accessibilityHidden(true)
 
                 if isInteractive, let onSeek = onSeek {
+                    // VoiceOver exposes this waveform scrubber via .accessibilityAdjustableAction
+                    // (slider semantics), not a discrete button tap.
+                    // swiftlint:disable:next accessibility_trait_for_button
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture(coordinateSpace: .local) { location in

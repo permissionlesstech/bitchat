@@ -22,7 +22,7 @@ struct NostrProtocol {
 
     /// Detected or selected cryptographic framing for a kind-1059/kind-13 envelope.
     enum EnvelopeFormat: String, Codable, Equatable, Sendable {
-        case legacyV2
+        case legacyV2 = "legacyV2"
         case nip44v2
     }
 
@@ -1021,8 +1021,9 @@ struct NostrProtocol {
 
         // 24-byte random nonce for XChaCha20-Poly1305
         var nonce24 = Data(count: 24)
-        let randomStatus = nonce24.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 24, ptr.baseAddress!)
+        let randomStatus = nonce24.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 24, baseAddress)
         }
         // Never encrypt with an unrandomized nonce: nonce reuse under the same
         // key breaks XChaCha20-Poly1305 confidentiality and authenticity.

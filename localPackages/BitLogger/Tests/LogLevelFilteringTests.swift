@@ -16,7 +16,7 @@ final class LogLevelFilteringTests: XCTestCase {
         }
     }
 
-    private var originalLevel: SecureLogger.LogLevel!
+    private var originalLevel: SecureLogger.LogLevel = .info
 
     override func setUp() {
         super.setUp()

@@ -161,4 +161,19 @@ struct BLEQueueContractTests {
             "Central-role CoreBluetooth callbacks must defer cancelPeripheralConnection via scheduleCancelPeripheralConnectionIfPoweredOn / bleQueue.async so _handleMsg: unwinds before CBXpcConnection _sendBarrier: \(hits)"
         )
     }
+
+    @Test func bleQueueSyncStaysConfinedToBLELinkLayer() throws {
+        let hits = try Self.bleLines()
+            .filter {
+                !$0.waived
+                    && $0.file != "BLELinkLayer.swift"
+                    && !$0.text.trimmingCharacters(in: .whitespaces).hasPrefix("//")
+                    && $0.text.contains("bleQueue.sync")
+            }
+            .map { "\($0.file):\($0.number): \($0.text.trimmingCharacters(in: .whitespaces))" }
+        #expect(
+            hits.isEmpty,
+            "Do not call bleQueue.sync outside BLELinkLayer.swift; read BLELinkStateStore snapshots instead so main/engine never stall behind CoreBluetooth XPC barriers (#3085): \(hits)"
+        )
+    }
 }

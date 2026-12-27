@@ -488,7 +488,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Run SwiftLint
-        run: swiftlint lint --strict --reporter github-actions-logging
+        run: |
+          swiftlint lint --strict --reporter github-actions-logging
+          swiftlint lint --strict --config .swiftlint-production.yml --reporter github-actions-logging
 
   push-gateway-linux:
     name: Push Gateway (Linux)

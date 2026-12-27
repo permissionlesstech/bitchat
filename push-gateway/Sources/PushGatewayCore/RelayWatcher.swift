@@ -911,7 +911,7 @@ public final class RelayWatcher: @unchecked Sendable {
             case .fullRebuild(let slots, _, let nextSlotID):
                 logicalChunkSlots = slots
                 nextChunkSlotID = nextSlotID
-                logicalSlotSubIDs = Dictionary(uniqueKeysWithValues: builtChunks.map { ($0.slotID, $0.subID) })
+                logicalSlotSubIDs = Dictionary(builtChunks.map { ($0.slotID, $0.subID) }, uniquingKeysWith: { _, latest in latest })
                 for (url, ws) in socketsByURL {
                     let key = url.absoluteString
                     let frames = applyRefreshToRelayLocked(
@@ -1008,7 +1008,7 @@ public final class RelayWatcher: @unchecked Sendable {
             case .fullRebuild(let slots, _, let nextSlotID):
                 logicalChunkSlots = slots
                 nextChunkSlotID = nextSlotID
-                logicalSlotSubIDs = Dictionary(uniqueKeysWithValues: builtChunks.map { ($0.slotID, $0.subID) })
+                logicalSlotSubIDs = Dictionary(builtChunks.map { ($0.slotID, $0.subID) }, uniquingKeysWith: { _, latest in latest })
                 for (url, sender) in sendersByURL {
                     let key = url.absoluteString
                     let frames = applyRefreshToRelayLocked(

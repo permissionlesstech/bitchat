@@ -4,9 +4,9 @@ enum StoredProofStatus: String, Codable, Equatable, Sendable {
     /// Confirmed unspent proof owned exclusively by this wallet (freshly swapped or minted).
     case unspent
     /// Received offline; bearer proof saved locally and awaiting online NUT-03 swap to lock ownership.
-    case pendingClaim
+    case pendingClaim = "pendingClaim"
     /// Sent as a bearer token; can be reclaimed via NUT-07 + NUT-03 if recipient hasn't redeemed it.
-    case pendingSend
+    case pendingSend = "pendingSend"
     /// Confirmed spent or swapped away.
     case spent
 }
@@ -83,8 +83,8 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
 
     enum State: String, Codable, Equatable, Sendable {
         case confirmed
-        case pendingOffline
-        case pendingRecipient
+        case pendingOffline = "pendingOffline"
+        case pendingRecipient = "pendingRecipient"
         case failed
     }
 

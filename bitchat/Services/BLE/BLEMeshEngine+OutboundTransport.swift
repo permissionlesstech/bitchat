@@ -379,10 +379,13 @@ extension BLEMeshEngine {
 
         let connectedPeripheralIDs = connectedStates.map { $0.peripheral.identifier.uuidString }
         let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
-        let peripheralPeerBindings = Dictionary(uniqueKeysWithValues: connectedStates.compactMap { state -> (String, PeerID)? in
-            let uuid = state.peripheral.identifier.uuidString
-            return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
-        })
+        let peripheralPeerBindings = Dictionary(
+            connectedStates.compactMap { state -> (String, PeerID)? in
+                let uuid = state.peripheral.identifier.uuidString
+                return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let plan = BLEOutboundLinkPlanner.plan(
             packet: packet,
             dataCount: data.count,

@@ -276,12 +276,12 @@ final class BLELinkStateStore: @unchecked Sendable {
         _ update: (inout BLEPeripheralLinkState) -> Void
     ) -> BLEPeripheralLinkState? {
         assertOwned()
-        guard peripherals[peripheralID] != nil else { return nil }
-        update(&peripherals[peripheralID]!)
-        let updated = peripherals[peripheralID]!
-        let projected = BLEPeripheralLinkSnapshot(from: updated)
+        guard var current = peripherals.removeValue(forKey: peripheralID) else { return nil }
+        update(&current)
+        peripherals[peripheralID] = current
+        let projected = BLEPeripheralLinkSnapshot(from: current)
         snapshotLock.withLock { $0.peripherals[peripheralID] = projected }
-        return updated
+        return current
     }
 
     /// Mutates a peripheral's state in place (creating via `makeDefault` if absent)
@@ -293,13 +293,13 @@ final class BLELinkStateStore: @unchecked Sendable {
         _ body: (inout BLEPeripheralLinkState) -> Result
     ) -> Result {
         assertOwned()
-        let existed = peripherals[peripheralID] != nil
-        if !existed {
-            peripherals[peripheralID] = makeDefault()
-        }
-        let before = existed ? BLEPeripheralLinkSnapshot(from: peripherals[peripheralID]!) : nil
-        let result = body(&peripherals[peripheralID]!)
-        let after = BLEPeripheralLinkSnapshot(from: peripherals[peripheralID]!)
+        let existing = peripherals.removeValue(forKey: peripheralID)
+        let existed = existing != nil
+        var state = existing ?? makeDefault()
+        let before = existed ? BLEPeripheralLinkSnapshot(from: state) : nil
+        let result = body(&state)
+        let after = BLEPeripheralLinkSnapshot(from: state)
+        peripherals[peripheralID] = state
         if !existed || before != after {
             snapshotLock.withLock { $0.peripherals[peripheralID] = after }
         }
