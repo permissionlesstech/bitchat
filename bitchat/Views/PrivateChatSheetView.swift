@@ -26,6 +26,7 @@ struct ContentPrivateChatSheetView: View {
     @ThemedPalette private var palette
     @State private var showGroupInfoSheet = false
     @State private var showCrewRadarSheet = false
+    @State private var showChessSheet = false
     @State private var pendingOpenWalkieTalkieAfterCrewRadar = false
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
@@ -174,6 +175,16 @@ struct ContentPrivateChatSheetView: View {
                 )
             }
         }
+        .sheet(isPresented: $showChessSheet) {
+            if let headerState = privateConversationModel.selectedHeaderState,
+               !headerState.isGroupConversation {
+                ChessSheetView(
+                    peerKey: headerState.conversationPeerID.id,
+                    opponentName: headerState.displayName,
+                    localNickname: privateConversationModel.localNickname
+                )
+            }
+        }
         .modifier(
             PrivateChatWalkieTalkieSheetModifier(
                 isInline: isInline,
@@ -252,6 +263,22 @@ struct ContentPrivateChatSheetView: View {
                         action: {
                             isTextFieldFocused.wrappedValue = false
                             showCrewRadarSheet = true
+                        }
+                    )
+                }
+
+                if !headerState.isGroupConversation {
+                    let hasChessInvite = ChessSessionManager.shared.pendingInviteCount(forPeer: headerState.conversationPeerID.id) > 0
+                    TopBarIconButton(
+                        systemImage: "crown.fill",
+                        accessibilityLabel: "Play Chess",
+                        color: hasChessInvite ? ChessTheme.primaryGreen : palette.secondary,
+                        action: {
+                            isTextFieldFocused.wrappedValue = false
+                            ChessSessionManager.shared.onSendWireMessage = { payload, targetPeerKey in
+                                privateConversationModel.sendPrivateMessage(payload, to: PeerID(str: targetPeerKey))
+                            }
+                            showChessSheet = true
                         }
                     )
                 }

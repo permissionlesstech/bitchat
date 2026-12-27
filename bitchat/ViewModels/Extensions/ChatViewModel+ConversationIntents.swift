@@ -38,7 +38,17 @@ extension ChatViewModel {
     @MainActor
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool {
-        conversations.append(message, to: .directPeer(peerID))
+        let inserted = conversations.append(message, to: .directPeer(peerID))
+        if inserted,
+           ChessWireMessage.isChessWireMessage(message.content),
+           message.senderPeerID != meshService.myPeerID {
+            ChessSessionManager.shared.handleIncomingMessage(
+                message.content,
+                fromPeer: peerID.id,
+                senderName: message.sender
+            )
+        }
+        return inserted
     }
 
     /// Replace-or-append a private message by ID (media progress, mirrored
