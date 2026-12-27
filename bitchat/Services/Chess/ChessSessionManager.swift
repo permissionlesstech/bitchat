@@ -57,6 +57,7 @@ public final class ChessSessionManager {
     private var pendingDrawOfferByGameID: [String: Int] = [:]
     private var pendingResignByGameID: [String: Int] = [:]
     private var pendingTimeoutByGameID: [String: ChessColor] = [:]
+    private var crossedResignOfferByGameID: [String: (offeredPly: Int, priorProfile: FideRatingProfile)] = [:]
 
     private static let minValidRating = 100
     private static let maxValidRating = 4_000
@@ -82,6 +83,7 @@ public final class ChessSessionManager {
         pendingDrawOfferByGameID.removeAll()
         pendingResignByGameID.removeAll()
         pendingTimeoutByGameID.removeAll()
+        crossedResignOfferByGameID.removeAll()
         onSendWireMessage = nil
         ratingStore.clear()
         ratingProfile = FideRatingProfile()
@@ -325,6 +327,9 @@ public final class ChessSessionManager {
 
     public func resign(in gameId: String) {
         guard var session = matches[gameId], session.status == .active, !session.state.outcome.isFinished else { return }
+        if !session.isComputerGame, let pendingOfferPly = session.outgoingDrawOfferPly {
+            crossedResignOfferByGameID[gameId] = (pendingOfferPly, ratingProfile)
+        }
         session.state = session.state.resigned(by: session.localColor)
         finalizeSession(&session)
         matches[gameId] = session
@@ -480,8 +485,22 @@ public final class ChessSessionManager {
 
         case .drawAccept:
             guard var session = matches[wire.g],
-                  session.peerKey == peerKey,
-                  session.status == .active,
+                  session.peerKey == peerKey else { return true }
+            if session.status == .finished,
+               let crossed = crossedResignOfferByGameID[wire.g],
+               (wire.ply == nil || (wire.ply ?? -1) >= crossed.offeredPly) {
+                crossedResignOfferByGameID.removeValue(forKey: wire.g)
+                ratingProfile = crossed.priorProfile
+                session.ratingApplied = false
+                session.state.outcome = .ongoing
+                session.state = session.state.agreedDraw()
+                session.incomingDrawOfferPly = nil
+                session.outgoingDrawOfferPly = nil
+                finalizeSession(&session)
+                matches[wire.g] = session
+                return true
+            }
+            guard session.status == .active,
                   let offeredPly = session.outgoingDrawOfferPly else { return true }
             if let wirePly = wire.ply, wirePly < offeredPly { return true }
             session.state = session.state.agreedDraw()
