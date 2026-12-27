@@ -124,14 +124,38 @@ final class FavoritesPersistenceService {
     /// Normalizes a Nostr public key (`npub1...` or 64-char hex) to a canonical
     /// lowercase Bech32 `npub1...` string if it decodes to 32 bytes, or `nil` otherwise.
     nonisolated static func normalizeNostrNpub(_ raw: String?) -> String? {
-        guard let data = decodeNostrPubkey(raw) else { return nil }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("npub1") {
+            return (try? Bech32.decodeNpub(trimmed)) != nil ? trimmed : nil
+        }
+        if trimmed.hasPrefix("NPUB1") {
+            return (try? Bech32.decodeNpub(trimmed)) != nil ? trimmed.lowercased() : nil
+        }
+        if trimmed.count == 64, let data = Data(hexString: trimmed), data.count == 32 {
+            return try? Bech32.encode(hrp: "npub", data: data)
+        }
+        return nil
+    }
+
+    private nonisolated static func normalizePersistedNostrNpub(_ raw: String?) -> String? {
+        if let strict = normalizeNostrNpub(raw) {
+            return strict
+        }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.utf8.count == 63,
+              let data = try? Bech32.decodeLegacyNpub(trimmed) else {
+            return nil
+        }
         return try? Bech32.encode(hrp: "npub", data: data)
     }
 
     /// Decodes a Nostr public key (`npub1...` or 64-char hex) into a 64-char
     /// lowercase hex string if valid (32 bytes), or `nil` otherwise.
     nonisolated static func nostrPubkeyHex(from raw: String?) -> String? {
-        decodeNostrPubkey(raw)?.hexEncodedString().lowercased()
+        decodeNostrPubkey(raw)?.hexEncodedString()
     }
 
     private nonisolated static func decodeNostrPubkey(_ raw: String?) -> Data? {
@@ -140,12 +164,7 @@ final class FavoritesPersistenceService {
             return nil
         }
         if trimmed.hasPrefix("npub1") || trimmed.hasPrefix("NPUB1") {
-            guard let (hrp, data) = try? Bech32.decode(trimmed),
-                  hrp == "npub",
-                  data.count == 32 else {
-                return nil
-            }
-            return data
+            return try? Bech32.decodeNpub(trimmed)
         }
         if trimmed.count == 64, let data = Data(hexString: trimmed), data.count == 32 {
             return data
@@ -207,11 +226,11 @@ final class FavoritesPersistenceService {
             if fp.count >= 16 {
                 byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
             }
-            guard let data = Self.decodeNostrPubkey(relationship.peerNostrPublicKey) else { continue }
-            index[data.hexEncodedString().lowercased()] = noiseKey
-            if let npub = try? Bech32.encode(hrp: "npub", data: data) {
-                index[npub] = noiseKey
-            }
+            guard let storedKey = relationship.peerNostrPublicKey,
+                  storedKey.hasPrefix("npub1"),
+                  let data = try? Bech32.decodeNpub(storedKey) else { continue }
+            index[data.hexEncodedString()] = noiseKey
+            index[storedKey] = noiseKey
         }
         noiseKeyByNostrKey = index
         favoriteByFingerprint = byFingerprint
@@ -743,7 +762,7 @@ final class FavoritesPersistenceService {
                     droppedInvalid = true
                     continue
                 }
-                let normalizedKey = Self.normalizeNostrNpub(relationship.peerNostrPublicKey)
+                let normalizedKey = Self.normalizePersistedNostrNpub(relationship.peerNostrPublicKey)
                 if normalizedKey != relationship.peerNostrPublicKey {
                     hadNonCanonicalKey = true
                 }

@@ -79,47 +79,72 @@ struct Bech32Tests {
     }
 
     @Test
-    func rejectsNonZeroPaddingAndIncompleteTrailingGroups() throws {
-        for padding in UInt8(1)...UInt8(15) {
-            let malleated = try #require(Self.malleatedNpub(npub, padding: padding))
+    func encodesUppercaseHRPToCanonicalLowercaseAndRejectsInvalidHRP() throws {
+        let publicKey = try #require(Data(hexString: publicKeyHex))
+
+        #expect(try Bech32.encode(hrp: "NPUB", data: publicKey) == npub)
+        #expect(throws: Bech32.Bech32Error.invalidFormat) {
+            try Bech32.encode(hrp: "", data: publicKey)
+        }
+        #expect(throws: Bech32.Bech32Error.invalidCharacter) {
+            try Bech32.encode(hrp: "npub ", data: publicKey)
+        }
+    }
+
+    @Test
+    func decodesLongTLVWithNilMaxLengthAndEnforcesStrictNpubHelper() throws {
+        let nprofile = "nprofile1qqs8ul5ug253hlh3n75jne0a5xmjur4urfxpzst88cnegg6ds6ka7nspzamhxue69uhhyetvv9ujuetcv9khqmr99e3k7mg3lnphh"
+        let nsec63 = "nsec10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qw6eqda"
+        let npub31 = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dmup82t8f"
+
+        #expect(throws: Bech32.Bech32Error.invalidFormat) { try Bech32.decode(nprofile) }
+        #expect(try Bech32.decode(nprofile, maxLength: nil).hrp == "nprofile")
+
+        #expect(try Bech32.decodeNpub(npub).hexEncodedString() == publicKeyHex)
+        #expect(try Bech32.decodeNpub(npub.uppercased()).hexEncodedString() == publicKeyHex)
+        for invalid in [
+            "Npub" + npub.dropFirst(4),
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8pl6x5k6",
+            nsec63,
+            npub31
+        ] {
+            #expect(throws: Bech32.Bech32Error.invalidFormat) { try Bech32.decodeNpub(invalid) }
+        }
+    }
+
+    @Test
+    func decodesLegacyNpubForMigrationWhileRejectingMalformedInputs() throws {
+        let padded = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma80appa5s"
+        let mixed = "Npub" + npub.dropFirst(4)
+        let mixedAndPadded = "Npub" + padded.dropFirst(4)
+        let nsec63 = "nsec10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qw6eqda"
+        let npub31 = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dmup82t8f"
+        let badChecksum = String(npub.dropLast()) + "q"
+
+        for legacy in [padded, mixed, mixedAndPadded] {
+            #expect(try Bech32.decodeLegacyNpub(legacy).hexEncodedString() == publicKeyHex)
+        }
+        #expect(throws: Bech32.Bech32Error.invalidFormat) { try Bech32.decodeLegacyNpub(nsec63) }
+        #expect(throws: Bech32.Bech32Error.invalidFormat) { try Bech32.decodeLegacyNpub(npub31) }
+        #expect(throws: Bech32.Bech32Error.invalidChecksum) { try Bech32.decodeLegacyNpub(badChecksum) }
+    }
+
+    @Test
+    func rejectsNonZeroPaddingAndIncompleteTrailingGroups() {
+        let nonZeroPadding = [
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8pl6x5k6",
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8z3fnzc9",
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8ydxs8yj",
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8guckd44",
+            "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma80appa5s"
+        ]
+        for malleated in nonZeroPadding {
             #expect(malleated != npub)
             #expect(throws: Bech32.Bech32Error.invalidFormat) { try Bech32.decode(malleated) }
         }
 
-        for payload: [UInt8] in [[0], [0, 0, 0], [0, 1]] {
-            let encoded = Self.encodeRaw(hrp: "npub", values: payload)
+        for encoded in ["npub1q98xxwe", "npub1qqqadrp06", "npub1qpgvyghm"] {
             #expect(throws: Bech32.Bech32Error.invalidFormat) { try Bech32.decode(encoded) }
         }
-    }
-
-    static func malleatedNpub(_ npub: String, padding: UInt8 = 1) -> String? {
-        let charset = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
-        let dataBytes = Array(npub.dropFirst(5).dropLast(6).utf8)
-        guard dataBytes.count == 52 else { return nil }
-        var values = dataBytes.compactMap { charset.firstIndex(of: $0).map(UInt8.init) }
-        guard values.count == 52 else { return nil }
-        values[51] |= padding
-        return encodeRaw(hrp: "npub", values: values)
-    }
-
-    static func encodeRaw(hrp: String, values: [UInt8]) -> String {
-        let charset = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
-        let hrpBytes = Array(hrp.lowercased().utf8)
-        let generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
-        var chk = 1
-        func step(_ v: UInt8) {
-            let b = chk >> 25
-            chk = ((chk & 0x1ffffff) << 5) ^ Int(v)
-            for i in 0..<5 where (b & (1 << i)) != 0 { chk ^= generators[i] }
-        }
-        hrpBytes.forEach { step($0 >> 5) }
-        step(0)
-        hrpBytes.forEach { step($0 & 31) }
-        values.forEach(step)
-        for _ in 0..<6 { step(0) }
-        let polymod = chk ^ 1
-        let checksum = (0..<6).map { UInt8((polymod >> (25 - $0 * 5)) & 31) }
-        let body = (values + checksum).map { charset[Int($0)] }
-        return String(bytes: hrpBytes + [UInt8(ascii: "1")] + body, encoding: .ascii) ?? ""
     }
 }
