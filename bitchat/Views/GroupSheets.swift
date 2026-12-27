@@ -223,6 +223,7 @@ struct GroupInfoSheet: View {
     @State private var statusMessage: String?
     @State private var isError = false
     @State private var showLeaveConfirmation = false
+    @State private var hasCopiedInvite = false
 
     private var group: BitchatGroup? {
         privateConversationModel.group(for: groupPeerID)
@@ -377,6 +378,11 @@ struct GroupInfoSheet: View {
                             }
                         }
 
+                        if group.members.count < BitchatGroup.maxMembers,
+                           let inviteURL = privateConversationModel.crewInviteURL(for: group) {
+                            crewInviteButton(inviteURL)
+                        }
+
                         if isAdmin && group.members.count < BitchatGroup.maxMembers {
                             let resolvedAddable = addableCandidates
                             VStack(alignment: .leading, spacing: 8) {
@@ -469,6 +475,27 @@ struct GroupInfoSheet: View {
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 540)
         #endif
+    }
+
+    private func crewInviteButton(_ url: URL) -> some View {
+        Button {
+            ClipboardHelper.copy(url.absoluteString)
+            hasCopiedInvite = true
+        } label: {
+            Label(
+                hasCopiedInvite
+                    ? String(localized: "crew.invite.copied", defaultValue: "Crew invite link copied", comment: "Confirmation after copying a Crew invite link")
+                    : String(localized: "crew.invite.copy_link", defaultValue: "Copy Crew Invite Link", comment: "Button to copy the universal Crew invite link"),
+                systemImage: hasCopiedInvite ? "checkmark" : "link"
+            )
+            .bitchatFont(size: 14, weight: .semibold)
+            .foregroundColor(palette.accent)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(palette.accent.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func inviteCandidate(_ candidate: GroupInviteCandidate) {

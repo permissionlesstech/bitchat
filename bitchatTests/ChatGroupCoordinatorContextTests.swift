@@ -1588,12 +1588,12 @@ struct ChatGroupCoordinatorContextTests {
 
         let groupA = try #require(ctx.groupStore.createGroup(named: "alpha", creator: me.member))
         let groupB = try #require(ctx.groupStore.createGroup(named: "beta", creator: me.member))
-        radarStore.setLocationSharing(true, for: groupA.groupID)
-        radarStore.setLocationSharing(true, for: groupB.groupID)
+        radarStore.startSharing(for: .oneHour, with: groupA.groupID)
+        radarStore.startSharing(for: .oneHour, with: groupB.groupID)
         #expect(locationManager.isCrewCoordinateCaptureEnabled)
 
         if case .success = coord.leaveGroup(peerID: groupA.peerID) {
-            #expect(radarStore.sharingGroupIDs == [groupB.groupID])
+            #expect(Array(radarStore.sharesByGroupID.keys) == [groupB.groupID])
             #expect(locationManager.isCrewCoordinateCaptureEnabled)
         } else {
             Issue.record("Expected leaveGroup(peerID:) for groupA to succeed")
@@ -1601,7 +1601,7 @@ struct ChatGroupCoordinatorContextTests {
 
         ctx.selectedPrivateChatPeer = groupB.peerID
         if case .success = coord.leaveGroup() {
-            #expect(radarStore.sharingGroupIDs.isEmpty)
+            #expect(radarStore.sharesByGroupID.isEmpty)
             #expect(!locationManager.isCrewCoordinateCaptureEnabled)
         } else {
             Issue.record("Expected leaveGroup() for last sharing groupB to succeed")
@@ -1631,7 +1631,7 @@ struct ChatGroupCoordinatorContextTests {
         coord.handleGroupInvitePayload(from: creator.peerID, payload: invite)
         #expect(ctx.groupStore.group(withID: groupID) != nil)
 
-        radarStore.setLocationSharing(true, for: groupID)
+        radarStore.startSharing(for: .oneHour, with: groupID)
         #expect(locationManager.isCrewCoordinateCaptureEnabled)
 
         let removal = try creatorState(
@@ -1642,7 +1642,7 @@ struct ChatGroupCoordinatorContextTests {
         coord.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
 
         #expect(ctx.groupStore.group(withID: groupID) == nil)
-        #expect(radarStore.sharingGroupIDs.isEmpty)
+        #expect(radarStore.sharesByGroupID.isEmpty)
         #expect(!locationManager.isCrewCoordinateCaptureEnabled)
     }
 }

@@ -239,6 +239,9 @@ enum CrewCheckInStatus: UInt8, Codable, CaseIterable, Identifiable, Equatable, S
 
     var id: UInt8 { rawValue }
 
+    /// Whether the member asks for help.
+    var isUrgent: Bool { self == .needHelp || self == .sos }
+
     var emoji: String {
         switch self {
         case .safe: return "✅"

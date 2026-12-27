@@ -12,6 +12,7 @@ struct AppViewServices: Equatable {
     let cashuWalletStore: CashuWalletStore
     let triBandRadioCoordinator: TriBandRadioCoordinator
     let crewRadarStore: CrewRadarStore
+    let crewLocationSharer: CrewLocationSharer
     let favoritesPersistenceService: FavoritesPersistenceService
     let geohashChatActivityTracker: GeohashChatActivityTracker
     let homeFeedManager: HomeFeedManager
@@ -66,6 +67,10 @@ struct AppViewServices: Equatable {
         self.localWebOfTrustService = localWebOfTrustService
         self.locationNotesPool = locationNotesPool
         self.locationStateManager = locationStateManager
+        self.crewLocationSharer = .forServices(
+            radarStore: crewRadarStore,
+            locationManager: locationStateManager
+        )
         self.networkActivationService = networkActivationService
         self.nostrFollowsStore = nostrFollowsStore
         self.nostrIdentityBridge = nostrIdentityBridge
@@ -111,6 +116,10 @@ struct AppViewServices: Equatable {
         self.localWebOfTrustService = localWebOfTrustService
         self.locationNotesPool = locationNotesPool
         self.locationStateManager = locationStateManager
+        self.crewLocationSharer = .forServices(
+            radarStore: crewRadarStore,
+            locationManager: locationStateManager
+        )
         self.networkActivationService = networkActivationService
         self.nostrFollowsStore = nostrFollowsStore
         self.nostrIdentityBridge = nostrIdentityBridge
@@ -131,6 +140,7 @@ struct AppViewServices: Equatable {
             && lhs.cashuWalletStore === rhs.cashuWalletStore
             && lhs.triBandRadioCoordinator === rhs.triBandRadioCoordinator
             && lhs.crewRadarStore === rhs.crewRadarStore
+            && lhs.crewLocationSharer === rhs.crewLocationSharer
             && lhs.favoritesPersistenceService === rhs.favoritesPersistenceService
             && lhs.geohashChatActivityTracker === rhs.geohashChatActivityTracker
             && lhs.homeFeedManager === rhs.homeFeedManager

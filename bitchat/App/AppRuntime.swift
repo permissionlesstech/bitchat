@@ -48,6 +48,12 @@ final class AppRuntime {
     private var backgroundWakeLeaseCount = 0
     private var backgroundWakeOwnsTorForeground = false
     private var hasRebuiltTorSessionForBackgroundWake = false
+    /// A live crew share keeps relays and Tor connected in the background, so
+    /// that members out of Bluetooth range still get our pins.
+    private var holdsNetworkForCrewShare = false
+    #if os(iOS)
+    private let crewShareActivity = CrewShareActivityController()
+    #endif
     private var foregroundTorReconnectTask: Task<Void, Never>?
     private var foregroundTorReconnectGeneration: UInt64 = 0
 
@@ -260,8 +266,57 @@ final class AppRuntime {
             routes?.cancelPendingHandoffDrain()
         }
         bindRuntimeObservers()
+        startCrewLocationSharer()
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
+    }
+
+    private func startCrewLocationSharer() {
+        let groups = chatViewModel
+        crewLocationSharer.start(
+            send: { [weak groups] beacon, groupID, viaRelays in
+                guard let groups, let group = groups.groupStore.group(withID: groupID) else {
+                    return CrewPinDispatch()
+                }
+                return groups.groupCoordinator.sendCrewLocationBeacon(
+                    beacon, to: group.peerID, viaRelays: viaRelays
+                )
+            },
+            onChange: { [weak self] shares, health in
+                self?.crewSharesDidChange(shares, health: health)
+            }
+        )
+        #if os(iOS)
+        let radarStore = environmentModels.viewServices.crewRadarStore
+        crewShareActivity.start { [weak radarStore] in radarStore?.stopAllSharing() }
+        #endif
+    }
+
+    private var crewLocationSharer: CrewLocationSharer {
+        environmentModels.viewServices.crewLocationSharer
+    }
+
+    private func crewSharesDidChange(_ shares: [Data: CrewShare], health: CrewShareHealth) {
+        #if os(iOS)
+        crewShareActivity.show(shares, health: health) { [weak self] groupID in
+            self?.chatViewModel.groupStore.group(withID: groupID)?.name
+        }
+        #endif
+        if shares.isEmpty, holdsNetworkForCrewShare {
+            holdsNetworkForCrewShare = false
+            // The share ended while the app is in the background: now do what
+            // going there would have done without it.
+            if didEnterBackground, backgroundWakeLeaseCount == 0 {
+                suspendNetworkForBackground()
+            }
+        }
+    }
+
+    private func suspendNetworkForBackground() {
+        dependencies.setTorAppForeground(false)
+        dependencies.torGoDormantOnBackground()
+        chatViewModel.handleTorDidStop()
+        dependencies.disconnectNostrRelays()
     }
 
     #if DEBUG
@@ -510,7 +565,7 @@ final class AppRuntime {
         var didStartColdNetworkActivation = false
         var didEnterRelaySync = false
         defer {
-            if didStartColdNetworkActivation && !didEnterRelaySync && backgroundWakeLeaseCount == 0 && isBackgroundedForWork {
+            if !holdsNetworkForCrewShare && didStartColdNetworkActivation && !didEnterRelaySync && backgroundWakeLeaseCount == 0 && isBackgroundedForWork {
                 dependencies.disconnectNostrRelays()
                 didEnterBackground = true
             }
@@ -541,7 +596,10 @@ final class AppRuntime {
         backgroundWakeLeaseCount += 1
         defer {
             backgroundWakeLeaseCount = max(0, backgroundWakeLeaseCount - 1)
-            if backgroundWakeLeaseCount == 0 && !chatViewModel.isAppActive && !isTemporarilyInactiveFromForeground {
+            if holdsNetworkForCrewShare {
+                backgroundWakeOwnsTorForeground = false
+                hasRebuiltTorSessionForBackgroundWake = false
+            } else if backgroundWakeLeaseCount == 0 && !chatViewModel.isAppActive && !isTemporarilyInactiveFromForeground {
                 dependencies.disconnectNostrRelays()
                 didEnterBackground = true
                 if backgroundWakeOwnsTorForeground {
@@ -736,6 +794,7 @@ final class AppRuntime {
 
     private func restoreForegroundFromBackground(includeActiveNotifications: Bool) {
         chatViewModel.setAppActive(true)
+        holdsNetworkForCrewShare = false
         backgroundWakeLifecycleGeneration &+= 1
         isTemporarilyInactiveFromForeground = false
         backgroundWakeOwnsTorForeground = false
@@ -842,12 +901,12 @@ final class AppRuntime {
                 BLEIncomingFileStore.activeForLifecycle?.flushPersistedReceiptsIfNeeded()
             }
             chatViewModel.setAppActive(false)
-            dependencies.setTorAppForeground(false)
-            dependencies.torGoDormantOnBackground()
-            chatViewModel.handleTorDidStop()
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
-            dependencies.disconnectNostrRelays()
+            holdsNetworkForCrewShare = crewLocationSharer.isSharing
+            if !holdsNetworkForCrewShare {
+                suspendNetworkForBackground()
+            }
             if chatViewModel.hasUnsavedPrivateHistoryChanges {
                 chatViewModel.flushPersistedPrivateHistorySynchronously()
             }

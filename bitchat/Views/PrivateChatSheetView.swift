@@ -101,6 +101,7 @@ struct ContentPrivateChatSheetView: View {
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
                         privateHeaderBar
+                        crewAlertBar
                         privateConnectivityBanner
                         privateSearchBar
                         privateTimelineList
@@ -119,6 +120,7 @@ struct ContentPrivateChatSheetView: View {
             } else {
                 VStack(spacing: 0) {
                     privateHeaderBar
+                    crewAlertBar
                     privateConnectivityBanner
                     privateSearchBar
                     privateTimelineList
@@ -158,13 +160,12 @@ struct ContentPrivateChatSheetView: View {
                 let services = appEnvironmentModels?.viewServices ?? .live
                 CrewRadarSheetView(
                     group: group,
-                    crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    ownFingerprint: privateConversationModel.myNoiseFingerprint,
                     radarStore: services.crewRadarStore,
+                    sharer: services.crewLocationSharer,
                     locationManager: services.locationStateManager,
                     triBandRadio: services.triBandRadioCoordinator,
-                    onSendLocationBeacon: { beacon in
-                        privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
-                    },
+                    peerColor: peerListModel.colorForPeer,
                     onSendCheckIn: { status, beacon in
                         privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
                     },
@@ -321,6 +322,24 @@ struct ContentPrivateChatSheetView: View {
                 )
                 .accessibilityValue(activeTimer.displayName)
             }
+        }
+    }
+
+    /// Someone in this group asks for help. Opens the crew radar.
+    @ViewBuilder
+    private var crewAlertBar: some View {
+        if let peerID = privateConversationModel.selectedPeerID,
+           peerID.isGroup,
+           let group = privateConversationModel.group(for: peerID) {
+            CrewAlertBar(
+                group: group,
+                ownFingerprint: privateConversationModel.myNoiseFingerprint,
+                radarStore: (appEnvironmentModels?.viewServices ?? .live).crewRadarStore,
+                onOpen: {
+                    isTextFieldFocused.wrappedValue = false
+                    showCrewRadarSheet = true
+                }
+            )
         }
     }
 

@@ -186,15 +186,25 @@ final class ChatGroupCoordinator {
         messages.sendGroupMessage(content, to: groupPeerID)
     }
 
-    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
-        messages.sendCrewLocationBeacon(beacon, to: groupPeerID)
+    @discardableResult
+    func sendCrewLocationBeacon(
+        _ beacon: CrewLocationBeacon,
+        to groupPeerID: PeerID,
+        viaRelays: Bool = true
+    ) -> CrewPinDispatch {
+        messages.sendCrewLocationBeacon(beacon, to: groupPeerID, viaRelays: viaRelays)
     }
 
+    func canDeliverCrewLocation(to groupPeerID: PeerID) -> Bool {
+        messages.canDeliverCrewLocation(to: groupPeerID)
+    }
+
+    @discardableResult
     func sendCrewCheckIn(
         _ status: CrewCheckInStatus,
         location: CrewLocationBeacon? = nil,
         to groupPeerID: PeerID
-    ) {
+    ) -> Bool {
         messages.sendCrewCheckIn(status, location: location, to: groupPeerID)
     }
 

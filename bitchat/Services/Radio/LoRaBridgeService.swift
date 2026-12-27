@@ -54,9 +54,9 @@ enum LoRaConnectionState: Equatable, Sendable {
 }
 
 enum LoRaTrafficPriority: Int, Comparable, Equatable, Sendable {
-    case critical = 0 // Encrypted group SOS / Crew Radar / Crew check-ins
+    case critical = 0 // Encrypted group chat, SOS and Crew check-ins
     case high = 1     // Noise-sealed courier envelopes & compact private DMs
-    case normal = 2   // Compact public mesh chat & bulletin board notices
+    case normal = 2   // Compact public mesh chat, bulletin board notices & live Crew Radar pins
 
     static func < (lhs: LoRaTrafficPriority, rhs: LoRaTrafficPriority) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -68,6 +68,15 @@ enum LoRaRelayPolicy {
     static let maxCourierPayloadBytes = 1536
     static let maxCompactMessageBytes = 768
     static let maxBridgedInboundTTL: UInt8 = 3
+    /// A live share sends a pin every 10 seconds, far more than a LoRa link has
+    /// airtime for. One a minute keeps a pin, valid for two, on the radar.
+    static let livePinIntervalSeconds: TimeInterval = 60
+
+    /// Whether this is a pin of a live share, rather than a message or check-in.
+    static func isLivePin(_ packet: BitchatPacket) -> Bool {
+        packet.type == MessageType.groupMessage.rawValue
+            && GroupMessageEnvelope.decode(packet.payload)?.isSilentTelemetry == true
+    }
 
     /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
     /// link and assigns its queue priority. Checks TTL and packet type BEFORE
@@ -86,7 +95,8 @@ enum LoRaRelayPolicy {
         let maxEncodedBytes: Int
         switch type {
         case .groupMessage:
-            priority = .critical
+            // Never ahead of someone's words or call for help.
+            priority = isLivePin(packet) ? .normal : .critical
             maxEncodedBytes = min(maxGroupPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .courierEnvelope:
             priority = .high
@@ -727,6 +737,8 @@ final class LoRaBridgeService {
     @ObservationIgnored private var seenPacketIDs: [UInt32] = []
     @ObservationIgnored private var seenPacketIDSet: Set<UInt32> = []
     @ObservationIgnored private var outboundQueue: [OutboundQueueEntry] = []
+    /// When each sender's last live crew pin was queued.
+    @ObservationIgnored private var lastLivePinAt: [Data: Date] = [:]
     @ObservationIgnored private var sentFrameTimestamps: [Date] = []
     @ObservationIgnored private var drainTask: Task<Void, Never>?
     @ObservationIgnored private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
@@ -869,6 +881,11 @@ final class LoRaBridgeService {
         let packetID = LoRaFrameCodec.stablePacketID(for: packet)
         // Loop prevention: never re-transmit a packet we already bridged in or out.
         guard !seenPacketIDSet.contains(packetID) else { return false }
+        let isLivePin = LoRaRelayPolicy.isLivePin(packet)
+        if isLivePin, let last = lastLivePinAt[packet.senderID],
+           (0..<LoRaRelayPolicy.livePinIntervalSeconds).contains(now().timeIntervalSince(last)) {
+            return false
+        }
         guard let frames = LoRaFrameCodec.encodeRawPayload(
             admitted.rawBytes,
             maxAirFrameBytes: regionPreset.maxAirFrameBytes,
@@ -900,6 +917,13 @@ final class LoRaBridgeService {
             }
         }
 
+        if isLivePin {
+            let current = now()
+            lastLivePinAt = lastLivePinAt.filter {
+                current.timeIntervalSince($0.value) < LoRaRelayPolicy.livePinIntervalSeconds
+            }
+            lastLivePinAt[packet.senderID] = current
+        }
         outboundQueue.append(entry)
         outboundQueue.sort { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
@@ -1118,6 +1142,7 @@ final class LoRaBridgeService {
         drainTask?.cancel()
         drainTask = nil
         outboundQueue.removeAll()
+        lastLivePinAt.removeAll()
         pendingOutboundCount = 0
         reassembler.reset()
     }

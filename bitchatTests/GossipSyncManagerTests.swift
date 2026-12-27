@@ -1233,6 +1233,37 @@ struct GossipSyncManagerTests {
         return delegate.packets.contains { PacketIdUtil.computeId($0) == PacketIdUtil.computeId(groupPacket) }
     }
 
+    /// A live share sends a pin every 10 seconds. They must not push the crew's
+    /// chat out of the carried history.
+    @Test func liveCrewPinsAreNotCarried() throws {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let (_, chat) = try makeArchiveTestPackets(nowMs: nowMs)
+        let pin = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: chat.senderID,
+            recipientID: nil,
+            timestamp: nowMs + 2,
+            payload: try GroupMessageEnvelope(
+                groupID: Data(repeating: 1, count: 16),
+                epoch: 1,
+                nonce: Data(repeating: 2, count: 12),
+                ciphertext: Data(repeating: 3, count: 64),
+                isSilentTelemetry: true
+            ).encode(),
+            signature: nil,
+            ttl: 1
+        )
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: silentSyncConfig(),
+            requestSyncManager: RequestSyncManager()
+        )
+        manager.onPublicPacketSeen(chat)
+        manager.onPublicPacketSeen(pin)
+        #expect(servesGroupPacket(manager, chat, requester: "AAAAAAAAAAAAAAAA"))
+        #expect(!servesGroupPacket(manager, pin, requester: "BBBBBBBBBBBBBBBB"))
+    }
+
     /// Group packets can carry Crew Radar coordinates, which the privacy
     /// policy keeps in RAM: they are served from memory but never archived.
     @Test func groupMessagePacketsAreServedFromMemoryButNeverArchived() throws {

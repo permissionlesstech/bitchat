@@ -56,7 +56,7 @@ bitchat is designed for private, account-free communication. This policy describ
 8. **Optional location-channel and Offline Crew Mode state**
    - Your selected geohash channel, bookmarks, teleport flags, and bookmark display names are stored locally so the UI can restore them.
    - Per-geohash Nostr identities are derived locally from a device seed stored in the keychain.
-   - bitchat does not persist exact latitude or longitude to disk. In **Offline Crew Mode**, opt-in encrypted crew GPS pins are kept in RAM only (`CrewRadarStore`), expire automatically after each beacon's TTL (default 30 minutes), and are cleared immediately on Stealth Mode, leaving the group, or panic wipe.
+   - bitchat does not persist exact latitude or longitude to disk. In **Offline Crew Mode**, opt-in encrypted crew GPS pins are kept in RAM only (`CrewRadarStore`), expire automatically after each beacon's TTL (2 minutes for pins sent by this version, at most 1 hour for pins from other versions), and are cleared immediately on Stealth Mode, leaving the group, or panic wipe. While the Crew Radar is open, your own position is also held in RAM to center the radar on you. It is not sent to anyone unless you share it.
 
 9. **Opt-in Background Notifications state (Everyday Mode only)**
    - Your Apple Push Notification service (APNs) device token is stored in the system keychain as a device-only item.
@@ -96,17 +96,19 @@ Noise identity keys can persist across sessions; do not treat them as anonymous 
 
 - **Ultra Wideband (`NearbyInteraction`, opt-in, off by default):** When enabled in Everyday Mode, bitchat exchanges `NIDiscoveryToken` data strictly inside an established Noise XX session (never in cleartext Bluetooth announcements) so nearby peers can measure centimeter-accurate distance and relative direction for indoor GPS-free Crew Radar or speed-of-light **Point-to-Verify** (confirmed with a Noise-bound 6-digit Short Authentication String). UWB ranging is hard-disabled in Stealth Mode.
 - **Direct Peer-to-Peer Wi-Fi (AWDL / Bonjour, Everyday Mode):** When enabled in Everyday Mode and sending private encrypted media ≥ 16 KiB (up to 1 MiB) to a Noise-authenticated peer that advertises the capability, sender and receiver negotiate a fresh 256-bit ChaCha20-Poly1305 transfer key and a single-use random 64-bit Bonjour service token (`bc-<16 hex>` on `_bitchat-bulk._tcp`) inside Noise. The receiver proves possession of the key via HMAC-SHA256 before confirming link readiness and streaming ciphertext directly over local peer-to-peer Wi-Fi without internet; the ephemeral Bonjour advertisement stops as soon as the peer connects (no persistent device identifier is advertised) and falls back automatically to Bluetooth LE on decline, connection failure, or timeout. P2P Wi-Fi bursts are hard-disabled in Stealth Mode.
-- **BLE-Attached LoRa Bridge (Meshtastic / RNode KISS, opt-in, off by default):** When you enable the LoRa bridge in Everyday Mode and pair an external Bluetooth LE Meshtastic or RNode radio, bitchat relays admitted compact packets (encrypted group SOS/Crew pins, Noise-sealed courier envelopes, compact encrypted DMs, and compact public mesh messages/notices) over your paired LoRa radio under a rolling 60-second airtime budget. Private traffic remains end-to-end encrypted; public mesh traffic remains public to anyone listening on the LoRa channel. The LoRa bridge is hard-disabled in Stealth Mode.
+- **BLE-Attached LoRa Bridge (Meshtastic / RNode KISS, opt-in, off by default):** When you enable the LoRa bridge in Everyday Mode and pair an external Bluetooth LE Meshtastic or RNode radio, bitchat relays admitted compact packets (encrypted group SOS/Crew pins, with at most one live pin per minute and sender, Noise-sealed courier envelopes, compact encrypted DMs, and compact public mesh messages/notices) over your paired LoRa radio under a rolling 60-second airtime budget. Private traffic remains end-to-end encrypted; public mesh traffic remains public to anyone listening on the LoRa channel. The LoRa bridge is hard-disabled in Stealth Mode.
 
 ### With Private Group Members (Including Offline Crew Mode)
 
 Private group members receive the group's name, roster, co-admin list, key epoch, and encrypted group traffic needed to participate. Group messages are confidential to devices holding the current group key, subject to the security of those devices and members.
 
-If a private group uses **Offline Crew Mode** and you explicitly opt in to share your Crew Radar pin or attach your location to a Crew Check-In (Safe, Moving, Meetup, SOS):
+If a private group uses **Offline Crew Mode** and you explicitly turn on live location sharing for that group (your Crew Check-Ins — Safe, Moving, Meetup, Need help, SOS — then carry your location too):
 
-- Your device transmits exact GPS coordinates (latitude and longitude to microdegree precision), accuracy in meters, optional compass heading, optional battery percentage, and a beacon lifetime (default 30 minutes) inside an end-to-end encrypted, sender-signed `GroupMessageEnvelope` (ChaCha20-Poly1305 under the current group key).
+- Your device transmits exact GPS coordinates (latitude and longitude to microdegree precision), accuracy in meters, optional compass heading, optional battery percentage, and a beacon lifetime (up to 2 minutes) inside an end-to-end encrypted, sender-signed `GroupMessageEnvelope` (ChaCha20-Poly1305 under the current group key).
 - Encrypted group packets are broadcast over nearby Bluetooth mesh and fanned out over Nostr (inside per-member `kind 1059` gift wraps) so offline or remote group members can receive them. Only devices holding the current group key can decrypt the coordinates; Nostr relays and the push gateway cannot read them.
 - Crew Check-In status text (for example, `"Safe · 85%"`, without coordinates) is appended to the private group chat timeline.
+- You choose how long to share: 1, 3, or 8 hours, or until you stop. While you share, your device sends a new pin about every 10 seconds. After you stop, your last pin disappears from the crew's radar within 2 minutes. Sharing is never restored after the app is quit or restarted.
+- Live sharing continues while the app is in the background or the screen is locked. iOS then shows its location indicator, and, where Live Activities are allowed, bitchat shows one with the time left and a Stop button. The Live Activity never contains coordinates, and it leaves out the crew's name when you hide message previews. Relay connections stay open for as long as you share.
 - Crew location capture and transmission are strictly opt-in per group and hard-disabled in Stealth Mode.
 
 ### With the Optional Push Notification Gateway (Operated by Permissionless Tech)
@@ -154,10 +156,10 @@ Tor routing can also be toggled independently in Everyday Mode's Connectivity se
 
 ## Location and Apple Services
 
-Location permission is optional and requested as when-in-use access. It is used to compute geohash channels, bridge rendezvous cells, nearby place labels, and opt-in end-to-end encrypted Offline Crew Mode pins.
+Location permission is optional and requested as when-in-use access. It is used to compute geohash channels, bridge rendezvous cells, nearby place labels, your own position on an open Crew Radar, and opt-in end-to-end encrypted Offline Crew Mode pins. bitchat reads your location in the background only while you share it live with a crew. Positions read for the Crew Radar are not sent to Apple's geocoder.
 
 - Public mesh chats, geohash channels, Place Feed posts, and mesh bridge announcements never include exact coordinates.
-- Exact GPS coordinates are transmitted **only** when you explicitly opt in to Offline Crew Mode location sharing or attach your location to a Crew Check-In inside a private group; those coordinates are end-to-end encrypted to current group members, kept in RAM only, auto-expired after their TTL (default 30 minutes), and hard-disabled in Stealth Mode.
+- Exact GPS coordinates are transmitted **only** while you explicitly share your live location with a private group in Offline Crew Mode; those coordinates are end-to-end encrypted to current group members, kept in RAM only, auto-expired after their TTL (up to 2 minutes), and hard-disabled in Stealth Mode.
 - A selected geohash can still reveal an approximate area to peers and relays.
 - When bitchat asks the operating system for a friendly place name, Apple's `CLGeocoder` service may process the location under Apple's privacy terms.
 - When Background Notifications are enabled, Apple's Push Notification service (APNs) delivers push wake-ups under Apple's privacy terms.
@@ -187,7 +189,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 ## Data Retention Summary
 
-- **In-memory public timelines, active connections, Offline Crew Mode pins, and Tri-Band Radio runtime state:** until the app closes, state is cleared, or (for Crew GPS pins) the beacon's TTL expires (default 30 minutes) or (for UWB samples) 10 seconds elapse.
+- **In-memory public timelines, active connections, Offline Crew Mode pins, and Tri-Band Radio runtime state:** until the app closes, state is cleared, or (for Crew GPS pins) the beacon's TTL expires (up to 2 minutes for pins sent by this version) or (for UWB samples) 10 seconds elapse.
 - **Encrypted private chat history and learned 1:1 Nostr peer routes (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only, for chat history), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
 - **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.

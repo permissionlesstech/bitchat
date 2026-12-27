@@ -99,7 +99,7 @@ struct AppRuntimeDependencies {
         await TorManager.shared.awaitReady(timeout: timeout)
     }
     #if os(iOS)
-    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
+    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefreshForBackground() }
     #endif
     var isApplicationBackgrounded: () -> Bool = {
         #if os(iOS)

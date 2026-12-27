@@ -59,4 +59,16 @@ final class AppInfoPlistContractTests: XCTestCase {
             "NSPhotoLibraryAddUsageDescription is required when ImagePreviewView ShareLink saves images to Photos."
         )
     }
+
+    func test_infoPlistAllowsSharingLiveLocationInTheBackground() throws {
+        let plist = try loadAppInfoPlist()
+        let modes = try XCTUnwrap(plist["UIBackgroundModes"] as? [String])
+        XCTAssertTrue(
+            modes.contains("location"),
+            "Without it, CoreLocation raises an exception once a crew share asks for background updates."
+        )
+        XCTAssertEqual(plist["NSSupportsLiveActivities"] as? Bool, true)
+        let purpose = try XCTUnwrap(plist["NSLocationWhenInUseUsageDescription"] as? String)
+        XCTAssertTrue(purpose.contains("background"))
+    }
 }

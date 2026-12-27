@@ -457,6 +457,9 @@ final class GossipSyncManager: @unchecked Sendable {
             // Carried and served like public chat so offline members get BLE
             // backfill on reconnect, but kept in memory only: Crew Radar pins and
             // located check-ins carry exact coordinates, which the privacy policy keeps in RAM.
+            // Live pins are not carried at all: one comes every 10 seconds and is out of
+            // date within two minutes, so they would only push the crew's chat out of here.
+            if GroupMessageEnvelope.decode(packet.payload)?.isSilentTelemetry == true { return }
             let (idHex, entry) = Self.makeEntry(packet)
             groupMessages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.groupMessageCapacity), byteBudget: config.groupMessageByteBudget)
         case .prekeyBundle:

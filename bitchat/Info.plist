@@ -63,7 +63,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>bitchat uses the camera to scan QR codes to verify peers or add friends, and to take photos to share in mesh chats.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>bitchat uses your location to compute optional geohash channels, bridge cells, nearby place labels, and opt-in end-to-end encrypted Crew Radar pins.</string>
+	<string>bitchat uses your location to compute optional geohash channels, bridge cells, nearby place labels, and opt-in end-to-end encrypted Crew Radar pins. While you share your live location with a crew, it is also used in the background.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>bitchat uses the microphone while you record voice notes or hold live push-to-talk, then sends that audio to your selected mesh conversation.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -82,12 +82,15 @@
 	<array>
 		<string>chat.bitchat.refresh</string>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
 		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
 		<string>fetch</string>
+		<string>location</string>
 		<string>push-to-talk</string>
 		<string>remote-notification</string>
 	</array>

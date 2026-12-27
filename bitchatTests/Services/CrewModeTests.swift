@@ -273,7 +273,7 @@ struct CrewModeTests {
             toLon: -122.4194
         )
         #expect(vec.distanceMeters > 100 && vec.distanceMeters < 125)
-        #expect(vec.cardinalDirection == "N")
+        #expect(CrewRadarText.direction(vec.bearingDegrees) == "north")
 
         store.wipe()
         #expect(store.activePins(for: groupID).isEmpty)
@@ -294,7 +294,7 @@ struct CrewModeTests {
             timestamp: clock
         )
         #expect(store.activePins(for: groupID).first?.location != nil)
-        #expect(store.nextExpiryDate(for: groupID) == clock.addingTimeInterval(60))
+        #expect(store.nextOverallExpiryDate() == clock.addingTimeInterval(60))
 
         // Advance past the 60s coordinate TTL and send a check-in without coordinates
         clock = clock.addingTimeInterval(65)
@@ -312,13 +312,13 @@ struct CrewModeTests {
         #expect(pins.first?.checkIn?.status == .safe)
         // Expired coordinate must NOT be revived or extended by a later check-in
         #expect(pins.first?.location == nil)
-        #expect(store.nextExpiryDate(for: groupID) == clock.addingTimeInterval(1800))
+        #expect(store.nextOverallExpiryDate() == clock.addingTimeInterval(1800))
 
-        // Advance past check-in TTL -> pruneExpired clears the pin and nextExpiryDate becomes nil
+        // Advance past check-in TTL -> pruneExpired clears the pin and nextOverallExpiryDate becomes nil
         clock = clock.addingTimeInterval(1801)
         store.pruneExpired()
         #expect(store.activePins(for: groupID).isEmpty)
-        #expect(store.nextExpiryDate(for: groupID) == nil)
+        #expect(store.nextOverallExpiryDate() == nil)
     }
 
     @Test @MainActor func crewRadarStoreSyncsCoordinateCaptureAcrossSharingLifecycle() {
@@ -330,114 +330,34 @@ struct CrewModeTests {
         let groupB = Data(repeating: 0xB2, count: 16)
         let nonSharingGroup = Data(repeating: 0xC3, count: 16)
 
-        store.setLocationSharing(true, for: groupA)
+        store.startSharing(for: .oneHour, with: groupA)
         #expect(captureStates == [true])
 
-        store.setLocationSharing(true, for: groupB)
+        store.startSharing(for: .oneHour, with: groupB)
         #expect(captureStates.last == true)
 
         // Disabling one group keeps capture active while another group remains sharing.
-        store.setLocationSharing(false, for: groupA)
-        #expect(store.sharingGroupIDs == [groupB])
+        store.stopSharing(with: groupA)
+        #expect(Array(store.sharesByGroupID.keys) == [groupB])
         #expect(captureStates.last == true)
 
         // Removing an unrelated non-sharing group leaves sharing and capture untouched.
         let countBeforeUnrelatedRemove = captureStates.count
         store.removeGroup(nonSharingGroup)
         #expect(captureStates.count == countBeforeUnrelatedRemove)
-        #expect(store.sharingGroupIDs == [groupB])
+        #expect(Array(store.sharesByGroupID.keys) == [groupB])
 
         // Removing the last sharing group disables capture.
         store.removeGroup(groupB)
-        #expect(store.sharingGroupIDs.isEmpty)
+        #expect(store.sharesByGroupID.isEmpty)
         #expect(captureStates.last == false)
 
         // Wiping clears sharing and disables capture.
-        store.setLocationSharing(true, for: groupA)
+        store.startSharing(for: .oneHour, with: groupA)
         #expect(captureStates.last == true)
         store.wipe()
-        #expect(store.sharingGroupIDs.isEmpty)
+        #expect(store.sharesByGroupID.isEmpty)
         #expect(captureStates.last == false)
-    }
-
-    @Test @MainActor func crewRadarPinBroadcastOutcomeHandlesAllPermissionStatesAndStealth() {
-        // Denied and restricted never stall waiting for a GPS fix.
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .denied,
-                hasFreshBeacon: false
-            ) == .permissionDenied
-        )
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .denied,
-                hasFreshBeacon: true
-            ) == .permissionDenied
-        )
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .restricted,
-                hasFreshBeacon: false
-            ) == .permissionDenied
-        )
-
-        // Undetermined waits for the system prompt and first fix.
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .notDetermined,
-                hasFreshBeacon: false
-            ) == .waitForFix
-        )
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .notDetermined,
-                hasFreshBeacon: true
-            ) == .waitForFix
-        )
-
-        // Authorized sends immediately only when a fresh beacon exists; otherwise waits.
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .authorized,
-                hasFreshBeacon: true
-            ) == .sendImmediately
-        )
-        #expect(
-            CrewRadarSheetView.resolvePinBroadcast(
-                isStealthMode: false,
-                permissionState: .authorized,
-                hasFreshBeacon: false
-            ) == .waitForFix
-        )
-
-        // Stealth Mode always disables pin broadcasts regardless of permission state.
-        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
-            #expect(
-                CrewRadarSheetView.resolvePinBroadcast(
-                    isStealthMode: true,
-                    permissionState: state,
-                    hasFreshBeacon: true
-                ) == .disabledInStealth
-            )
-        }
-    }
-
-    @Test @MainActor func crewRadarDeniedLocationNoticeMatchesPermissionAndStealth() {
-        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .denied))
-        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .restricted))
-        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .notDetermined))
-        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .authorized))
-
-        // Stealth Mode suppresses the location-settings prompt because sharing is hard-disabled.
-        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
-            #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: true, permissionState: state))
-        }
     }
 
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {

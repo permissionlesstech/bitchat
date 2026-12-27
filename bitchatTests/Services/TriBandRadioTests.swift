@@ -882,7 +882,7 @@ struct UWBRangingServiceTests {
 
         let expectedExpiry = t0.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
         #expect(store.nextOverallExpiryDate() == expectedExpiry)
-        #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == expectedExpiry)
+        #expect(store.nextOverallExpiryDate() == expectedExpiry)
         #expect(store.activeUWBSample(forFingerprint: memberFP) == sample)
 
         // Wait until the store's autonomous expiry scheduler arms for the 10 s UWB TTL.
@@ -908,7 +908,7 @@ struct UWBRangingServiceTests {
         #expect(store.uwbSamplesByFingerprint.isEmpty)
         #expect(store.activeUWBSample(forFingerprint: memberFP) == nil)
         #expect(store.nextOverallExpiryDate() == nil)
-        #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == nil)
+        #expect(store.nextOverallExpiryDate() == nil)
         #expect(publishedSnapshots.last?.isEmpty == true)
     }
 
@@ -2385,6 +2385,46 @@ struct LoRaBridgeServiceTests {
         let seventhPacket = BitchatPacket.from(seventhRaw)!
         #expect(seventhPacket.type == MessageType.groupMessage.rawValue)
         #expect(seventhPacket.payload == Data("CRITICAL-SOS".utf8))
+    }
+
+    /// A LoRa link has no airtime for a live share's pin every 10 seconds, and a
+    /// pin must never delay someone's words.
+    @Test func liveCrewPinsCrossLoRaOnceAMinutePerSenderBehindGroupChat() throws {
+        var now = Date(timeIntervalSince1970: 1_765_000_000)
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, now: { now }, userDefaults: makeIsolatedDefaults())
+        bridge.scheduleDrain = { _, _ in }
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "radio-1")
+
+        func pin(from sender: UInt8, at offset: UInt64, isLive: Bool = true) throws -> BitchatPacket {
+            BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data(repeating: sender, count: 8),
+                recipientID: nil,
+                timestamp: 1_765_000_000_000 + offset,
+                payload: try GroupMessageEnvelope(
+                    groupID: Data(repeating: 1, count: 16),
+                    epoch: 1,
+                    nonce: Data(repeating: 2, count: 12),
+                    ciphertext: Data(repeating: 3, count: 64),
+                    isSilentTelemetry: isLive
+                ).encode(),
+                signature: nil,
+                ttl: 5
+            )
+        }
+
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 0)))
+        now = now.addingTimeInterval(10)
+        #expect(!bridge.enqueueForLoRaBridge(try pin(from: 1, at: 10_000)))
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 2, at: 10_001)))
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 10_002, isLive: false)))
+        now = now.addingTimeInterval(51)
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 61_000)))
+
+        #expect(LoRaRelayPolicy.isLivePin(try pin(from: 1, at: 0)))
+        #expect(!LoRaRelayPolicy.isLivePin(try pin(from: 1, at: 0, isLive: false)))
     }
 
     @Test func loraReassemblySurvivesMultiWindowLongFastAirtimeSchedule() throws {

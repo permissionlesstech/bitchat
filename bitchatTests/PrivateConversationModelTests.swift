@@ -291,7 +291,7 @@ struct PrivateConversationModelTests {
                 checkIn: nil,
                 timestamp: Date()
             )
-            CrewRadarStore.shared.setLocationSharing(true, for: groupID)
+            CrewRadarStore.shared.startSharing(for: .oneHour, with: groupID)
             #expect(!CrewRadarStore.shared.pinsByGroupID.isEmpty)
             #expect(CrewRadarStore.shared.isSharingLocation(for: groupID))
 
