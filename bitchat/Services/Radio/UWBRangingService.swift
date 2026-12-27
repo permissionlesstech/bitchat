@@ -302,6 +302,7 @@ final class UWBRangingService {
     static let maxActiveSessions = 6
     static let defaultTokenExchangeTimeoutSeconds: TimeInterval = 8.0
     static let defaultPostConfirmSessionGraceSeconds: TimeInterval = 5.0
+    static let defaultCrewRadarRetryDelaySeconds: TimeInterval = 1.5
 
     private struct PeerSessionMeta {
         var purpose: UWBRangingPurpose
@@ -333,6 +334,7 @@ final class UWBRangingService {
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let tokenExchangeTimeoutSeconds: TimeInterval
     @ObservationIgnored private let postConfirmSessionGraceSeconds: TimeInterval
+    @ObservationIgnored private let crewRadarRetryDelaySeconds: TimeInterval
     @ObservationIgnored private var sessions: [PeerID: PeerSessionMeta] = [:]
     @ObservationIgnored private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
     private static let crewRadarPublishMinInterval: TimeInterval = 0.10
@@ -340,6 +342,7 @@ final class UWBRangingService {
     @ObservationIgnored private var authorizedProximityVerifyPeer: PeerID?
     @ObservationIgnored private var tokenExchangeTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var crewRadarRetryTasks: [PeerID: Task<Void, Never>] = [:]
     @ObservationIgnored private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
@@ -381,7 +384,8 @@ final class UWBRangingService {
         now: @escaping () -> Date = Date.init,
         userDefaults: UserDefaults = .standard,
         tokenExchangeTimeoutSeconds: TimeInterval = UWBRangingService.defaultTokenExchangeTimeoutSeconds,
-        postConfirmSessionGraceSeconds: TimeInterval = UWBRangingService.defaultPostConfirmSessionGraceSeconds
+        postConfirmSessionGraceSeconds: TimeInterval = UWBRangingService.defaultPostConfirmSessionGraceSeconds,
+        crewRadarRetryDelaySeconds: TimeInterval = UWBRangingService.defaultCrewRadarRetryDelaySeconds
     ) {
         if let backend {
             self.backend = backend
@@ -396,12 +400,16 @@ final class UWBRangingService {
         self.userDefaults = userDefaults
         self.tokenExchangeTimeoutSeconds = tokenExchangeTimeoutSeconds
         self.postConfirmSessionGraceSeconds = postConfirmSessionGraceSeconds
+        self.crewRadarRetryDelaySeconds = crewRadarRetryDelaySeconds
         self.isEnabled = TriBandRadioSettings.isUWBEnabled(in: userDefaults)
     }
 
     deinit {
         tokenExchangeTimeoutTask?.cancel()
         for task in postConfirmCleanupTasks.values {
+            task.cancel()
+        }
+        for task in crewRadarRetryTasks.values {
             task.cancel()
         }
     }
@@ -459,6 +467,15 @@ final class UWBRangingService {
             return false
         }
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
+        // If no reciprocal token arrived yet, schedule one bounded retry with a
+        // fresh NISession token so mixed-version peers without nonce recovery
+        // (whose awaiting Subcase A consumes our first token without replying)
+        // enter Subcase B on the fresh token and reciprocate.
+        if sessions[shortPeer]?.purpose == .crewRadar,
+           sessions[shortPeer]?.remoteTokenData == nil,
+           sessions[shortPeer]?.localNonce == localNonce {
+            scheduleCrewRadarRetry(for: shortPeer, groupID: groupID, awaitingNonce: localNonce)
+        }
         return true
     }
 
@@ -605,6 +622,7 @@ final class UWBRangingService {
     func stopSession(for peerID: PeerID, notifyPeer: Bool = true) {
         let shortPeer = peerID.toShort()
         postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
+        crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
         let existed = sessions.removeValue(forKey: shortPeer) != nil
         backend.invalidateSession(for: shortPeer)
         activeSessionPeers.remove(shortPeer)
@@ -637,6 +655,10 @@ final class UWBRangingService {
             task.cancel()
         }
         postConfirmCleanupTasks.removeAll()
+        for task in crewRadarRetryTasks.values {
+            task.cancel()
+        }
+        crewRadarRetryTasks.removeAll()
         let peers = Array(sessions.keys)
         for peer in peers {
             stopSession(for: peer, notifyPeer: notifyPeers)
@@ -783,19 +805,20 @@ final class UWBRangingService {
             // Require matching purpose so an awaiting Crew Radar session does not
             // swallow an inbound Point-to-Verify upgrade.
             // When the peer's `.crewRadar` message is a fresh initiation (`inReplyToNonce == nil`)
-            // carrying a `challengeNonce` (e.g. our earlier offer was refused before
-            // consent, dropped on BLE, or cleared across UWB/privacy toggles, or both
+            // (e.g. our earlier offer was refused before consent, dropped on BLE,
+            // cleared across UWB/privacy toggles, sent by a legacy peer, or both
             // sides started simultaneously), send one reciprocal reply echoing
-            // `payload.challengeNonce` and `payload.groupID` so the peer converges on a
-            // mutually authorized group. Reciprocal replies carry `inReplyToNonce != nil`
-            // and terminate without further echoing (also preserving 2-message termination
-            // for legacy peers that omit `challengeNonce`).
+            // `payload.challengeNonce` (if present) and `payload.groupID` so the peer
+            // converges on a mutually authorized group. Reciprocal replies carry
+            // `inReplyToNonce != nil` and terminate without further echoing (and a
+            // legacy peer that already holds our token drops duplicates in Subcase B).
             if existing.remoteTokenData == nil, existing.purpose == payload.purpose {
                 guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
                     SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
                     stopSession(for: shortPeer, notifyPeer: false)
                     return
                 }
+                crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
                 existing.remoteTokenData = payload.discoveryTokenData
                 existing.remoteTimestampMs = payload.timestampMs
                 sessions[shortPeer] = existing
@@ -820,12 +843,11 @@ final class UWBRangingService {
                     }
                 } else if existing.purpose == .crewRadar,
                           payload.inReplyToNonce == nil,
-                          let initiatorNonce = payload.challengeNonce,
                           let reply = UWBHandshakePayload(
                               purpose: .crewRadar,
                               discoveryTokenData: existing.localTokenData,
                               challengeNonce: nil,
-                              inReplyToNonce: initiatorNonce,
+                              inReplyToNonce: payload.challengeNonce,
                               groupID: payload.groupID,
                               timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
                           ) {
@@ -876,6 +898,7 @@ final class UWBRangingService {
             }
 
             postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
+            crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
             existing.purpose = payload.purpose
             existing.localNonce = replyNonce
             existing.remoteTokenData = payload.discoveryTokenData
@@ -1019,6 +1042,40 @@ final class UWBRangingService {
         }
     }
 
+    private func scheduleCrewRadarRetry(for shortPeer: PeerID, groupID: Data, awaitingNonce: Data) {
+        crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
+        let delayNs = UInt64(max(0.02, crewRadarRetryDelaySeconds) * 1_000_000_000)
+        crewRadarRetryTasks[shortPeer] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self else { return }
+            self.crewRadarRetryTasks.removeValue(forKey: shortPeer)
+            guard let session = self.sessions[shortPeer],
+                  session.purpose == .crewRadar,
+                  session.remoteTokenData == nil,
+                  session.localNonce == awaitingNonce else {
+                return
+            }
+            guard self.shouldAdvertiseCapability,
+                  !(self.isPeerBlocked?(shortPeer) ?? false),
+                  self.peerSupportsUWB?(shortPeer) ?? false,
+                  self.hasEstablishedNoiseSession?(shortPeer) ?? true,
+                  self.isPeerAuthorizedForCrewRanging?(shortPeer, groupID) ?? true else {
+                return
+            }
+            let retryNonce = Self.randomNonce()
+            guard let prepared = self.prepareSession(
+                for: shortPeer,
+                purpose: .crewRadar,
+                groupID: groupID,
+                challengeNonce: retryNonce
+            ) else {
+                return
+            }
+            self.recordRetiredNonce(awaitingNonce, for: shortPeer)
+            self.sendHandshakePayload?(prepared.handshakeData, shortPeer)
+        }
+    }
+
     private func prepareSession(
         for peerID: PeerID,
         purpose: UWBRangingPurpose,
@@ -1027,6 +1084,7 @@ final class UWBRangingService {
         inReplyToNonce: Data? = nil
     ) -> (localToken: Data, handshakeData: Data)? {
         postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
+        crewRadarRetryTasks.removeValue(forKey: peerID)?.cancel()
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
             if let oldest = sessions.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {

@@ -30,6 +30,7 @@ private final class MockUWBBackend: UWBSessionBackend {
     var isHardwareSupported: Bool = true
     var supportsDirectionMeasurement: Bool = true
     var tokenToReturn = Data("mock-uwb-token-bytes-0123456789".utf8)
+    var tokenGenerator: (() -> Data)?
     var runSessionSucceeds: Bool = true
 
     private(set) var createdPeers: [PeerID] = []
@@ -63,7 +64,7 @@ private final class MockUWBBackend: UWBSessionBackend {
         createdPeers.append(peerID)
         updateHandlers[peerID] = onUpdate
         invalidationHandlers[peerID] = onInvalidated
-        return tokenToReturn
+        return tokenGenerator?() ?? tokenToReturn
     }
 
     @discardableResult
@@ -1759,7 +1760,9 @@ struct UWBRangingServiceTests {
         #expect(aToBCount == 1)
         #expect(bToACount == 1)
 
-        // 3. Legacy peer omitting challengeNonce on simultaneous start terminates in 2 messages.
+        // 3. Legacy peer omitting challengeNonce while we are awaiting: we run its token and
+        //    send one reciprocal reply (inReplyToNonce: nil) so late-opening legacy peers also
+        //    converge; if the legacy peer already holds our token its Subcase B ignores duplicates.
         alice.stopAllSessions(notifyPeers: false)
         queue.removeAll()
         aToBCount = 0
@@ -1775,9 +1778,217 @@ struct UWBRangingServiceTests {
             timestampMs: 1_765_000_006_000
         ))
         alice.handleInboundHandshakePayload(legacyInit.encode(), from: bobID)
-        #expect(queue.isEmpty)
-        #expect(aToBCount == 1)
+        #expect(queue.count == 1)
+        #expect(aToBCount == 2)
+        let legacyReply = try #require(UWBHandshakePayload.decode(queue[0].1))
+        #expect(legacyReply.purpose == .crewRadar)
+        #expect(legacyReply.discoveryTokenData == Data("alice-crew-token".utf8))
+        #expect(legacyReply.groupID == group1)
+        #expect(legacyReply.inReplyToNonce == nil)
         #expect(backendA.ranPeers.last?.1 == Data("legacy-bob-token".utf8))
+    }
+
+    @Test func mixedVersionLegacyCrewRadarConvergesInBothDirectionsAndCancelsRetryOnTeardown() async throws {
+        // Faithfully simulates a pre-nonce-recovery peer (`18cfe41` behavior):
+        // - outbound `.crewRadar` omits `challengeNonce`
+        // - awaiting Subcase A (`remoteToken == nil`) consumes an inbound token without replying
+        // - active Subcase B (`remoteToken != nil`) replies with `inReplyToNonce: payload.challengeNonce`
+        //   when `discoveryTokenData` changes, and drops duplicate tokens.
+        @MainActor
+        final class LegacyCrewRadarPeer {
+            let localToken: Data
+            var remoteToken: Data?
+            var hasSession = false
+            var authorizedGroups: Set<Data>
+            var ranTokens: [Data] = []
+            var sentPayloads: [Data] = []
+            var onSend: ((Data) -> Void)?
+
+            init(localToken: Data, authorizedGroups: Set<Data>) {
+                self.localToken = localToken
+                self.authorizedGroups = authorizedGroups
+            }
+
+            func start(groupID: Data, timestampMs: UInt64) throws {
+                hasSession = true
+                remoteToken = nil
+                let payload = try #require(UWBHandshakePayload(
+                    purpose: .crewRadar,
+                    discoveryTokenData: localToken,
+                    challengeNonce: nil,
+                    inReplyToNonce: nil,
+                    groupID: groupID,
+                    timestampMs: timestampMs
+                ))
+                let encoded = payload.encode()
+                sentPayloads.append(encoded)
+                onSend?(encoded)
+            }
+
+            func receive(_ raw: Data, timestampMs: UInt64) {
+                guard let payload = UWBHandshakePayload.decode(raw),
+                      payload.purpose == .crewRadar,
+                      let groupID = payload.groupID,
+                      authorizedGroups.contains(groupID) else {
+                    return
+                }
+                if hasSession {
+                    if remoteToken == nil {
+                        // Legacy Subcase A: runs remote token without sending a reply.
+                        remoteToken = payload.discoveryTokenData
+                        ranTokens.append(payload.discoveryTokenData)
+                        return
+                    }
+                    // Legacy Subcase B: reciprocates only on a fresh discovery token with inReplyToNonce == nil.
+                    guard payload.inReplyToNonce == nil,
+                          remoteToken != payload.discoveryTokenData else {
+                        return
+                    }
+                    remoteToken = payload.discoveryTokenData
+                    ranTokens.append(payload.discoveryTokenData)
+                } else {
+                    hasSession = true
+                    remoteToken = payload.discoveryTokenData
+                    ranTokens.append(payload.discoveryTokenData)
+                }
+                if let reply = UWBHandshakePayload(
+                    purpose: .crewRadar,
+                    discoveryTokenData: localToken,
+                    challengeNonce: nil,
+                    inReplyToNonce: payload.challengeNonce,
+                    groupID: groupID,
+                    timestampMs: timestampMs
+                ) {
+                    let encoded = reply.encode()
+                    sentPayloads.append(encoded)
+                    onSend?(encoded)
+                }
+            }
+        }
+
+        let legacyID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let groupID = Data(repeating: 0x45, count: 16)
+
+        // 1. Legacy peer opens first (updated peer refuses before consent); updated peer opens once
+        //    later -> first initiation populates legacy Subcase A silently; bounded fresh-token retry
+        //    hits legacy Subcase B, which replies echoing retryNonce so both sides converge automatically.
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        var tokenCounter = 0
+        let updatedBackend = MockUWBBackend()
+        updatedBackend.tokenGenerator = {
+            tokenCounter += 1
+            return Data("updated-token-\(tokenCounter)".utf8)
+        }
+        let updated = UWBRangingService(
+            backend: updatedBackend,
+            userDefaults: defaults,
+            crewRadarRetryDelaySeconds: 0.03
+        )
+        updated.setEnabled(true)
+
+        var updatedConsented = false
+        updated.hasEstablishedNoiseSession = { _ in true }
+        updated.peerSupportsUWB = { _ in true }
+        updated.isPeerAuthorizedForCrewRanging = { peer, gid in
+            updatedConsented && peer == legacyID && gid == groupID
+        }
+
+        let legacy = LegacyCrewRadarPeer(
+            localToken: Data("legacy-token-1".utf8),
+            authorizedGroups: [groupID]
+        )
+
+        var updatedSent: [Data] = []
+        legacy.onSend = { payload in
+            updated.handleInboundHandshakePayload(payload, from: legacyID)
+        }
+        updated.sendHandshakePayload = { payload, _ in
+            updatedSent.append(payload)
+            legacy.receive(payload, timestampMs: 1_765_000_100_000)
+        }
+
+        try legacy.start(groupID: groupID, timestampMs: 1_765_000_000_000)
+        #expect(updatedBackend.ranPeers.isEmpty)
+        #expect(legacy.ranTokens.isEmpty)
+
+        updatedConsented = true
+        #expect(updated.startCrewRanging(with: legacyID, groupID: groupID))
+        // Immediately after first send: legacy consumed token-1 silently in Subcase A, updated still awaits.
+        #expect(legacy.ranTokens == [Data("updated-token-1".utf8)])
+        #expect(updatedBackend.ranPeers.isEmpty)
+
+        let converged = await TestHelpers.waitUntil {
+            updatedBackend.ranPeers.last?.1 == Data("legacy-token-1".utf8)
+                && legacy.ranTokens.last == Data("updated-token-2".utf8)
+        }
+        #expect(converged)
+        #expect(updatedSent.count == 2)
+        #expect(legacy.sentPayloads.count == 2)
+
+        // A delayed reply echoing the retired pre-retry nonce must be ignored.
+        let firstInitNonce = try #require(UWBHandshakePayload.decode(updatedSent[0])?.challengeNonce)
+        let staleReply = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("stale-legacy-token".utf8),
+            challengeNonce: nil,
+            inReplyToNonce: firstInitNonce,
+            groupID: groupID,
+            timestampMs: 1_765_000_200_000
+        ))
+        let ranBeforeStale = updatedBackend.ranPeers.count
+        updated.handleInboundHandshakePayload(staleReply.encode(), from: legacyID)
+        #expect(updatedBackend.ranPeers.count == ranBeforeStale)
+
+        // 2. Reverse direction: updated peer opens first (offer lost on BLE), then legacy peer opens
+        //    later -> updated peer's Subcase A runs legacy token and immediately replies so legacy converges.
+        updated.stopAllSessions(notifyPeers: false)
+        updatedSent.removeAll()
+        let legacy2 = LegacyCrewRadarPeer(
+            localToken: Data("legacy-token-2".utf8),
+            authorizedGroups: [groupID]
+        )
+        var dropFirstOffer = true
+        legacy2.onSend = { payload in
+            updated.handleInboundHandshakePayload(payload, from: legacyID)
+        }
+        updated.sendHandshakePayload = { payload, _ in
+            updatedSent.append(payload)
+            if dropFirstOffer {
+                dropFirstOffer = false
+                return
+            }
+            legacy2.receive(payload, timestampMs: 1_765_000_300_000)
+        }
+        #expect(updated.startCrewRanging(with: legacyID, groupID: groupID))
+        #expect(legacy2.ranTokens.isEmpty)
+        let ranBeforeReverse = updatedBackend.ranPeers.count
+        try legacy2.start(groupID: groupID, timestampMs: 1_765_000_250_000)
+        #expect(updatedBackend.ranPeers.count == ranBeforeReverse + 1)
+        #expect(updatedBackend.ranPeers.last?.1 == Data("legacy-token-2".utf8))
+        #expect(legacy2.ranTokens.count == 1)
+        #expect(legacy2.ranTokens.first == Data("updated-token-3".utf8))
+
+        // 3. Pending retry is cancelled when authorization is revoked before delay,
+        //    and sends at most one bounded retry when unanswered while still authorized.
+        updated.stopAllSessions(notifyPeers: false)
+        updatedSent.removeAll()
+        updated.sendHandshakePayload = { payload, _ in updatedSent.append(payload) }
+        #expect(updated.startCrewRanging(with: legacyID, groupID: groupID))
+        #expect(updatedSent.count == 1)
+        updatedConsented = false
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(updatedSent.count == 1)
+        updated.stopAllSessions(notifyPeers: false)
+
+        updatedConsented = true
+        updatedSent.removeAll()
+        #expect(updated.startCrewRanging(with: legacyID, groupID: groupID))
+        let retriedOnce = await TestHelpers.waitUntil { updatedSent.count == 2 }
+        #expect(retriedOnce)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(updatedSent.count == 2)
+        updated.stopAllSessions(notifyPeers: false)
     }
 
     @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {
