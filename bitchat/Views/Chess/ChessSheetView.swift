@@ -31,6 +31,7 @@ struct ChessSheetView: View {
                     session: session,
                     localNickname: localNickname,
                     manager: manager,
+                    onOpenMatch: { openMatchID = $0 },
                     onBackToLobby: { openMatchID = nil },
                     onBackToChat: { dismiss() }
                 )
@@ -398,6 +399,7 @@ struct ChessMatchView: View {
     let session: ChessMatchSession
     let localNickname: String
     var manager: ChessSessionManager
+    let onOpenMatch: (String) -> Void
     let onBackToLobby: () -> Void
     let onBackToChat: () -> Void
 
@@ -670,7 +672,9 @@ struct ChessMatchView: View {
                 }
                 if session.status == .finished {
                     Button("Rematch") {
-                        _ = manager.requestRematch(from: session.id)
+                        if let next = manager.requestRematch(from: session.id) {
+                            onOpenMatch(next.id)
+                        }
                     }
                 }
             } label: {
@@ -791,7 +795,9 @@ struct ChessMatchView: View {
 
             HStack(spacing: 10) {
                 Button(action: {
-                    _ = manager.requestRematch(from: session.id)
+                    if let next = manager.requestRematch(from: session.id) {
+                        onOpenMatch(next.id)
+                    }
                 }) {
                     Text("Rematch")
                         .font(.system(size: 15, weight: .bold))

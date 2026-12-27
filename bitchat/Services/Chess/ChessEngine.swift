@@ -308,7 +308,7 @@ public struct ChessGameState: Codable, Hashable, Sendable {
         board[square.index] = piece
     }
 
-    public func repetitionKey() -> String {
+    public func fenBoardAndState() -> String {
         var rows: [String] = []
         for r in stride(from: 7, through: 0, by: -1) {
             var row = ""
@@ -328,8 +328,52 @@ public struct ChessGameState: Codable, Hashable, Sendable {
         return "\(rows.joined(separator: "/")) \(activeColor.rawValue) \(castlingRights.fenString) \(ep)"
     }
 
+    /// Position key for threefold repetition: only includes en-passant target
+    /// when a legal en-passant capture actually exists for `activeColor`.
+    public func repetitionKey() -> String {
+        var rows: [String] = []
+        for r in stride(from: 7, through: 0, by: -1) {
+            var row = ""
+            var empty = 0
+            for f in 0..<8 {
+                if let p = board[r * 8 + f] {
+                    if empty > 0 { row.append("\(empty)"); empty = 0 }
+                    row.append(p.fenChar)
+                } else {
+                    empty += 1
+                }
+            }
+            if empty > 0 { row.append("\(empty)") }
+            rows.append(row)
+        }
+        let effectiveEP: String
+        if let ep = enPassantTarget, hasLegalEnPassantCapture(target: ep) {
+            effectiveEP = ep.algebraic
+        } else {
+            effectiveEP = "-"
+        }
+        return "\(rows.joined(separator: "/")) \(activeColor.rawValue) \(castlingRights.fenString) \(effectiveEP)"
+    }
+
+    private func hasLegalEnPassantCapture(target: ChessSquare) -> Bool {
+        let pawnRank = activeColor == .white ? target.rank - 1 : target.rank + 1
+        guard (0..<8).contains(pawnRank) else { return false }
+        for df in [-1, 1] {
+            let pf = target.file + df
+            guard (0..<8).contains(pf) else { continue }
+            let from = ChessSquare(uncheckedFile: pf, rank: pawnRank)
+            if let p = piece(at: from), p.color == activeColor, p.type == .pawn {
+                let move = ChessMove(from: from, to: target)
+                if !leavesKingInCheck(after: move, mover: activeColor) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public func toFEN() -> String {
-        "\(repetitionKey()) \(halfMoveClock) \(fullMoveNumber)"
+        "\(fenBoardAndState()) \(halfMoveClock) \(fullMoveNumber)"
     }
 
     public static func fromFEN(_ fen: String) -> ChessGameState? {
@@ -337,7 +381,7 @@ public struct ChessGameState: Codable, Hashable, Sendable {
         guard parts.count >= 4 else { return nil }
         let rows = parts[0].split(separator: "/")
         guard rows.count == 8 else { return nil }
-        var board = Array<ChessPiece?>(repeating: nil, count: 64)
+        var board = [ChessPiece?](repeating: nil, count: 64)
         for (rowIdx, rowStr) in rows.enumerated() {
             let rank = 7 - rowIdx
             var file = 0
@@ -810,15 +854,58 @@ public struct ChessGameState: Codable, Hashable, Sendable {
         return false
     }
 
-    /// FIDE timeout rule: if the opponent has no mating material (only K, K+B, or K+N),
-    /// a flag fall is a draw rather than a win.
-    public func hasMatingMaterial(for color: ChessColor) -> Bool {
-        var minorCount = 0
+    /// FIDE timeout rule: a flag fall is a draw only if the opponent cannot
+    /// checkmate by any series of legal moves (considering both sides' pieces).
+    public func hasMatingMaterial(for winner: ChessColor) -> Bool {
+        let loser = winner.opposite
+        var winnerBishops: [Bool] = []
+        var winnerKnights = 0
+        var loserHasAnyNonKing = false
+        var loserBishops: [Bool] = []
+        var loserHasNonBishopPiece = false
+
         for idx in 0..<64 {
-            guard let p = board[idx], p.color == color, p.type != .king else { continue }
-            if p.type == .pawn || p.type == .rook || p.type == .queen { return true }
-            minorCount += 1
-            if minorCount >= 2 { return true }
+            guard let p = board[idx], p.type != .king else { continue }
+            let isLight = ChessSquare(uncheckedFile: idx % 8, rank: idx / 8).isLightSquare
+            if p.color == winner {
+                switch p.type {
+                case .pawn, .rook, .queen:
+                    return true
+                case .bishop:
+                    winnerBishops.append(isLight)
+                case .knight:
+                    winnerKnights += 1
+                case .king:
+                    break
+                }
+            } else if p.color == loser {
+                loserHasAnyNonKing = true
+                if p.type == .bishop {
+                    loserBishops.append(isLight)
+                } else {
+                    loserHasNonBishopPiece = true
+                }
+            }
+        }
+
+        if winnerKnights + winnerBishops.count == 0 {
+            return false
+        }
+        if winnerKnights >= 2 || (winnerKnights >= 1 && !winnerBishops.isEmpty) {
+            return true
+        }
+        if winnerBishops.count >= 2 && Set(winnerBishops).count >= 2 {
+            return true
+        }
+        if winnerKnights == 1 {
+            // A lone knight can mate if the opponent has any piece that can block escape squares.
+            return loserHasAnyNonKing
+        }
+        if let bishopColor = winnerBishops.first {
+            // A bishop (or same-colored bishops) can mate if the opponent has any non-bishop piece
+            // or a bishop on the opposite square color.
+            if loserHasNonBishopPiece { return true }
+            return loserBishops.contains { $0 != bishopColor }
         }
         return false
     }

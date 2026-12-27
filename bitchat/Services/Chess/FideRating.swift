@@ -35,9 +35,12 @@ public struct ChessTimeControl: Codable, Hashable, Sendable, Identifiable {
 
     public var id: String { "\(initialSeconds)+\(incrementSeconds)" }
 
+    public static let maxInitialSeconds = 86_400
+    public static let maxIncrementSeconds = 3_600
+
     public init(initialSeconds: Int, incrementSeconds: Int) {
-        self.initialSeconds = max(0, initialSeconds)
-        self.incrementSeconds = max(0, incrementSeconds)
+        self.initialSeconds = min(Self.maxInitialSeconds, max(0, initialSeconds))
+        self.incrementSeconds = min(Self.maxIncrementSeconds, max(0, incrementSeconds))
     }
 
     public var isUnlimited: Bool { initialSeconds == 0 }

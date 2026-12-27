@@ -44,6 +44,7 @@ extension ChatViewModel {
            message.senderPeerID != meshService.myPeerID {
             ChessSessionManager.shared.handleIncomingMessage(
                 message.content,
+                messageID: message.id,
                 fromPeer: peerID.id,
                 senderName: message.sender
             )
@@ -56,6 +57,15 @@ extension ChatViewModel {
     @MainActor
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
         conversations.upsertByID(message, in: .directPeer(peerID))
+        if ChessWireMessage.isChessWireMessage(message.content),
+           message.senderPeerID != meshService.myPeerID {
+            ChessSessionManager.shared.handleIncomingMessage(
+                message.content,
+                messageID: message.id,
+                fromPeer: peerID.id,
+                senderName: message.sender
+            )
+        }
     }
 
     @MainActor
