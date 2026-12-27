@@ -1136,6 +1136,200 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(manager.locationNames.isEmpty)
     }
 
+    func test_stealthModeActivated_stopsLiveRefreshAndAllowsRestartAfterEveryday() async {
+        let storage = makeStorage()
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let geocoder = MockLocationGeocoder()
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: locationManager,
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.setCrewCoordinateCaptureEnabled(true)
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        let loaded = await waitUntil {
+            !manager.availableChannels.isEmpty &&
+                manager.locationNames[.city] == "Honolulu" &&
+                manager.latestCrewCoordinate != nil
+        }
+        XCTAssertTrue(loaded)
+
+        manager.beginLiveRefresh(owner: "crewRadar")
+        manager.beginLiveRefresh(owner: "placesTab")
+        XCTAssertTrue(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyNearestTenMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterLiveMeters)
+
+        let stopsBeforeStealth = locationManager.stopUpdatingLocationCallCount
+        let startsBeforeStealth = locationManager.startUpdatingLocationCallCount
+
+        storage.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.handleStealthModeActivated()
+
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsBeforeStealth + 1)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyHundredMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterMeters)
+        XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
+        XCTAssertNil(manager.latestCrewCoordinate)
+        XCTAssertTrue(manager.locationNames.isEmpty)
+        XCTAssertFalse(manager.availableChannels.isEmpty)
+
+        // Leaving Stealth Mode allows a fresh continuous start with no stale owner lease held.
+        let stopsBeforeRestart = locationManager.stopUpdatingLocationCallCount
+        storage.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.beginLiveRefresh(owner: "placesTab")
+        XCTAssertTrue(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, startsBeforeStealth + 1)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsBeforeRestart)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyNearestTenMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterLiveMeters)
+
+        manager.endLiveRefresh(owner: "placesTab")
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsBeforeRestart + 1)
+    }
+
+    func test_stealthModeActivated_withoutLiveOwners_preservesPendingOneShotRequest() async {
+        let storage = makeStorage()
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.refreshChannels()
+        XCTAssertEqual(locationManager.requestLocationCallCount, 1)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+
+        storage.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.handleStealthModeActivated()
+
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+        XCTAssertEqual(locationManager.requestLocationCallCount, 1)
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyHundredMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterMeters)
+    }
+
+    func test_beginLiveRefresh_inStealthMode_usesOneShotAndStopsExistingUpdates() async {
+        let storage = makeStorage()
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        storage.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.beginLiveRefresh(owner: "crewRadar")
+
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 0)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.requestLocationCallCount, 1)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyHundredMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterMeters)
+
+        // Returning to Everyday starts cleanly without retaining the Stealth-mode owner.
+        storage.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+        let stopsBeforeEveryday = locationManager.stopUpdatingLocationCallCount
+        manager.beginLiveRefresh(owner: "placesTab")
+        XCTAssertTrue(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsBeforeEveryday)
+        XCTAssertEqual(locationManager.requestLocationCallCount, 2)
+
+        // Flipping storage to Stealth without handleStealthModeActivated stops active updates on beginLiveRefresh.
+        storage.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.beginLiveRefresh(owner: "crewRadar")
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsBeforeEveryday + 1)
+        XCTAssertEqual(locationManager.requestLocationCallCount, 3)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyHundredMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterMeters)
+
+        // Returning to Everyday and releasing only the new owner stops updates because prior owners were cleared.
+        storage.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.beginLiveRefresh(owner: "crewRadar")
+        XCTAssertTrue(locationManager.isUpdatingLocation)
+        manager.endLiveRefresh(owner: "crewRadar")
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+    }
+
+    func test_stealthModeActivated_withInFlightOffMainFix_keepsUpdatesStoppedAndDropsCrewFix() async {
+        let storage = makeStorage()
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let geocoder = MockLocationGeocoder()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: locationManager,
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.setCrewCoordinateCaptureEnabled(true)
+        manager.beginLiveRefresh(owner: "crewRadar")
+        XCTAssertTrue(locationManager.isUpdatingLocation)
+
+        final class UncheckedManagerBox: @unchecked Sendable {
+            let manager: LocationStateManager
+            init(_ manager: LocationStateManager) { self.manager = manager }
+        }
+        let box = UncheckedManagerBox(manager)
+        let tokyo = CLLocation(latitude: 35.6762, longitude: 139.6503)
+        let tokyoCity = Geohash.encode(
+            latitude: tokyo.coordinate.latitude,
+            longitude: tokyo.coordinate.longitude,
+            precision: GeohashChannelLevel.city.precision
+        )
+
+        // Enqueue the off-main delegate fix on a dedicated OS thread while holding
+        // the main actor so its captured fence precedes Stealth activation.
+        let enqueued = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            box.manager.locationManager(CLLocationManager(), didUpdateLocations: [tokyo])
+            enqueued.signal()
+        }
+        thread.start()
+        XCTAssertEqual(enqueued.wait(timeout: .now() + TestConstants.settleTimeout), .success)
+
+        storage.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        manager.handleStealthModeActivated()
+
+        let fixProcessed = await waitUntil {
+            manager.availableChannels.contains { $0.geohash == tokyoCity }
+        }
+        XCTAssertTrue(fixProcessed)
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+        XCTAssertEqual(locationManager.desiredAccuracy, kCLLocationAccuracyHundredMeters)
+        XCTAssertEqual(locationManager.distanceFilter, TransportConfig.locationDistanceFilterMeters)
+        XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
+        XCTAssertNil(manager.latestCrewCoordinate)
+        XCTAssertNil(manager.latestCrewAccuracyMeters)
+        XCTAssertNil(manager.latestCrewFixTimestamp)
+        XCTAssertTrue(manager.locationNames.isEmpty)
+        XCTAssertTrue(geocoder.reverseRequests.isEmpty)
+    }
+
     func test_concurrentOffMainDelegateAndMainActorMutations_areSafe() async {
         let storage = makeStorage()
         let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
