@@ -160,14 +160,6 @@ struct CashuWalletSheetView: View {
             .joined(separator: " · ")
     }
 
-    @MainActor
-    static func formattedSpendableSummary(for wallet: CashuWalletStore) -> String {
-        formattedSpendableSummary(
-            spendableByUnit: spendableBalancesByUnit(from: wallet),
-            pendingByUnit: wallet.pendingClaimBalancesByUnit
-        )
-    }
-
     private var balanceCard: some View {
         let summaries = Self.balanceSummaries(
             spendableByUnit: Self.spendableBalancesByUnit(from: wallet),

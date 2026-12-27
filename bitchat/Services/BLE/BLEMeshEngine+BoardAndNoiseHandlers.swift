@@ -165,6 +165,30 @@ extension BLEMeshEngine {
         return true
     }
 
+    /// Inbound Cashu payment request or cancel: broadcast-only, fresh, and signed with
+    /// the key of the claimed sender's verified announce. The request inside is checked
+    /// against that announce's keys, so nothing else may vouch for the sender.
+    /// Returns whether the packet was accepted; rejected packets are not relayed.
+    func handleCashuBroadcast(_ packet: BitchatPacket, cancel: Bool, from peerID: PeerID) -> Bool {
+        let now = Date()
+        guard peerID != myPeerID, !packet.isRSR,
+              BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
+              packet.timestamp <= UInt64(now.timeIntervalSince1970 * 1000) &+ TransportConfig.bleMaxTimestampSkewMs,
+              !BLEPacketFreshnessPolicy.isStale(timestampMilliseconds: packet.timestamp, now: now),
+              let info = peerRegistry.info(for: peerID),
+              let noiseKey = info.noisePublicKey, let signingKey = info.signingPublicKey,
+              noiseService.verifyPacketSignature(packet, publicKey: signingKey) else { return false }
+        let nickname = info.nickname
+        let payload = packet.payload
+        notifyUI { [weak self] in
+            self?.deliverTransportEvent(.cashuBroadcastReceived(
+                peerID: peerID, nickname: nickname, noiseKey: noiseKey, signingKey: signingKey,
+                cancel: cancel, payload: payload
+            ))
+        }
+        return true
+    }
+
     /// Inbound public live-voice packet: broadcast-only, freshness-gated, and
     /// signature-verified against the claimed sender's announce (mirrors the
     /// public-message identity gate — `senderID` is attacker-controlled, so a

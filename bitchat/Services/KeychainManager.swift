@@ -150,6 +150,7 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
         "chat.bitchat.pushExt",
         "chat.bitchat.favorites",
         "chat.bitchat.outbox",
+        "chat.bitchat.cashu",
         "com.bitchat.passwords",
         "com.bitchat.deviceidentity",
         "com.bitchat.noise.identity",

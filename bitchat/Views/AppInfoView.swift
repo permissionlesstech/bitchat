@@ -26,6 +26,7 @@ struct AppInfoView: View {
     #else
     let pushWakeupService: PushWakeupService
     #endif
+    /// The earlier pocket wallet: only the privacy mode still reaches it.
     let cashuWallet: CashuWalletStore
     let triBandRadio: TriBandRadioCoordinator
     let crewRadarStore: CrewRadarStore
@@ -60,7 +61,6 @@ struct AppInfoView: View {
     @State var debugLogLevel: SecureLogger.LogLevel = SecureLogger.minimumLevel
     @State var debugLogCount: Int = SecureLogger.bufferedEntryCount
     #endif
-    @State var showCashuWalletSheet = false
     @State var showTriBandRadioSheet = false
     @State var showIdentitySyncSheet = false
     #if os(iOS)

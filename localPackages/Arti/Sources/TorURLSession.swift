@@ -264,6 +264,21 @@ public final class TorURLSession: @unchecked Sendable {
         return socksPasswordLocked(for: context)
     }
 
+    /// The Tor SOCKS5 proxy for `context`, for a connection that is not a
+    /// `URLSession` task. `nil` while sessions connect directly: the caller
+    /// must then not connect on Tor's behalf.
+    public func proxyConfiguration(for context: IsolationContext) -> ProxyConfiguration? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard useTorProxy else { return nil }
+        return Self.makeProxy(
+            host: socksHost,
+            port: socksPort,
+            context: context,
+            password: socksPasswordLocked(for: context)
+        )
+    }
+
     private func socksPasswordLocked(for context: IsolationContext) -> String {
         let isolationToken: String
         if let gen = contextCircuitGenerations[context], gen > 0 {
@@ -597,15 +612,24 @@ public final class TorURLSession: @unchecked Sendable {
         // SOCKS5 refusal (status 5) instead of failing fast so callers can rotate
         // circuits and retry with backoff.
         let cfg = makeEphemeralConfiguration(waitsForConnectivity: false)
+        cfg.proxyConfigurations = [makeProxy(host: host, port: port, context: context, password: epochNonce)]
+        return URLSession(configuration: cfg)
+    }
+
+    private static func makeProxy(
+        host: String,
+        port: UInt16,
+        context: IsolationContext,
+        password: String
+    ) -> ProxyConfiguration {
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: UInt16(TorProxyDefaults.port))
         )
         var proxy = ProxyConfiguration(socksv5Proxy: endpoint)
-        proxy.applyCredential(username: context.rawValue, password: epochNonce)
+        proxy.applyCredential(username: context.rawValue, password: password)
         proxy.allowFailover = false
-        cfg.proxyConfigurations = [proxy]
-        return URLSession(configuration: cfg)
+        return proxy
     }
 
     private static func makeDefaultSession() -> URLSession {

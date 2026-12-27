@@ -80,6 +80,7 @@ protocol ChatTransportEventContext: ChatAccountConversationMigrationContext {
     /// Clears the per-connection Nostr route exchange sent guard on disconnect
     /// so a subsequent BLE reconnect can retry if either side missed the exchange.
     func clearNostrRouteExchangeSent(for peerNoiseKey: Data)
+
 }
 
 extension ChatViewModel: ChatTransportEventContext {
@@ -311,6 +312,7 @@ final class ChatTransportEventCoordinator {
             context.clearNostrRouteExchangeSent(for: peerNoiseKey)
         }
         TriBandRadioCoordinator.shared.handlePeerDisconnected(peerID)
+        CashuNearby.shared.peerLeft(peerID)
         context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
         context.retryPendingReadReceiptsIfViewing(peerIDAliases: aliases)
     }
@@ -468,6 +470,10 @@ private extension ChatTransportEventCoordinator {
 
         case .wifiBulkAccept:
             TriBandRadioCoordinator.shared.handleWiFiBulkAcceptPayload(payload, from: peerID)
+
+        case .cashuOffer, .cashuToken, .cashuReceipt, .cashuSelect, .cashuVerify:
+            guard !context.isPeerBlocked(peerID) else { return }
+            CashuNearby.shared.handle(type, payload, from: peerID)
         }
     }
 

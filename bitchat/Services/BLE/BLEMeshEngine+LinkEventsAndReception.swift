@@ -682,6 +682,8 @@ extension BLEMeshEngine {
             if packet.type != MessageType.fragment.rawValue,
                packet.type != MessageType.voiceFrame.rawValue,
                packet.type != MessageType.nostrCarrier.rawValue,
+               packet.type != MessageType.cashuPaymentRequest.rawValue,
+               packet.type != MessageType.cashuPaymentCancel.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
@@ -901,6 +903,11 @@ extension BLEMeshEngine {
             // Rejected frames (unsigned/stale/spoofed) must not spread; skip
             // the relay step below, like invalid board posts.
             guard handleVoiceFrame(packet, from: senderID) else { return }
+            senderVersionAuthenticated = true
+
+        case .cashuPaymentRequest, .cashuPaymentCancel:
+            // Unsigned, stale or unannounced senders must not spread.
+            guard handleCashuBroadcast(packet, cancel: context.messageType == .cashuPaymentCancel, from: senderID) else { return }
             senderVersionAuthenticated = true
 
         case .ping:

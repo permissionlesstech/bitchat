@@ -75,6 +75,8 @@ struct ContentNavigationRail: View {
                 return placeActions(for: activePlaceChannel)
             }
             return directoryActions
+        case .wallet:
+            return []
         case .settings:
             return settingsActions
         }

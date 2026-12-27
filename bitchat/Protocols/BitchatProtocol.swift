@@ -106,6 +106,12 @@ enum NoisePayloadType: UInt8, Sendable {
     case verifyResponse  = 0x11     // Verification response
     // Transitive verification (web of trust)
     case vouch = 0x12               // Batch of vouch attestations
+    // Cashu nearby payments, as the Cashu wallet app speaks them (docs/cashu-nearby.md)
+    case cashuOffer = 0x30          // Receiver's payment request for a selected payment
+    case cashuToken = 0x31          // The ecash
+    case cashuReceipt = 0x32        // Accepted or rejected
+    case cashuSelect = 0x33         // Payer picks a request, or asks for one (direct)
+    case cashuVerify = 0x34         // Where the emoji check stands
 
     /// #1434 briefly used 0x09 before release. Accept it while prerelease
     /// builds age out, but never emit it. Decoders canonicalize both values to
@@ -145,6 +151,11 @@ enum NoisePayloadType: UInt8, Sendable {
         case .verifyChallenge: return "verifyChallenge"
         case .verifyResponse: return "verifyResponse"
         case .vouch: return "vouch"
+        case .cashuOffer: return "cashuOffer"
+        case .cashuToken: return "cashuToken"
+        case .cashuReceipt: return "cashuReceipt"
+        case .cashuSelect: return "cashuSelect"
+        case .cashuVerify: return "cashuVerify"
         }
     }
 }

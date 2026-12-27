@@ -350,6 +350,28 @@ extension BLEService {
         engine.sendBoardPayload(payload)
     }
 
+    // MARK: MeshCashuPaying
+
+    func sendCashuPayload(_ type: NoisePayloadType, _ payload: Data, to peerID: PeerID) {
+        engine.sendCashuPayload(type, payload, to: peerID)
+    }
+
+    func broadcastCashu(_ type: MessageType, payload: Data) {
+        engine.broadcastCashu(type, payload: payload)
+    }
+
+    func noiseHandshakeHash(for peerID: PeerID) -> Data? {
+        engine.noiseHandshakeHash(for: peerID)
+    }
+
+    func clearNoiseSession(for peerID: PeerID) {
+        engine.clearNoiseSession(for: peerID)
+    }
+
+    func signingPublicKey(of peerID: PeerID) -> Data? {
+        engine.signingPublicKey(of: peerID)
+    }
+
     // MARK: MeshDiagnosing
 
     func sendMeshPing(

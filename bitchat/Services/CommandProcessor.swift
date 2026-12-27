@@ -107,6 +107,16 @@ protocol CommandContextProvider: AnyObject {
     func groupRemove(nickname: String) -> CommandResult
     func groupLeave() -> CommandResult
     func groupList() -> CommandResult
+
+    // MARK: - Cashu
+    /// Pays over the Noise session if the peer's app speaks nearby payments; false if it does not.
+    func cashuPay(amount: Int, to peerID: PeerID) -> Bool
+    func cashuWallet(fund amount: Int?)
+}
+
+extension CommandContextProvider {
+    func cashuPay(amount: Int, to peerID: PeerID) -> Bool { false }
+    func cashuWallet(fund amount: Int?) {}
 }
 
 extension CommandContextProvider {
@@ -189,20 +199,23 @@ final class CommandProcessor {
     private(set) var activePayTaskCount = 0
     private var wipeGeneration: UInt64 = 0
     private var panicGeneration: UInt64 = 0
-    var cashuSpendableBalance: (String) -> Int = { unit in
-        CashuWalletStore.shared.spendableBalance(unit: unit)
+    // Nothing to spend before the wallet exists; after that it checks the balance itself when it makes the token.
+    var cashuSpendableBalance: (String) -> Int = { _ in CashuWallet.shared.exists ? .max : 0 }
+    var prepareCashuSendToken: (Int, String, String?, Bool, Int?) async throws -> String = CommandProcessor.walletToken
+    var cancelPreparedCashuSendToken: (String) -> Void = CommandProcessor.takeBack
+
+    private nonisolated static func walletToken(amount: Int, unit _: String, memo: String?, allowOnlineSplit _: Bool, maxEncodedUTF8Bytes: Int?) async throws -> String {
+        let token = try await CashuWallet.shared.createToken(amount: amount, memo: memo)
+        if let maxEncodedUTF8Bytes, token.utf8.count > maxEncodedUTF8Bytes {
+            _ = try? await CashuWallet.shared.receiveToken(token)
+            throw CashuPaymentError("this amount makes a token too long for a private message — send a smaller one")
+        }
+        return token
     }
-    var prepareCashuSendToken: (Int, String, String?, Bool, Int?) async throws -> String = { amount, unit, memo, allowOnlineSplit, maxEncodedUTF8Bytes in
-        try await CashuWalletStore.shared.prepareSendToken(
-            amount: amount,
-            unit: unit,
-            memo: memo,
-            allowOnlineSplit: allowOnlineSplit,
-            maxEncodedUTF8Bytes: maxEncodedUTF8Bytes
-        )
-    }
-    var cancelPreparedCashuSendToken: (String) -> Void = { rawToken in
-        CashuWalletStore.shared.cancelUnsentPreparedToken(rawToken)
+
+    /// An unsent token is swapped back in; if the mint is out of reach it stays in the wallet's history to take back later.
+    private nonisolated static func takeBack(_ rawToken: String) {
+        Task { _ = try? await CashuWallet.shared.receiveToken(rawToken) }
     }
 
     init(contextProvider: CommandContextProvider? = nil, meshService: Transport? = nil, identityManager: SecureIdentityStateManagerProtocol) {
@@ -271,6 +284,8 @@ final class CommandProcessor {
             return handleTrace(args)
         case "/pay":
             return handlePay(args)
+        case "/wallet":
+            return handleWallet(args)
         case "/help":
             return .success(message: Self.helpText)
         default:
@@ -683,6 +698,19 @@ final class CommandProcessor {
         return .success(message: pathMessage)
     }
 
+    /// `/wallet` — balance and top-ups; `/wallet fund <sats>` — Lightning invoice.
+    private func handleWallet(_ args: String) -> CommandResult {
+        let parts = args.trimmed.split(separator: " ").map(String.init)
+        if parts.isEmpty {
+            contextProvider?.cashuWallet(fund: nil)
+        } else if parts.count == 2, parts[0].lowercased() == "fund", let amount = Int(parts[1]), amount > 0 {
+            contextProvider?.cashuWallet(fund: amount)
+        } else {
+            return .error(message: "usage: /wallet — balance · /wallet fund <sats> — top up over lightning")
+        }
+        return .handled
+    }
+
     /// `/pay <cashu-token>` — validates the token decodes, then sends it as
     /// the message body in the current chat. Cashu tokens are bearer
     /// instruments (whoever redeems first gets the funds), so posting one to
@@ -701,6 +729,11 @@ final class CommandProcessor {
         if let amount = Int(parts[0]), amount > 0 {
             let memo = parts.count > 1 ? parts.dropFirst().joined(separator: " ") : nil
             let targetPeerID = contextProvider?.selectedPrivateChatPeer
+            // A peer whose app speaks nearby payments is paid over the Noise session and answers
+            // with a receipt. Everyone else gets a bearer token.
+            if let targetPeerID, memo == nil, contextProvider?.cashuPay(amount: amount, to: targetPeerID) == true {
+                return .handled
+            }
             // Snapshot the origin channel and teleport flag synchronously BEFORE
             // awaiting the pocket wallet (which may perform an online mint split
             // over Tor), so switching chats mid-flight never misroutes the bearer token.
