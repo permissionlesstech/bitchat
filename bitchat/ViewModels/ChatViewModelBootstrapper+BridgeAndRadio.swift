@@ -313,9 +313,6 @@ extension ChatViewModelBootstrapper {
             isPeerBlocked: { [weak viewModel] peerID in
                 viewModel?.isPeerBlocked(peerID) ?? false
             },
-            isCrewGroupMember: { [weak viewModel] peerID, groupID in
-                viewModel?.isActiveCrewGroupMember(peerID, inGroupID: groupID) ?? false
-            },
             isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
                 viewModel?.isAuthorizedCrewRangingPeer(
                     peerID,

@@ -1654,7 +1654,7 @@ struct UWBRangingServiceTests {
         }
     }
 
-    @Test func simultaneousCrossGroupCrewRadarExchangesTerminateInTwoMessages() throws {
+    @Test func simultaneousCrossGroupCrewRadarExchangesConvergeInBoundedMessages() throws {
         let defaultsA = makeIsolatedDefaults()
         let defaultsB = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaultsA)
@@ -1696,6 +1696,9 @@ struct UWBRangingServiceTests {
             queue.append((.alice, payload))
         }
 
+        // 1. Simultaneous crossing starts (different mutually authorized groups) converge cleanly:
+        //    each side runs NISession once and sends one nonce-matched reply, which terminates
+        //    without re-running or echoing (4 total messages, zero loop).
         #expect(alice.startCrewRanging(with: bobID, groupID: group1))
         #expect(bob.startCrewRanging(with: aliceID, groupID: group2))
         #expect(queue.count == 2)
@@ -1713,27 +1716,71 @@ struct UWBRangingServiceTests {
         }
 
         #expect(queue.isEmpty)
-        #expect(deliveries == 2)
-        #expect(aToBCount == 1)
-        #expect(bToACount == 1)
+        #expect(deliveries == 4)
+        #expect(aToBCount == 2)
+        #expect(bToACount == 2)
         #expect(backendA.ranPeers.count == 1)
         #expect(backendB.ranPeers.count == 1)
         #expect(backendA.ranPeers.first?.1 == Data("bob-crew-token".utf8))
         #expect(backendB.ranPeers.first?.1 == Data("alice-crew-token".utf8))
 
+        // Duplicate same-token follow-up (with or without challengeNonce) must not echo or re-run.
         let sameTokenOtherGroup = try #require(UWBHandshakePayload(
             purpose: .crewRadar,
             discoveryTokenData: Data("bob-crew-token".utf8),
+            challengeNonce: Data(repeating: 0xAA, count: 16),
             groupID: group1,
             timestampMs: 1_765_000_005_000
         ))
         alice.handleInboundHandshakePayload(sameTokenOtherGroup.encode(), from: bobID)
         #expect(queue.isEmpty)
-        #expect(aToBCount == 1)
+        #expect(aToBCount == 2)
         #expect(backendA.ranPeers.count == 1)
+
+        // 2. Normal one-sided start terminates in exactly two messages (initiation + nonce-matched reply).
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aToBCount = 0
+        bToACount = 0
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        deliveries = 0
+        while !queue.isEmpty && deliveries < 20 {
+            let (recipient, payload) = queue.removeFirst()
+            deliveries += 1
+            switch recipient {
+            case .alice:
+                alice.handleInboundHandshakePayload(payload, from: bobID)
+            case .bob:
+                bob.handleInboundHandshakePayload(payload, from: aliceID)
+            }
+        }
+        #expect(queue.isEmpty)
+        #expect(deliveries == 2)
+        #expect(aToBCount == 1)
+        #expect(bToACount == 1)
+
+        // 3. Legacy peer omitting challengeNonce on simultaneous start terminates in 2 messages.
+        alice.stopAllSessions(notifyPeers: false)
+        queue.removeAll()
+        aToBCount = 0
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        #expect(aToBCount == 1)
+        queue.removeAll()
+        let legacyInit = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("legacy-bob-token".utf8),
+            challengeNonce: nil,
+            inReplyToNonce: nil,
+            groupID: group1,
+            timestampMs: 1_765_000_006_000
+        ))
+        alice.handleInboundHandshakePayload(legacyInit.encode(), from: bobID)
+        #expect(queue.isEmpty)
+        #expect(aToBCount == 1)
+        #expect(backendA.ranPeers.last?.1 == Data("legacy-bob-token".utf8))
     }
 
-    @Test func lateOpenCrewRadarConvergesInOneRoundTripUsingCachedPendingOfferAndClearsOnTeardown() throws {
+    @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {
         let defaultsA = makeIsolatedDefaults()
         let defaultsB = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaultsA)
@@ -1752,28 +1799,30 @@ struct UWBRangingServiceTests {
 
         let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
         let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
-        let strangerID = PeerID(str: "cccccccccccccccc")
-        let groupID = Data(repeating: 0x33, count: 16)
+        let group1 = Data(repeating: 0x33, count: 16)
+        let group2 = Data(repeating: 0x34, count: 16)
 
-        var bobConsented = false
-        var bobGroupMembers: Set<PeerID> = [aliceID]
+        var aliceAllowedGroups: Set<Data> = [group1]
+        var bobAllowedGroups: Set<Data> = []
 
         alice.hasEstablishedNoiseSession = { _ in true }
         alice.peerSupportsUWB = { _ in true }
-        alice.isCrewGroupMember = { peer, gid in peer == bobID && gid == groupID }
-        alice.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && gid == groupID }
+        alice.isPeerAuthorizedForCrewRanging = { peer, gid in
+            peer == bobID && aliceAllowedGroups.contains(gid)
+        }
 
         bob.hasEstablishedNoiseSession = { _ in true }
         bob.peerSupportsUWB = { _ in true }
-        bob.isCrewGroupMember = { peer, gid in bobGroupMembers.contains(peer) && gid == groupID }
         bob.isPeerAuthorizedForCrewRanging = { peer, gid in
-            bobConsented && bobGroupMembers.contains(peer) && gid == groupID
+            peer == aliceID && bobAllowedGroups.contains(gid)
         }
 
         var aToBCount = 0
         var bToACount = 0
+        var lastAToBPayload: Data?
         alice.sendHandshakePayload = { payload, _ in
             aToBCount += 1
+            lastAToBPayload = payload
             bob.handleInboundHandshakePayload(payload, from: aliceID)
         }
         bob.sendHandshakePayload = { payload, _ in
@@ -1781,57 +1830,29 @@ struct UWBRangingServiceTests {
             alice.handleInboundHandshakePayload(payload, from: bobID)
         }
 
-        // 1. Alice opens Crew Radar first while Bob has no consent yet -> Bob refuses without replying,
-        //    but caches member Alice's discovery token in RAM.
-        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
-        #expect(aToBCount == 1)
-        #expect(bToACount == 0)
-        #expect(backendA.ranPeers.isEmpty)
-        #expect(backendB.ranPeers.isEmpty)
+        // 1. Late-open Crew Radar: Alice opens G1 before Bob consents -> Bob drops without caching.
+        //    When Bob opens G1 once, Alice runs Bob's token in Subcase A and echoes Bob's nonce + G1,
+        //    so both sides converge immediately without any pending-offer cache.
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        #expect(aToBCount == 1 && bToACount == 0)
+        #expect(backendA.ranPeers.isEmpty && backendB.ranPeers.isEmpty)
 
-        // An older out-of-order offer from Alice must not overwrite the newer cached token.
-        let olderOffer = try #require(UWBHandshakePayload(
-            purpose: .crewRadar,
-            discoveryTokenData: Data("alice-stale-token".utf8),
-            groupID: groupID,
-            timestampMs: 1_764_999_999_000
-        ))
-        bob.handleInboundHandshakePayload(olderOffer.encode(), from: aliceID)
-
-        // 2. Bob later opens Crew Radar ONCE -> Bob grants consent, consumes Alice's cached token,
-        //    runs Bob's NISession with Alice's token, and sends Bob's token to Alice (which satisfies
-        //    Alice's awaiting Subcase A with zero extra messages!).
-        bobConsented = true
-        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
-        #expect(aToBCount == 1)
-        #expect(bToACount == 1)
-        #expect(backendB.ranPeers.count == 1)
-        #expect(backendB.ranPeers.first?.1 == Data("alice-early-token".utf8))
+        bobAllowedGroups = [group1]
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group1))
+        #expect(aToBCount == 2 && bToACount == 1)
         #expect(backendA.ranPeers.count == 1)
-        #expect(backendA.ranPeers.first?.1 == Data("bob-late-token".utf8))
+        #expect(backendB.ranPeers.count == 1)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-late-token".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-early-token".utf8))
+        let reply1 = try #require(lastAToBPayload.flatMap { UWBHandshakePayload.decode($0) })
+        #expect(reply1.groupID == group1)
+        #expect(reply1.challengeNonce == nil)
+        #expect(reply1.inReplyToNonce != nil)
 
-        // 3. Stranger (not a group member) is never cached when refused.
-        let strangerOffer = try #require(UWBHandshakePayload(
-            purpose: .crewRadar,
-            discoveryTokenData: Data("stranger-token".utf8),
-            groupID: groupID,
-            timestampMs: 1_765_000_010_000
-        ))
-        bob.handleInboundHandshakePayload(strangerOffer.encode(), from: strangerID)
-        let ranBeforeStranger = backendB.ranPeers.count
-        #expect(bob.startCrewRanging(with: strangerID, groupID: groupID))
-        #expect(backendB.ranPeers.count == ranBeforeStranger)
-
-        // 4. Cached pending offers are cleared on disconnect, block, group removal, UWB off,
-        //    Stealth Mode, identity change, `.stop`, and panic wipe.
-        bob.stopAllSessions(notifyPeers: false)
-        alice.stopAllSessions(notifyPeers: false)
-        bobConsented = false
-
-        let cleanupEvents: [() -> Void] = [
-            { bob.handlePeerDisconnected(aliceID) },
-            { bob.handlePeerBlocked(aliceID) },
-            { bob.clearPendingCrewOffers(forGroupID: groupID) },
+        // 2. Recovery after Bob resets radio state before opening Crew Radar (UWB off/on,
+        //    Stealth Mode toggle, identity reset, and panic wipe): Alice still holds her awaiting
+        //    session without having received `.stop`, and Bob's first open still converges both sides.
+        let resetEvents: [() -> Void] = [
             {
                 bob.setEnabled(false)
                 bob.setEnabled(true)
@@ -1845,90 +1866,106 @@ struct UWBRangingServiceTests {
             },
             { bob.resetForIdentityChange() },
             {
-                if let stop = UWBHandshakePayload(purpose: .stop, discoveryTokenData: Data(), timestampMs: 1_765_000_050_000) {
-                    bob.handleInboundHandshakePayload(stop.encode(), from: aliceID)
-                }
-            },
-            {
                 bob.resetForPanic()
                 bob.setEnabled(true)
             }
         ]
-
-        for (idx, clearEvent) in cleanupEvents.enumerated() {
-            now = now.addingTimeInterval(1)
-            bobConsented = false
-            let offer = try #require(UWBHandshakePayload(
-                purpose: .crewRadar,
-                discoveryTokenData: Data("alice-offer-\(idx)".utf8),
-                groupID: groupID,
-                timestampMs: UInt64(now.timeIntervalSince1970 * 1000)
-            ))
-            bob.handleInboundHandshakePayload(offer.encode(), from: aliceID)
-            clearEvent()
-            bobConsented = true
-            let ranBefore = backendB.ranPeers.count
-            // Detach Alice reply so we only measure whether Bob reused a cached offer locally.
-            bob.sendHandshakePayload = { _, _ in }
-            #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
-            #expect(backendB.ranPeers.count == ranBefore, "Pending offer survived cleanup event #\(idx)")
+        for (idx, resetBob) in resetEvents.enumerated() {
+            alice.stopAllSessions(notifyPeers: false)
             bob.stopAllSessions(notifyPeers: false)
+            aliceAllowedGroups = [group1]
+            bobAllowedGroups = []
+            backendA.tokenToReturn = Data("alice-reset-\(idx)".utf8)
+            backendB.tokenToReturn = Data("bob-reset-\(idx)".utf8)
+            now = now.addingTimeInterval(1)
+            let ranABefore = backendA.ranPeers.count
+            let ranBBefore = backendB.ranPeers.count
+
+            #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+            #expect(backendA.ranPeers.count == ranABefore)
+            #expect(backendB.ranPeers.count == ranBBefore)
+
+            resetBob()
+            bobAllowedGroups = [group1]
+            #expect(bob.startCrewRanging(with: aliceID, groupID: group1))
+            #expect(backendA.ranPeers.count == ranABefore + 1, "Alice failed to converge after reset #\(idx)")
+            #expect(backendB.ranPeers.count == ranBBefore + 1, "Bob failed to converge after reset #\(idx)")
+            #expect(backendA.ranPeers.last?.1 == Data("bob-reset-\(idx)".utf8))
+            #expect(backendB.ranPeers.last?.1 == Data("alice-reset-\(idx)".utf8))
         }
 
-        // 5. If Alice loses membership before Bob opens Crew Radar, Bob re-checks authorization and drops the offer.
-        now = now.addingTimeInterval(1)
-        bobConsented = false
-        let revokedOffer = try #require(UWBHandshakePayload(
-            purpose: .crewRadar,
-            discoveryTokenData: Data("alice-revoked-offer".utf8),
-            groupID: groupID,
-            timestampMs: UInt64(now.timeIntervalSince1970 * 1000)
-        ))
-        bob.handleInboundHandshakePayload(revokedOffer.encode(), from: aliceID)
-        bobConsented = true
-        bobGroupMembers.remove(aliceID)
-        let ranBeforeRevoked = backendB.ranPeers.count
-        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
-        #expect(backendB.ranPeers.count == ranBeforeRevoked)
-
-        // 6. Cross-group late open: Alice opened group1 (refused & cached on Bob), then Bob
-        //    later opens shared group2 -> both still converge in two total messages.
-        let group2 = Data(repeating: 0x34, count: 16)
-        let sharedGroups: Set<Data> = [groupID, group2]
-        bobGroupMembers.insert(aliceID)
-        bobConsented = false
-        alice.isCrewGroupMember = { peer, gid in peer == bobID && sharedGroups.contains(gid) }
-        alice.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && sharedGroups.contains(gid) }
-        bob.isCrewGroupMember = { peer, gid in bobGroupMembers.contains(peer) && sharedGroups.contains(gid) }
-        bob.isPeerAuthorizedForCrewRanging = { peer, gid in
-            bobConsented && bobGroupMembers.contains(peer) && sharedGroups.contains(gid)
-        }
+        // 3. Asymmetric cross-group consent (strict per-group isolation):
+        //    Alice consents ONLY to G1; Bob consents ONLY to G2.
+        //    Opening disjoint groups must NOT range on either side; once Bob also opens G1,
+        //    both converge cleanly on G1.
         alice.stopAllSessions(notifyPeers: false)
         bob.stopAllSessions(notifyPeers: false)
-        backendA.tokenToReturn = Data("alice-g1-token".utf8)
-        backendB.tokenToReturn = Data("bob-g2-token".utf8)
-        aToBCount = 0
-        bToACount = 0
-        alice.sendHandshakePayload = { payload, _ in
-            aToBCount += 1
-            bob.handleInboundHandshakePayload(payload, from: aliceID)
-        }
-        bob.sendHandshakePayload = { payload, _ in
-            bToACount += 1
-            alice.handleInboundHandshakePayload(payload, from: bobID)
-        }
-        now = now.addingTimeInterval(1)
-        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
-        #expect(aToBCount == 1 && bToACount == 0)
-        bobConsented = true
-        let ranABefore = backendA.ranPeers.count
-        let ranBBefore = backendB.ranPeers.count
+        aliceAllowedGroups = [group1]
+        bobAllowedGroups = [group2]
+        backendA.tokenToReturn = Data("alice-g1-only".utf8)
+        backendB.tokenToReturn = Data("bob-g2-only".utf8)
+        let ranADisjoint = backendA.ranPeers.count
+        let ranBDisjoint = backendB.ranPeers.count
+
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
         #expect(bob.startCrewRanging(with: aliceID, groupID: group2))
-        #expect(aToBCount == 1 && bToACount == 1)
-        #expect(backendA.ranPeers.count == ranABefore + 1)
-        #expect(backendB.ranPeers.count == ranBBefore + 1)
-        #expect(backendA.ranPeers.last?.1 == Data("bob-g2-token".utf8))
-        #expect(backendB.ranPeers.last?.1 == Data("alice-g1-token".utf8))
+        #expect(backendA.ranPeers.count == ranADisjoint)
+        #expect(backendB.ranPeers.count == ranBDisjoint)
+
+        bobAllowedGroups.insert(group1)
+        backendB.tokenToReturn = Data("bob-now-g1".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group1))
+        #expect(backendA.ranPeers.count == ranADisjoint + 1)
+        #expect(backendB.ranPeers.count == ranBDisjoint + 1)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-now-g1".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-g1-only".utf8))
+
+        // 4. Overlapping cross-group consent: Alice consents to G1 + G2, Bob consents ONLY to G2.
+        //    Alice opens G1 (Bob refuses), then Bob opens G2 -> Alice authorizes G2, echoes G2 in
+        //    her reciprocal reply, and Bob accepts it so both converge on mutually authorized G2.
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aliceAllowedGroups = [group1, group2]
+        bobAllowedGroups = [group2]
+        backendA.tokenToReturn = Data("alice-g1g2".utf8)
+        backendB.tokenToReturn = Data("bob-g2-shared".utf8)
+        let ranAOverlap = backendA.ranPeers.count
+        let ranBOverlap = backendB.ranPeers.count
+
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        #expect(backendA.ranPeers.count == ranAOverlap)
+        #expect(backendB.ranPeers.count == ranBOverlap)
+
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group2))
+        #expect(backendA.ranPeers.count == ranAOverlap + 1)
+        #expect(backendB.ranPeers.count == ranBOverlap + 1)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-g2-shared".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-g1g2".utf8))
+        let overlapReply = try #require(lastAToBPayload.flatMap { UWBHandshakePayload.decode($0) })
+        #expect(overlapReply.groupID == group2)
+
+        // 5. Delayed reciprocal `.crewRadar` reply arriving after Alice stopped her session is
+        //    dropped by `inReplyToNonce` live-session check and never reopens a session.
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aliceAllowedGroups = [group1]
+        var capturedInit: Data?
+        alice.sendHandshakePayload = { payload, _ in capturedInit = payload }
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        let initNonce = try #require(capturedInit.flatMap { UWBHandshakePayload.decode($0)?.challengeNonce })
+        alice.stopSession(for: bobID, notifyPeer: false)
+        let ranAfterStop = backendA.ranPeers.count
+        let delayedReply = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("delayed-bob-token".utf8),
+            challengeNonce: nil,
+            inReplyToNonce: initNonce,
+            groupID: group1,
+            timestampMs: UInt64(now.addingTimeInterval(5).timeIntervalSince1970 * 1000)
+        ))
+        alice.handleInboundHandshakePayload(delayedReply.encode(), from: bobID)
+        #expect(backendA.ranPeers.count == ranAfterStop)
+        #expect(!alice.activeSessionPeers.contains(bobID))
     }
 
     @Test func staleOrConflictingCrewRadarRespectsActiveProximityVerifyWhileNewerRecoversFromDroppedStop() throws {
@@ -4170,9 +4207,6 @@ struct TriBandRadioCoordinatorTests {
             transport: transport,
             localFingerprint: { myFP },
             isPeerBlocked: { _ in false },
-            isCrewGroupMember: { peer, gid in
-                groupIsActive && peer.toShort() == memberPeer && gid == groupID
-            },
             isPeerAuthorizedForCrewRanging: { [weak coordinator] peer, gid in
                 let initiated = coordinator?.hasInitiatedCrewRanging(for: gid) ?? false
                 recordedInitiations.append((peer, gid, initiated))
@@ -4311,8 +4345,7 @@ struct TriBandRadioCoordinatorTests {
         let groupID = Data(repeating: 0x61, count: 16)
         #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: groupID))
 
-        // Unsolicited zero-click invite from an untrusted stranger is rejected EVEN IF it sets `crewModeEnabled = true`,
-        // while `isActiveCrewGroupMember` accurately identifies active members (for pending-offer caching) and rejects non-members.
+        // Unsolicited zero-click invite from an untrusted stranger is rejected EVEN IF it sets `crewModeEnabled = true`.
         let aliceSigningKey = Data(repeating: 0x0A, count: 32)
         let meMember = GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x0B, count: 32), nickname: "me")
         let aliceMember = GroupMember(fingerprint: aliceFP, signingKey: aliceSigningKey, nickname: "alice")
@@ -4326,8 +4359,6 @@ struct TriBandRadioCoordinatorTests {
             crewModeEnabled: true
         )
         #expect(viewModel.groupStore.upsert(unsolicitedGroup, key: Data(repeating: 0x22, count: 32)))
-        #expect(viewModel.isActiveCrewGroupMember(aliceShortPeer, inGroupID: groupID))
-        #expect(!viewModel.isActiveCrewGroupMember(malloryPeer, inGroupID: groupID))
         #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: groupID))
         #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: groupID))
 

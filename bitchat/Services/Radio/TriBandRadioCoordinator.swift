@@ -96,7 +96,6 @@ final class TriBandRadioCoordinator {
         transport: any MeshTriBandTransporting,
         localFingerprint: @escaping @MainActor () -> String?,
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
-        isCrewGroupMember: (@MainActor (PeerID, Data) -> Bool)? = nil,
         isPeerAuthorizedForCrewRanging: @escaping @MainActor (PeerID, Data) -> Bool = { _, _ in false },
         isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
@@ -122,7 +121,6 @@ final class TriBandRadioCoordinator {
             transport?.peerAdvertisesCapability(.uwbRanging, peerID: peerID) ?? false
         }
         uwbService.isPeerBlocked = isPeerBlocked
-        uwbService.isCrewGroupMember = isCrewGroupMember
         uwbService.isPeerAuthorizedForCrewRanging = isPeerAuthorizedForCrewRanging
         uwbService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
@@ -261,18 +259,16 @@ final class TriBandRadioCoordinator {
         initiatedCrewGroupIDs.contains(groupID)
     }
 
-    /// Synchronously revokes remembered Crew Radar initiation and any cached
-    /// pending Crew Radar offers when `groupID` is torn down or left.
+    /// Synchronously revokes remembered Crew Radar initiation when `groupID` is
+    /// torn down or left.
     func handleGroupRemoved(_ groupID: Data) {
         initiatedCrewGroupIDs.remove(groupID)
-        uwbService.clearPendingCrewOffers(forGroupID: groupID)
     }
 
-    /// Drops remembered Crew Radar consent and pending offers for any group no
-    /// longer active in `GroupStore`.
+    /// Drops remembered Crew Radar consent for any group no longer active in
+    /// `GroupStore`.
     func pruneInitiatedCrewGroups(activeGroupIDs: Set<Data>) {
         initiatedCrewGroupIDs.formIntersection(activeGroupIDs)
-        uwbService.prunePendingCrewOffers(activeGroupIDs: activeGroupIDs)
     }
 
     // MARK: - High-Level Actions
