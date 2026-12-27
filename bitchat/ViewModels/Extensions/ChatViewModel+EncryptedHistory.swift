@@ -17,7 +17,7 @@ extension ChatViewModel {
     func flushPersistedPrivateHistorySynchronously() {
         historyPersistTask?.cancel()
         historyPersistTask = nil
-        guard !isPanicResetting else { return }
+        guard !isPanicResetting, !panicRecoveryBlocked else { return }
         completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         markPrivateHistoryPersisted()
         encryptedHistoryStore.save(
@@ -94,6 +94,12 @@ extension ChatViewModel {
             if !self.encryptedHistoryStore.isLoadUnavailable {
                 self.pruneOrphanEncryptedRemoteMedia()
             }
+        }
+        encryptedHistoryStore.onPendingWriteRetry = { [weak self] in
+            guard let self,
+                  !self.isPanicResetting,
+                  PrivacyModeSettings.shouldPersistPrivateHistory(in: self.userDefaults) else { return }
+            self.persistPrivateHistoryImmediately()
         }
         isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsyncWithOutcome { [weak self] snapshot, shouldPruneOrphans in
@@ -287,6 +293,7 @@ extension ChatViewModel {
 
     func schedulePersistPrivateHistory() {
         guard !isPanicResetting,
+              !panicRecoveryBlocked,
               !isRestoringPersistedHistory else { return }
         markPrivateHistoryDirty()
         guard PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) else { return }
