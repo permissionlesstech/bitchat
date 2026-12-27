@@ -1969,7 +1969,7 @@ struct UWBRangingServiceTests {
         #expect(legacy2.ranTokens.count == 1)
         #expect(legacy2.ranTokens.first == Data("updated-token-3".utf8))
 
-        // 3. Pending retry is cancelled when authorization is revoked before delay,
+        // 3. Pending legacy retry is cancelled when authorization is revoked before delay,
         //    and sends at most one bounded retry when unanswered while still authorized.
         updated.stopAllSessions(notifyPeers: false)
         updatedSent.removeAll()
@@ -1981,6 +1981,9 @@ struct UWBRangingServiceTests {
         #expect(updatedSent.count == 1)
         updated.stopAllSessions(notifyPeers: false)
 
+        // Legacy peer remains tracked across UWB off/on toggles (only cleared on disconnect/block/reset).
+        updated.setEnabled(false)
+        updated.setEnabled(true)
         updatedConsented = true
         updatedSent.removeAll()
         #expect(updated.startCrewRanging(with: legacyID, groupID: groupID))
@@ -1997,9 +2000,10 @@ struct UWBRangingServiceTests {
         let groupID = Data(repeating: 0x46, count: 16)
         let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
 
-        // 1. Updated sender -> Updated receiver under Noise out-of-order delivery (retry A2 arrives
-        //    BEFORE obsolete A1, even on a frozen clock): monotonic outbound timestamps + Subcase B
-        //    same-purpose timestamp fence drop obsolete A1 so both stay on A2 <-> B1.
+        // 1. Updated sender -> Updated receiver under Noise out-of-order delivery (rapid reopen A2
+        //    arrives BEFORE obsolete A1, even on a frozen clock): monotonic outbound timestamps +
+        //    Subcase B same-purpose timestamp fence drop obsolete A1 so both stay on A2 <-> B1,
+        //    and updated peers do NOT schedule background legacy retries.
         let defaultsA = makeIsolatedDefaults()
         let defaultsB = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaultsA)
@@ -2040,15 +2044,19 @@ struct UWBRangingServiceTests {
         bob.sendHandshakePayload = { payload, _ in bToAQueue.append(payload) }
 
         #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
-        let rotated = await TestHelpers.waitUntil { aToBQueue.count == 2 }
-        #expect(rotated)
+        // Updated peers do not run automatic legacy retries.
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(aToBQueue.count == 1)
+        // User manually reopens Crew Radar -> rotates A1 -> A2 with strictly greater monotonic timestamp.
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        #expect(aToBQueue.count == 2)
         let initA1 = aToBQueue[0]
         let retryA2 = aToBQueue[1]
         let decodedA1 = try #require(UWBHandshakePayload.decode(initA1))
         let decodedA2 = try #require(UWBHandshakePayload.decode(retryA2))
         #expect(decodedA2.timestampMs > decodedA1.timestampMs)
 
-        // Deliver retry A2 FIRST, then obsolete A1 SECOND.
+        // Deliver newer A2 FIRST, then obsolete A1 SECOND.
         bob.handleInboundHandshakePayload(retryA2, from: aliceID)
         #expect(backendB.ranPeers.count == 1)
         #expect(backendB.ranPeers.last?.1 == Data("alice-rot-2".utf8))
@@ -2083,9 +2091,12 @@ struct UWBRangingServiceTests {
                 crewRadarRetryDelaySeconds: 0.03
             )
             sender.setEnabled(true)
+            var senderConsented = false
             sender.hasEstablishedNoiseSession = { _ in true }
             sender.peerSupportsUWB = { _ in true }
-            sender.isPeerAuthorizedForCrewRanging = { peer, gid in peer == bobID && gid == groupID }
+            sender.isPeerAuthorizedForCrewRanging = { peer, gid in
+                senderConsented && peer == bobID && gid == groupID
+            }
 
             var legacyHasSession = startLegacyAwaiting
             var legacyRemoteToken: Data?
@@ -2093,6 +2104,19 @@ struct UWBRangingServiceTests {
             var toLegacy: [Data] = []
             var toSender: [Data] = []
             sender.sendHandshakePayload = { payload, _ in toLegacy.append(payload) }
+
+            // Legacy peer first sent a pre-nonce-recovery `.crewRadar` offer (refused before consent),
+            // which registers it as a legacy peer needing bounded retry recovery.
+            let legacyInitialOffer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: legacyLocalToken,
+                challengeNonce: nil,
+                inReplyToNonce: nil,
+                groupID: groupID,
+                timestampMs: 1_765_000_000_000
+            ))
+            sender.handleInboundHandshakePayload(legacyInitialOffer.encode(), from: bobID)
+            senderConsented = true
 
             let deliverToLegacy: (Data) -> Void = { raw in
                 guard let p = UWBHandshakePayload.decode(raw),
@@ -2362,7 +2386,188 @@ struct UWBRangingServiceTests {
             updated.stopAllSessions(notifyPeers: false)
         }
 
-        // 3. Cancelling Point-to-Verify before the retry delay cancels the pending retry cleanly.
+        // 3. Delayed R1 arriving while M2 is still in flight to a legacy peer: re-sends M2
+        //    verbatim (no 3rd token created), so delivering the repair ahead of the in-flight M2
+        //    still converges on M2 with matching SAS codes and zero pending-retry race.
+        do {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+            var tokIdx = 0
+            let updatedBackend = MockUWBBackend()
+            updatedBackend.tokenGenerator = {
+                tokIdx += 1
+                return Data("updated-inflight-\(tokIdx)".utf8)
+            }
+            let updated = UWBRangingService(
+                backend: updatedBackend,
+                now: { currentTime },
+                userDefaults: defaults,
+                tokenExchangeTimeoutSeconds: 10.0,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            updated.setEnabled(true)
+            updated.localFingerprintProvider = { updatedFP }
+            updated.peerFingerprintProvider = { _ in legacyFP }
+            updated.hasEstablishedNoiseSession = { _ in true }
+            updated.peerSupportsUWB = { _ in true }
+            updated.isPeerAuthorizedForCrewRanging = { _, _ in false }
+
+            let legacyToken = Data("legacy-inflight-tok".utf8)
+            var legacyRemoteToken: Data?
+            var legacyLocalNonce: Data?
+            var legacyRemoteNonce: Data?
+            var legacySeq: UInt8 = 0
+            var toLegacy: [Data] = []
+            var toUpdated: [Data] = []
+            updated.sendHandshakePayload = { payload, _ in toLegacy.append(payload) }
+
+            let deliverLegacyIdle: (Data) -> Void = { raw in
+                guard let payload = UWBHandshakePayload.decode(raw),
+                      payload.purpose == .proximityVerify,
+                      let remoteNonce = payload.challengeNonce,
+                      payload.inReplyToNonce == nil else {
+                    return
+                }
+                if legacyRemoteToken == payload.discoveryTokenData {
+                    return
+                }
+                legacySeq &+= 1
+                let fresh = Data(repeating: legacySeq, count: 16)
+                legacyRemoteToken = payload.discoveryTokenData
+                legacyLocalNonce = fresh
+                legacyRemoteNonce = remoteNonce
+                if let reply = UWBHandshakePayload(
+                    purpose: .proximityVerify,
+                    discoveryTokenData: legacyToken,
+                    challengeNonce: fresh,
+                    inReplyToNonce: remoteNonce,
+                    groupID: nil,
+                    timestampMs: 1_765_000_200_000
+                ) {
+                    toUpdated.append(reply.encode())
+                }
+            }
+
+            let legacyOffer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: legacyToken,
+                challengeNonce: nil,
+                groupID: groupID,
+                timestampMs: 1_765_000_000_000
+            ))
+            updated.handleInboundHandshakePayload(legacyOffer.encode(), from: legacyID)
+            #expect(updated.startProximityVerification(with: legacyID))
+            // Legacy receives M1 immediately and replies R1 (delayed past retry timer).
+            deliverLegacyIdle(toLegacy.removeFirst())
+            #expect(toUpdated.count == 1)
+            // Retry M2 fires while R1 has not yet arrived at updated.
+            let retryFired = await TestHelpers.waitUntil { toLegacy.count == 1 }
+            #expect(retryFired)
+            let inFlightM2 = toLegacy.removeFirst()
+            // Delayed R1 arrives while M2 is still in flight -> re-sends M2 verbatim (no M3 token!).
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+            #expect(tokIdx == 2)
+            #expect(toLegacy.count == 1)
+            let repairM2 = toLegacy.removeFirst()
+            // Deliver repair BEFORE the original in-flight M2 -> duplicate M2 is ignored!
+            deliverLegacyIdle(repairM2)
+            deliverLegacyIdle(inFlightM2)
+            #expect(toUpdated.count == 1)
+            updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: legacyID, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(_, _, _, updatedSAS) = updated.verificationState else {
+                Issue.record("Expected .readyToConfirm after in-flight M2 repair, got \(updated.verificationState)")
+                return
+            }
+            let expectedLegacySAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+                localFingerprint: legacyFP,
+                remoteFingerprint: updatedFP,
+                localNonce: try #require(legacyLocalNonce),
+                remoteNonce: try #require(legacyRemoteNonce),
+                localTokenData: legacyToken,
+                remoteTokenData: try #require(legacyRemoteToken)
+            )
+            #expect(updatedSAS == expectedLegacySAS)
+            updated.stopAllSessions(notifyPeers: false)
+        }
+
+        // 4. Simultaneous slow Point-to-Verify between two UPDATED peers (initial handshakes
+        //    delayed past crewRadarRetryDelaySeconds): neither rotates, both preserve initiator
+        //    nonces, and both converge on identical 6-digit SAS codes.
+        do {
+            let dA = makeIsolatedDefaults()
+            let dB = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: dA)
+            PrivacyModeSettings.setMode(.everyday, in: dB)
+            var now = Date(timeIntervalSince1970: 1_765_000_000)
+            let bA = MockUWBBackend()
+            let bB = MockUWBBackend()
+            bA.tokenToReturn = Data("sim-alice-pv".utf8)
+            bB.tokenToReturn = Data("sim-bob-pv".utf8)
+            let aliceID = PeerID(str: "1111111111111111")
+            let bobID = PeerID(str: "2222222222222222")
+            let alice = UWBRangingService(
+                backend: bA,
+                now: { now },
+                userDefaults: dA,
+                tokenExchangeTimeoutSeconds: 10.0,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            let bob = UWBRangingService(
+                backend: bB,
+                now: { now },
+                userDefaults: dB,
+                tokenExchangeTimeoutSeconds: 10.0,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            alice.setEnabled(true)
+            bob.setEnabled(true)
+            alice.localFingerprintProvider = { legacyFP }
+            alice.peerFingerprintProvider = { _ in updatedFP }
+            alice.hasEstablishedNoiseSession = { _ in true }
+            alice.peerSupportsUWB = { _ in true }
+            alice.isPeerAuthorizedForProximityVerify = { _ in true }
+            bob.localFingerprintProvider = { updatedFP }
+            bob.peerFingerprintProvider = { _ in legacyFP }
+            bob.hasEstablishedNoiseSession = { _ in true }
+            bob.peerSupportsUWB = { _ in true }
+            bob.isPeerAuthorizedForProximityVerify = { _ in true }
+
+            var aToB: [Data] = []
+            var bToA: [Data] = []
+            alice.sendHandshakePayload = { payload, _ in aToB.append(payload) }
+            bob.sendHandshakePayload = { payload, _ in bToA.append(payload) }
+
+            #expect(alice.startProximityVerification(with: bobID))
+            #expect(bob.startProximityVerification(with: aliceID))
+            // Wait past the legacy retry delay — neither updated peer rotates or emits a 2nd packet.
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            #expect(aToB.count == 1 && bToA.count == 1)
+
+            bob.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+            alice.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+            #expect(aToB.isEmpty && bToA.isEmpty)
+
+            for _ in 0..<3 {
+                bA.emitSample(for: bobID, distance: 0.20)
+                bB.emitSample(for: aliceID, distance: 0.20)
+                now = now.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(_, _, _, sasA) = alice.verificationState,
+                  case let .readyToConfirm(_, _, _, sasB) = bob.verificationState else {
+                Issue.record("Expected both updated peers to reach .readyToConfirm, got \(alice.verificationState) / \(bob.verificationState)")
+                return
+            }
+            #expect(sasA == sasB)
+            alice.stopAllSessions(notifyPeers: false)
+            bob.stopAllSessions(notifyPeers: false)
+        }
+
+        // 5. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
         let cancelDefaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: cancelDefaults)
         let cancelService = UWBRangingService(
@@ -2376,12 +2581,21 @@ struct UWBRangingServiceTests {
         cancelService.peerFingerprintProvider = { _ in legacyFP }
         cancelService.hasEstablishedNoiseSession = { _ in true }
         cancelService.peerSupportsUWB = { _ in true }
+        cancelService.isPeerAuthorizedForCrewRanging = { _, _ in false }
         var sentPayloads: [UWBHandshakePayload] = []
         cancelService.sendHandshakePayload = { raw, _ in
             if let decoded = UWBHandshakePayload.decode(raw) {
                 sentPayloads.append(decoded)
             }
         }
+        let cancelLegacyOffer = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("cancel-legacy-tok".utf8),
+            challengeNonce: nil,
+            groupID: groupID,
+            timestampMs: 1_765_000_000_000
+        ))
+        cancelService.handleInboundHandshakePayload(cancelLegacyOffer.encode(), from: legacyID)
         #expect(cancelService.startProximityVerification(with: legacyID))
         #expect(sentPayloads.count == 1)
         cancelService.cancelProximityVerification()
