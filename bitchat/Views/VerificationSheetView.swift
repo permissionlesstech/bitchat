@@ -391,14 +391,20 @@ struct VerificationSheetView: View {
             }
         }()
         if let selectedPeerID {
-            guard !isPeerVerified(selectedPeerID) else { return nil }
             let targetPeer = resolveUWBPeerID(selectedPeerID)
+            if case .readyToConfirm(targetPeer, _, _, _) = verificationState {
+                return targetPeer
+            }
+            guard !isPeerVerified(selectedPeerID) else { return nil }
             if peerSupportsUWB(selectedPeerID) {
                 return targetPeer
             }
             return activeVerificationPeer == targetPeer ? targetPeer : nil
         }
         guard let activePeer = activeVerificationPeer else { return nil }
+        if case .readyToConfirm = verificationState {
+            return activePeer
+        }
         return isPeerVerified(activePeer) ? nil : activePeer
     }
 }

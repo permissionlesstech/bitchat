@@ -2919,9 +2919,10 @@ struct UWBRangingServiceTests {
 
         // 8. Post-confirm grace-period recovery: updated confirms on M2 and dismisses its sheet
         //    (clearing `verificationProgress` and sheet authorization), then obsolete M1 overwrites
-        //    the legacy peer before its user confirms. Updated must re-send its still-live M2 token
-        //    once without reopening local UI so the legacy peer re-installs M2, and grace cleanup
-        //    still tears the session down cleanly afterward.
+        //    the legacy peer before its user confirms. Updated re-sends its still-live M2 token
+        //    once; when legacy replies with a new responder nonce, updated reconciles `.readyToConfirm`
+        //    to the exact replacement SAS so both users can compare matching codes, while bounded
+        //    grace cleanup still tears down the live session afterward.
         do {
             let defaults = makeIsolatedDefaults()
             PrivacyModeSettings.setMode(.everyday, in: defaults)
@@ -2949,6 +2950,8 @@ struct UWBRangingServiceTests {
 
             let legacyToken = Data("legacy-grace-repair-tok".utf8)
             var legacyRemoteToken: Data?
+            var legacyLocalNonce: Data?
+            var legacyRemoteNonce: Data?
             var seq: UInt8 = 0x80
             var toLegacy: [Data] = []
             var toUpdated: [Data] = []
@@ -2969,6 +2972,8 @@ struct UWBRangingServiceTests {
                 seq &+= 1
                 let fresh = Data(repeating: seq, count: 16)
                 legacyRemoteToken = payload.discoveryTokenData
+                legacyLocalNonce = fresh
+                legacyRemoteNonce = remoteNonce
                 if let reply = UWBHandshakePayload(
                     purpose: .proximityVerify,
                     discoveryTokenData: legacyToken,
@@ -3020,15 +3025,30 @@ struct UWBRangingServiceTests {
             #expect(legacyRemoteToken == Data("updated-grace-repair-1".utf8))
             updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
 
-            // Updated stays `.idle`, keeps live token-2 running, and re-sends token-2 once.
+            // Updated stays `.idle` until legacy confirms replacement, keeps live token-2 running,
+            // and re-sends token-2 once.
             #expect(updated.verificationState == .idle)
             #expect(tokIdx == 2)
             #expect(toLegacy.count == 1)
             deliverLegacy(toLegacy.removeFirst())
             #expect(legacyRemoteToken == Data("updated-grace-repair-2".utf8))
-            // Legacy's reply to repaired M2 is silently ignored without reopening UI or cancelling grace cleanup.
+            // Legacy's reply with its fresh responder nonce reconciles `.readyToConfirm` to the exact
+            // replacement SAS while bounded grace cleanup still tears down the live session.
             updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
-            #expect(updated.verificationState == .idle)
+            guard case let .readyToConfirm(peerID: reconciledPeer, _, _, reconciledSAS) = updated.verificationState else {
+                Issue.record("Expected reconciled .readyToConfirm after post-confirm legacy reply, got \(updated.verificationState)")
+                return
+            }
+            #expect(reconciledPeer == legacyID)
+            let expectedReplacementSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+                localFingerprint: legacyFP,
+                remoteFingerprint: updatedFP,
+                localNonce: try #require(legacyLocalNonce),
+                remoteNonce: try #require(legacyRemoteNonce),
+                localTokenData: legacyToken,
+                remoteTokenData: try #require(legacyRemoteToken)
+            )
+            #expect(reconciledSAS == expectedReplacementSAS)
             #expect(toLegacy.isEmpty && toUpdated.isEmpty)
 
             // Bounded grace cleanup tears down the live session cleanly after the grace window.
@@ -3440,6 +3460,38 @@ struct UWBRangingServiceTests {
             isPeerVerified: { _ in false },
             peerSupportsUWB: { _ in false }
         ) == ephemeralPeer)
+
+        // Post-confirm reconciled `.readyToConfirm` SAS remains displayable even after local
+        // verification already persisted, while `.idle` stays hidden for verified peers.
+        let readyState: UWBProximityVerificationState = .readyToConfirm(
+            peerID: ephemeralPeer,
+            fingerprint: String(repeating: "f", count: 64),
+            measuredDistanceMeters: 0.20,
+            sasCode: "664 769"
+        )
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: fullPeer,
+            verificationState: readyState,
+            isHardwareActive: true,
+            resolveUWBPeerID: { _ in ephemeralPeer },
+            isPeerVerified: { _ in true },
+            peerSupportsUWB: { _ in true }
+        ) == ephemeralPeer)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: nil,
+            verificationState: readyState,
+            isHardwareActive: true,
+            isPeerVerified: { _ in true },
+            peerSupportsUWB: { _ in true }
+        ) == ephemeralPeer)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: fullPeer,
+            verificationState: .idle,
+            isHardwareActive: true,
+            resolveUWBPeerID: { _ in ephemeralPeer },
+            isPeerVerified: { _ in true },
+            peerSupportsUWB: { _ in true }
+        ) == nil)
     }
 }
 
