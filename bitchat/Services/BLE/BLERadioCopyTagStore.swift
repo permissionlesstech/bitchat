@@ -2,12 +2,15 @@ import BitFoundation
 import Foundation
 import Synchronization
 
-/// Radio-copy tags of recent public messages, by mesh message ID.
+/// Radio-copy tags of the public messages this device sent, by mesh message
+/// ID.
 ///
-/// The message queue records a tag when it signs or authenticates a public
-/// message packet. The mesh bridge reads it on the main actor a moment later,
-/// to tag the bridged copy of a message this device sent or to recognise the
-/// bridged copy of one it heard. Bounded, oldest first out.
+/// The message queue records a tag when it signs a public message packet.
+/// The mesh bridge asks for it on the same queue, right behind the send, to
+/// tag the bridged copy. Only this device's own sends fill the store, so
+/// nothing a peer transmits can push a tag out before it is read: the tag of
+/// a message this device hears travels with its delivery instead
+/// (`TransportEvent.publicMessageReceived`). Bounded, oldest first out.
 final class BLERadioCopyTagStore: Sendable {
     private let tags: Mutex<BoundedCache<String, String>>
 

@@ -67,7 +67,20 @@ struct MeshTopologySnapshot: Equatable {
 
 enum TransportEvent: Sendable {
     case messageReceived(BitchatMessage)
-    case publicMessageReceived(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)
+    /// A public mesh message whose radio packet has authenticated.
+    /// `radioCopyTag` is that packet's `MeshMessageIdentity.radioCopyTag`,
+    /// by which the mesh bridge knows a bridged copy of this message. It
+    /// comes with the message because the transport keeps no tag of a packet
+    /// it has delivered. Next to the sender it says which bridged copy on a
+    /// relay is the sender's, so it stays in memory: never store or log it.
+    case publicMessageReceived(
+        peerID: PeerID,
+        nickname: String,
+        content: String,
+        timestamp: Date,
+        messageID: String?,
+        radioCopyTag: String?
+    )
     case noisePayloadReceived(peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)
     /// Encrypted group broadcast (MessageType 0x25). Opaque here — the group
     /// coordinator decrypts and authenticates against the roster.

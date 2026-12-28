@@ -199,9 +199,6 @@ final class BridgeService {
     /// True when the mesh timeline already holds this message ID (the radio
     /// copy) — used to skip pointless downlink airtime.
     @ObservationIgnored var isMessageSeenLocally: (@MainActor (String) -> Bool)?
-    /// The radio-copy tag of the authenticated radio packet behind a received
-    /// public mesh message, by message ID, while the transport still holds it.
-    @ObservationIgnored var radioCopyTag: (@MainActor (String) -> String?)?
     /// The radio-copy tag of a public mesh message this device has just sent,
     /// by message ID. The transport signs the packet off the main actor, so
     /// the tag (nil when no packet was signed) comes back in a callback.
@@ -708,13 +705,19 @@ final class BridgeService {
     /// the radio row wins and any earlier bridge aliases are removed, which
     /// gives both arrival orders one timeline row without restoring the
     /// origin-spoof vulnerability.
-    func handleAuthenticatedRadioMessage(messageID: String) {
+    ///
+    /// `radioCopyTag` is the tag of that packet, as the transport delivered
+    /// it with the message; nil when the message came without one. It is
+    /// taken here and not asked for afterwards: the transport authenticates
+    /// packets faster than the main actor takes them, and holds no tag for a
+    /// message it has already handed over.
+    func handleAuthenticatedRadioMessage(messageID: String, radioCopyTag: String?) {
         guard !messageID.isEmpty else { return }
         observedRadioMessageIDs.insert(messageID)
         removeBridgedCopies(claiming: messageID)
         // A current sender's bridged copy names the radio packet by its tag,
         // not by the coordinates that derive `messageID`.
-        if let tag = radioCopyTag?(messageID).flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
+        if let tag = radioCopyTag.flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
             let hint = Self.radioCopyHint(forTag: tag)
             observedRadioCopyTags.insert(hint)
             removeBridgedCopies(claiming: hint)

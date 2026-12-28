@@ -2090,7 +2090,7 @@ private final class PublicCaptureDelegate: TransportEventDelegate, @unchecked Se
 
     @MainActor
     func didReceiveTransportEvent(_ event: TransportEvent) {
-        guard case let .publicMessageReceived(peerID, nickname, content, timestamp, messageID) = event else {
+        guard case let .publicMessageReceived(peerID, nickname, content, timestamp, messageID, _) = event else {
             return
         }
         let message = BitchatMessage(

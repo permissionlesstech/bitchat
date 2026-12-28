@@ -31,7 +31,7 @@ struct BridgeServiceTests {
         var sendSucceeds = true
         var locallySeenMessageIDs: Set<String> = []
         /// Mesh message ID -> the tag of the radio packet that carried it,
-        /// as the transport answers for heard and for sent messages.
+        /// as the transport answers for a message this device sent.
         var radioCopyTags: [String: String] = [:]
         var injectedPresenceOverride: ((String) -> Bool)?
         var nickname = "tester"
@@ -114,9 +114,6 @@ struct BridgeServiceTests {
             }
             service.isMessageSeenLocally = { [weak self] id in
                 self?.locallySeenMessageIDs.contains(id) ?? false
-            }
-            service.radioCopyTag = { [weak self] id in
-                self?.radioCopyTags[id]
             }
             service.sentRadioCopyTag = { [weak self] id, completion in
                 completion(self?.radioCopyTags[id])
@@ -551,7 +548,7 @@ struct BridgeServiceTests {
         let timestamp = Date()
         let tag = try radioCopyTag(signatureByte: 0x51)
         // The transport holds the tag under the ID that sender, wire
-        // timestamp and content derive, as it does for a received packet.
+        // timestamp and content derive, the ID a receiver gives the packet.
         let radioMessageID = MeshMessageIdentity.stableID(
             senderIDHex: sender.id,
             timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
@@ -789,7 +786,7 @@ struct BridgeServiceTests {
         // This entry point is called only after the BLE packet signature has
         // authenticated. The radio row must win; the public m-tag hint is not
         // trusted enough to suppress it.
-        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID, radioCopyTag: nil)
         fixture.fireScheduledTimers()
 
         #expect(fixture.removedInjectedMessageIDs == [event.id])
@@ -808,9 +805,8 @@ struct BridgeServiceTests {
         let content = "heard on the radio"
         let radioMessageID = stableID(content: content)
         let tag = try radioCopyTag(signatureByte: 0x61)
-        fixture.radioCopyTags[radioMessageID] = tag
 
-        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID, radioCopyTag: tag)
         fixture.service.handleRendezvousEvent(try makeTaggedEvent(content: content, radioCopyTag: tag))
         fixture.fireScheduledTimers()
 
@@ -827,8 +823,7 @@ struct BridgeServiceTests {
             let content = "busy mesh \(index)"
             let radioMessageID = stableID(content: content)
             let tag = try #require(MeshMessageIdentity.radioCopyTag(signature: Data("signature \(index)".utf8)))
-            fixture.radioCopyTags[radioMessageID] = tag
-            fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+            fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID, radioCopyTag: tag)
             return (content, tag)
         }
 
@@ -858,9 +853,8 @@ struct BridgeServiceTests {
         fixture.service.handleRendezvousEvent(event)
         #expect(fixture.injected.map(\.messageID) == [event.id])
 
-        // The packet authenticates and the transport now holds its tag.
-        fixture.radioCopyTags[radioMessageID] = tag
-        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+        // The packet authenticates and is delivered with its tag.
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID, radioCopyTag: tag)
         fixture.fireScheduledTimers()
 
         #expect(fixture.removedInjectedMessageIDs == [event.id])
@@ -877,10 +871,10 @@ struct BridgeServiceTests {
         let content = "meet at the fountain"
         let event = try makeTaggedEvent(content: content, radioCopyTag: radioCopyTag(signatureByte: 0x63))
         let echoMessageID = stableID(content: content, meshSenderID: "00000000000000aa")
-        fixture.radioCopyTags[echoMessageID] = try radioCopyTag(signatureByte: 0x64)
+        let echoTag = try radioCopyTag(signatureByte: 0x64)
 
         fixture.service.handleRendezvousEvent(event)
-        fixture.service.handleAuthenticatedRadioMessage(messageID: echoMessageID)
+        fixture.service.handleAuthenticatedRadioMessage(messageID: echoMessageID, radioCopyTag: echoTag)
         #expect(fixture.injected.map(\.messageID) == [event.id])
         #expect(fixture.removedInjectedMessageIDs.isEmpty)
 
@@ -898,7 +892,7 @@ struct BridgeServiceTests {
         let content = "heard on the radio"
         let radioMessageID = stableID(content: content)
         fixture.locallySeenMessageIDs = [radioMessageID]
-        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID, radioCopyTag: nil)
 
         let event = try makeTaggedEvent(content: content, radioCopyTag: radioMessageID)
         fixture.service.handleRendezvousEvent(event)
@@ -914,7 +908,7 @@ struct BridgeServiceTests {
 
         fixture.service.handleRendezvousEvent(event)
         fixture.service.setEnabled(false)
-        fixture.service.handleAuthenticatedRadioMessage(messageID: stableID(content: content))
+        fixture.service.handleAuthenticatedRadioMessage(messageID: stableID(content: content), radioCopyTag: nil)
 
         #expect(fixture.removedInjectedMessageIDs == [event.id])
     }
@@ -974,7 +968,8 @@ struct BridgeServiceTests {
                 content: oldest.content,
                 meshSenderID: "0000000000000001",
                 meshTimestampMs: 1_750_000_000_000
-            )
+            ),
+            radioCopyTag: nil
         )
         #expect(fixture.removedInjectedMessageIDs == [oldest.id])
     }
@@ -1377,7 +1372,7 @@ struct BridgeServiceTests {
 
         // Radio alias table was cleared by panic wipe, so a post-panic radio
         // message with the old hint must not try to remove pre-panic rows.
-        fixture.service.handleAuthenticatedRadioMessage(messageID: radioHint)
+        fixture.service.handleAuthenticatedRadioMessage(messageID: radioHint, radioCopyTag: nil)
         #expect(removedIDs.isEmpty)
     }
 

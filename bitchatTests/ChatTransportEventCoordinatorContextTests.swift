@@ -75,6 +75,8 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     var blockedMessageIDs: Set<String> = []
     private(set) var handledPrivateMessages: [BitchatMessage] = []
     private(set) var handledPublicMessages: [BitchatMessage] = []
+    /// The radio-copy tag handed over with each of `handledPublicMessages`.
+    private(set) var handledRadioCopyTags: [String?] = []
     private(set) var mentionCheckedMessageIDs: [String] = []
     private(set) var hapticMessageIDs: [String] = []
 
@@ -89,8 +91,9 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
     var rejectPublicMessages = false
 
     @discardableResult
-    func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+    func handlePublicMessage(_ message: BitchatMessage, radioCopyTag: String?) -> Bool {
         handledPublicMessages.append(message)
+        handledRadioCopyTags.append(radioCopyTag)
         return !rejectPublicMessages
     }
 
@@ -283,6 +286,8 @@ struct ChatTransportEventCoordinatorContextTests {
             "pm-missing-sender"
         ])
         #expect(context.handledPublicMessages.map(\.id) == ["pub"])
+        // A message that arrives whole comes without a radio-copy tag.
+        #expect(context.handledRadioCopyTags == [nil])
         #expect(context.mentionCheckedMessageIDs == ["pub"])
         #expect(context.hapticMessageIDs == [
             stableMediaID,
@@ -328,7 +333,8 @@ struct ChatTransportEventCoordinatorContextTests {
             nickname: "alice",
             content: "  hi @me  ",
             timestamp: Date(),
-            messageID: "m1"
+            messageID: "m1",
+            radioCopyTag: "5a619f7ce4b4f3ac3fd57046f0ff44a9"
         )
 
         #expect(context.handledPublicMessages.count == 1)
@@ -337,6 +343,9 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(message.mentions == ["me"])
         #expect(message.senderPeerID == peerID)
         #expect(context.hapticMessageIDs == ["m1"])
+        // The tag of the radio packet is handed on next to the message it
+        // came with, for the bridge.
+        #expect(context.handledRadioCopyTags == ["5a619f7ce4b4f3ac3fd57046f0ff44a9"])
 
         // Rejected public messages (blocked/duplicate/rate-limited) must not
         // trigger mention notifications or haptics.
@@ -346,7 +355,8 @@ struct ChatTransportEventCoordinatorContextTests {
             nickname: "alice",
             content: "spam @me",
             timestamp: Date(),
-            messageID: "m2"
+            messageID: "m2",
+            radioCopyTag: nil
         )
         #expect(context.mentionCheckedMessageIDs == ["m1"])
         #expect(context.hapticMessageIDs == ["m1"])

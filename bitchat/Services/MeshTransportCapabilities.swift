@@ -191,12 +191,10 @@ protocol MeshBridgingTransport: AnyObject {
     func broadcastNostrCarrier(_ payload: Data)
 
     // Pairing a bridged copy of a public message with its radio packet
-    /// The radio-copy tag (`MeshMessageIdentity.radioCopyTag`) of the
-    /// authenticated packet behind a received public message, if still held.
-    func radioCopyTag(forPublicMessageID messageID: String) -> String?
-    /// The radio-copy tag of a public message this device has just sent.
-    /// Answers on the main actor once the packet is signed; nil when no
-    /// packet went out.
+    /// The radio-copy tag (`MeshMessageIdentity.radioCopyTag`) of a public
+    /// message this device has just sent. Answers on the main actor once the
+    /// packet is signed; nil when no packet went out. A message this device
+    /// hears brings its tag in `TransportEvent.publicMessageReceived`.
     func radioCopyTag(
         forSentPublicMessageID messageID: String,
         completion: @escaping @MainActor @Sendable (String?) -> Void

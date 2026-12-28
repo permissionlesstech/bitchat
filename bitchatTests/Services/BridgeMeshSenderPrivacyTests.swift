@@ -242,6 +242,8 @@ struct BridgeRadioCopyTagMeshTests {
         let bob = mesh.addNode(nickname: "bob")
         mesh.connect(0, 1)
         mesh.announceAll()
+        let receiver = await BridgingReceiver()
+        bob.service.eventDelegate = receiver
 
         let content = "meet at the fountain"
         let sentAt = Date()
@@ -269,9 +271,25 @@ struct BridgeRadioCopyTagMeshTests {
         let signature = try #require(packet.signature)
         let expected = try #require(MeshMessageIdentity.radioCopyTag(signature: signature))
         #expect(sentTag == expected)
-        #expect(bob.service.radioCopyTag(forPublicMessageID: messageID) == expected)
-        // Nobody holds a tag for a message that was never on the radio.
-        #expect(bob.service.radioCopyTag(forPublicMessageID: String(messageID.reversed())) == nil)
+        // The receiver gets the tag with the message.
+        let heardTag = await receiver.tagsByContent[content]
+        #expect(heardTag == expected)
+        // Nobody holds a tag for a message that was never on the radio, and
+        // a device holds tags only for what it sent itself.
+        let tagOfNothing = await tagOfSentMessage(String(messageID.reversed()), heldBy: alice.service)
+        #expect(tagOfNothing == nil)
+        let tagHeldByReceiver = await tagOfSentMessage(messageID, heldBy: bob.service)
+        #expect(tagHeldByReceiver == nil)
+    }
+
+    /// The tag `service` holds for a public message it sent, as its bridge
+    /// asks for it.
+    private func tagOfSentMessage(_ messageID: String, heldBy service: BLEService) async -> String? {
+        await withCheckedContinuation { continuation in
+            service.radioCopyTag(forSentPublicMessageID: messageID) { tag in
+                continuation.resume(returning: tag)
+            }
+        }
     }
 
     /// A neighbour's sync replay hands the engine a room's history at once,
@@ -286,7 +304,7 @@ struct BridgeRadioCopyTagMeshTests {
         let bob = mesh.addNode(nickname: "bob")
         mesh.connect(0, 1)
         mesh.announceAll()
-        let receiver = await BridgingReceiver(transport: bob.service)
+        let receiver = await BridgingReceiver()
         bob.service.eventDelegate = receiver
 
         // As many public messages as one sync replay can carry.
@@ -373,19 +391,16 @@ struct BridgeRadioCopyTagMeshTests {
     private final class BridgingReceiver: TransportEventDelegate {
         nonisolated static let cell = "u4pruy"
 
-        /// Content of a delivered message -> the tag the bridge had for it
-        /// when it was delivered.
+        /// Content of a delivered message -> the tag it was delivered with.
         private(set) var tagsByContent: [String: String] = [:]
         /// Messages taken so far. Readable while the main actor is held.
         nonisolated let deliveredCount = Mutex(0)
         private var shownBridgedCopies: [String] = []
         private var copiesSentToMesh = 0
         private var timers: [@MainActor () -> Void] = []
-        private let transport: BLEService
         private let bridge: BridgeService
 
-        init(transport: BLEService) {
-            self.transport = transport
+        init() {
             let suite = "BridgeRadioCopyTagMeshTests-\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
@@ -395,17 +410,15 @@ struct BridgeRadioCopyTagMeshTests {
             bridge.scheduleTimer = { [weak self] _, work in self?.timers.append(work) }
             bridge.injectInbound = { [weak self] message in self?.shownBridgedCopies.append(message.content) }
             bridge.broadcastToMesh = { [weak self] _ in self?.copiesSentToMesh += 1 }
-            bridge.radioCopyTag = { [transport] messageID in
-                transport.radioCopyTag(forPublicMessageID: messageID)
-            }
             bridge.setEnabled(true)
         }
 
         func didReceiveTransportEvent(_ event: TransportEvent) {
-            guard case let .publicMessageReceived(_, _, content, _, messageID) = event, let messageID else { return }
+            guard case let .publicMessageReceived(_, _, content, _, messageID, radioCopyTag) = event,
+                  let messageID else { return }
             deliveredCount.withLock { $0 += 1 }
-            tagsByContent[content] = transport.radioCopyTag(forPublicMessageID: messageID)
-            bridge.handleAuthenticatedRadioMessage(messageID: messageID)
+            tagsByContent[content] = radioCopyTag
+            bridge.handleAuthenticatedRadioMessage(messageID: messageID, radioCopyTag: radioCopyTag)
         }
 
         /// A bridged copy arrives from a relay and the downlink holdoff runs

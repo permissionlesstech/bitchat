@@ -151,23 +151,24 @@ struct ChatViewModelBootstrapperTests {
 
     /// A bridged copy is paired with its radio packet by a tag only the
     /// mesh transport can derive. Without this wiring the bridge would
-    /// publish copies no receiver can pair, and pair none it receives.
-    @Test func bridgeReadsRadioCopyTagsFromTheMeshTransport() async throws {
+    /// publish copies no receiver can pair. (The tag of a message this
+    /// device hears needs no wiring: it comes with the message.)
+    @Test func bridgeReadsTheRadioCopyTagOfASentMessageFromTheMeshTransport() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let harness = try makeBridgeWiringHarness()
             defer { harness.cleanup() }
             let tag = "5a619f7ce4b4f3ac3fd57046f0ff44a9"
             harness.stubBLE.radioCopyTagsByMessageID = ["on the radio": tag]
 
-            let tagOfHeardMessage = try #require(harness.bridge.radioCopyTag)
-            #expect(tagOfHeardMessage("on the radio") == tag)
-            #expect(tagOfHeardMessage("never on the radio") == nil)
-
             let askForTagOfSentMessage = try #require(harness.bridge.sentRadioCopyTag)
             let sentTag: String? = await withCheckedContinuation { continuation in
                 askForTagOfSentMessage("on the radio") { continuation.resume(returning: $0) }
             }
             #expect(sentTag == tag)
+            let tagOfNothing: String? = await withCheckedContinuation { continuation in
+                askForTagOfSentMessage("never on the radio") { continuation.resume(returning: $0) }
+            }
+            #expect(tagOfNothing == nil)
         }
     }
 
@@ -680,9 +681,6 @@ private final class StubMeshBridgingTransport: MeshBridgingTransport {
     func reachableBridgePeers() -> [PeerID] { [] }
     func sendNostrCarrier(_ payload: Data, to gatewayPeer: PeerID) -> Bool { false }
     func broadcastNostrCarrier(_ payload: Data) {}
-    func radioCopyTag(forPublicMessageID messageID: String) -> String? {
-        radioCopyTagsByMessageID[messageID]
-    }
     func radioCopyTag(
         forSentPublicMessageID messageID: String,
         completion: @escaping @MainActor @Sendable (String?) -> Void

@@ -333,14 +333,16 @@ extension ChatViewModel {
             nickname,
             content,
             timestamp,
-            messageID
+            messageID,
+            radioCopyTag
         ):
             transportEventCoordinator.didReceivePublicMessageSynchronously(
                 from: peerID,
                 nickname: nickname,
                 content: content,
                 timestamp: timestamp,
-                messageID: messageID
+                messageID: messageID,
+                radioCopyTag: radioCopyTag
             )
 
         case let .noisePayloadReceived(peerID, type, payload, timestamp):
@@ -536,13 +538,26 @@ extension ChatViewModel {
     @MainActor
     @discardableResult
     func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        handlePublicMessage(message, radioCopyTag: nil)
+    }
+
+    /// `handlePublicMessage(_:)` for a message the mesh transport delivered
+    /// together with the radio-copy tag of its packet. The tag goes to the
+    /// bridge and nowhere else: the message is stored, so it does not carry
+    /// the tag.
+    @MainActor
+    @discardableResult
+    func handlePublicMessage(_ message: BitchatMessage, radioCopyTag: String?) -> Bool {
         // Bridge hints are unauthenticated and may never suppress a genuine
         // BLE sender. Once the radio packet has passed BLE signature checks,
         // replace any earlier bridge alias before this row is enqueued.
         if !message.isBridged,
            let senderPeerID = message.senderPeerID,
            !senderPeerID.isGeoChat {
-            BridgeService.shared.handleAuthenticatedRadioMessage(messageID: message.id)
+            BridgeService.shared.handleAuthenticatedRadioMessage(
+                messageID: message.id,
+                radioCopyTag: radioCopyTag
+            )
         }
         // A finalized voice note whose burst already streamed in live swaps
         // into the existing bubble instead of appearing twice.

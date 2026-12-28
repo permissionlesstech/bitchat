@@ -26,16 +26,15 @@ struct BLEPublicMessageHandlerEnvironment {
     let trackPacketSeen: (BitchatPacket) -> Void
     /// Resolves and consumes the original message ID for our own re-broadcast.
     let takeSelfBroadcastMessageID: (BitchatPacket) -> String?
-    /// Remembers the radio-copy tag of an authenticated packet under the
-    /// message ID it is delivered with.
-    let recordRadioCopyTag: (_ packet: BitchatPacket, _ messageID: String) -> Void
     /// Delivers `.publicMessageReceived` to the UI as one main-actor hop.
+    /// `radioCopyTag` is the tag of the authenticated packet.
     let deliverPublicMessage: (
         _ peerID: PeerID,
         _ nickname: String,
         _ content: String,
         _ timestamp: Date,
-        _ messageID: String?
+        _ messageID: String?,
+        _ radioCopyTag: String?
     ) -> Void
 }
 
@@ -141,15 +140,18 @@ final class BLEPublicMessageHandler {
         } else {
             // The wire carries no message ID; derive the stable one every
             // device agrees on so bridged copies dedup against the radio copy.
-            let stableID = MeshMessageIdentity.stableID(
+            messageID = MeshMessageIdentity.stableID(
                 senderIDHex: peerID.id,
                 timestampMs: packet.timestamp,
                 content: content
             )
-            env.recordRadioCopyTag(packet, stableID)
-            messageID = stableID
         }
-        env.deliverPublicMessage(peerID, senderNickname, content, ts, messageID)
+        // The bridge knows a bridged copy of this message by the packet's
+        // tag. The tag goes with the message: the main actor can take the
+        // delivery long after this, and many packets later, so a tag kept
+        // here for it to ask for could be gone by then.
+        let radioCopyTag = packet.signature.flatMap(MeshMessageIdentity.radioCopyTag(signature:))
+        env.deliverPublicMessage(peerID, senderNickname, content, ts, messageID, radioCopyTag)
         return true
     }
 }

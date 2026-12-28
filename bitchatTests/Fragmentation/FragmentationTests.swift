@@ -211,7 +211,7 @@ extension FragmentationTests {
             switch event {
             case .messageReceived(let message):
                 withLock { _receivedMessages.append(message) }
-            case .publicMessageReceived(let peerID, let nickname, let content, _, _):
+            case .publicMessageReceived(let peerID, let nickname, let content, _, _, _):
                 withLock { _publicMessages.append((peerID, nickname, content)) }
             default:
                 break

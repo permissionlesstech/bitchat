@@ -120,10 +120,7 @@ extension BLEMeshEngine {
                 // Caller is on messageQueue, where the tracker is owned.
                 self?.selfBroadcastTracker.takeMessageID(for: packet)
             },
-            recordRadioCopyTag: { [weak self] packet, messageID in
-                self?.radioCopyTags.record(tagOf: packet, messageID: messageID)
-            },
-            deliverPublicMessage: { [weak self] peerID, nickname, content, timestamp, messageID in
+            deliverPublicMessage: { [weak self] peerID, nickname, content, timestamp, messageID, radioCopyTag in
                 // Single main-actor hop delivering `.publicMessageReceived`.
                 self?.notifyUI { [weak self] in
                     self?.deliverTransportEvent(
@@ -132,7 +129,8 @@ extension BLEMeshEngine {
                             nickname: nickname,
                             content: content,
                             timestamp: timestamp,
-                            messageID: messageID
+                            messageID: messageID,
+                            radioCopyTag: radioCopyTag
                         )
                     )
                 }

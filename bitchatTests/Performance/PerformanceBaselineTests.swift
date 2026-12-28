@@ -455,7 +455,8 @@ final class PerformanceBaselineTests: XCTestCase {
                     nickname: item.nickname,
                     content: item.content,
                     timestamp: item.timestamp,
-                    messageID: item.messageID
+                    messageID: item.messageID,
+                    radioCopyTag: nil
                 ))
             }
             // Drain the per-message main-actor hops and whichever surfacing

@@ -399,12 +399,6 @@ extension BLEMeshEngine {
         sendAnnounce(forceSend: true)
     }
 
-    /// The radio-copy tag of the authenticated radio packet behind received
-    /// public message `messageID`, while it is still held.
-    func radioCopyTag(forPublicMessageID messageID: String) -> String? {
-        radioCopyTags.tag(forMessageID: messageID)
-    }
-
     /// The radio-copy tag of a public message just handed to `sendMessage`.
     /// That packet is signed on the message queue, so the tag is read behind
     /// it and handed over on the main actor; nil when no packet was signed.

@@ -156,8 +156,9 @@ final class BLEMeshEngine: @unchecked Sendable {
     // MARK: - Protocol State (`messageQueue`-Confined + Lock-Backed)
 
     var selfBroadcastTracker = BLESelfBroadcastTracker()
-    /// Lets the mesh bridge pair a bridged copy of a public message with its
-    /// radio packet without the copy naming the sender.
+    /// The tags of the public messages this device sent. The mesh bridge
+    /// puts one on each bridged copy, so that a device which also heard the
+    /// radio packet shows the message once without the copy naming the sender.
     let radioCopyTags = BLERadioCopyTagStore()
     let meshTopology = MeshTopologyTracker()
     var sourceRouteFailures = BLESourceRouteFailureCache()
