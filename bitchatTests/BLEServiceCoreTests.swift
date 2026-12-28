@@ -1932,9 +1932,11 @@ struct BLEServiceCoreTests {
                 BridgeCourierService.shared.wipe()
             }
 
+            let ephemeralPeerID = ble.myPeerID
+            let ephemeralSigningKey = ble.noiseSigningPublicKeyData()
             #expect(ble.hasEphemeralStaticIdentityKey)
             #expect(ble.hasEphemeralSigningKey)
-            #expect(ble.myPeerID != persistedPeerID)
+            #expect(ephemeralPeerID != persistedPeerID)
 
             let outbound = OutboundPacketTap()
             ble._test_onOutboundPacket = outbound.record
@@ -1953,17 +1955,29 @@ struct BLEServiceCoreTests {
             #expect(ble.noiseSigningPublicKeyData() == signingKey.publicKey.rawRepresentation)
 
             let announced = await TestHelpers.waitUntil(
-                { outbound.count(ofType: .announce) == 1 },
+                { outbound.count(ofType: .leave) == 1 && outbound.count(ofType: .announce) == 1 },
                 timeout: TestConstants.settleTimeout
             )
             #expect(announced)
-            #expect(outbound.snapshot().first?.senderID == Data(hexString: persistedPeerID.id))
+            let packets = outbound.snapshot()
+            let leaveIndex = try #require(packets.firstIndex { $0.type == MessageType.leave.rawValue })
+            let announceIndex = try #require(packets.firstIndex { $0.type == MessageType.announce.rawValue })
+            #expect(leaveIndex < announceIndex)
+            let leavePacket = packets[leaveIndex]
+            #expect(leavePacket.senderID == Data(hexString: ephemeralPeerID.id))
+            let leaveSignature = try #require(leavePacket.signature)
+            let leaveSigningData = try #require(leavePacket.toBinaryDataForSigning())
+            #expect(ble.noiseVerifySignature(leaveSignature, for: leaveSigningData, publicKey: ephemeralSigningKey))
+            #expect(packets[announceIndex].senderID == Data(hexString: persistedPeerID.id))
 
             // Partial BFU fallback (only signing key locked at launch) also latches and emits
-            // `.noiseSessionCleared` for established Noise sessions wiped on recovery.
+            // `.noiseSessionCleared` for established Noise sessions wiped on recovery,
+            // without sending a leave when the peer ID is unchanged.
             keychain.simulatedReadError = .deviceLocked
             keychain.simulatedReadErrorKeys = ["ed25519SigningKey"]
             let partialBLE = makeService(keychain: keychain)
+            let partialOutbound = OutboundPacketTap()
+            partialBLE._test_onOutboundPacket = partialOutbound.record
             let eventCapture = TransportEventCaptureDelegate()
             partialBLE.eventDelegate = eventCapture
             #expect(!partialBLE.hasEphemeralStaticIdentityKey)
@@ -1989,6 +2003,7 @@ struct BLEServiceCoreTests {
             #expect(!partialBLE.hasEphemeralSigningKey)
             #expect(partialBLE.noiseSigningPublicKeyData() == signingKey.publicKey.rawRepresentation)
             #expect(partialBLE.noiseSessionPublicKeyData(for: bob.myPeerID) == nil)
+            #expect(partialOutbound.count(ofType: .leave) == 0)
             let sessionClearDelivered = await TestHelpers.waitUntil(
                 {
                     eventCapture.clearedSessionPeers.contains(bob.myPeerID)
@@ -2019,6 +2034,77 @@ struct BLEServiceCoreTests {
             #expect(!freshInstallBLE.hasEphemeralSigningKey)
             #expect(freshInstallKeychain.getIdentityKey(forKey: "noiseStaticKey") != nil)
             #expect(freshInstallKeychain.getIdentityKey(forKey: "ed25519SigningKey") != nil)
+        }
+    }
+
+    @Test
+    func beforeFirstUnlock_backgroundMeshHealthRefreshRetriesIdentityReload() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let staticKey = Curve25519.KeyAgreement.PrivateKey()
+            let signingKey = Curve25519.Signing.PrivateKey()
+            #expect(keychain.saveIdentityKey(staticKey.rawRepresentation, forKey: "noiseStaticKey"))
+            #expect(keychain.saveIdentityKey(signingKey.rawRepresentation, forKey: "ed25519SigningKey"))
+            let persistedPeerID = PeerID(publicKey: staticKey.publicKey.rawRepresentation)
+
+            keychain.simulatedReadError = .deviceLocked
+            let ble = makeService(keychain: keychain)
+            defer {
+                keychain.simulatedReadError = nil
+                BridgeCourierService.shared.wipe()
+            }
+            #expect(ble.hasEphemeralStaticIdentityKey)
+            #expect(ble.myPeerID != persistedPeerID)
+
+            keychain.simulatedReadError = nil
+            ble.performBackgroundMeshHealthRefresh()
+            await ble._test_drainAllPipelines()
+
+            #expect(!ble.hasEphemeralStaticIdentityKey)
+            #expect(!ble.hasEphemeralSigningKey)
+            #expect(ble.myPeerID == persistedPeerID)
+        }
+    }
+
+    @Test
+    func explicitReloadFromEphemeralStaticKey_doesNotBroadcastLeave() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let staticKey = Curve25519.KeyAgreement.PrivateKey()
+            let signingKey = Curve25519.Signing.PrivateKey()
+            #expect(keychain.saveIdentityKey(staticKey.rawRepresentation, forKey: "noiseStaticKey"))
+            #expect(keychain.saveIdentityKey(signingKey.rawRepresentation, forKey: "ed25519SigningKey"))
+            let persistedPeerID = PeerID(publicKey: staticKey.publicKey.rawRepresentation)
+
+            keychain.simulatedReadError = .deviceLocked
+            let ble = makeService(keychain: keychain)
+            defer {
+                keychain.simulatedReadError = nil
+                BridgeCourierService.shared.wipe()
+            }
+            #expect(ble.hasEphemeralStaticIdentityKey)
+            #expect(ble.myPeerID != persistedPeerID)
+
+            let outbound = OutboundPacketTap()
+            ble._test_onOutboundPacket = outbound.record
+
+            keychain.simulatedReadError = nil
+            ble.reloadIdentityFromKeychain()
+            await ble._test_drainAllPipelines()
+
+            #expect(!ble.hasEphemeralStaticIdentityKey)
+            #expect(!ble.hasEphemeralSigningKey)
+            #expect(ble.myPeerID == persistedPeerID)
+            let announced = await TestHelpers.waitUntil(
+                { outbound.count(ofType: .announce) == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(announced)
+            #expect(outbound.count(ofType: .leave) == 0)
+            let announcePacket = try #require(
+                outbound.snapshot().first { $0.type == MessageType.announce.rawValue }
+            )
+            #expect(announcePacket.senderID == Data(hexString: persistedPeerID.id))
         }
     }
 }

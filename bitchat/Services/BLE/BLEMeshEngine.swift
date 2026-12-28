@@ -521,6 +521,21 @@ final class BLEMeshEngine: @unchecked Sendable {
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
+            let previousIdentity = localIdentityState.snapshot()
+            if onlyIfPending,
+               noiseService.usesEphemeralStaticIdentityKey,
+               PeerID(publicKey: reloaded.getStaticPublicKeyData()) != previousIdentity.peerID,
+               let signedLeave = noiseService.signPacket(BitchatPacket(
+                   type: MessageType.leave.rawValue,
+                   senderID: previousIdentity.peerIDData,
+                   recipientID: nil,
+                   timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+                   payload: Data(),
+                   signature: nil,
+                   ttl: messageTTL
+               )) {
+                broadcastPacket(signedLeave)
+            }
             var clearedPeerIDs = Set(peerRegistry.read(\.peerIDs))
             clearedPeerIDs.formUnion(noiseService.clearEphemeralStateForPanic())
             noiseService = reloaded
