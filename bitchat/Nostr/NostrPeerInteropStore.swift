@@ -14,6 +14,7 @@
 
 import BitFoundation
 import Foundation
+import Synchronization
 
 /// Detected or preferred wire mode for a remote Nostr public key.
 enum NostrPeerWireMode: String, Codable, Equatable, Sendable {
@@ -34,20 +35,23 @@ enum NostrPeerWireMode: String, Codable, Equatable, Sendable {
 }
 
 /// Thread-safe registry of per-pubkey Nostr DM wire compatibility and kind-10050 DM relays.
-final class NostrPeerInteropStore: @unchecked Sendable {
+final class NostrPeerInteropStore: Sendable {
     static let shared = NostrPeerInteropStore()
 
-    private let lock = NSLock()
-    private struct RetainedMode {
+    private struct RetainedMode: Sendable {
         var mode: NostrPeerWireMode?
         var conversations: Set<PeerID>
     }
 
-    /// Temporary modes are bounded independently of modes owned by real
-    /// conversations. Learning a sender's format does not give it a pin.
-    private var recentModes = BoundedCache<String, NostrPeerWireMode>(capacity: maxTrackedPeers)
-    private var retainedModes: [String: RetainedMode] = [:]
-    private var dmRelaysByPubkey: [String: [String]] = [:]
+    private struct State: Sendable {
+        /// Temporary modes are bounded independently of modes owned by real
+        /// conversations. Learning a sender's format does not give it a pin.
+        var recentModes = BoundedCache<String, NostrPeerWireMode>(capacity: NostrPeerInteropStore.maxTrackedPeers)
+        var retainedModes: [String: RetainedMode] = [:]
+        var dmRelaysByPubkey: [String: [String]] = [:]
+    }
+
+    private let state = Mutex(State())
     private static let maxTrackedPeers = 1024
     private static let maxRelaysPerPeer = 8
 
@@ -56,35 +60,40 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     func recordMode(_ mode: NostrPeerWireMode, forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
-        lock.withLock {
-            if retainedModes[normalized] != nil {
-                retainedModes[normalized]?.mode = mode
+        state.withLock { state in
+            if state.retainedModes[normalized] != nil {
+                state.retainedModes[normalized]?.mode = mode
             } else {
-                recentModes.set(normalized, value: mode)
+                state.recentModes.set(normalized, value: mode)
             }
         }
     }
 
     func setModeRetained(_ retained: Bool, forPubkeyHex pubkeyHex: String, by peerID: PeerID) {
         let normalized = pubkeyHex.lowercased()
-        lock.withLock {
+        state.withLock { state in
             if retained {
-                if retainedModes[normalized] != nil {
-                    retainedModes[normalized]?.conversations.insert(peerID)
+                if state.retainedModes[normalized] != nil {
+                    state.retainedModes[normalized]?.conversations.insert(peerID)
                 } else {
-                    retainedModes[normalized] = RetainedMode(mode: recentModes.remove(normalized), conversations: [peerID])
+                    state.retainedModes[normalized] = RetainedMode(
+                        mode: state.recentModes.remove(normalized),
+                        conversations: [peerID]
+                    )
                 }
-            } else if retainedModes[normalized]?.conversations.remove(peerID) != nil,
-                      retainedModes[normalized]?.conversations.isEmpty == true,
-                      let mode = retainedModes.removeValue(forKey: normalized)?.mode {
-                recentModes.set(normalized, value: mode)
+            } else if state.retainedModes[normalized]?.conversations.remove(peerID) != nil,
+                      state.retainedModes[normalized]?.conversations.isEmpty == true,
+                      let mode = state.retainedModes.removeValue(forKey: normalized)?.mode {
+                state.recentModes.set(normalized, value: mode)
             }
         }
     }
 
     func mode(forPubkeyHex pubkeyHex: String) -> NostrPeerWireMode? {
         let normalized = pubkeyHex.lowercased()
-        return lock.withLock { retainedModes[normalized]?.mode ?? recentModes.value(for: normalized) }
+        return state.withLock { state in
+            state.retainedModes[normalized]?.mode ?? state.recentModes.value(for: normalized)
+        }
     }
 
     /// A virtual peer is an account DM when its full key was learned on the
@@ -95,37 +104,41 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     }
 
     func allModes() -> [String: NostrPeerWireMode] {
-        lock.withLock { recentModes.allValues.merging(retainedModes.compactMapValues(\.mode)) { _, retained in retained } }
+        state.withLock { state in
+            state.recentModes.allValues.merging(state.retainedModes.compactMapValues(\.mode)) { _, retained in
+                retained
+            }
+        }
     }
 
     func recordDMRelays(_ relays: [String], forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
         let sanitized = Array(relays.prefix(Self.maxRelaysPerPeer))
-        lock.withLock {
-            if dmRelaysByPubkey.count >= Self.maxTrackedPeers && dmRelaysByPubkey[normalized] == nil {
-                if let firstKey = dmRelaysByPubkey.keys.first {
-                    dmRelaysByPubkey.removeValue(forKey: firstKey)
+        state.withLock { state in
+            if state.dmRelaysByPubkey.count >= Self.maxTrackedPeers && state.dmRelaysByPubkey[normalized] == nil {
+                if let firstKey = state.dmRelaysByPubkey.keys.first {
+                    state.dmRelaysByPubkey.removeValue(forKey: firstKey)
                 }
             }
             if sanitized.isEmpty {
-                dmRelaysByPubkey.removeValue(forKey: normalized)
+                state.dmRelaysByPubkey.removeValue(forKey: normalized)
             } else {
-                dmRelaysByPubkey[normalized] = sanitized
+                state.dmRelaysByPubkey[normalized] = sanitized
             }
         }
     }
 
     func dmRelays(forPubkeyHex pubkeyHex: String) -> [String] {
         let normalized = pubkeyHex.lowercased()
-        return lock.withLock { dmRelaysByPubkey[normalized] ?? [] }
+        return state.withLock { $0.dmRelaysByPubkey[normalized] ?? [] }
     }
 
     func resetForPanic() {
-        lock.withLock {
-            recentModes.removeAll()
-            retainedModes.removeAll()
-            dmRelaysByPubkey.removeAll(keepingCapacity: false)
+        state.withLock { state in
+            state.recentModes.removeAll()
+            state.retainedModes.removeAll()
+            state.dmRelaysByPubkey.removeAll(keepingCapacity: false)
         }
     }
 }
