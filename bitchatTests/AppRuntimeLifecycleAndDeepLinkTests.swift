@@ -2073,9 +2073,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                         fallbackExtension: "jpg",
                         defaultPrefix: "img"
                     ))
-                    #expect(!bleService.isPanicSuspended)
+                    #expect(!bleService.engine.isPanicSuspended)
                     bleRuntime.applicationWillTerminate()
-                    #expect(bleService.isPanicSuspended)
+                    #expect(bleService.engine.isPanicSuspended)
                     #expect(!FileManager.default.fileExists(atPath: bleStealthImage.path))
                     #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
                 }

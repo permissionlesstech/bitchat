@@ -98,14 +98,10 @@ final class NostrPeerRouteStore {
                 .publisher(for: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.retryUnavailableLoad() }
-            privacySettingsChanges = notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
-                .sink { [weak self] _ in
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated { self?.syncPersistencePreference() }
-                    } else {
-                        Task { @MainActor [weak self] in self?.syncPersistencePreference() }
-                    }
-                }
+            privacySettingsChanges = Self.subscribePrivacySettingsChanges(
+                center: notificationCenter,
+                store: self
+            )
             if lastPersistenceEnabled {
                 if loadSynchronously {
                     loadFromDisk()
@@ -142,6 +138,25 @@ final class NostrPeerRouteStore {
         for waiter in waiters {
             waiter.resume(returning: ready)
         }
+    }
+
+    private nonisolated static func subscribePrivacySettingsChanges(
+        center: NotificationCenter,
+        store: NostrPeerRouteStore
+    ) -> AnyCancellable {
+        center
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak store] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        store?.syncPersistencePreference()
+                    }
+                } else {
+                    Task { @MainActor [weak store] in
+                        store?.syncPersistencePreference()
+                    }
+                }
+            }
     }
 
     private func syncPersistencePreference() {
