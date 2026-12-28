@@ -2,6 +2,23 @@
 
 All notable changes to **bitchat** are documented in this file.
 
+## [2.2.5] - 2026-12-24
+
+### Reliability & Swift 6 Concurrency Fixes
+- **Fixed BLE unlock `0x8BADF00D` watchdog freeze (`#3085`):**
+  - Made `BLEMeshEngine.retryPendingIdentityReloadIfNeeded()` short-circuit immediately on a `Mutex<Bool>` latch and dispatch any deferred Keychain reload via `messageQueue.async` instead of blocking the main thread on `messageQueue.sync` during device unlock or app activation.
+  - Switched `BLELinkLayer.startMaintenanceTimer()` from `bleQueue.sync` to `bleQueue.async` so foreground service restoration never blocks the main thread behind CoreBluetooth XPC.
+  - Mirrored physical BLE link metadata (`BLEPeripheralLinkSnapshot`), subscribed centrals, and the published peripheral characteristic under a leaf `Mutex<BLELinkStateSnapshot>` in `BLELinkStateStore` so `readLinkState`, `snapshotAllLinks`, and `snapshotDirectLinks` never block `mesh.message` or `mesh.sync` behind `bleQueue.sync`.
+  - Deferred central-role CoreBluetooth XPC follow-ups (`restartScanning`, `armPendingBackgroundConnectImmediately`, `cancelPeripheralConnection`, discovery admission, and post-restore reconciliation) onto the next `bleQueue.async` turn so `-[CBXpcConnection _handleMsg:]` unwinds before issuing `cancelPeripheralConnection:` / `connect:`.
+- **Fixed Swift 6 off-main isolation crashes (`SIGTRAP` / `_dispatch_assert_queue_fail`, `#3072`):**
+  - Moved iOS `BGTaskScheduler.shared.register` launch handler registration out of `@MainActor AppDelegate.application(_:didFinishLaunchingWithOptions:)` into a `nonisolated` helper so periodic `BGAppRefreshTask` wakes on BackgroundTasks' background serial queue no longer trip Swift 6 main-actor executor assertions.
+  - Moved `AVAudioInputNode.installTap` closure creation and capture-queue `sync` helpers in `PTTCaptureEngine` out of `@MainActor` methods into `nonisolated` helpers so CoreAudio real-time audio render callbacks never assert MainActor isolation during Push-to-Talk capture.
+  - Wrapped `NostrPeerRouteStore`, `PrivateConversationModel`, and `ChatViewModel` notification observers in `nonisolated` Combine subscriptions so off-main `NotificationCenter` posts hop safely to `@MainActor`.
+- **Places & Tor status polish (`#3074`):** Polished the Tor status pill and removed `?` placeholders in Places rows.
+- **Note:** `2.2.4` was held back from the App Store after TestFlight soak testing caught the `BGTaskScheduler` background-refresh crash; `2.2.5` supersedes it as the public release.
+
+---
+
 ## [2.2.4] - 2026-12-23
 
 ### Security & Privacy Hardening
