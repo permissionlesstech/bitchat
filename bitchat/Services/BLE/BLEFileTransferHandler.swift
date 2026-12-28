@@ -1,6 +1,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Narrow environment for `BLEFileTransferHandler`.
 ///
@@ -80,8 +81,8 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
 /// arrivals remain coalesced in memory, while accepted state is resolved from
 /// the durable ID-to-file ledger so it survives relaunch and becomes retryable
 /// if quota cleanup removed the file.
-private final class PrivateMediaArrivalDeduplicator {
-    enum Reservation {
+private final class PrivateMediaArrivalDeduplicator: Sendable {
+    enum Reservation: Sendable {
         case reserved
         case pending
         case accepted(URL)
@@ -89,38 +90,35 @@ private final class PrivateMediaArrivalDeduplicator {
         case unavailable
     }
 
-    private let lock = NSLock()
-    private var pending: Set<String> = []
+    private let pending = Mutex<Set<String>>([])
 
     func reserve(
         _ messageID: String,
         receiptState: () -> BLEPrivateMediaReceiptState
     ) -> Reservation {
-        lock.lock()
-        defer { lock.unlock() }
-        if pending.contains(messageID) {
-            return .pending
-        }
+        pending.withLock { pending in
+            if pending.contains(messageID) {
+                return .pending
+            }
 
-        switch receiptState() {
-        case .accepted(let existingURL):
-            return .accepted(existingURL)
-        case .tombstoned:
-            return .tombstoned
-        case .unavailable:
-            return .unavailable
-        case .absent:
-            break
-        }
+            switch receiptState() {
+            case .accepted(let existingURL):
+                return .accepted(existingURL)
+            case .tombstoned:
+                return .tombstoned
+            case .unavailable:
+                return .unavailable
+            case .absent:
+                break
+            }
 
-        pending.insert(messageID)
-        return .reserved
+            pending.insert(messageID)
+            return .reserved
+        }
     }
 
     func finish(_ messageID: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        pending.remove(messageID)
+        pending.withLock { _ = $0.remove(messageID) }
     }
 }
 
