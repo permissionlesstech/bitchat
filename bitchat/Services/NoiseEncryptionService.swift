@@ -639,7 +639,8 @@ final class NoiseEncryptionService: @unchecked Sendable {
         }
     }
 
-    /// Admits a handshake that a packet arriving at `ingress` starts. The
+    /// Admits a handshake that a packet arriving at `ingress` starts, or the
+    /// ending of one in flight by a packet that did not authenticate. The
     /// sender the packet claims is logged and never charged.
     private func authorizeInboundHandshake(
         via ingress: NoiseHandshakeIngress,
@@ -757,11 +758,13 @@ final class NoiseEncryptionService: @unchecked Sendable {
     ///
     /// `ingress` says where the transport received the packet. A packet that
     /// makes this device answer as a responder, or plan a handshake of its
-    /// own, is charged there. A packet that is ignored, or that continues a
-    /// handshake already in flight, is not charged at all: it creates no
-    /// state and no reply unless it authenticates, and a count on it would be
-    /// a budget that the next forged packet could use up before the genuine
-    /// one arrives.
+    /// own, is charged there. So is a packet that does not authenticate when
+    /// it ends a handshake already in flight or starts a retry. When
+    /// `ingress` has no budget left it can do neither: the handshake is put
+    /// back as the packet found it and keeps waiting. A packet that is
+    /// ignored, or that completes a handshake in flight, is not charged at
+    /// all: a count on it would be a budget that the next forged packet
+    /// could use up before the genuine one arrives.
     func processHandshakeMessageWithResult(
         from peerID: PeerID,
         message: Data,
@@ -778,6 +781,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
             from: peerID,
             message: message,
             authorizeResponder: { [self] in
+                try authorizeInboundHandshake(
+                    via: ingress,
+                    claimedPeerID: peerID.toShort()
+                )
+            },
+            authorizeEndingHandshakeInFlight: { [self] in
                 try authorizeInboundHandshake(
                     via: ingress,
                     claimedPeerID: peerID.toShort()

@@ -209,9 +209,10 @@ final class NoiseRateLimiter {
 
     /// A handshake that a packet arriving at `ingress` starts: a responder
     /// for its initiation, or an initiation this device sends in reaction to
-    /// it. Each ingress has its own budget and there is no shared total, so
-    /// packets on one link cannot use up what another link depends on. The
-    /// number of links the radio keeps bounds the sum.
+    /// it. Also a handshake in flight that such a packet ends because it did
+    /// not authenticate. Each ingress has its own budget and there is no
+    /// shared total, so packets on one link cannot use up what another link
+    /// depends on. The number of links the radio keeps bounds the sum.
     func allowInboundHandshake(via ingress: NoiseHandshakeIngress) -> Bool {
         state.withLock { state in
             let now = self.now()
