@@ -10,7 +10,7 @@
 // For more information, see <https://unlicense.org>
 //
 
-import Combine
+@preconcurrency import Combine
 import Foundation
 import Observation
 
@@ -24,6 +24,7 @@ import Observation
 @MainActor
 final class ObservationToken: Hashable {
     private var isCancelled = false
+    private var rearmHandler: (@MainActor () -> Void)?
 
     private init() {}
 
@@ -37,6 +38,7 @@ final class ObservationToken: Hashable {
 
     func cancel() {
         isCancelled = true
+        rearmHandler = nil
     }
 
     func store(in set: inout Set<ObservationToken>) {
@@ -54,12 +56,18 @@ final class ObservationToken: Hashable {
         onChange: @escaping @MainActor () -> Void
     ) -> ObservationToken {
         let token = ObservationToken()
-        token.arm(track: track, onChange: onChange)
+        token.rearmHandler = { [weak token] in
+            guard let token, !token.isCancelled else { return }
+            token.arm(track: track)
+            onChange()
+        }
+        token.arm(track: track)
         if emitInitial {
+            let initialBox = ActionBox(onChange)
             DispatchQueue.main.async { [weak token] in
                 MainActor.assumeIsolated {
                     guard let token, !token.isCancelled else { return }
-                    onChange()
+                    initialBox.action()
                 }
             }
         }
@@ -80,18 +88,42 @@ final class ObservationToken: Hashable {
     ) -> ObservationToken {
         let token = ObservationToken()
         let box = ValueBox<Value>()
+        token.rearmHandler = { [weak token] in
+            guard let token, !token.isCancelled else { return }
+            token.armValue(box: box, read: read, onChange: onChange)
+        }
         token.armValue(box: box, read: read, onChange: onChange)
         if emitInitial, let initialValue = box.value {
-            let initialBox = ValueBox<Value>()
-            initialBox.value = initialValue
+            let initialBox = ActionBox {
+                onChange(initialValue)
+            }
             DispatchQueue.main.async { [weak token] in
                 MainActor.assumeIsolated {
-                    guard let token, !token.isCancelled, let value = initialBox.value else { return }
-                    onChange(value)
+                    guard let token, !token.isCancelled else { return }
+                    initialBox.action()
                 }
             }
         }
         return token
+    }
+
+    /// Attaches a nonisolated `receiveCancel` handler that cancels the provided
+    /// `ObservationToken`s on the main actor without inheriting `@MainActor`
+    /// isolation on the Combine cancel callback (preventing Swift 6 runtime
+    /// isolation traps when an `AnyCancellable` deallocates off the main thread).
+    nonisolated static func cancelTokensOnDispose<P: Publisher>(
+        _ tokens: [ObservationToken],
+        for publisher: P
+    ) -> AnyPublisher<P.Output, P.Failure> {
+        publisher
+            .handleEvents(receiveCancel: {
+                Task { @MainActor in
+                    for token in tokens {
+                        token.cancel()
+                    }
+                }
+            })
+            .eraseToAnyPublisher()
     }
 
     /// Bridges an `@Observable` main-actor property read to a Combine publisher
@@ -108,20 +140,13 @@ final class ObservationToken: Hashable {
                 }) {
                     subject.send(read())
                 }
-                return subject.handleEvents(receiveCancel: {
-                    Task { @MainActor in
-                        token.cancel()
-                    }
-                })
+                return Self.cancelTokensOnDispose([token], for: subject)
             }
         }
         .eraseToAnyPublisher()
     }
 
-    private func arm(
-        track: @escaping @MainActor () -> Void,
-        onChange: @escaping @MainActor () -> Void
-    ) {
+    private func arm(track: @MainActor () -> Void) {
         guard !isCancelled else { return }
         withObservationTracking {
             track()
@@ -129,8 +154,7 @@ final class ObservationToken: Hashable {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.isCancelled else { return }
-                    self.arm(track: track, onChange: onChange)
-                    onChange()
+                    self.rearmHandler?()
                 }
             }
         }
@@ -138,8 +162,8 @@ final class ObservationToken: Hashable {
 
     private func armValue<Value: Equatable>(
         box: ValueBox<Value>,
-        read: @escaping @MainActor () -> Value,
-        onChange: @escaping @MainActor (Value) -> Void
+        read: @MainActor () -> Value,
+        onChange: @MainActor (Value) -> Void
     ) {
         guard !isCancelled else { return }
         var current: Value?
@@ -149,7 +173,7 @@ final class ObservationToken: Hashable {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.isCancelled else { return }
-                    self.armValue(box: box, read: read, onChange: onChange)
+                    self.rearmHandler?()
                 }
             }
         }
@@ -165,4 +189,13 @@ final class ObservationToken: Hashable {
 @MainActor
 private final class ValueBox<Value> {
     var value: Value?
+}
+
+@MainActor
+private final class ActionBox {
+    let action: @MainActor () -> Void
+
+    init(_ action: @escaping @MainActor () -> Void) {
+        self.action = action
+    }
 }
