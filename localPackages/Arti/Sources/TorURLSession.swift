@@ -4,19 +4,29 @@ import Network
 /// Provides shared URLSessions that route traffic via Tor's SOCKS5 proxy
 /// when Tor is enforced/ready, with RFC 1929 per-context stream isolation so
 /// Nostr account DMs, per-geohash location channels, courier drops, relay
-/// directories, Blossom media, Cashu mints, and Push Gateway requests never
-/// share Tor circuits.
+/// directories, public vs. private DM Blossom media, Cashu mints, and Push
+/// Gateway requests never share Tor circuits.
 public final class TorURLSession: @unchecked Sendable {
     public enum IsolationContext: Hashable, Sendable {
         case defaultContext
         /// Legacy general Nostr context kept for backward compatibility.
-        /// Prefer `.nostrDM`, `.nostrGeo`, or `.nostrCourier` for stream separation.
+        /// Prefer `.nostrDM`, `.nostrFeed`, `.nostrGeo`, or `.nostrCourier` for stream separation.
         case nostr
         case nostrDM
+        /// Public reads keyed by author on the default relays: Home Feed
+        /// follow notes and kind-0 profile lookups.
+        case nostrFeed
         case nostrGeo(String)
         case nostrCourier
         case directory
+        /// Legacy general Blossom context kept for backward compatibility.
+        /// Prefer `.blossomPublicUpload`, `.blossomPublicDownload`,
+        /// `.blossomDMUpload`, or `.blossomDMDownload` for stream separation.
         case blossom
+        case blossomPublicUpload
+        case blossomPublicDownload
+        case blossomDMUpload
+        case blossomDMDownload
         case cashu
         case push
 
@@ -26,9 +36,14 @@ public final class TorURLSession: @unchecked Sendable {
             .defaultContext,
             .nostr,
             .nostrDM,
+            .nostrFeed,
             .nostrCourier,
             .directory,
             .blossom,
+            .blossomPublicUpload,
+            .blossomPublicDownload,
+            .blossomDMUpload,
+            .blossomDMDownload,
             .cashu,
             .push
         ]
@@ -42,6 +57,8 @@ public final class TorURLSession: @unchecked Sendable {
                 return "nostr"
             case .nostrDM:
                 return "nostr-dm"
+            case .nostrFeed:
+                return "nostr-feed"
             case .nostrGeo(let geohash):
                 let normalized = Self.normalizedGeohashToken(geohash)
                 return normalized.isEmpty ? "nostr-geo" : "nostr-geo:\(normalized)"
@@ -51,6 +68,14 @@ public final class TorURLSession: @unchecked Sendable {
                 return "directory"
             case .blossom:
                 return "blossom"
+            case .blossomPublicUpload:
+                return "blossom-public-upload"
+            case .blossomPublicDownload:
+                return "blossom-public-download"
+            case .blossomDMUpload:
+                return "blossom-dm-upload"
+            case .blossomDMDownload:
+                return "blossom-dm-download"
             case .cashu:
                 return "cashu"
             case .push:
@@ -71,9 +96,14 @@ public final class TorURLSession: @unchecked Sendable {
             case (.defaultContext, .defaultContext),
                  (.nostr, .nostr),
                  (.nostrDM, .nostrDM),
+                 (.nostrFeed, .nostrFeed),
                  (.nostrCourier, .nostrCourier),
                  (.directory, .directory),
                  (.blossom, .blossom),
+                 (.blossomPublicUpload, .blossomPublicUpload),
+                 (.blossomPublicDownload, .blossomPublicDownload),
+                 (.blossomDMUpload, .blossomDMUpload),
+                 (.blossomDMDownload, .blossomDMDownload),
                  (.cashu, .cashu),
                  (.push, .push):
                 return true
@@ -98,6 +128,11 @@ public final class TorURLSession: @unchecked Sendable {
             case .blossom: hasher.combine(6 as UInt8)
             case .cashu: hasher.combine(7 as UInt8)
             case .push: hasher.combine(8 as UInt8)
+            case .nostrFeed: hasher.combine(9 as UInt8)
+            case .blossomPublicUpload: hasher.combine(10 as UInt8)
+            case .blossomPublicDownload: hasher.combine(11 as UInt8)
+            case .blossomDMUpload: hasher.combine(12 as UInt8)
+            case .blossomDMDownload: hasher.combine(13 as UInt8)
             }
         }
 
@@ -133,13 +168,15 @@ public final class TorURLSession: @unchecked Sendable {
     public static let shared = TorURLSession()
 
     private let socksHost: String
-    private let socksPort: UInt16
+    private(set) var socksPort: UInt16
+    private(set) var socksAuthSecret: String?
     private let maxCachedGeoSessions: Int
 
     public convenience init() {
         self.init(
             socksHost: TorProxyDefaults.host,
             socksPort: TorProxyDefaults.port,
+            socksAuthSecret: nil,
             maxCachedGeoSessions: Self.defaultMaxCachedGeoSessions
         )
     }
@@ -147,10 +184,12 @@ public final class TorURLSession: @unchecked Sendable {
     public init(
         socksHost: String,
         socksPort: Int,
+        socksAuthSecret: String? = nil,
         maxCachedGeoSessions: Int = TorURLSession.defaultMaxCachedGeoSessions
     ) {
         self.socksHost = socksHost
         self.socksPort = UInt16(clamping: socksPort)
+        self.socksAuthSecret = (socksAuthSecret?.isEmpty == false) ? socksAuthSecret : nil
         self.maxCachedGeoSessions = max(1, maxCachedGeoSessions)
     }
 
@@ -191,8 +230,34 @@ public final class TorURLSession: @unchecked Sendable {
         return useTorProxy
     }
 
-    /// Current SOCKS5 RFC 1929 password for `context`, combining the session
-    /// epoch nonce with any per-context circuit rotation generation.
+    /// Updates the live Arti loopback SOCKS5 port and per-run authentication
+    /// secret. When either changes, invalidates cached Tor sessions and rotates
+    /// the isolation epoch so subsequent connections target the live endpoint.
+    public func configureProxy(port: UInt16, authSecret: String?) {
+        let normalizedSecret = (authSecret?.isEmpty == false) ? authSecret : nil
+        var oldTorSessions: [URLSession] = []
+        lock.lock()
+        let changed = (socksPort != port) || (socksAuthSecret != normalizedSecret)
+        if changed {
+            socksPort = port
+            socksAuthSecret = normalizedSecret
+            oldTorSessions = Array(torSessions.values) + Array(geoTorSessions.values)
+            torSessions.removeAll()
+            geoTorSessions.removeAll()
+            geoLRUOrder.removeAll()
+            contextCircuitGenerations.removeAll()
+            isolationEpochNonce = UUID().uuidString
+        }
+        lock.unlock()
+
+        for oldTor in oldTorSessions {
+            oldTor.invalidateAndCancel()
+        }
+    }
+
+    /// Current SOCKS5 RFC 1929 password for `context`, combining the optional
+    /// per-run authentication secret, session epoch nonce, and any per-context
+    /// circuit rotation generation.
     public func currentPassword(for context: IsolationContext) -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -200,10 +265,16 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     private func socksPasswordLocked(for context: IsolationContext) -> String {
+        let isolationToken: String
         if let gen = contextCircuitGenerations[context], gen > 0 {
-            return "\(isolationEpochNonce)-\(gen)"
+            isolationToken = "\(isolationEpochNonce)-\(gen)"
+        } else {
+            isolationToken = isolationEpochNonce
         }
-        return isolationEpochNonce
+        if let secret = socksAuthSecret, !secret.isEmpty {
+            return "\(secret):\(isolationToken)"
+        }
+        return isolationToken
     }
 
     /// Number of dynamic `.nostrGeo` Tor sessions currently cached.
@@ -253,17 +324,10 @@ public final class TorURLSession: @unchecked Sendable {
         evictIdleGeoSessionsLocked(preserving: nil, into: &evictedSessions)
     }
 
-    public func session(for context: IsolationContext) -> URLSession {
-        var evictedSessions: [URLSession] = []
-        defer {
-            for evicted in evictedSessions {
-                evicted.invalidateAndCancel()
-            }
-        }
-
-        lock.lock()
-        defer { lock.unlock() }
-
+    private func sessionLocked(
+        for context: IsolationContext,
+        evictedSessions: inout [URLSession]
+    ) -> URLSession {
         if useTorProxy {
             if context.isDynamicGeohash {
                 if let existing = geoTorSessions[context] {
@@ -297,6 +361,92 @@ public final class TorURLSession: @unchecked Sendable {
             defaultSession = created
             return created
         }
+    }
+
+    public func session(for context: IsolationContext) -> URLSession {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionLocked(for: context, evictedSessions: &evictedSessions)
+    }
+
+    /// Atomically looks up (or creates) the `URLSession` for `context`, creates a
+    /// `URLSessionDataTask`, and attaches `delegate` while holding `lock`.
+    ///
+    /// Performing lookup, task creation, and delegate assignment under `lock`
+    /// prevents concurrent `rebuild()`, `rotateSession(for:)`, and eviction calls
+    /// from invalidating the session beforehand (which raises CFNetwork's
+    /// `NSGenericException`) or cancelling a suspended task before its delegate
+    /// is attached (which would drop `didCompleteWithError`).
+    public func dataTask(
+        for context: IsolationContext,
+        with request: URLRequest,
+        delegate: URLSessionTaskDelegate? = nil
+    ) -> URLSessionDataTask {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        return task
+    }
+
+    /// Fail-closed variant of `dataTask(for:with:delegate:)` that atomically
+    /// checks `useTorProxy == true` under `lock` before creating the task,
+    /// returning `nil` when direct/clearnet mode is active.
+    public func torOnlyDataTask(
+        for context: IsolationContext,
+        with request: URLRequest,
+        delegate: URLSessionTaskDelegate? = nil
+    ) -> URLSessionDataTask? {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard useTorProxy else { return nil }
+        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        return task
+    }
+
+    /// Atomically looks up (or creates) the `URLSession` for `context` and creates
+    /// a `URLSessionWebSocketTask` while holding `lock`, eliminating the
+    /// invalidation race against concurrent `rebuild()`, `rotateSession(for:)`,
+    /// and eviction calls.
+    public func webSocketTask(
+        for context: IsolationContext,
+        with url: URL
+    ) -> URLSessionWebSocketTask {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+        return session.webSocketTask(with: url)
     }
 
     /// Rotates the SOCKS5 circuit isolation credential for `context` so the
@@ -357,7 +507,10 @@ public final class TorURLSession: @unchecked Sendable {
     // Invalidate and cancel existing sessions and rotate the SOCKS5 isolation
     // epoch nonce so new clients bind cleanly to fresh Tor circuits (and drop
     // in-flight SOCKS sockets immediately) after a Tor restart, proxy mode
-    // transition, or panic wipe.
+    // transition, or panic wipe. `activeGeoContextCounts` is intentionally
+    // preserved here because active refcount leases are owned by live callers
+    // (e.g. `NostrRelayManager`) and must continue protecting recreated
+    // `.nostrGeo` sessions beyond `maxCachedGeoSessions` across Tor restarts.
     public func rebuild() {
         lock.lock()
         let oldDefault = defaultSession

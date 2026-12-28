@@ -942,7 +942,12 @@ struct ChatLiveVoiceCoordinatorTests {
         _ = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            leaveSystemPTTChannel: {}
+        )
         coordinator.liveVoiceEnabled = { true }
 
         // Start burst 1 so its quota scan is actively in flight on quotaQueue.
@@ -1677,7 +1682,8 @@ struct ChatLiveVoiceCoordinatorTests {
             sweepsOnInit: false,
             idleTimeoutSeconds: 60,
             pinnedSystemPTTTarget: { .privateChat(alice) },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) },
+            leaveSystemPTTChannel: {}
         )
         coordinator.liveVoiceEnabled = { true }
 
@@ -1808,7 +1814,7 @@ struct ChatLiveVoiceCoordinatorTests {
                     BlossomMediaService.clearEncryptedRemoteMediaCache()
                 }
 
-                let plaintext = Data("upgraded-remote-voice-note".utf8)
+                let plaintext = try TestAudioFixtures.makeM4A(frequencyScale: 0.12)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
 
                 let fetchCount = CounterBox()
@@ -1961,7 +1967,7 @@ struct ChatLiveVoiceCoordinatorTests {
                     BlossomMediaService.clearEncryptedRemoteMediaCache()
                 }
 
-                let plaintext = Data("trust-lost-voice-note".utf8)
+                let plaintext = try TestAudioFixtures.makeM4A(frequencyScale: 0.16)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
                 let gate = DownloadGate()
                 let blossom = BlossomMediaService(
@@ -2078,7 +2084,7 @@ struct ChatLiveVoiceCoordinatorTests {
                     BlossomMediaService.clearEncryptedRemoteMediaCache()
                 }
 
-                let plaintext = Data("dealloc-safe-voice-note".utf8)
+                let plaintext = try TestAudioFixtures.makeM4A(frequencyScale: 0.20)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
 
                 let gate = DownloadGate()

@@ -38,14 +38,40 @@ public enum BitSecp256k1 {
 
     /// BIP-340 Schnorr signing key backed by a validated 32-byte secp256k1 scalar.
     public struct SchnorrPrivateKey: Equatable, Sendable {
-        public let dataRepresentation: Data
+        /// Reference-counted secret storage whose `deinit` deterministically wipes
+        /// both the 32-byte raw scalar and the precomputed `secp256k1_keypair`
+        /// using `memset_s` (or `explicit_bzero` on Linux).
+        ///
+        /// Thread-safety: `rawBytes` and `keypair` are initialized once in `init`
+        /// and only read thereafter until `deinit` (when ARC guarantees sole ownership).
+        private final class Storage: @unchecked Sendable {
+            let rawBytes: UnsafeMutableBufferPointer<UInt8>
+            var keypair: secp256k1_keypair
+
+            init(rawBytes: [UInt8], keypair: secp256k1_keypair) {
+                let buffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: rawBytes.count)
+                _ = buffer.initialize(from: rawBytes)
+                self.rawBytes = buffer
+                self.keypair = keypair
+            }
+
+            deinit {
+                BitSecp256k1.wipeRaw(rawBytes.baseAddress, count: rawBytes.count)
+                rawBytes.deallocate()
+                BitSecp256k1.wipeValue(&keypair)
+            }
+        }
+
+        private let storage: Storage
         public let xonlyPublicKey: Data
-        /// Cached precomputed `secp256k1_keypair` so repeated `sign()` calls
-        /// skip redundant `secret * G` scalar multiplication (`secp256k1_keypair_create`).
-        private let cachedKeypair: secp256k1_keypair
+
+        /// Returns a fresh copy of the 32-byte raw secp256k1 private scalar.
+        public var dataRepresentation: Data {
+            Data(buffer: storage.rawBytes)
+        }
 
         public static func == (lhs: SchnorrPrivateKey, rhs: SchnorrPrivateKey) -> Bool {
-            lhs.dataRepresentation == rhs.dataRepresentation && lhs.xonlyPublicKey == rhs.xonlyPublicKey
+            BitSecp256k1.constantTimeEqual(lhs.storage.rawBytes, rhs.storage.rawBytes)
         }
 
         /// Generates a fresh random secp256k1 private key using the OS CSPRNG.
@@ -80,23 +106,20 @@ public enum BitSecp256k1 {
         private init(validatedSecretBytes bytes: [UInt8]) throws {
             let ctx = BitSecp256k1.sharedContext
             var keypair = secp256k1_keypair()
+            defer { BitSecp256k1.wipeValue(&keypair) }
             guard secp256k1_keypair_create(ctx, &keypair, bytes) == 1 else {
-                BitSecp256k1.wipeValue(&keypair)
                 throw BitSecp256k1.Error.invalidPrivateKey
             }
             var xonly = secp256k1_xonly_pubkey()
             guard secp256k1_keypair_xonly_pub(ctx, &xonly, nil, &keypair) == 1 else {
-                BitSecp256k1.wipeValue(&keypair)
                 throw BitSecp256k1.Error.cryptographicFailure
             }
             var out = [UInt8](repeating: 0, count: 32)
             guard secp256k1_xonly_pubkey_serialize(ctx, &out, &xonly) == 1 else {
-                BitSecp256k1.wipeValue(&keypair)
                 throw BitSecp256k1.Error.cryptographicFailure
             }
-            self.dataRepresentation = Data(bytes)
+            self.storage = Storage(rawBytes: bytes, keypair: keypair)
             self.xonlyPublicKey = Data(out)
-            self.cachedKeypair = keypair
         }
 
         /// Produces a 64-byte BIP-340 Schnorr signature using caller-supplied
@@ -107,7 +130,7 @@ public enum BitSecp256k1 {
             }
             let ctx = BitSecp256k1.sharedContext
             var aux = auxiliaryRand
-            var keypair = cachedKeypair
+            var keypair = storage.keypair
             defer {
                 BitSecp256k1.wipe(&aux)
                 BitSecp256k1.wipeValue(&keypair)
@@ -451,29 +474,38 @@ public enum BitSecp256k1 {
         #endif
     }
 
+    private static func constantTimeEqual(
+        _ lhs: UnsafeMutableBufferPointer<UInt8>,
+        _ rhs: UnsafeMutableBufferPointer<UInt8>
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        var diff: UInt8 = 0
+        for index in 0..<lhs.count {
+            diff |= lhs[index] ^ rhs[index]
+        }
+        return diff == 0
+    }
+
+    private static func wipeRaw(_ base: UnsafeMutableRawPointer?, count: Int) {
+        guard let base, count > 0 else { return }
+        #if canImport(Darwin)
+        _ = memset_s(base, count, 0, count)
+        #elseif canImport(Glibc)
+        explicit_bzero(base, count)
+        #else
+        base.initializeMemory(as: UInt8.self, repeating: 0, count: count)
+        #endif
+    }
+
     private static func wipe(_ bytes: inout [UInt8]) {
         bytes.withUnsafeMutableBytes { ptr in
-            guard let base = ptr.baseAddress, !ptr.isEmpty else { return }
-            #if canImport(Darwin)
-            _ = memset_s(base, ptr.count, 0, ptr.count)
-            #elseif canImport(Glibc)
-            explicit_bzero(base, ptr.count)
-            #else
-            ptr.initializeMemory(as: UInt8.self, repeating: 0)
-            #endif
+            wipeRaw(ptr.baseAddress, count: ptr.count)
         }
     }
 
     private static func wipeValue<T>(_ value: inout T) {
         withUnsafeMutableBytes(of: &value) { ptr in
-            guard let base = ptr.baseAddress, !ptr.isEmpty else { return }
-            #if canImport(Darwin)
-            _ = memset_s(base, ptr.count, 0, ptr.count)
-            #elseif canImport(Glibc)
-            explicit_bzero(base, ptr.count)
-            #else
-            ptr.initializeMemory(as: UInt8.self, repeating: 0)
-            #endif
+            wipeRaw(ptr.baseAddress, count: ptr.count)
         }
     }
 }

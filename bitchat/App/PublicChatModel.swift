@@ -5,12 +5,12 @@ import SwiftUI
 
 /// Feature model for the active public (mesh/geohash) timeline.
 ///
-/// Observes ONE `Conversation` object in the single-writer
-/// `ConversationStore` — the active channel's — so appends to background
-/// conversations (other geohashes, private chats) never invalidate it.
-/// Under `@Observable`, views reading `unreadMeshMessageCount` (e.g. Chats
-/// inbox banner) are completely isolated from `timelineRevision` updates,
-/// and `PublicMessageListView` is isolated from unread counter resets.
+/// Reads the single-writer `@Observable` `ConversationStore` and the active
+/// channel's `@Observable` `Conversation` directly, so appends to background
+/// conversations (other geohashes, private chats) never invalidate it, views
+/// reading `unreadMeshMessageCount` (e.g. Chats inbox banner) are completely
+/// isolated from timeline updates, and `PublicMessageListView` is isolated
+/// from unread counter resets.
 @Observable
 @MainActor
 final class PublicChatModel {
@@ -19,21 +19,24 @@ final class PublicChatModel {
         let text: String
     }
 
-    private(set) var activeChannel: ChannelID
     private(set) var unreadMeshMessageCount: Int = 0
     private(set) var latestUnreadMeshPreview: UnreadMeshPreview? = nil
-    /// Incremented whenever the active public conversation changes so views
-    /// reading `messages` re-render without invalidating observers of
-    /// `unreadMeshMessageCount` or `latestUnreadMeshPreview`.
-    private(set) var timelineRevision: UInt64 = 0
     /// Monotonic token incremented when a notification or deep link targets
     /// the active public timeline so an already-mounted list re-lands at bottom.
     private(set) var landingRequestToken: UInt64 = 0
 
+    var activeChannel: ChannelID {
+        conversations.activeChannel
+    }
+
+    /// Monotonic revision for the active public conversation's timeline.
+    var timelineRevision: UInt64 {
+        activeConversationForRead()?.timelineRevision ?? 0
+    }
+
     /// The active public conversation's timeline.
     var messages: [BitchatMessage] {
-        _ = timelineRevision
-        return activeConversation.messages
+        activeConversationForRead()?.messages ?? []
     }
 
     @ObservationIgnored private let conversations: ConversationStore
@@ -41,9 +44,7 @@ final class PublicChatModel {
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var lastViewedMeshTimestamp: Date?
     @ObservationIgnored private var lastPersistedMeshTimestamp: Date?
-    @ObservationIgnored private var activeConversation: Conversation
     private static let meshWatermarkPersistThrottleSeconds: TimeInterval = 5.0
-    @ObservationIgnored private var activeConversationCancellable: AnyCancellable?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private(set) var isViewingNearbyMesh: Bool
 
@@ -80,11 +81,9 @@ final class PublicChatModel {
             self.lastViewedMeshTimestamp = nil
             self.lastPersistedMeshTimestamp = nil
         }
-        self.activeChannel = channel
         self.isViewingNearbyMesh = (channel == .mesh)
-        self.activeConversation = conversations.conversation(for: ConversationID(channelID: channel))
+        _ = conversations.conversation(for: ConversationID(channelID: channel))
 
-        observeActiveConversation()
         bind()
     }
 
@@ -140,42 +139,33 @@ final class PublicChatModel {
     }
 
     private func bind() {
-        conversations.$activeChannel
-            .dropFirst()
-            .sink { [weak self] channel in
-                guard let self else { return }
-                self.activeChannel = channel
-                self.retargetActiveConversation(to: channel)
-            }
-            .store(in: &cancellables)
-
         conversations.changes
             .sink { [weak self] change in
                 guard let self else { return }
                 switch change {
-                case .removed(let id):
-                    if id == .mesh {
-                        self.clearUnreadMesh()
-                        self.lastViewedMeshTimestamp = nil
-                        self.lastPersistedMeshTimestamp = nil
-                    }
-                    if id == self.activeConversation.id {
-                        self.retargetActiveConversation(to: self.activeChannel)
-                    }
-                case .cleared(let id):
-                    if id == .mesh {
-                        self.clearUnreadMesh()
-                        self.lastViewedMeshTimestamp = nil
-                        self.lastPersistedMeshTimestamp = nil
-                    }
-                case .appended(let id, let message):
-                    guard id == .mesh else { return }
+                case .removed(.mesh), .cleared(.mesh):
+                    self.clearUnreadMesh()
+                    self.lastViewedMeshTimestamp = nil
+                    self.lastPersistedMeshTimestamp = nil
+                case .appended(.mesh, let message):
                     self.recordInboundMeshMessageIfUnread(message)
                 default:
                     break
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private func activeConversationForRead() -> Conversation? {
+        let targetID = ConversationID(channelID: conversations.activeChannel)
+        if let conversation = conversations.conversationsByID[targetID] {
+            return conversation
+        }
+        // Conversation not yet created (e.g. post-clearAll or freshly selected
+        // location channel while a DM is open): observe `conversationIDs` only
+        // until it exists so the first append switches to per-conversation tracking.
+        _ = conversations.conversationIDs
+        return nil
     }
 
     private func recordInboundMeshMessageIfUnread(_ message: BitchatMessage, now: Date = Date()) {
@@ -201,26 +191,5 @@ final class PublicChatModel {
         let preview = MessageInteractionCodec.formattedPreview(for: message.content)
         unreadMeshMessageCount += 1
         latestUnreadMeshPreview = UnreadMeshPreview(sender: message.sender, text: preview)
-    }
-
-    private func retargetActiveConversation(to channel: ChannelID) {
-        let conversation = conversations.conversation(for: ConversationID(channelID: channel))
-        guard conversation !== activeConversation else {
-            // Same object (e.g. re-selected channel): keep the existing
-            // observation, but `messages` may still differ from what views
-            // last rendered, so bump revision.
-            timelineRevision &+= 1
-            return
-        }
-        activeConversation = conversation
-        timelineRevision &+= 1
-        observeActiveConversation()
-    }
-
-    private func observeActiveConversation() {
-        activeConversationCancellable = activeConversation.objectWillChange
-            .sink { [weak self] _ in
-                self?.timelineRevision &+= 1
-            }
     }
 }

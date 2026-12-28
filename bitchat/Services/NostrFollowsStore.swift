@@ -10,9 +10,9 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
 import Observation
 #if os(iOS)
@@ -106,7 +106,6 @@ final class NostrFollowsStore {
 
     static let shared = NostrFollowsStore()
     static let maxExplicitFollows = 250
-    static let didChangeNotification = Notification.Name("bitchat.nostrFollowsDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.follows"
     private static let storageKey = "followed-authors"
@@ -121,8 +120,8 @@ final class NostrFollowsStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
     @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
-    @ObservationIgnored private var favoritesCancellable: AnyCancellable?
-    @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
+    @ObservationIgnored private var favoritesObservation: ObservationToken?
+    @ObservationIgnored private var contactRoutesObservation: ObservationToken?
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
@@ -151,11 +150,11 @@ final class NostrFollowsStore {
         } else {
             let service = favoritesService ?? .shared
             self.favoritesProvider = { Array(service.favorites.values) }
-            self.favoritesCancellable = service.$favorites
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    self?.refreshMergedFollows()
-                }
+            self.favoritesObservation = ObservationToken.observe { [weak service] in
+                _ = service?.favorites
+            } onChange: { [weak self] in
+                self?.refreshMergedFollows()
+            }
         }
         loadExplicitFollows()
         refreshMergedFollows()
@@ -339,15 +338,15 @@ final class NostrFollowsStore {
     }
 
     func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
-        contactRoutesCancellable?.cancel()
+        contactRoutesObservation?.cancel()
         contactRoutesProvider = { [weak store] in
             Array(store?.routes.values ?? [:].values)
         }
-        contactRoutesCancellable = store.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshMergedFollows()
-            }
+        contactRoutesObservation = ObservationToken.observe { [weak store] in
+            _ = store?.routes
+        } onChange: { [weak self] in
+            self?.refreshMergedFollows()
+        }
         refreshMergedFollows()
     }
 
@@ -435,24 +434,33 @@ final class NostrFollowsStore {
         }
         if aliasesChanged || explicitChanged || favsChanged || mergedChanged || geoChanged {
             lookupRevision &+= 1
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
+    }
+
+    /// Clears explicitly followed authors on identity replacement while keeping
+    /// merged follows synchronized with the restored identity's favorites.
+    func clearExplicitFollows() {
+        resetExplicitStorage()
+        refreshMergedFollows()
     }
 
     /// Panic-wipe hook: erase all explicitly followed pubkeys from memory and Keychain.
     func resetForPanic() {
-        loadUnavailable = false
-        pendingFollows.removeAll(keepingCapacity: false)
-        pendingUnfollows.removeAll(keepingCapacity: false)
-        explicitFollows.removeAll(keepingCapacity: false)
+        resetExplicitStorage()
         explicitFollowByHex.removeAll(keepingCapacity: false)
         cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1
+    }
+
+    private func resetExplicitStorage() {
+        loadUnavailable = false
+        pendingFollows.removeAll(keepingCapacity: false)
+        pendingUnfollows.removeAll(keepingCapacity: false)
+        explicitFollows.removeAll(keepingCapacity: false)
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
-        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     // MARK: - Persistence

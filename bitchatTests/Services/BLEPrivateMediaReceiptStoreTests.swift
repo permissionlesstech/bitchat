@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -495,6 +496,69 @@ struct BLEPrivateMediaReceiptStoreTests {
         let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
         #expect(store.state(for: messageID) == .absent)
         #expect(try Data(contentsOf: legacy) == bytes)
+    }
+
+    @Test
+    func ephemeralPersistenceDisabledDoesNotWriteOrLoadLedgerAcrossRestart() throws {
+        let root = makeRoot("ephemeral-no-persist")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = try makePayload(in: root)
+        let secondPayload = try makePayload(in: root, name: "second.jpg")
+
+        // Seed a stale persisted ledger and legacy directory to verify ephemeral boot ignores & removes them.
+        let seededStore = BLEPrivateMediaReceiptStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { true }
+        )
+        #expect(seededStore.commitAccepted(messageID: secondMessageID, storedURL: secondPayload))
+        #expect(FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+
+        let ephemeral = BLEPrivateMediaReceiptStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { false }
+        )
+        #expect(ephemeral.state(for: secondMessageID) == .absent)
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+        #expect(ephemeral.commitAccepted(messageID: messageID, storedURL: payload))
+        #expect(ephemeral.state(for: messageID) == .accepted(payload))
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+
+        #expect(ephemeral.recordDeleted(messageID: messageID))
+        #expect(ephemeral.state(for: messageID) == .tombstoned)
+        #expect(!FileManager.default.fileExists(atPath: payload.path))
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+
+        let relaunchedEphemeral = BLEPrivateMediaReceiptStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { false }
+        )
+        #expect(relaunchedEphemeral.state(for: messageID) == .absent)
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+    }
+
+    @Test
+    func switchingFromEphemeralToPersistentFlushesAccumulatedLedger() throws {
+        let root = makeRoot("ephemeral-to-persistent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = try makePayload(in: root)
+        let persistenceEnabled = OSAllocatedUnfairLock(initialState: false)
+        let store = BLEPrivateMediaReceiptStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { persistenceEnabled.withLock { $0 } }
+        )
+
+        #expect(store.commitAccepted(messageID: messageID, storedURL: payload))
+        #expect(!FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+
+        persistenceEnabled.withLock { $0 = true }
+        store.flushPersistedSnapshotIfNeeded()
+        #expect(FileManager.default.fileExists(atPath: ledgerURL(in: root).path))
+
+        let relaunched = BLEPrivateMediaReceiptStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { true }
+        )
+        #expect(relaunched.state(for: messageID) == .accepted(payload))
     }
 
     // MARK: - Helpers

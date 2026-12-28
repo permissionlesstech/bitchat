@@ -59,9 +59,9 @@ struct QuickJoinRegionsTests {
             ("id_ID", "Asia/Jakarta", "ID", "qq"),
             ("id_ID", "Asia/Makassar", "ID", "qx"),
             ("id_ID", "Asia/Jayapura", "ID", "rp"),
-            // China keeps nationwide Asia/Shanghai on default "wx" while refining Urumqi
+            // China keeps one cell, "wx", for every timezone
             ("zh_CN", "Asia/Shanghai", "CN", "wx"),
-            ("zh_CN", "Asia/Urumqi", "CN", "tz"),
+            ("zh_CN", "Asia/Urumqi", "CN", "wx"),
             // Island/western timezone splits
             ("es_ES", "Europe/Madrid", "ES", "ez"),
             ("es_ES", "Atlantic/Canary", "ES", "es"),
@@ -165,9 +165,11 @@ struct QuickJoinRegionsTests {
         )
         let model = LocationChannelsModel(manager: stateManager)
 
+        // Every step below reaches the model through main-actor hops. Other
+        // main-actor tests can hold those hops for seconds on a loaded runner.
         let authorized = await TestHelpers.waitUntil(
             { model.permissionState == .authorized },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(authorized)
 
@@ -178,7 +180,7 @@ struct QuickJoinRegionsTests {
         )
         let loaded = await TestHelpers.waitUntil(
             { model.availableChannels.contains { $0.geohash == "9q" } },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(loaded)
 
@@ -187,7 +189,7 @@ struct QuickJoinRegionsTests {
         #expect(remote == GeohashChannel(level: .region, geohash: "dr"))
         let remoteSelected = await TestHelpers.waitUntil(
             { model.selectedChannel == .location(GeohashChannel(level: .region, geohash: "dr")) && model.teleported },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(remoteSelected)
 
@@ -196,7 +198,7 @@ struct QuickJoinRegionsTests {
         #expect(local == GeohashChannel(level: .region, geohash: "9q"))
         let localSelected = await TestHelpers.waitUntil(
             { model.selectedChannel == .location(GeohashChannel(level: .region, geohash: "9q")) && !model.teleported },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(localSelected)
     }

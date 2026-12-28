@@ -252,9 +252,15 @@ struct ChatLifecycleCoordinatorContextTests {
             makePrivateMessage(id: "mine", sender: "me", senderPeerID: context.myPeerID)
         ]
 
+        // The open location channel never signs for a thread it does not own.
+        coordinator.markPrivateMessagesAsRead(from: convKey)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(!context.sentReadReceipts.contains("m1"))
+
+        context.geoDMGeohashByPeerID[convKey] = "u4pruy"
         coordinator.markPrivateMessagesAsRead(from: convKey)
 
-        #expect(context.managerReadMarks == [convKey])
+        #expect(context.managerReadMarks == [convKey, convKey])
         // Only the peer's own un-acked, non-relay message gets a READ.
         #expect(context.geoReadReceipts.map(\.messageID) == ["m1"])
         #expect(context.geoReadReceipts.first?.recipientHex == recipientHex)

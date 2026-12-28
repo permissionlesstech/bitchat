@@ -68,7 +68,7 @@ final class PublicMessagePipeline {
     }
 
     deinit {
-        timer?.invalidate()
+        MainThreadDeinit.invalidate(timer)
     }
 
     /// Buffers a message destined for `conversationID`; the next batched

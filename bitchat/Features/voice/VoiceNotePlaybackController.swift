@@ -1,14 +1,16 @@
 import Foundation
 import AVFoundation
 import BitLogger
+import Observation
 
 /// Controls playback for a single voice note and coordinates exclusive playback across the app.
+@Observable
 @MainActor
-final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var currentTime: TimeInterval = 0
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var progress: Double = 0
+final class VoiceNotePlaybackController: NSObject, AVAudioPlayerDelegate {
+    private(set) var isPlaying: Bool = false
+    private(set) var currentTime: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
+    private(set) var progress: Double = 0
 
     /// Internal lifecycle visibility for deterministic acquisition tests.
     var isPlaybackStartPending: Bool { playbackSession.isPending }
@@ -26,13 +28,13 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return min(roundedDuration, Int(ceil(min(remaining, Double(Int.max / 2)))))
     }
 
-    private nonisolated(unsafe) var player: AVAudioPlayer?
-    private nonisolated(unsafe) var timer: Timer?
-    private var url: URL
-    private let playbackSession: VoiceNotePlaybackSession
+    @ObservationIgnored private nonisolated(unsafe) var player: AVAudioPlayer?
+    @ObservationIgnored private nonisolated(unsafe) var timer: Timer?
+    @ObservationIgnored private var url: URL
+    @ObservationIgnored private let playbackSession: VoiceNotePlaybackSession
     /// Injectable so tests don't fight over the app-wide exclusive-playback
     /// slot (a parallel test's `play()` would pause this controller mid-test).
-    private let exclusivity: VoiceNotePlaybackCoordinator
+    @ObservationIgnored private let exclusivity: VoiceNotePlaybackCoordinator
 
     init(
         url: URL,
@@ -79,8 +81,14 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
     }
 
     deinit {
-        timer?.invalidate()
-        player?.stop()
+        let timer = self.timer
+        let player = self.player
+        if timer != nil || player != nil {
+            MainThreadDeinit.perform(with: (timer, player)) { pair in
+                pair.0?.invalidate()
+                pair.1?.stop()
+            }
+        }
     }
 
     func replaceURL(_ url: URL) {
@@ -184,6 +192,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         do {
             let player = try AVAudioPlayer(contentsOf: url)
             self.player = player
+            exclusivity.registerPrepared(self)
             duration = player.duration
             // A paused preparation gave up its player but kept its scrub position.
             if currentTime > 0 { player.currentTime = currentTime }
@@ -253,11 +262,30 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 @MainActor
 protocol ExclusivePlayback: AnyObject {
     func pauseForExclusivity()
+    func stopForPanic()
+}
+
+extension ExclusivePlayback {
+    func stopForPanic() {
+        pauseForExclusivity()
+    }
 }
 
 extension VoiceNotePlaybackController: ExclusivePlayback {
     func pauseForExclusivity() {
         pause()
+    }
+
+    func stopForPanic() {
+        stopTimer()
+        player?.stop()
+        player = nil
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        progress = 0
+        playbackSession.release()
+        exclusivity.deactivate(self)
     }
 }
 
@@ -272,32 +300,45 @@ final class VoiceNotePlaybackCoordinator {
 
     private weak var activeController: (any ExclusivePlayback)?
     private weak var latestReservedController: (any ExclusivePlayback)?
+    private let preparedControllers = NSHashTable<AnyObject>.weakObjects()
     private var latestReservation = Reservation(generation: 0)
 
     /// Internal so tests can isolate their own exclusivity slot; the app
     /// uses `shared`.
     init() {}
 
+    /// Tracks any controller holding an open `AVAudioPlayer` or in-memory audio
+    /// buffer (including paused scrubbed notes) so `stopAllForPanic()` tears it down.
+    func registerPrepared(_ controller: any ExclusivePlayback) {
+        preparedControllers.add(controller)
+    }
+
     /// Records playback intent without interrupting audio that is already
     /// audible. Async starters reserve before suspension, then activate only
     /// after their audio resource is ready.
     func reserve(_ controller: any ExclusivePlayback) -> Reservation {
+        preparedControllers.add(controller)
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         latestReservedController = controller
         return latestReservation
     }
 
-    /// Stops any active or reserved voice playback during panic wipe so unlinked
-    /// audio files cannot continue playing in memory.
+    /// Destroys any active, reserved, or prepared voice playback during panic wipe so
+    /// unlinked audio files or in-memory buffers cannot remain open or replayable.
     func stopAllForPanic() {
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         let active = activeController
         let reserved = latestReservedController
+        let prepared = preparedControllers.allObjects.compactMap { $0 as? any ExclusivePlayback }
         activeController = nil
         latestReservedController = nil
-        active?.pauseForExclusivity()
-        if let reserved, reserved !== active {
-            reserved.pauseForExclusivity()
+        preparedControllers.removeAllObjects()
+
+        var seen = Set<ObjectIdentifier>()
+        for candidate in ([active, reserved].compactMap { $0 } + prepared) {
+            if seen.insert(ObjectIdentifier(candidate)).inserted {
+                candidate.stopForPanic()
+            }
         }
     }
 

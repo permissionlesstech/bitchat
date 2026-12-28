@@ -167,10 +167,16 @@ enum MimeType: CaseIterable, Hashable {
 
     // MARK: - Convenience Initializers
 
+    private static let aliases: [String: MimeType] = [
+        "image/jpg": .jpeg,
+        "audio/x-m4a": .m4a
+    ]
+
     init?(_ mimeString: String?) {
         guard let mimeString else { return nil }
-        
-        let normalized = mimeString.lowercased()
+
+        let normalized = mimeString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
 
         // Direct match with our canonical list
         if let match = MimeType.allCases.first(where: { $0.mimeString == normalized }) {
@@ -178,9 +184,17 @@ enum MimeType: CaseIterable, Hashable {
             return
         }
 
-        // Let UTType normalize aliases like "image/jpg", "audio/x-wav", etc.
+        // Canonical aliases that may not have a static UTType mapping in all environments
+        if let aliasMatch = Self.aliases[normalized] {
+            self = aliasMatch
+            return
+        }
+
+        // Let UTType normalize known non-dynamic aliases, never collapsing onto
+        // `.octetStream` (`UTType.data`) which every data type conforms to.
         if let type = UTType(mimeType: normalized),
-           let match = MimeType.allCases.first(where: { type.conforms(to: $0.utType) }) {
+           !type.isDynamic,
+           let match = MimeType.allCases.first(where: { $0 != .octetStream && type.conforms(to: $0.utType) }) {
             self = match
             return
         }

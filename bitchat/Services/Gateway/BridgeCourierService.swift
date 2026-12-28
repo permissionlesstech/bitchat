@@ -39,7 +39,7 @@ import AppKit
 /// seal. Duplicate deliveries (drop + physical courier + direct link) are
 /// absorbed downstream by message-ID dedup.
 @MainActor
-final class BridgeCourierService: ObservableObject {
+final class BridgeCourierService {
     enum Limits {
         /// Drops waiting for relay connectivity (bounded, drop-oldest).
         static let maxPendingDrops = 20
@@ -186,16 +186,43 @@ final class BridgeCourierService: ObservableObject {
     )
 
     private let now: () -> Date
+    private let defaults: UserDefaults
+    private nonisolated let notificationCenter: NotificationCenter
     private let dedupStore: BridgeDropDedupStore
 
+    private var lastPersistenceEnabled: Bool
     private var dedupPersistScheduled = false
     private var dedupPersistTask: Task<Void, Never>?
-    private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
 
-    init(now: @escaping () -> Date = Date.init, dedupStore: BridgeDropDedupStore? = nil) {
+    private var canPersistDedupToDisk: Bool {
+        PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
+
+    init(
+        now: @escaping () -> Date = Date.init,
+        dedupStore: BridgeDropDedupStore? = nil,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
+    ) {
         self.now = now
-        self.dedupStore = dedupStore ?? BridgeDropDedupStore(persistsToDisk: !TestEnvironment.isRunningTests)
-        let snapshot = self.dedupStore.load()
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        let resolvedStore = dedupStore ?? BridgeDropDedupStore(
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
+        self.dedupStore = resolvedStore
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        self.lastPersistenceEnabled = persistenceEnabled
+        let snapshot: BridgeDropDedupStore.Snapshot
+        if persistenceEnabled {
+            snapshot = resolvedStore.load()
+        } else {
+            resolvedStore.scrub()
+            snapshot = BridgeDropDedupStore.Snapshot(publishedDropKeys: [:], seenDropEventIDs: [:])
+        }
         let date = now()
         self.publishedDropKeys = ExpiringIDSet(
             capacity: Limits.maxTrackedIDs,
@@ -217,16 +244,54 @@ final class BridgeCourierService: ObservableObject {
         let flushNotifications = [NSApplication.willTerminateNotification]
         #endif
         for name in flushNotifications {
-            let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.flushDedupSnapshot() }
+            let observer = notificationCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.flushDedupSnapshot(synchronous: true) }
+                } else {
+                    Task { @MainActor [weak self] in self?.flushDedupSnapshot(synchronous: true) }
+                }
             }
-            lifecycleObservers.append(observer)
+            notificationObservers.append(observer)
         }
+        let privacyObserver = notificationCenter.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.handlePrivacyModeChanged() }
+            } else {
+                Task { @MainActor [weak self] in self?.handlePrivacyModeChanged() }
+            }
+        }
+        notificationObservers.append(privacyObserver)
     }
 
     deinit {
-        for observer in lifecycleObservers {
-            NotificationCenter.default.removeObserver(observer)
+        dedupPersistTask?.cancel()
+        for observer in notificationObservers {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    private func cancelPendingDedupPersist() {
+        dedupPersistTask?.cancel()
+        dedupPersistTask = nil
+        dedupPersistScheduled = false
+    }
+
+    private func handlePrivacyModeChanged() {
+        let persistenceEnabled = canPersistDedupToDisk
+        if !persistenceEnabled {
+            cancelPendingDedupPersist()
+            lastPersistenceEnabled = false
+            dedupStore.scrub()
+            return
+        }
+        guard persistenceEnabled != lastPersistenceEnabled else { return }
+        lastPersistenceEnabled = true
+        if !publishedDropKeys.entries.isEmpty || !seenDropEventIDs.entries.isEmpty {
+            persistDedup()
         }
     }
 
@@ -234,6 +299,10 @@ final class BridgeCourierService: ObservableObject {
     /// `Limits.dedupPersistCoalesceSeconds`); lifecycle notifications flush
     /// any scheduled write before a background kill could drop it.
     private func persistDedup() {
+        guard canPersistDedupToDisk else {
+            cancelPendingDedupPersist()
+            return
+        }
         guard !dedupPersistScheduled else { return }
         dedupPersistScheduled = true
         dedupPersistTask = Task { @MainActor [weak self] in
@@ -241,25 +310,31 @@ final class BridgeCourierService: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.dedupPersistScheduled = false
             self.dedupPersistTask = nil
-            self.flushDedupSnapshot()
+            self.flushDedupSnapshot(synchronous: false)
         }
     }
 
     /// Writes the dedup record now. `publishedDropKeys` contains only drops
     /// a relay explicitly accepted; queued and in-flight keys
     /// live in `activeDropOperations` and are intentionally process-local.
-    func flushDedupSnapshot() {
-        dedupStore.save(BridgeDropDedupStore.Snapshot(
-            publishedDropKeys: publishedDropKeys.entries,
-            seenDropEventIDs: seenDropEventIDs.entries
-        ))
+    func flushDedupSnapshot(synchronous: Bool = true) {
+        cancelPendingDedupPersist()
+        guard canPersistDedupToDisk else {
+            dedupStore.scrub()
+            return
+        }
+        dedupStore.save(
+            BridgeDropDedupStore.Snapshot(
+                publishedDropKeys: publishedDropKeys.entries,
+                seenDropEventIDs: seenDropEventIDs.entries
+            ),
+            synchronous: synchronous
+        )
     }
 
     /// Panic wipe: forget queued drops, watched tags, and the persisted dedup record.
     func wipe() {
-        dedupPersistTask?.cancel()
-        dedupPersistTask = nil
-        dedupPersistScheduled = false
+        cancelPendingDedupPersist()
         cancelActivePublishes()
         if subscriptionOpen {
             closeSubscription?()

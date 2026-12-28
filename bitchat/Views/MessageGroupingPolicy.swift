@@ -128,4 +128,25 @@ enum MessageGroupingPolicy {
             showsFooterDeliveryStatus: showsFooterDeliveryStatus
         )
     }
+
+    /// Accessibility label for a Liquid Glass row whose sender or time
+    /// `metadataVisibility` hides on screen, or nil when the row shows both.
+    ///
+    /// Grouping leaves a row in the middle of a burst with no visible sender
+    /// or time, so VoiceOver would read only its text. The row gives
+    /// VoiceOver what it hides: `sender, time` for incoming public/group rows
+    /// after the first, `time` for self and 1:1 DM rows before the last.
+    static func hiddenMetadataAccessibilityLabel(
+        sender: String,
+        timestamp: String,
+        isSelf: Bool,
+        isOneToOneDM: Bool,
+        groupPosition: MessageGroupPosition
+    ) -> String? {
+        let usesHeader = !isSelf && !isOneToOneDM
+        if usesHeader {
+            return groupPosition.isFirstInGroup ? nil : "\(sender), \(timestamp)"
+        }
+        return groupPosition.isLastInGroup ? nil : timestamp
+    }
 }

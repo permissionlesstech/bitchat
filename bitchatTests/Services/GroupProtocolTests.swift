@@ -472,4 +472,93 @@ struct GroupProtocolTests {
         #expect(openedLegacy.content == "hello legacy")
         #expect(openedLegacy.senderNostrPubkeyHex == nil)
     }
+
+    @Test func groupStateAlwaysEmitsSignatureV3AndBindsCreatorFingerprint() throws {
+        // Even with zero memberRouting entries, makeSigned ALWAYS emits signatureV3.
+        let group = makeGroup()
+        let v1Signed = try #require(GroupStatePayload.makeSigned(group: group, key: key, sign: creator.sign))
+        #expect(v1Signed.signatureV3 != nil)
+        let encodedV1 = try #require(v1Signed.encode())
+        let fieldsV1 = try #require(GroupTLV.parse(encodedV1))
+        #expect(fieldsV1.contains { $0.type == 0x0C })
+        #expect(!fieldsV1.contains { $0.type == 0x08 })
+
+        // Co-admin group without memberRouting: signatureV3 binds creatorFingerprint.
+        let coAdminGroup = BitchatGroup(
+            groupID: groupID,
+            name: "co-admin crew",
+            epoch: 2,
+            members: [creator.member, member.member],
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: [creator.fingerprint, member.fingerprint],
+            crewModeEnabled: true
+        )
+        let coAdminSigned = try #require(GroupStatePayload.makeSigned(
+            group: coAdminGroup,
+            key: key,
+            signerFingerprint: member.fingerprint,
+            sign: member.sign
+        ))
+        #expect(coAdminSigned.signatureV3 != nil)
+        #expect(coAdminSigned.verifyAuthorizedSignature())
+
+        // Attack 1: Tampering creatorFingerprint (founder -> co-admin) while keeping signatureV3 MUST fail.
+        let swappedWithV3 = GroupStatePayload(
+            groupID: coAdminSigned.groupID,
+            name: coAdminSigned.name,
+            key: coAdminSigned.key,
+            epoch: coAdminSigned.epoch,
+            members: coAdminSigned.members,
+            creatorFingerprint: member.fingerprint,
+            adminFingerprints: coAdminSigned.adminFingerprints,
+            signerFingerprint: coAdminSigned.signerFingerprint,
+            crewModeEnabled: coAdminSigned.crewModeEnabled,
+            signature: coAdminSigned.signature,
+            signatureV3: coAdminSigned.signatureV3
+        )
+        #expect(!swappedWithV3.verifyAuthorizedSignature())
+        #expect(!swappedWithV3.verifyAuthorizedSignature(authorizedAdmins: [creator.fingerprint, member.fingerprint]))
+
+        // Attack 2: Stripping signatureV3 on an unpinned multi-admin invite (authorizedAdmins == nil)
+        // to rewrite creatorFingerprint from founder to co-admin MUST fail!
+        let strippedCreatorRewrite = GroupStatePayload(
+            groupID: coAdminSigned.groupID,
+            name: coAdminSigned.name,
+            key: coAdminSigned.key,
+            epoch: coAdminSigned.epoch,
+            members: coAdminSigned.members,
+            creatorFingerprint: member.fingerprint,
+            adminFingerprints: coAdminSigned.adminFingerprints,
+            signerFingerprint: coAdminSigned.signerFingerprint,
+            crewModeEnabled: coAdminSigned.crewModeEnabled,
+            signature: coAdminSigned.signature,
+            signatureV3: nil
+        )
+        #expect(!strippedCreatorRewrite.verifyAuthorizedSignature())
+    }
+
+    @Test func groupStateDecodeRejectsDuplicateOrMalformedKnownTLVsAndDuplicateMembers() throws {
+        let group = makeGroup()
+        let signed = try #require(GroupStatePayload.makeSigned(group: group, key: key, sign: creator.sign))
+        let encoded = try #require(signed.encode())
+
+        // Duplicate creatorFingerprint TLV (0x06) must be rejected.
+        var duplicateCreator = encoded
+        try GroupTLV.put(0x06, Data(repeating: 0xAA, count: 32), into: &duplicateCreator)
+        #expect(GroupStatePayload.decode(duplicateCreator) == nil)
+
+        // Malformed crewModeEnabled TLV (0x0B with invalid flag byte 0x02) must be rejected.
+        var badCrewFlag = encoded
+        try GroupTLV.put(0x0B, Data([0x02]), into: &badCrewFlag)
+        #expect(GroupStatePayload.decode(badCrewFlag) == nil)
+
+        // Unknown future TLV (0x7F) remains forward-compatible.
+        var withFutureTLV = encoded
+        try GroupTLV.put(0x7F, Data([0x01, 0x02]), into: &withFutureTLV)
+        #expect(GroupStatePayload.decode(withFutureTLV) == signed)
+
+        // Duplicate member fingerprint in roster blob must be rejected.
+        let dupRoster = try #require(GroupRosterCoding.encode([creator.member, creator.member]))
+        #expect(GroupRosterCoding.decode(dupRoster) == nil)
+    }
 }

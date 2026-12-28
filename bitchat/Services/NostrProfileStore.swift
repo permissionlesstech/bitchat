@@ -61,13 +61,23 @@ struct NostrProfileStoreDependencies {
             try NostrIdentityBridge.shared.getCurrentNostrIdentity()
         },
         now: Date.init,
+        // Kind-0 lookups run in the `.nostrFeed` context (the relay manager
+        // resolves it from the filter). A lookup had a socket only when that
+        // pool was connected.
         isAnyDefaultRelayConnected: {
-            NostrRelayManager.shared.isDMRelayConnected
+            NostrRelayManager.shared.isFeedRelayConnected
         },
+        // The feed pool opens on demand, so a pending lookup must also wake
+        // when the DM pool connects (the network gate or the relay policy
+        // opened): the new request then opens the feed pool. Only changes
+        // count, not the current value, so a connected DM pool cannot make a
+        // failing lookup retry in a loop.
         defaultRelayConnectedUpdates: {
-            NostrRelayManager.shared.$isDMRelayConnected
-                .removeDuplicates()
-                .eraseToAnyPublisher()
+            Publishers.Merge(
+                ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected }.removeDuplicates().dropFirst(),
+                ObservationToken.publisher { NostrRelayManager.shared.isFeedRelayConnected }.removeDuplicates().dropFirst()
+            )
+            .eraseToAnyPublisher()
         }
     )
 }
@@ -97,7 +107,6 @@ final class NostrProfileStore {
     }
 
     static let shared = NostrProfileStore()
-    static let didChangeNotification = Notification.Name("bitchat.nostrProfileDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.profile"
     private static let storageKey = "own-public-profile"
@@ -162,11 +171,7 @@ final class NostrProfileStore {
 
     private func retryDeferredLoad() {
         guard loadUnavailable else { return }
-        let wasEnabled = ownProfile.isEnabled
         loadOwnProfile()
-        if ownProfile.isEnabled != wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
     }
 
     // MARK: - Own Opt-In Public Handle
@@ -190,12 +195,8 @@ final class NostrProfileStore {
         if loadUnavailable {
             retryDeferredLoad()
         }
-        let wasEnabled = ownProfile.isEnabled
         ownProfile = updated
         saveOwnProfile()
-        if ownProfile.isEnabled != wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
 
         guard updated.isEnabled else {
             return true
@@ -222,12 +223,8 @@ final class NostrProfileStore {
     func disablePublicHandle() {
         var updated = ownProfile
         updated.isEnabled = false
-        let wasEnabled = ownProfile.isEnabled
         ownProfile = updated
         saveOwnProfile()
-        if ownProfile.isEnabled != wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
     }
 
     // MARK: - Remote Profile Lookup & Cache
@@ -311,8 +308,10 @@ final class NostrProfileStore {
     private func flushPendingRetries() {
         connectivityCancellable?.cancel()
         connectivityCancellable = nil
-        guard !pendingRetryPubkeys.isEmpty,
-              dependencies.isAnyDefaultRelayConnected() else { return }
+        // Both callers saw connectivity just before. Do not ask again whether
+        // the lookup pool is connected: it opens on demand, so the new request
+        // is what connects it.
+        guard !pendingRetryPubkeys.isEmpty else { return }
         let retryList = Array(pendingRetryPubkeys)
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
         // Chunk retries in batches of 64 so pending sets > 64 are never dropped.
@@ -388,12 +387,8 @@ final class NostrProfileStore {
         lastRequestedAt.removeAll(keepingCapacity: false)
         lastRequestedOrder.removeAll(keepingCapacity: false)
         lastRequestedOrderHead = 0
-        let wasEnabled = ownProfile.isEnabled
         ownProfile = OwnPublicProfile()
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
-        if wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
     }
 
     // MARK: - Persistence

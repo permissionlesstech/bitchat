@@ -9,6 +9,7 @@
 import BitLogger
 import BitFoundation
 import Foundation
+import Synchronization
 
 final class NoiseRateLimiter {
     private struct SlidingWindow {
@@ -91,9 +92,12 @@ final class NoiseRateLimiter {
         }
     }
 
-    private var handshakes = SlidingWindow()
-    private var messages = SlidingWindow()
-    private let lock = NSLock()
+    private struct State {
+        var handshakes = SlidingWindow()
+        var messages = SlidingWindow()
+    }
+
+    private let state = Mutex(State())
 
     /// Monotonic clock seam. Injected so window expiry and retention can be
     /// tested deterministically without threading `now` through call sites.
@@ -105,19 +109,19 @@ final class NoiseRateLimiter {
 
     #if DEBUG
     var trackedHandshakePeerCount: Int {
-        lock.withLock { handshakes.countsByPeer.count }
+        state.withLock { $0.handshakes.countsByPeer.count }
     }
 
     var trackedMessagePeerCount: Int {
-        lock.withLock { messages.countsByPeer.count }
+        state.withLock { $0.messages.countsByPeer.count }
     }
     #endif
 
     func allowHandshake(from peerID: PeerID) -> Bool {
-        lock.withLock {
+        state.withLock { state in
             let now = self.now()
-            messages.trim(now: now, window: .seconds(NoiseSecurityConstants.messageRateLimitWindow))
-            return handshakes.allow(
+            state.messages.trim(now: now, window: .seconds(NoiseSecurityConstants.messageRateLimitWindow))
+            return state.handshakes.allow(
                 peerID: peerID,
                 now: now,
                 window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow),
@@ -130,10 +134,10 @@ final class NoiseRateLimiter {
     }
 
     func allowMessage(from peerID: PeerID) -> Bool {
-        lock.withLock {
+        state.withLock { state in
             let now = self.now()
-            handshakes.trim(now: now, window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow))
-            return messages.allow(
+            state.handshakes.trim(now: now, window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow))
+            return state.messages.allow(
                 peerID: peerID,
                 now: now,
                 window: .seconds(NoiseSecurityConstants.messageRateLimitWindow),
@@ -146,16 +150,16 @@ final class NoiseRateLimiter {
     }
 
     func reset(for peerID: PeerID) {
-        lock.withLock {
-            handshakes.reset(for: peerID)
-            messages.reset(for: peerID)
+        state.withLock { state in
+            state.handshakes.reset(for: peerID)
+            state.messages.reset(for: peerID)
         }
     }
 
     func resetAll() {
-        lock.withLock {
-            handshakes.removeAll()
-            messages.removeAll()
+        state.withLock { state in
+            state.handshakes.removeAll()
+            state.messages.removeAll()
         }
     }
 }

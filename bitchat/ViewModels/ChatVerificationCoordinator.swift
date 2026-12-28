@@ -253,6 +253,35 @@ final class ChatVerificationCoordinator {
         context.vouchToConnectedVerifiedPeers()
     }
 
+    /// Commits out-of-band physical proximity verification (e.g. UWB SAS) only
+    /// when `peerID` still holds an active Noise session whose static public
+    /// key matches `expectedFingerprint`, preventing short-ID cache confusion.
+    @discardableResult
+    func verifyAuthenticatedFingerprint(_ expectedFingerprint: String, for peerID: PeerID) -> Bool {
+        let shortPeer = peerID.toShort()
+        guard let context,
+              !expectedFingerprint.isEmpty,
+              context.hasEstablishedNoiseSession(with: shortPeer),
+              let livePublicKey = context.noiseSessionPublicKeyData(for: shortPeer) else {
+            return false
+        }
+        let liveFingerprint = livePublicKey.sha256Fingerprint()
+        guard liveFingerprint.caseInsensitiveCompare(expectedFingerprint) == .orderedSame else {
+            SecureLogger.warning(
+                "Refusing UWB verification commit for \(shortPeer.id.prefix(8))…: live Noise key differs from SAS-bound fingerprint",
+                category: .security
+            )
+            return false
+        }
+
+        context.setIdentityVerified(fingerprint: liveFingerprint, verified: true)
+        context.saveIdentityState()
+        context.setStoredVerified(liveFingerprint, verified: true)
+        context.updateEncryptionStatus(for: shortPeer)
+        context.vouchToConnectedVerifiedPeers()
+        return true
+    }
+
     func unverifyFingerprint(for peerID: PeerID) {
         guard let context, let fingerprint = context.getFingerprint(for: peerID) else { return }
         context.setIdentityVerified(fingerprint: fingerprint, verified: false)

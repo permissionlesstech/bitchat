@@ -307,9 +307,7 @@ extension ChatViewModel {
 
     func noteAuthenticatedSiblingSelfCopyReceived() {
         _ = DeviceLinkingService.shared.recordImplicitLinkedDeviceIfNeeded()
-        messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
-        }
+        installMultiDeviceSelfCopyPolicy(hasLinkedDevices: { DeviceLinkingService.shared.hasLinkedDevices })
     }
 }
 
@@ -347,12 +345,13 @@ final class NostrInboundPipeline: @unchecked Sendable {
     func invalidateInFlightDecrypts() {
         wipeGeneration &+= 1
         inFlightGiftWrapIDs.removeAll()
+        geoEventLogCount = 0
     }
 
     init(
         context: any NostrInboundPipelineContext,
         presence: GeoPresenceTracker,
-        peerInteropStore: NostrPeerInteropStore = .shared,
+        peerInteropStore: NostrPeerInteropStore = NostrPeerInteropStore(),
         linkingService: DeviceLinkingService? = nil
     ) {
         self.context = context
@@ -755,10 +754,11 @@ final class NostrInboundPipeline: @unchecked Sendable {
 
             let convKey: PeerID
             if isGeohashDM {
-                convKey = PeerID(nostr_: senderPubkey)
-                if let geohash {
-                    context.registerGeoDMGeohash(geohash, for: convKey)
-                }
+                // Keyed by geohash and sender, so a location DM never joins
+                // the sender's account DM thread or another location's thread.
+                guard let geohash else { return }
+                convKey = PeerID(nostr_: senderPubkey, geohash: geohash)
+                context.registerGeoDMGeohash(geohash, for: convKey)
             } else {
                 guard !context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased()) else { return }
                 let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2

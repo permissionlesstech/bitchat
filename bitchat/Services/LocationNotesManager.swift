@@ -1,13 +1,15 @@
 import BitLogger
 import Combine
 import Foundation
+import Observation
 
 /// Dependencies for location notes, allowing tests to stub relay/identity behavior.
 
 /// Persistent location notes and Place Feed (Nostr kind 1 posts/NIP-10 replies
 /// + kind 7 NIP-25 reactions) scoped to a geohash and its 8 immediate neighbors.
+@Observable
 @MainActor
-final class LocationNotesManager: ObservableObject {
+final class LocationNotesManager {
     enum State: Equatable {
         case idle
         case loading
@@ -92,53 +94,53 @@ final class LocationNotesManager: ObservableObject {
     }
 
     /// Top-level posts, newest first.
-    @Published var notes: [Note] = []
+    var notes: [Note] = []
     /// NIP-10 replies grouped by `rootEventID`, sorted chronologically (oldest -> newest).
-    @Published var repliesByRootID: [String: [Note]] = [:]
+    var repliesByRootID: [String: [Note]] = [:]
     /// Aggregated NIP-25 reactions keyed by target event ID.
-    @Published var reactionsByNoteID: [String: [AggregatedReaction]] = [:]
-    @Published private(set) var geohash: String
-    @Published private(set) var initialLoadComplete: Bool = false
-    @Published var state: State = .loading
-    @Published var errorMessage: String?
+    var reactionsByNoteID: [String: [AggregatedReaction]] = [:]
+    private(set) var geohash: String
+    private(set) var initialLoadComplete: Bool = false
+    var state: State = .loading
+    var errorMessage: String?
     /// True while an outgoing NIP-13 PoW mining task is running.
-    @Published var isSending: Bool = false
+    var isSending: Bool = false
 
     /// Public key of our per-geohash Nostr identity; identifies our own notes and reactions.
-    var ownPubkey: String? {
+    @ObservationIgnored var ownPubkey: String? {
         didSet { ownPubkeyLower = ownPubkey?.lowercased() }
     }
     /// Public key of our persistent primary Nostr identity (when available), so
     /// notes posted under `.publicHandle` are also recognized as ours for delete/highlight.
-    var ownPublicPubkey: String? {
+    @ObservationIgnored var ownPublicPubkey: String? {
         didSet { ownPublicPubkeyLower = ownPublicPubkey?.lowercased() }
     }
-    private var ownPubkeyLower: String?
-    private var ownPublicPubkeyLower: String?
-    private var subscriptionID: String?
-    var noteIDs = Set<String>() // O(1) duplicate detection for kind-1 notes & replies
-    var liveRootNoteIDs = Set<String>() // O(1) live top-level note IDs
-    var liveNoteIDs = Set<String>() // O(1) live top-level + reply IDs
-    var reactionEventIDs = Set<String>() // O(1) dedup for kind-7 reactions
+    @ObservationIgnored private var ownPubkeyLower: String?
+    @ObservationIgnored private var ownPublicPubkeyLower: String?
+    @ObservationIgnored private var subscriptionID: String?
+    @ObservationIgnored var noteIDs = Set<String>() // O(1) duplicate detection for kind-1 notes & replies
+    @ObservationIgnored var liveRootNoteIDs = Set<String>() // O(1) live top-level note IDs
+    @ObservationIgnored var liveNoteIDs = Set<String>() // O(1) live top-level + reply IDs
+    @ObservationIgnored var reactionEventIDs = Set<String>() // O(1) dedup for kind-7 reactions
     /// targetEventID -> emoji -> Set<authorPubkey>
-    var reactionActorsByTarget: [String: [String: Set<String>]] = [:]
+    @ObservationIgnored var reactionActorsByTarget: [String: [String: Set<String>]] = [:]
     /// targetEventID -> insertion order of emojis for stable UI pills
-    var reactionEmojiOrderByTarget: [String: [String]] = [:]
+    @ObservationIgnored var reactionEmojiOrderByTarget: [String: [String]] = [:]
     /// Latest own kind-7 reaction event ID per (target, emoji) key so toggling off can emit NIP-09 delete.
-    var ownReactionEventIDs: [String: String] = [:]
+    @ObservationIgnored var ownReactionEventIDs: [String: String] = [:]
     /// Maps kind-7 reaction event ID -> (targetID, emoji, actorPubkey) so inbound NIP-09 deletions can retract reactions.
-    var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
+    @ObservationIgnored var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
     /// Event IDs retracted by verified NIP-09 kind-5 deletions or local deletes
     /// (prevents out-of-order replay or refresh resurrection).
-    var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
+    @ObservationIgnored var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
     /// NIP-09 kind-5 deletions that arrived before their target kind-1/kind-7
     /// event (normal for descending `created_at` relay backfill): targetID -> deleter pubkeys.
-    private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
+    @ObservationIgnored private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
 
-    private var directoryUpdateCancellable: AnyCancellable?
-    private var networkAvailableCancellable: AnyCancellable?
-    nonisolated(unsafe) private var expiryPruneTimer: Timer?
-    nonisolated(unsafe) private var connectivityRetryTimer: Timer?
+    @ObservationIgnored private var directoryUpdateCancellable: AnyCancellable?
+    @ObservationIgnored private var networkAvailableCancellable: AnyCancellable?
+    @ObservationIgnored nonisolated(unsafe) private var expiryPruneTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var connectivityRetryTimer: Timer?
 
     let dependencies: LocationNotesDependencies
     /// Center geohash + 8 immediate neighbors precomputed once at init.
@@ -187,14 +189,14 @@ final class LocationNotesManager: ObservableObject {
         // The relay directory may load after init (remote fetch over Tor);
         // retry automatically instead of staying stuck on "no relays".
         directoryUpdateCancellable = dependencies.relayDirectoryUpdates
-            .sink { [weak self] in
+            .sink { @Sendable [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.state == .noRelays else { return }
                     self.subscribe()
                 }
             }
         networkAvailableCancellable = dependencies.networkBecameAvailable()
-            .sink { [weak self] in
+            .sink { @Sendable [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.state == .connecting || self.state == .loading else { return }
                     self.refresh()
@@ -233,8 +235,8 @@ final class LocationNotesManager: ObservableObject {
     }
 
     deinit {
-        expiryPruneTimer?.invalidate()
-        connectivityRetryTimer?.invalidate()
+        MainThreadDeinit.invalidate(expiryPruneTimer)
+        MainThreadDeinit.invalidate(connectivityRetryTimer)
         // A live REQ must not outlive its manager: relays would keep
         // streaming events nobody consumes. deinit is nonisolated, so hop to
         // the main actor with just the captured closure and id.

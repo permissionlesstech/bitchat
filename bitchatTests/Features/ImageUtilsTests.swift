@@ -584,6 +584,95 @@ struct ImageUtilsTests {
         #expect(stableID != nil)
     }
 
+    @Test
+    @MainActor
+    func imageDownsampler_multiTierLookupPicksBestCachedVariantAndPurgesMissingFiles() throws {
+        let dir = makeTemporaryDirectoryURL("image-multitier-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = try writeSourcePNG(size: CGSize(width: 1_200, height: 900), to: dir)
+
+        let priorityOrder = [
+            ImageDownsampler.fullScreenMaxPixelSize,
+            ImageDownsampler.inlineMaxPixelSize,
+            ImageDownsampler.contactThumbnailMaxPixelSize
+        ]
+        #expect(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder) == nil)
+
+        // Contact-detail Shared Media warms only the 200px thumbnail tier.
+        let contactThumb = try #require(
+            cache.loadDownsampledImage(from: fileURL, maxPixelSize: ImageDownsampler.contactThumbnailMaxPixelSize)
+        )
+        let seededFromThumb = try #require(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder))
+        #expect(seededFromThumb.image === contactThumb)
+        #expect(seededFromThumb.maxPixelSize == ImageDownsampler.contactThumbnailMaxPixelSize)
+
+        // Once full-screen decodes, the higher-resolution entry wins in one lookup.
+        let fullRes = try #require(
+            cache.loadDownsampledImage(from: fileURL, maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize)
+        )
+        let upgraded = try #require(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder))
+        #expect(upgraded.image === fullRes)
+        #expect(upgraded.maxPixelSize == ImageDownsampler.fullScreenMaxPixelSize)
+
+        try FileManager.default.removeItem(at: fileURL)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder) == nil)
+        #expect(cache._test_trackedKeyCount == 0)
+
+        // Reload failure must clear any lower-res seed and mark loadFailed so
+        // Share/Save cannot remain enabled on a deleted file.
+        let failedReload = ImagePreviewView.resolvedReloadState(decodedFullScreenImage: nil)
+        #expect(failedReload.image == nil)
+        #expect(failedReload.loadFailed)
+    }
+
+    @Test
+    func imagePreviewZoomPolicy_tracksDownwardDismissSmoothlyAcrossLateralDriftAndChecksConeOnEnd() {
+        // Upward or flat drags stay inactive so chrome and image position remain anchored.
+        #expect(!ImagePreviewZoomPolicy.isActiveDismissDrag(translation: .zero))
+        #expect(!ImagePreviewZoomPolicy.isActiveDismissDrag(translation: CGSize(width: 40, height: -12)))
+        #expect(ImagePreviewZoomPolicy.activeDismissOffset(for: CGSize(width: 40, height: -12)) == .zero)
+
+        // Downward pull continues tracking smoothly even when thumb drifts outside the 0.8 angle cone mid-gesture,
+        // avoiding a discontinuous snap to .zero while @GestureState resets `state` before each `.updating` call.
+        let driftedMidDrag = CGSize(width: 140, height: 95)
+        #expect(ImagePreviewZoomPolicy.isActiveDismissDrag(translation: driftedMidDrag))
+        let midOffset = ImagePreviewZoomPolicy.activeDismissOffset(for: driftedMidDrag)
+        #expect(abs(midOffset.width - 49.0) < 0.001)
+        #expect(midOffset.height == 95)
+
+        // Release still enforces the vertical cone (`abs(height) >= abs(width) * 0.8`) and distance threshold.
+        #expect(!ImagePreviewZoomPolicy.shouldDismiss(translation: driftedMidDrag, predictedEndTranslation: CGSize(width: 240, height: 180)))
+        #expect(ImagePreviewZoomPolicy.shouldDismiss(translation: CGSize(width: 50, height: 120), predictedEndTranslation: CGSize(width: 60, height: 150)))
+    }
+
+    @Test
+    func imagePreviewZoomPolicy_detectsSymlinkedAndHardlinkedSelfSaveDestinations() throws {
+        let realDir = makeTemporaryDirectoryURL("image-selfsave-real-\(UUID().uuidString)")
+        let symlinkParent = makeTemporaryDirectoryURL("image-selfsave-linkparent-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: realDir)
+            try? FileManager.default.removeItem(at: symlinkParent)
+        }
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symlinkParent, withIntermediateDirectories: true)
+
+        let sourceURL = try writeSourcePNG(size: CGSize(width: 32, height: 32), to: realDir)
+        let symlinkDir = symlinkParent.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realDir)
+
+        let symlinkedSameFile = symlinkDir.appendingPathComponent(sourceURL.lastPathComponent)
+        let hardlinkedSameFile = realDir.appendingPathComponent("hardlink_\(sourceURL.lastPathComponent)")
+        try FileManager.default.linkItem(at: sourceURL, to: hardlinkedSameFile)
+        let distinctCopyDestination = symlinkDir.appendingPathComponent("copy_\(sourceURL.lastPathComponent)")
+
+        #expect(ImagePreviewZoomPolicy.isSameFile(sourceURL, as: sourceURL))
+        #expect(ImagePreviewZoomPolicy.isSameFile(symlinkedSameFile, as: sourceURL))
+        #expect(ImagePreviewZoomPolicy.isSameFile(hardlinkedSameFile, as: sourceURL))
+        #expect(!ImagePreviewZoomPolicy.isSameFile(distinctCopyDestination, as: sourceURL))
+    }
+
     #if os(iOS)
     @Test
     func processUIImage_usesUTCTimestampInOutgoingFilename() throws {

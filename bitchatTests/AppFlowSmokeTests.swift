@@ -17,7 +17,7 @@ import Testing
 @MainActor
 struct AppFlowSmokeTests {
 
-    private func makeIsolatedRuntime() -> (runtime: AppRuntime, locationManager: LocationChannelManager, suiteName: String) {
+    static func makeIsolatedRuntime(start: Bool = true) -> (runtime: AppRuntime, locationManager: LocationChannelManager, suiteName: String) {
         let suiteName = "app-flow-smoke-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
@@ -64,8 +64,14 @@ struct AppFlowSmokeTests {
             transport: MockTransport(),
             userDefaults: storage
         )
-        runtime.start()
+        if start {
+            runtime.start()
+        }
         return (runtime, locationManager, suiteName)
+    }
+
+    private func makeIsolatedRuntime() -> (runtime: AppRuntime, locationManager: LocationChannelManager, suiteName: String) {
+        Self.makeIsolatedRuntime(start: true)
     }
 
     @Test("Cold launch -> Mesh chat -> Geohash channel switch -> return preserves timeline isolation")
@@ -291,5 +297,44 @@ struct AppFlowSmokeTests {
         #expect(!MessageListExternalURLPolicy.isAllowed(try #require(URL(string: "javascript:alert(1)"))))
         #expect(!MessageListExternalURLPolicy.isAllowed(try #require(URL(string: "file:///etc/passwd"))))
         #expect(!MessageListExternalURLPolicy.isAllowed(try #require(URL(string: "tel:+15551234567"))))
+    }
+
+    @Test("RAM-only conversation detection covers 1:1 DMs, short/stable aliases, private groups, and Geo-DMs")
+    func ramOnlyConversationDetectionCoversAllPrivateKinds() throws {
+        let (runtime, _, suiteName) = makeIsolatedRuntime()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let creator = GroupMember(
+            fingerprint: runtime.chatViewModel.myNoiseFingerprint(),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: runtime.chatViewModel.nickname
+        )
+        let group = try #require(runtime.chatViewModel.groupStore.createGroup(named: "FieldTeam", creator: creator))
+        let geoPeerID = PeerID(nostr_: String(repeating: "b", count: 64))
+
+        // Non-ephemeral DM
+        runtime.conversations.setSelectedPrivatePeer(stablePeerID)
+        runtime.chatViewModel.setDisappearingTimer(.hours24, for: stablePeerID)
+        #expect(!runtime.chatViewModel.isRAMOnlyConversation(for: stablePeerID))
+
+        // Ephemeral 1:1 DM (direct + short-alias match)
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: stablePeerID)
+        #expect(runtime.chatViewModel.isRAMOnlyConversation(for: stablePeerID))
+        #expect(runtime.chatViewModel.isRAMOnlyConversation(for: shortPeerID))
+
+        // Ephemeral private group
+        runtime.conversations.setSelectedPrivatePeer(group.peerID)
+        #expect(!runtime.chatViewModel.isRAMOnlyConversation(for: group.peerID))
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: group.peerID)
+        #expect(runtime.chatViewModel.isRAMOnlyConversation(for: group.peerID))
+
+        // Ephemeral Geo-DM
+        runtime.conversations.setSelectedPrivatePeer(geoPeerID)
+        #expect(!runtime.chatViewModel.isRAMOnlyConversation(for: geoPeerID))
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: geoPeerID)
+        #expect(runtime.chatViewModel.isRAMOnlyConversation(for: geoPeerID))
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import os
 import Testing
 import BitFoundation
@@ -849,9 +850,14 @@ struct CommandProcessorTests {
         #expect(reloaded.getFavoriteStatus(for: noiseKey) == nil)
 
         var emissions = 0
-        let cancellable = reloaded.$favorites.dropFirst().sink { _ in emissions += 1 }
+        withObservationTracking {
+            _ = reloaded.favorites
+        } onChange: {
+            MainActor.assumeIsolated {
+                emissions += 1
+            }
+        }
         reloaded.clearFavoriteRelationship(peerNoisePublicKey: Data(repeating: 0x8C, count: 32))
-        cancellable.cancel()
         #expect(emissions == 0)
     }
 
@@ -1690,4 +1696,9 @@ private final class MockCommandContextProvider: CommandContextProvider {
         groupCommands.append(("list", ""))
         return .handled
     }
+
+    func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
+    func isGeoDMBlocked(_ peerID: PeerID) -> Bool { false }
+    func hasGeoDMRecipientKey(_ peerID: PeerID) -> Bool { true }
+    func isGroupMember(_ groupPeerID: PeerID) -> Bool { true }
 }

@@ -6,6 +6,7 @@
 //
 
 import Testing
+import CryptoKit
 import Foundation
 import Combine
 import os
@@ -44,6 +45,30 @@ private func makeTestableViewModel(
     )
 
     return (viewModel, transport)
+}
+
+@MainActor
+private func makeConnectedGeohashNostrTransport(
+    for viewModel: ChatViewModel
+) -> NostrTransport {
+    let transport = NostrTransport(
+        keychain: viewModel.keychain,
+        idBridge: viewModel.idBridge,
+        dependencies: NostrTransport.Dependencies(
+            notificationCenter: NotificationCenter(),
+            loadFavorites: { [:] },
+            favoriteStatusForNoiseKey: { _ in nil },
+            favoriteStatusForPeerID: { _ in nil },
+            currentIdentity: { try viewModel.idBridge.getCurrentNostrIdentity() },
+            registerPendingGiftWrap: { _ in },
+            sendEvent: { _ in },
+            sendEventImmediately: { _, completion in completion(true) },
+            scheduleAfter: { _, action in action() },
+            relayConnectivity: { Just(true).eraseToAnyPublisher() }
+        )
+    )
+    viewModel.configureNostrAckCallbacks(on: transport)
+    return transport
 }
 
 // MARK: - Private Chat Extension Tests
@@ -536,7 +561,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(viewModel.privateChats.isEmpty)
@@ -588,7 +613,7 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = "geo-ack-delivered"
 
         viewModel.seedPrivateChat([
@@ -612,7 +637,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didUpdate = await TestHelpers.waitUntil(
             { isDelivered(status: deliveryStatus(in: viewModel, peerID: convKey, messageID: messageID)) },
@@ -626,7 +651,7 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = "geo-ack-read"
 
         viewModel.seedPrivateChat([
@@ -650,7 +675,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didUpdate = await TestHelpers.waitUntil(
             { isRead(status: deliveryStatus(in: viewModel, peerID: convKey, messageID: messageID)) },
@@ -662,10 +687,11 @@ struct ChatViewModelNostrExtensionTests {
     @Test @MainActor
     func handleGiftWrap_privateMessageStoresConversationAndMapping() async throws {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.geohashNostrTransportStorage = makeConnectedGeohashNostrTransport(for: viewModel)
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let messageID = "gift-private"
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
 
         let content = try privateMessageContent(
             text: "Hello from gift wrap",
@@ -677,7 +703,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didStore = await TestHelpers.waitUntil(
             { viewModel.privateChats[convKey]?.first?.content == "Hello from gift wrap" },
@@ -694,7 +720,7 @@ struct ChatViewModelNostrExtensionTests {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let messageID = "gift-blocked"
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
 
         viewModel.identityManager.setNostrBlocked(sender.publicKeyHex, isBlocked: true)
 
@@ -708,7 +734,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         // Gift-wrap decryption runs off the main actor. The key mapping is
         // registered in the same main-actor hop that runs the PM handler, so
@@ -728,7 +754,7 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = "gift-delivered"
 
         viewModel.seedPrivateChat([
@@ -752,7 +778,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didUpdate = await TestHelpers.waitUntil(
             { isDelivered(status: deliveryStatus(in: viewModel, peerID: convKey, messageID: messageID)) },
@@ -843,12 +869,13 @@ struct ChatViewModelNostrExtensionTests {
     func geohashDMHelpers_exposeMappingAndDisplayName() async {
         let (viewModel, _) = makeTestableViewModel()
         let nostrHex = String(repeating: "cd", count: 32)
-        let convKey = PeerID(nostr_: nostrHex)
+        let convKey = PeerID(nostr_: nostrHex, geohash: "u4pruydq")
 
         viewModel.geoNicknames[nostrHex] = "Alice"
-        viewModel.startGeohashDM(withPubkeyHex: nostrHex)
+        viewModel.startGeohashDM(withPubkeyHex: nostrHex, inGeohash: "u4pruydq")
 
         #expect(viewModel.selectedPrivateChatPeer == convKey)
+        #expect(viewModel.geohashForGeoDM(convKey) == "u4pruydq")
         #expect(viewModel.fullNostrHex(forSenderPeerID: convKey) == nostrHex)
         #expect(viewModel.geohashDisplayName(for: convKey).hasPrefix("Alice"))
         #expect(viewModel.nostrPubkeyForDisplayName("Alice") == nostrHex)
@@ -862,6 +889,7 @@ struct ChatViewModelGeoDMTests {
     @Test @MainActor
     func handlePrivateMessage_geohash_dedupsAndTracksAck() async throws {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.geohashNostrTransportStorage = makeConnectedGeohashNostrTransport(for: viewModel)
         let geohash = "u4pruydq"
         let senderPubkey = "0000000000000000000000000000000000000000000000000000000000000001"
         let messageID = "pm-1"
@@ -895,6 +923,11 @@ struct ChatViewModelGeoDMTests {
         #expect(viewModel.messages.isEmpty)
         #expect(viewModel.privateChats[convKey]?.count == 1)
         #expect(viewModel.privateChats[convKey]?.last?.sender == "system")
+
+        // An open location channel does not sign for a thread without its own geohash.
+        viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "u4pruydq")))
+        viewModel.sendGeohashDM("hello again", to: convKey)
+        #expect(viewModel.privateChats[convKey]?.map(\.sender) == ["system", "system"])
     }
 
     @Test @MainActor
@@ -904,6 +937,7 @@ struct ChatViewModelGeoDMTests {
         let convKey = PeerID(nostr_: "0000000000000000000000000000000000000000000000000000000000000002")
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
+        viewModel.registerGeoDMGeohash(geohash, for: convKey)
         viewModel.sendGeohashDM("hello", to: convKey)
 
         #expect(viewModel.privateChats[convKey]?.count == 1)
@@ -920,6 +954,7 @@ struct ChatViewModelGeoDMTests {
         let convKey = PeerID(nostr_: recipientHex)
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
+        viewModel.registerGeoDMGeohash(geohash, for: convKey)
         viewModel.registerNostrKeyMapping(recipientHex, for: convKey)
         viewModel.identityManager.setNostrBlocked(recipientHex, isBlocked: true)
 
@@ -935,6 +970,7 @@ struct ChatViewModelGeoDMTests {
     @Test @MainActor
     func handlePrivateMessage_geohashViewingConversationRecordsReadReceipt() async throws {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.geohashNostrTransportStorage = makeConnectedGeohashNostrTransport(for: viewModel)
         let geohash = "u4pruydq"
         let senderPubkey = "0000000000000000000000000000000000000000000000000000000000000004"
         let convKey = PeerID(nostr_: senderPubkey)
@@ -1593,6 +1629,470 @@ struct ChatViewModelMediaTransferTests {
         #expect(second.hasPrefix("base-"))
         #expect(first != second)
     }
+
+    @Test @MainActor
+    func sendVoiceNote_afterLeaveGroupAndCreatorRemovalDoesNotResurrectGhostThread() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let meMember = GroupMember(
+                fingerprint: viewModel.myNoiseFingerprint(),
+                signingKey: viewModel.mySigningPublicKey(),
+                nickname: viewModel.nickname
+            )
+
+            // 1. Leave own group cleanly, then send a captured voice note targeting it.
+            let leftGroup = try #require(viewModel.groupStore.createGroup(named: "LeftCrew", creator: meMember))
+            let leaveResult = viewModel.groupCoordinator.leaveGroup(peerID: leftGroup.peerID)
+            if case .error(let message) = leaveResult {
+                Issue.record("Unexpected leaveGroup error: \(message)")
+            }
+            #expect(viewModel.groupStore.group(for: leftGroup.peerID) == nil)
+            #expect(viewModel.privateChats[leftGroup.peerID] == nil)
+
+            let leftVoiceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-left-group-\(UUID().uuidString).m4a")
+            try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A left".utf8)).write(to: leftVoiceURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: leftVoiceURL) }
+
+            viewModel.sendVoiceNote(at: leftVoiceURL, target: .privateChat(leftGroup.peerID))
+            #expect(await TestHelpers.waitUntil(
+                { !FileManager.default.fileExists(atPath: leftVoiceURL.path) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            #expect(!FileManager.default.fileExists(atPath: leftVoiceURL.path))
+            #expect(viewModel.privateChats[leftGroup.peerID] == nil)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(leftGroup.peerID)] == nil)
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+            #expect(viewModel.messages.contains(where: { $0.sender == "system" }))
+
+            // 2. Creator removes us from a second group; captured target must still not resurrect it.
+            let creatorKey = Curve25519.Signing.PrivateKey()
+            let creatorFingerprint = Data(repeating: 0xC3, count: 32).hexEncodedString()
+            let creatorPeerID = PeerID(str: String(creatorFingerprint.prefix(16)))
+            transport.peerFingerprints[creatorPeerID] = creatorFingerprint
+            let creatorMember = GroupMember(
+                fingerprint: creatorFingerprint,
+                signingKey: creatorKey.publicKey.rawRepresentation,
+                nickname: "creator"
+            )
+            let removedGroupID = Data((0..<16).map { UInt8($0 + 32) })
+            let removedKey = Data(repeating: 0x33, count: BitchatGroup.keyLength)
+            let joinedState = BitchatGroup(
+                groupID: removedGroupID,
+                name: "RemovedCrew",
+                epoch: 1,
+                members: [creatorMember, meMember],
+                creatorFingerprint: creatorFingerprint
+            )
+            let invitePayload = try #require(GroupStatePayload.makeSigned(group: joinedState, key: removedKey) { data in
+                try? creatorKey.signature(for: data)
+            }?.encode())
+            viewModel.groupCoordinator.handleGroupInvitePayload(from: creatorPeerID, payload: invitePayload)
+            let joined = try #require(viewModel.groupStore.group(withID: removedGroupID))
+
+            let removalState = BitchatGroup(
+                groupID: removedGroupID,
+                name: "RemovedCrew",
+                epoch: 2,
+                members: [creatorMember],
+                creatorFingerprint: creatorFingerprint
+            )
+            let removalPayload = try #require(GroupStatePayload.makeSigned(
+                group: removalState,
+                key: Data(count: BitchatGroup.keyLength)
+            ) { data in
+                try? creatorKey.signature(for: data)
+            }?.encode())
+            viewModel.groupCoordinator.handleGroupKeyUpdatePayload(from: creatorPeerID, payload: removalPayload)
+            #expect(viewModel.groupStore.group(for: joined.peerID) == nil)
+            #expect(viewModel.privateChats[joined.peerID] == nil)
+
+            let removedVoiceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-removed-group-\(UUID().uuidString).m4a")
+            try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A removed".utf8)).write(to: removedVoiceURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: removedVoiceURL) }
+
+            viewModel.sendVoiceNote(at: removedVoiceURL, target: .privateChat(joined.peerID))
+            #expect(await TestHelpers.waitUntil(
+                { !FileManager.default.fileExists(atPath: removedVoiceURL.path) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            #expect(!FileManager.default.fileExists(atPath: removedVoiceURL.path))
+            #expect(viewModel.privateChats[joined.peerID] == nil)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(joined.peerID)] == nil)
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func sendImage_afterLeaveGroupWithStaleSelectionDoesNotResurrectGhostThread() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let meMember = GroupMember(
+                fingerprint: viewModel.myNoiseFingerprint(),
+                signingKey: viewModel.mySigningPublicKey(),
+                nickname: viewModel.nickname
+            )
+            let group = try #require(viewModel.groupStore.createGroup(named: "ImageLeftCrew", creator: meMember))
+            viewModel.selectedPrivateChatPeer = group.peerID
+            #expect(viewModel.canSendMediaInCurrentContext)
+            _ = viewModel.groupCoordinator.leaveGroup(peerID: group.peerID)
+            #expect(viewModel.groupStore.group(for: group.peerID) == nil)
+
+            // 1. Stale private-chat selection pointing at an already-left group refuses
+            // media, appends zero messages, and leaves transfers empty.
+            viewModel.selectedPrivateChatPeer = group.peerID
+            #expect(!viewModel.canSendMediaInCurrentContext)
+            let sourceURL = try makeTemporaryImageURL()
+            defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+            let cleanupFlag = SendableFlag()
+            viewModel.sendImage(from: sourceURL) {
+                cleanupFlag.mark()
+            }
+            let didCleanup = await TestHelpers.waitUntil(
+                { cleanupFlag.isSet },
+                timeout: TestConstants.settleTimeout
+            )
+
+            let expectedNotice = String(
+                localized: "system.group.unknown",
+                comment: "System message when sending into an unknown group"
+            )
+            #expect(didCleanup)
+            #expect((viewModel.privateChats[group.peerID] ?? []).isEmpty)
+            #expect(viewModel.messages.contains(where: { $0.sender == "system" && $0.content == expectedNotice }))
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+
+            // 2. Leaving a group while an image send is paused inside detached preparation
+            // aborts before enqueueing, removes the prepared output, and never resurrects the conversation.
+            let activeGroup = try #require(viewModel.groupStore.createGroup(named: "ImageRaceCrew", creator: meMember))
+            viewModel.selectedPrivateChatPeer = activeGroup.peerID
+            #expect(viewModel.canSendMediaInCurrentContext)
+            let raceSourceURL = try makeTemporaryImageURL()
+            defer { try? FileManager.default.removeItem(at: raceSourceURL) }
+
+            let preparedOutputURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vm-image-race-\(UUID().uuidString).jpg")
+            defer { try? FileManager.default.removeItem(at: preparedOutputURL) }
+            let prepGate = PausedVMPreparationGate()
+            let imageData = try makeImageData()
+            viewModel.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: viewModel,
+                prepareImagePacket: { _ in
+                    prepGate.waitUntilReleased()
+                    try imageData.write(to: preparedOutputURL, options: .atomic)
+                    defer { prepGate.markFinished() }
+                    return ChatPreparedImage(
+                        outputURL: preparedOutputURL,
+                        packet: BitchatFilePacket(
+                            fileName: preparedOutputURL.lastPathComponent,
+                            fileSize: UInt64(imageData.count),
+                            mimeType: "image/jpeg",
+                            content: imageData
+                        )
+                    )
+                }
+            )
+
+            let raceCleanupFlag = SendableFlag()
+            viewModel.sendImage(from: raceSourceURL) {
+                raceCleanupFlag.mark()
+            }
+            #expect(await TestHelpers.waitUntil({ prepGate.hasStarted }, timeout: TestConstants.settleTimeout))
+
+            _ = viewModel.groupCoordinator.leaveGroup(peerID: activeGroup.peerID)
+            prepGate.release()
+
+            let didRaceCleanup = await TestHelpers.waitUntil(
+                {
+                    prepGate.hasFinished
+                        && raceCleanupFlag.isSet
+                        && viewModel.mediaTransferCoordinator.activeAsyncTransferTaskCount == 0
+                        && !FileManager.default.fileExists(atPath: preparedOutputURL.path)
+                },
+                timeout: TestConstants.settleTimeout
+            )
+
+            #expect(didRaceCleanup)
+            #expect(viewModel.messages.filter { $0.sender == "system" && $0.content == expectedNotice }.count == 1)
+            #expect(!FileManager.default.fileExists(atPath: preparedOutputURL.path))
+            #expect(viewModel.privateChats[activeGroup.peerID] == nil)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(activeGroup.peerID)] == nil)
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func leaveGroup_cancelsPendingAndFailedOutgoingMediaAndDeletesLocalVoiceFiles() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let meMember = GroupMember(
+                fingerprint: viewModel.myNoiseFingerprint(),
+                signingKey: viewModel.mySigningPublicKey(),
+                nickname: viewModel.nickname
+            )
+
+            // 1. Active outgoing voice transfer in flight + failed prior voice note in group timeline.
+            let group = try #require(viewModel.groupStore.createGroup(named: "CancelMediaCrew", creator: meMember))
+            let pendingFileURL = try mediaFileURL(
+                subdirectory: "voicenotes/outgoing",
+                fileName: "pending-leave-\(UUID().uuidString).m4a"
+            )
+            let failedFileURL = try mediaFileURL(
+                subdirectory: "voicenotes/outgoing",
+                fileName: "failed-leave-\(UUID().uuidString).m4a"
+            )
+            defer {
+                try? FileManager.default.removeItem(at: pendingFileURL)
+                try? FileManager.default.removeItem(at: failedFileURL)
+            }
+            let m4aBytes = Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A cancel-group".utf8)
+            try m4aBytes.write(to: pendingFileURL, options: .atomic)
+            try m4aBytes.write(to: failedFileURL, options: .atomic)
+
+            let failedMessage = viewModel.enqueueMediaMessage(
+                content: "[voice] \(failedFileURL.lastPathComponent)",
+                targetPeer: group.peerID
+            )
+            viewModel.setPrivateMessageDeliveryStatus(.failed(reason: "offline"), forMessageID: failedMessage.id)
+
+            let voiceGate = PausedVMPreparationGate()
+            viewModel.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: viewModel,
+                prepareVoiceNotePacket: { url in
+                    voiceGate.waitUntilReleased()
+                    defer { voiceGate.markFinished() }
+                    return BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(m4aBytes.count),
+                        mimeType: "audio/mp4",
+                        content: m4aBytes
+                    )
+                }
+            )
+
+            viewModel.sendVoiceNote(at: pendingFileURL, target: .privateChat(group.peerID))
+            #expect(await TestHelpers.waitUntil({ voiceGate.hasStarted }, timeout: TestConstants.settleTimeout))
+            #expect(!viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(!viewModel.messageIDToTransferId.isEmpty)
+            #expect(FileManager.default.fileExists(atPath: pendingFileURL.path))
+            #expect(FileManager.default.fileExists(atPath: failedFileURL.path))
+
+            // Leaving unregisters active transfers and deletes both outgoing local `.m4a` files immediately.
+            let leaveResult = viewModel.groupCoordinator.leaveGroup(peerID: group.peerID)
+            if case .error(let message) = leaveResult {
+                Issue.record("Unexpected leaveGroup error: \(message)")
+            }
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: pendingFileURL.path))
+            #expect(!FileManager.default.fileExists(atPath: failedFileURL.path))
+            #expect(viewModel.privateChats[group.peerID] == nil)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(group.peerID)] == nil)
+
+            voiceGate.release()
+            #expect(await TestHelpers.waitUntil(
+                { voiceGate.hasFinished && viewModel.mediaTransferCoordinator.activeAsyncTransferTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            #expect(viewModel.privateChats[group.peerID] == nil)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(group.peerID)] == nil)
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func creatorRemovalAndRejoinDuringImagePreparationDoesNotLeakPreRemovalPhoto() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let meMember = GroupMember(
+                fingerprint: viewModel.myNoiseFingerprint(),
+                signingKey: viewModel.mySigningPublicKey(),
+                nickname: viewModel.nickname
+            )
+            let creatorKey = Curve25519.Signing.PrivateKey()
+            let creatorFingerprint = Data(repeating: 0xD4, count: 32).hexEncodedString()
+            let creatorPeerID = PeerID(str: String(creatorFingerprint.prefix(16)))
+            transport.peerFingerprints[creatorPeerID] = creatorFingerprint
+            let creatorMember = GroupMember(
+                fingerprint: creatorFingerprint,
+                signingKey: creatorKey.publicKey.rawRepresentation,
+                nickname: "creator"
+            )
+
+            let groupID = Data((0..<16).map { UInt8($0 + 64) })
+            let epoch1Key = Data(repeating: 0x41, count: BitchatGroup.keyLength)
+            let epoch1State = BitchatGroup(
+                groupID: groupID,
+                name: "RejoinCrew",
+                epoch: 1,
+                members: [creatorMember, meMember],
+                creatorFingerprint: creatorFingerprint
+            )
+            let invite1 = try #require(GroupStatePayload.makeSigned(group: epoch1State, key: epoch1Key) { data in
+                try? creatorKey.signature(for: data)
+            }?.encode())
+            viewModel.groupCoordinator.handleGroupInvitePayload(from: creatorPeerID, payload: invite1)
+            let group = try #require(viewModel.groupStore.group(withID: groupID))
+
+            let sourceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vm-rejoin-source-\(UUID().uuidString).png")
+            let preparedOutputURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vm-rejoin-prepared-\(UUID().uuidString).jpg")
+            let imageBytes = Data("pre-removal photo".utf8)
+            try imageBytes.write(to: sourceURL, options: .atomic)
+            defer {
+                try? FileManager.default.removeItem(at: sourceURL)
+                try? FileManager.default.removeItem(at: preparedOutputURL)
+            }
+
+            let imageGate = PausedVMPreparationGate()
+            let purgedCount = OSAllocatedUnfairLock(initialState: 0)
+            viewModel.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: viewModel,
+                prepareImagePacket: { _ in
+                    imageGate.waitUntilReleased()
+                    defer { imageGate.markFinished() }
+                    try imageBytes.write(to: preparedOutputURL, options: .atomic)
+                    let packet = BitchatFilePacket(
+                        fileName: preparedOutputURL.lastPathComponent,
+                        fileSize: UInt64(imageBytes.count),
+                        mimeType: "image/jpeg",
+                        content: imageBytes
+                    )
+                    return ChatPreparedImage(outputURL: preparedOutputURL, packet: packet)
+                },
+                purgeImageCache: { url in
+                    if url == preparedOutputURL {
+                        purgedCount.withLock { $0 += 1 }
+                    }
+                }
+            )
+
+            viewModel.startPrivateChat(with: group.peerID)
+            viewModel.mediaTransferCoordinator.sendImage(from: sourceURL)
+            #expect(await TestHelpers.waitUntil({ imageGate.hasStarted }, timeout: TestConstants.settleTimeout))
+
+            // Creator removes us at epoch 2, then re-invites us at epoch 3 with a fresh key
+            // before the detached image preparation completes.
+            let removalState = BitchatGroup(
+                groupID: groupID,
+                name: "RejoinCrew",
+                epoch: 2,
+                members: [creatorMember],
+                creatorFingerprint: creatorFingerprint
+            )
+            let removalPayload = try #require(GroupStatePayload.makeSigned(
+                group: removalState,
+                key: Data(count: BitchatGroup.keyLength)
+            ) { data in
+                try? creatorKey.signature(for: data)
+            }?.encode())
+            viewModel.groupCoordinator.handleGroupKeyUpdatePayload(from: creatorPeerID, payload: removalPayload)
+            #expect(viewModel.groupStore.group(withID: groupID) == nil)
+
+            let epoch3Key = Data(repeating: 0x43, count: BitchatGroup.keyLength)
+            let rejoinState = BitchatGroup(
+                groupID: groupID,
+                name: "RejoinCrew",
+                epoch: 3,
+                members: [creatorMember, meMember],
+                creatorFingerprint: creatorFingerprint
+            )
+            let rejoinInvite = try #require(GroupStatePayload.makeSigned(group: rejoinState, key: epoch3Key) { data in
+                try? creatorKey.signature(for: data)
+            }?.encode())
+            viewModel.groupCoordinator.handleGroupInvitePayload(from: creatorPeerID, payload: rejoinInvite)
+            #expect(viewModel.isActiveGroup(group.peerID))
+
+            let unknownNotice = String(
+                localized: "system.group.unknown",
+                comment: "System message when sending into an unknown group"
+            )
+            let priorUnknownCount = viewModel.messages.filter { $0.content == unknownNotice }.count
+
+            imageGate.release()
+            #expect(await TestHelpers.waitUntil(
+                {
+                    imageGate.hasFinished
+                        && viewModel.mediaTransferCoordinator.activeAsyncTransferTaskCount == 0
+                        && !FileManager.default.fileExists(atPath: preparedOutputURL.path)
+                },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            #expect(purgedCount.withLock { $0 } == 2)
+            #expect(viewModel.privateChats[group.peerID]?.isEmpty ?? true)
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+            #expect(viewModel.messages.filter { $0.content == unknownNotice }.count == priorUnknownCount)
+        }
+    }
+}
+
+private final class PausedVMPreparationGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var started = false
+    private var released = false
+    private var finished = false
+
+    var hasStarted: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return started
+    }
+
+    var hasFinished: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return finished
+    }
+
+    func waitUntilReleased() {
+        condition.lock()
+        started = true
+        condition.broadcast()
+        while !released {
+            condition.wait()
+        }
+        condition.unlock()
+    }
+
+    func release() {
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func markFinished() {
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+private final class SendableFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var set = false
+
+    func mark() {
+        lock.withLock { set = true }
+    }
+
+    var isSet: Bool {
+        lock.withLock { set }
+    }
 }
 
 private func base64URLEncode(_ data: Data) -> String {
@@ -1821,7 +2321,7 @@ struct ChatViewModelConversationIdentityTests {
         let (viewModel, transport) = makeTestableViewModel()
         let sender = try NostrIdentity(privateKeyData: Data(repeating: 0x11, count: 32))
         let recipient = try NostrIdentity(privateKeyData: Data(repeating: 0x22, count: 32))
-        let geoID = PeerID(nostr_: sender.publicKeyHex)
+        let geoID = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let meshID = PeerID(publicKey: Data(repeating: 0x33, count: 32))
         let firstID = UUID().uuidString
         let envelope = try NostrProtocol.createPrivateMessage(
@@ -1829,7 +2329,7 @@ struct ChatViewModelConversationIdentityTests {
             recipientPubkey: recipient.publicKeyHex,
             senderIdentity: sender
         )
-        viewModel.handleGiftWrap(envelope, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(envelope, id: recipient, geohash: "u4pruy")
         let stored = await TestHelpers.waitUntil(
             { viewModel.privateChats[geoID]?.contains { $0.id == firstID } == true },
             timeout: TestConstants.settleTimeout
@@ -1876,7 +2376,7 @@ struct ChatViewModelConversationIdentityTests {
             recipientPubkey: recipient.publicKeyHex,
             senderIdentity: sender
         )
-        viewModel.handleGiftWrap(nextEnvelope, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(nextEnvelope, id: recipient, geohash: "u4pruy")
         let newStored = await TestHelpers.waitUntil(
             { viewModel.privateChats[geoID]?.contains { $0.id == secondID } == true },
             timeout: TestConstants.settleTimeout
@@ -1943,12 +2443,12 @@ struct ConversationUIBlockIdentityTests {
         let (viewModel, transport) = makeTestableViewModel()
         let sender = try NostrIdentity(privateKeyData: Data(repeating: 0x11, count: 32))
         let recipient = try NostrIdentity(privateKeyData: Data(repeating: 0x12, count: 32))
-        let geo = PeerID(nostr_: sender.publicKeyHex)
+        let geo = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = UUID().uuidString
         let envelope = try NostrProtocol.createPrivateMessage(
             content: privateMessageContent(text: "private message", messageID: messageID),
             recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
-        viewModel.handleGiftWrap(envelope, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(envelope, id: recipient, geohash: "u4pruy")
         let received = await TestHelpers.waitUntil(
             { viewModel.privateChats[geo]?.contains { $0.id == messageID } == true },
             timeout: TestConstants.settleTimeout)
@@ -1969,7 +2469,7 @@ struct ConversationUIBlockIdentityTests {
         let next = try NostrProtocol.createPrivateMessage(
             content: privateMessageContent(text: "after block", messageID: nextID),
             recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
-        viewModel.handleGiftWrap(next, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(next, id: recipient, geohash: "u4pruy")
         // Blocking removed the mapping. Its return marks the next envelope's handler completion.
         let processed = await TestHelpers.waitUntil(
             { viewModel.nostrKeyMapping[geo] == sender.publicKeyHex }, timeout: TestConstants.settleTimeout)

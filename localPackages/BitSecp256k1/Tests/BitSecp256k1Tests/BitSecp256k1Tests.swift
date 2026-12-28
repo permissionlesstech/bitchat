@@ -169,4 +169,46 @@ final class BitSecp256k1Tests: XCTestCase {
         XCTAssertEqual(try BitSecp256k1.privateKeyTweakMul(sk1, tweak: sk2), skProd)
         XCTAssertThrowsError(try BitSecp256k1.publicKeyCombine([]))
     }
+
+    func test_schnorrPrivateKeyConstantTimeEqualityAndValueSemantics() throws {
+        let baseScalar = hexData("B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF")
+        let keyA = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: baseScalar)
+        let keyB = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: baseScalar)
+
+        XCTAssertEqual(keyA, keyB)
+        XCTAssertEqual(keyA.dataRepresentation, baseScalar)
+        XCTAssertEqual(keyA.xonlyPublicKey, keyB.xonlyPublicKey)
+
+        // Mutating any single bit (first byte, middle byte, last byte) must report inequality.
+        for bitOffset in [0, 15, 31] {
+            var mutated = [UInt8](baseScalar)
+            mutated[bitOffset] ^= 0x01
+            let other = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: Data(mutated))
+            XCTAssertNotEqual(keyA, other)
+            XCTAssertNotEqual(other, keyA)
+        }
+
+        // Value-semantic copies keep independent lifetime and produce identical signatures
+        // even after a peer copy is released.
+        let message = [UInt8](hexData("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89"))
+        let aux = [UInt8](hexData("0000000000000000000000000000000000000000000000000000000000000001"))
+        let expectedSig = try keyA.sign(message: message, auxiliaryRand: aux)
+
+        let survivor: BitSecp256k1.SchnorrPrivateKey = try {
+            let scoped = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: baseScalar)
+            let copy = scoped
+            XCTAssertEqual(copy, scoped)
+            return copy
+        }()
+
+        XCTAssertEqual(survivor, keyA)
+        XCTAssertEqual(survivor.dataRepresentation, baseScalar)
+        let survivorSig = try survivor.sign(message: message, auxiliaryRand: aux)
+        XCTAssertEqual(survivorSig, expectedSig)
+        XCTAssertTrue(BitSecp256k1.verifySchnorr(
+            signature: survivorSig,
+            message: message,
+            xonlyPublicKey: survivor.xonlyPublicKey
+        ))
+    }
 }

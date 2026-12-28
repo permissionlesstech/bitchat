@@ -86,7 +86,6 @@ struct CommandSuggestionsView: View {
     }
 }
 
-@available(iOS 17, macOS 14, *)
 #Preview {
     @Previewable @State var messageText: String = "/"
     let keychain = KeychainManager()

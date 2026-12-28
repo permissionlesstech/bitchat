@@ -155,6 +155,50 @@ struct NostrProfileStoreTests {
         #expect(subscribeCalls.count == 2)
     }
 
+    @Test("A lookup that had no socket is sent again when default relays become usable, while its own pool is still down")
+    func ensureProfilesRetriesWhenRelaysBecomeUsableBeforeItsPoolConnects() async throws {
+        let peer = try NostrIdentity.generate()
+        let relaysBecameUsable = PassthroughSubject<Bool, Never>()
+        var lookupPoolConnected = false
+        var subscribeCalls = 0
+
+        let deps = NostrProfileStoreDependencies(
+            subscribe: { _, _, handler, onEOSE in
+                subscribeCalls += 1
+                if subscribeCalls >= 2 {
+                    // The second request opens its pool and gets an answer.
+                    lookupPoolConnected = true
+                    if let event = try? NostrProtocol.createMetadataEvent(
+                        profile: NostrProtocol.ProfileMetadata(name: "Alice", displayName: "Alice", about: nil, nip05: nil),
+                        senderIdentity: peer,
+                        createdAt: Date()
+                    ) {
+                        handler(event)
+                    }
+                }
+                onEOSE?()
+            },
+            unsubscribe: { _ in },
+            sendEvent: { _ in },
+            currentIdentity: { nil },
+            now: Date.init,
+            isAnyDefaultRelayConnected: { lookupPoolConnected },
+            defaultRelayConnectedUpdates: { relaysBecameUsable.eraseToAnyPublisher() }
+        )
+        let store = NostrProfileStore(keychain: MockKeychain(), dependencies: deps)
+
+        // The network gate is closed: the request gets an empty EOSE and opens no pool.
+        store.ensureProfiles(for: [peer.publicKeyHex])
+        #expect(subscribeCalls == 1)
+
+        // The gate opens and the DM pool connects. The lookup pool is still
+        // down, and only a new request can open it.
+        relaysBecameUsable.send(true)
+        let retried = await TestHelpers.waitUntil({ subscribeCalls == 2 }, timeout: TestConstants.settleTimeout)
+        #expect(retried)
+        #expect(store.displayName(for: peer.publicKeyHex, fallbackNickname: "old") == "Alice")
+    }
+
     @Test("ingestMetadataEvent enforces timestamp monotonicity and resetForPanic wipes state")
     func metadataMonotonicityAndPanicWipe() throws {
         let keychain = MockKeychain()

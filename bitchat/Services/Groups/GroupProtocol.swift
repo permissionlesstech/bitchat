@@ -110,6 +110,8 @@ enum GroupRosterCoding {
     static func decode(_ data: Data) -> [GroupMember]? {
         guard let count = data.first, count <= UInt8(BitchatGroup.maxMembers) else { return nil }
         var members: [GroupMember] = []
+        var seenFingerprints = Set<String>()
+        var seenSigningKeys = Set<Data>()
         var offset = data.index(after: data.startIndex)
         for _ in 0..<count {
             let fixed = fingerprintLength + signingKeyLength + 1
@@ -118,6 +120,8 @@ enum GroupRosterCoding {
             let fingerprint = Data(data[offset..<fingerprintEnd]).hexEncodedString()
             let signingKeyEnd = data.index(fingerprintEnd, offsetBy: signingKeyLength)
             let signingKey = Data(data[fingerprintEnd..<signingKeyEnd])
+            guard seenFingerprints.insert(fingerprint).inserted,
+                  seenSigningKeys.insert(signingKey).inserted else { return nil }
             let nickLength = Int(data[signingKeyEnd])
             let nickStart = data.index(after: signingKeyEnd)
             guard data.distance(from: nickStart, to: data.endIndex) >= nickLength else { return nil }
@@ -170,8 +174,9 @@ struct GroupStatePayload: Equatable {
     /// and canonical `memberRouting`. Older clients ignore unknown TLV `0x0C`
     /// and continue verifying `signature` (`0x07`) during rolling upgrades.
     let signatureV3: Data?
-    /// True whenever `memberRouting` (`TLV 0x08`) was present on the wire or any
+    /// True whenever a v3-signed `memberRouting` (`TLV 0x08`) was decoded or any
     /// roster member carries a Nostr routing key, requiring `signatureV3` (`TLV 0x0C`).
+    /// Decode drops a `TLV 0x08` that has no `signatureV3`.
     private let hasMemberRoutingField: Bool
 
     init(
@@ -366,6 +371,9 @@ struct GroupStatePayload: Equatable {
         guard let rosterBlob = GroupRosterCoding.encode(members),
               let fingerprintData = Data(hexString: creatorFingerprint),
               fingerprintData.count == 32 else { return nil }
+        if let signatureV3, signatureV3.count != 64 {
+            return nil
+        }
         var out = Data()
         do {
             try GroupTLV.put(FieldType.groupID.rawValue, groupID, into: &out)
@@ -379,15 +387,14 @@ struct GroupStatePayload: Equatable {
                 try GroupTLV.put(FieldType.memberRouting.rawValue, routingBlob, into: &out)
             }
             if usesV2Signing {
-                if let adminsBlob = Self.encodeAdminFingerprints(adminFingerprints) {
-                    try GroupTLV.put(FieldType.adminFingerprints.rawValue, adminsBlob, into: &out)
-                }
-                if let signerData = Data(hexString: signerFingerprint), signerData.count == 32 {
-                    try GroupTLV.put(FieldType.signerFingerprint.rawValue, signerData, into: &out)
-                }
+                guard let adminsBlob = Self.encodeAdminFingerprints(adminFingerprints),
+                      let signerData = Data(hexString: signerFingerprint),
+                      signerData.count == 32 else { return nil }
+                try GroupTLV.put(FieldType.adminFingerprints.rawValue, adminsBlob, into: &out)
+                try GroupTLV.put(FieldType.signerFingerprint.rawValue, signerData, into: &out)
                 try GroupTLV.put(FieldType.crewModeEnabled.rawValue, Data([crewModeEnabled ? 0x01 : 0x00]), into: &out)
             }
-            if let signatureV3, signatureV3.count == 64 {
+            if let signatureV3 {
                 try GroupTLV.put(FieldType.signatureV3.rawValue, signatureV3, into: &out)
             }
         } catch {
@@ -411,24 +418,34 @@ struct GroupStatePayload: Equatable {
         var routingByFingerprint: [String: String] = [:]
         var adminFingerprints: [String]?
         var signerFingerprint: String?
-        var crewModeEnabled = false
+        var crewModeEnabled: Bool?
 
         for (type, value) in fields {
-            switch FieldType(rawValue: type) {
-            case .groupID where value.count == BitchatGroup.groupIDLength:
+            guard let fieldType = FieldType(rawValue: type) else {
+                continue // forward compatible; ignore unknown TLVs
+            }
+            switch fieldType {
+            case .groupID:
+                guard groupID == nil, value.count == BitchatGroup.groupIDLength else { return nil }
                 groupID = value
             case .name:
-                name = String(data: value, encoding: .utf8)
-            case .key where value.count == BitchatGroup.keyLength:
+                guard name == nil, let decodedName = String(data: value, encoding: .utf8) else { return nil }
+                name = decodedName
+            case .key:
+                guard key == nil, value.count == BitchatGroup.keyLength else { return nil }
                 key = value
             case .epoch:
-                epoch = GroupTLV.epoch(from: value)
+                guard epoch == nil, let decodedEpoch = GroupTLV.epoch(from: value) else { return nil }
+                epoch = decodedEpoch
             case .roster:
+                guard rosterBlob == nil, let decodedMembers = GroupRosterCoding.decode(value) else { return nil }
                 rosterBlob = value
-                members = GroupRosterCoding.decode(value)
-            case .creatorFingerprint where value.count == 32:
+                members = decodedMembers
+            case .creatorFingerprint:
+                guard creatorFingerprint == nil, value.count == 32 else { return nil }
                 creatorFingerprint = value.hexEncodedString()
-            case .signature where value.count == 64:
+            case .signature:
+                guard signature == nil, value.count == 64 else { return nil }
                 signature = value
             case .memberRouting:
                 guard rawMemberRouting == nil,
@@ -437,16 +454,20 @@ struct GroupStatePayload: Equatable {
                 rawMemberRouting = value
                 routingByFingerprint = decodedRouting
             case .adminFingerprints:
-                adminFingerprints = Self.decodeAdminFingerprints(value)
-            case .signerFingerprint where value.count == 32:
+                guard adminFingerprints == nil,
+                      let decodedAdmins = Self.decodeAdminFingerprints(value) else { return nil }
+                adminFingerprints = decodedAdmins
+            case .signerFingerprint:
+                guard signerFingerprint == nil, value.count == 32 else { return nil }
                 signerFingerprint = value.hexEncodedString()
-            case .crewModeEnabled where value.count == 1:
+            case .crewModeEnabled:
+                guard crewModeEnabled == nil,
+                      value.count == 1,
+                      value[0] == 0x00 || value[0] == 0x01 else { return nil }
                 crewModeEnabled = value[0] == 0x01
             case .signatureV3:
                 guard value.count == 64, signatureV3 == nil else { return nil }
                 signatureV3 = value
-            default:
-                break // forward compatible; ignore unknown TLVs
             }
         }
 
@@ -454,16 +475,28 @@ struct GroupStatePayload: Equatable {
               epoch >= 1, epoch <= BitchatGroup.maxEpoch,
               rosterBlob != nil, var resolvedMembers = members, !resolvedMembers.isEmpty,
               let creatorFingerprint, let signature else { return nil }
+        // v2.0.0 and v2.1.0 send TLV 0x08 with only the legacy signature. Drop
+        // that unsigned routing and keep the rest of the state, so invites and
+        // key updates from those admins still apply. Routing is then never
+        // taken from an unsigned field.
+        if rawMemberRouting != nil, signatureV3 == nil {
+            rawMemberRouting = nil
+            routingByFingerprint = [:]
+        }
+        let resolvedAdmins = adminFingerprints ?? [creatorFingerprint]
+        guard resolvedMembers.contains(where: { $0.fingerprint == creatorFingerprint }),
+              resolvedAdmins.contains(creatorFingerprint) else {
+            return nil
+        }
         if let rawMemberRouting {
             for index in resolvedMembers.indices {
                 if let pubkeyHex = routingByFingerprint[resolvedMembers[index].fingerprint] {
                     resolvedMembers[index].nostrPubkeyHex = pubkeyHex
                 }
             }
-            // Reject duplicate, non-roster, or non-canonical TLV 0x08 payloads,
-            // and never allow TLV 0x08 without a v3 signature binding it.
-            guard Self.encodeMemberRouting(resolvedMembers) == rawMemberRouting,
-                  signatureV3 != nil else {
+            // Reject duplicate, non-roster, or non-canonical TLV 0x08 payloads.
+            // A v3 signature is present here and binds the routing.
+            guard Self.encodeMemberRouting(resolvedMembers) == rawMemberRouting else {
                 return nil
             }
         }
@@ -474,9 +507,9 @@ struct GroupStatePayload: Equatable {
             epoch: epoch,
             members: resolvedMembers,
             creatorFingerprint: creatorFingerprint,
-            adminFingerprints: adminFingerprints ?? [creatorFingerprint],
+            adminFingerprints: resolvedAdmins,
             signerFingerprint: signerFingerprint ?? creatorFingerprint,
-            crewModeEnabled: crewModeEnabled,
+            crewModeEnabled: crewModeEnabled ?? false,
             signature: signature,
             signatureV3: signatureV3,
             hasMemberRoutingField: rawMemberRouting != nil
@@ -500,10 +533,13 @@ struct GroupStatePayload: Equatable {
         guard let count = data.first, count > 0, count <= UInt8(BitchatGroup.maxMembers) else { return nil }
         guard data.count == 1 + Int(count) * 32 else { return nil }
         var fps: [String] = []
+        var seen = Set<String>()
         var offset = data.index(after: data.startIndex)
         for _ in 0..<count {
             let end = data.index(offset, offsetBy: 32)
-            fps.append(Data(data[offset..<end]).hexEncodedString())
+            let fp = Data(data[offset..<end]).hexEncodedString()
+            guard seen.insert(fp).inserted else { return nil }
+            fps.append(fp)
             offset = end
         }
         return fps
@@ -559,6 +595,10 @@ struct GroupStatePayload: Equatable {
         pinnedSignerSigningKey: Data? = nil
     ) -> Bool {
         guard members.count <= BitchatGroup.maxMembers,
+              Set(members.map(\.fingerprint)).count == members.count,
+              Set(members.map(\.signingKey)).count == members.count,
+              members.contains(where: { $0.fingerprint == creatorFingerprint }),
+              adminFingerprints.contains(creatorFingerprint),
               let signer = members.first(where: { $0.fingerprint == signerFingerprint }),
               let rosterBlob = GroupRosterCoding.encode(members) else { return false }
         if let authorizedAdmins {
@@ -568,13 +608,10 @@ struct GroupStatePayload: Equatable {
                 return false
             }
         }
-        let verificationKey: Data
         if let pinnedSignerSigningKey {
             guard signer.signingKey == pinnedSignerSigningKey else { return false }
-            verificationKey = pinnedSignerSigningKey
-        } else {
-            verificationKey = signer.signingKey
         }
+        let verificationKey = signer.signingKey
         let legacyContent: Data
         if usesV2Signing {
             legacyContent = GroupStatePayload.signingContentV2(
@@ -600,7 +637,14 @@ struct GroupStatePayload: Equatable {
             return false
         }
         let routingBlob = Self.encodeMemberRouting(members)
-        if hasMemberRoutingField || routingBlob != nil {
+        // Require `signatureV3` whenever `memberRouting` is present OR on an unpinned
+        // multi-admin / co-admin invite (`authorizedAdmins == nil`), because legacy v2
+        // signing content does not bind `creatorFingerprint` and without a stored creator
+        // pin a MITM could strip TLV 0x0C and rewrite `creatorFingerprint` to another admin.
+        let requiresV3ForCreatorBinding = authorizedAdmins == nil
+            && (adminFingerprints.count > 1 || signerFingerprint != creatorFingerprint)
+        let requiresV3 = hasMemberRoutingField || routingBlob != nil || requiresV3ForCreatorBinding
+        if requiresV3 || signatureV3 != nil {
             guard let signatureV3, signatureV3.count == 64 else { return false }
             let v3Content = GroupStatePayload.signingContentV3(
                 groupID: groupID,
@@ -613,22 +657,6 @@ struct GroupStatePayload: Equatable {
                 signerFingerprint: signerFingerprint,
                 crewModeEnabled: crewModeEnabled,
                 memberRoutingBlob: routingBlob
-            )
-            return GroupCrypto.verify(signature: signatureV3, for: v3Content, publicKey: verificationKey)
-        }
-        if let signatureV3 {
-            guard signatureV3.count == 64 else { return false }
-            let v3Content = GroupStatePayload.signingContentV3(
-                groupID: groupID,
-                epoch: epoch,
-                key: key,
-                rosterBlob: rosterBlob,
-                name: name,
-                creatorFingerprint: creatorFingerprint,
-                adminFingerprints: adminFingerprints,
-                signerFingerprint: signerFingerprint,
-                crewModeEnabled: crewModeEnabled,
-                memberRoutingBlob: nil
             )
             return GroupCrypto.verify(signature: signatureV3, for: v3Content, publicKey: verificationKey)
         }

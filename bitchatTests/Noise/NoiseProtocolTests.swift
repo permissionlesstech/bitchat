@@ -298,14 +298,8 @@ struct NoiseProtocolTests {
         ciphertext[ciphertext.count / 2] ^= 0xFF
         
         // Decryption should fail
-        if #available(macOS 14.4, iOS 17.4, *) {
-            #expect(throws: CryptoKitError.authenticationFailure) {
-                try bobSession.decrypt(ciphertext)
-            }
-        } else {
-            #expect(throws: (any Error).self) {
-                try bobSession.decrypt(ciphertext)
-            }
+        #expect(throws: CryptoKitError.authenticationFailure) {
+            try bobSession.decrypt(ciphertext)
         }
     }
     
@@ -387,14 +381,8 @@ struct NoiseProtocolTests {
         let ciphertext1 = try aliceSession1.encrypt(plaintext)
         
         // Should not be able to decrypt with session 2
-        if #available(macOS 14.4, iOS 17.4, *) {
-            #expect(throws: CryptoKitError.authenticationFailure) {
-                try bobSession2.decrypt(ciphertext1)
-            }
-        } else {
-            #expect(throws: (any Error).self) {
-                try bobSession2.decrypt(ciphertext1)
-            }
+        #expect(throws: CryptoKitError.authenticationFailure) {
+            try bobSession2.decrypt(ciphertext1)
         }
         
         // But should work with correct session
@@ -553,14 +541,8 @@ struct NoiseProtocolTests {
         encrypted[10] ^= 0xFF  // Corrupt the data
         
         // Decryption should fail
-        if #available(macOS 14.4, iOS 17.4, *) {
-            #expect(throws: CryptoKitError.authenticationFailure) {
-                try bobManager.decrypt(encrypted, from: bobPeerID)
-            }
-        } else {
-            #expect(throws: (any Error).self) {
-                try bobManager.decrypt(encrypted, from: bobPeerID)
-            }
+        #expect(throws: CryptoKitError.authenticationFailure) {
+            try bobManager.decrypt(encrypted, from: bobPeerID)
         }
         
         // Bob should still have the session (it's not removed on single failure)

@@ -200,9 +200,14 @@ private final class MockChatTransportEventContext: ChatTransportEventContext {
 
     // Nostr route exchange payloads
     private(set) var nostrRouteExchangePayloads: [(peerID: PeerID, payload: Data)] = []
+    private(set) var clearedNostrRouteExchangeNoiseKeys: [Data] = []
 
     func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
         nostrRouteExchangePayloads.append((peerID, payload))
+    }
+
+    func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {
+        clearedNostrRouteExchangeNoiseKeys.append(peerNoiseKey)
     }
 }
 
@@ -552,5 +557,6 @@ struct ChatTransportEventCoordinatorContextTests {
         #expect(context.privateChats[stablePeerID]?.map(\.id) == ["bridged-1"])
         #expect(context.privateChats[stablePeerID]?.first?.isBridged == true)
         #expect(context.failedOverOutboxAliases == [[peerID, stablePeerID]])
+        #expect(context.clearedNostrRouteExchangeNoiseKeys == [validNoiseKey])
     }
 }

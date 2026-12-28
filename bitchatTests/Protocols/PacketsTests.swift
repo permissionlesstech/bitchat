@@ -187,6 +187,18 @@ struct PacketsTests {
         #expect(PrivateMessagePacket.decode(from: truncated) == nil)
     }
 
+    @Test
+    func privateMessagePacketRejectsEmptyOrMissingMessageID() {
+        #expect(PrivateMessagePacket(messageID: "", content: "hi").encode() == nil)
+        #expect(PrivateMessagePacket(messageID: "", content: "hi").encode(allowExtendedContent: true) == nil)
+
+        let emptyID = makeTLV(type: 0x00, value: Data()) + makeTLV(type: 0x01, value: Data("hi".utf8))
+        #expect(PrivateMessagePacket.decode(from: emptyID) == nil)
+
+        let missingID = makeTLV(type: 0x01, value: Data("hi".utf8))
+        #expect(PrivateMessagePacket.decode(from: missingID) == nil)
+    }
+
     // A lone byte after the last TLV is shorter than a TLV header. The
     // announce and private-message decoders stop there; the versioned
     // peer-state decoder rejects the packet.

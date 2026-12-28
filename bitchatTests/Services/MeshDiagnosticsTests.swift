@@ -293,4 +293,9 @@ private final class DiagnosticsMockContext: CommandContextProvider {
         commandOutputs.append(content)
         commandOutputDestinations.append(destination)
     }
+
+    func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
+    func isGeoDMBlocked(_ peerID: PeerID) -> Bool { false }
+    func hasGeoDMRecipientKey(_ peerID: PeerID) -> Bool { true }
+    func isGroupMember(_ groupPeerID: PeerID) -> Bool { true }
 }

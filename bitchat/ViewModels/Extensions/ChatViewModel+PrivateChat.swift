@@ -14,6 +14,7 @@ extension ChatViewModel {
 
     @MainActor
     func sendPrivateMessage(_ content: String, to peerID: PeerID) {
+        guard !isPanicResetting else { return }
         // Group chats reuse the private-chat surface but broadcast a sealed
         // envelope instead of routing to a single peer.
         if peerID.isGroup {
@@ -268,11 +269,8 @@ extension ChatViewModel {
     @MainActor
     func enqueueMediaMessage(content: String, targetPeer: PeerID?) -> BitchatMessage {
         let message = mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
-        if let targetPeer,
-           !targetPeer.isGroup,
-           !targetPeer.isGeoDM,
-           meshService.isPeerConnected(targetPeer) || meshService.isPeerReachable(targetPeer) {
-            privateConversationCoordinator.exchangeNostrRouteIfEligible(with: targetPeer)
+        if let targetPeer {
+            privateConversationCoordinator.maybeExchangeNostrRouteOverNoise(with: targetPeer)
         }
         return message
     }

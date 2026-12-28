@@ -9,6 +9,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import BitLogger
 import Foundation
@@ -81,16 +82,9 @@ extension ChatViewModel {
         conversations.markRead(.directPeer(peerID))
     }
 
-    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
+    /// Returns outgoing media messages in `messages` owned by this device.
     @MainActor
-    func clearPrivateChat(_ peerID: PeerID) {
-        let sourceConversationID = ConversationID.directPeer(peerID)
-        // An active live-voice row owns an open FileHandle and may be
-        // republished as frames/final media arrive. Treat it like an in-flight
-        // arrival rather than unlinking its capture or removing its bubble.
-        let messages = privateMessages(for: peerID).filter {
-            !liveVoiceCoordinator.isLiveVoiceMessage($0)
-        }
+    func outgoingMediaMessages(in messages: [BitchatMessage]) -> [BitchatMessage] {
         let localPeerID = meshService.myPeerID.toShort()
         let currentNickname = nickname
         let mediaPrefixes = [
@@ -98,7 +92,7 @@ extension ChatViewModel {
             MimeType.Category.image.messagePrefix,
             MimeType.Category.file.messagePrefix
         ]
-        let outgoingMedia = messages.filter { message in
+        return messages.filter { message in
             guard mediaPrefixes.contains(where: {
                 message.content.hasPrefix($0)
             }) else {
@@ -110,6 +104,22 @@ extension ChatViewModel {
             return message.sender == currentNickname
                 || message.sender.hasPrefix(currentNickname + "#")
         }
+    }
+
+    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
+    @MainActor
+    func clearPrivateChat(_ peerID: PeerID) {
+        privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
+        let sourceConversationID = ConversationID.directPeer(peerID)
+        // An active live-voice row owns an open FileHandle and may be
+        // republished as frames/final media arrive. Treat it like an in-flight
+        // arrival rather than unlinking its capture or removing its bubble.
+        let messages = privateMessages(for: peerID).filter {
+            !liveVoiceCoordinator.isLiveVoiceMessage($0)
+        }
+        let outgoingMedia = outgoingMediaMessages(in: messages)
+        let localPeerID = meshService.myPeerID.toShort()
+        let currentNickname = nickname
 
         // Send ownership is canceled at command time even when another clear
         // transaction is ahead in the queue. UI and files remain untouched
@@ -364,6 +374,7 @@ extension ChatViewModel {
     /// Removes the peer's chat entirely, including unread state.
     @MainActor
     func removePrivateChat(_ peerID: PeerID) {
+        privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let removedMessages = privateMessages(for: peerID)
         conversations.removeConversation(.directPeer(peerID))
         cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
@@ -442,6 +453,7 @@ extension ChatViewModel {
     @MainActor
     @discardableResult
     func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
+        privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
         var removed: BitchatMessage?
         for id in Array(conversations.conversationIDs(forMessageID: messageID)) {
             guard case .direct = id else { continue }
@@ -539,6 +551,12 @@ extension ChatViewModel {
         (meshService as? MeshPublicArchiving)?.purgeAllArchivedPublicMessages()
     }
 
+    /// Account bindings can come from either a direct route or a verified group member.
+    @MainActor
+    var nostrBindingStoresLoaded: Bool {
+        nostrPeerRouteStore.hasCompleteRouteState && groupStore.hasCompleteRosterState
+    }
+
     // MARK: - Friend Invites
 
     @MainActor
@@ -563,7 +581,8 @@ extension ChatViewModel {
             nickname: nickname,
             noisePublicKey: noisePubKey,
             signingPublicKey: signingPubKey,
-            nostrIdentity: nostrIdentity
+            nostrIdentity: nostrIdentity,
+            signWithEd25519: { [meshService] in meshService.noiseSignData($0) }
         ) else {
             return nil
         }
@@ -577,6 +596,181 @@ extension ChatViewModel {
         return invite
     }
 
+    /// True when this device already stores a Nostr pubkey for `noiseKey` that
+    /// differs from `nostrPubkey`: in Favorites, in the Nostr route store, or
+    /// as a verified group binding. Invite bundles, invite links and crew links
+    /// do not replace a stored npub. Only a Noise session for `noiseKey` may
+    /// change it.
+    /// While either store is still loading, it answers `true`: callers wait
+    /// for the load first (`runAfterNostrBindingStoresLoad`).
+    @MainActor
+    func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool {
+        guard nostrBindingStoresLoaded else { return true }
+        let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey)
+        var storedHexes: [String] = []
+        if let favoriteHex = FavoritesPersistenceService.nostrPubkeyHex(
+            from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+        ) {
+            storedHexes.append(favoriteHex)
+        }
+        if let routeHex = nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) {
+            storedHexes.append(routeHex)
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+               let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) {
+                storedHexes.append(verifiedHex)
+            }
+        }
+        return storedHexes.contains { $0 != incomingHex }
+    }
+
+    /// True when `noiseKey` is already known locally via Favorites, identity
+    /// cache, Noise-authenticated signing key pins, any private group roster,
+    /// or an existing direct conversation — even if it does not yet have a
+    /// bound Nostr `npub`.
+    @MainActor
+    func isNoiseKeyLocallyKnown(_ noiseKey: Data) -> Bool {
+        guard noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else { return false }
+        if FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) != nil {
+            return true
+        }
+        if nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) != nil {
+            return true
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
+        let existingCryptoIdentity = identityManager
+            .getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+            .first(where: { $0.fingerprint == fingerprint })
+        if existingCryptoIdentity != nil
+            || identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint) != nil {
+            return true
+        }
+        if groupStore.groups.contains(where: { group in
+            group.members.contains(where: { $0.fingerprint == fingerprint })
+        }) {
+            return true
+        }
+        let stablePeerID = PeerID(hexData: noiseKey)
+        if conversations.hasConversation(for: .directPeer(stablePeerID))
+            || conversations.hasConversation(for: .directPeer(shortPeerID)) {
+            return true
+        }
+        return false
+    }
+
+    /// Validates whether an unauthenticated-for-Noise channel (a Nostr
+    /// `[FAVORITED]` acceptance DM, a `FriendInvite` link, or a `CrewInvite`
+    /// link) may bind `(noiseKey, signingKey)` to `nostrNpub`.
+    ///
+    /// - Always fails closed while binding stores are still loading.
+    /// - Rejects any `npub` already bound to a different `noiseKey`, or any
+    ///   `noiseKey` already bound to a different `npub`.
+    /// - Rejects any `signingKey` that conflicts with an already-pinned
+    ///   cryptographic identity or Noise-authenticated signing key.
+    /// - If `noiseKey` is already locally known WITHOUT a stored `npub` (e.g.,
+    ///   a BLE-only contact, BLE favorite, BLE DM peer, or BLE group member),
+    ///   rejects the binding unless the payload carries a verified Ed25519
+    ///   co-signature matching our locally Noise-authenticated signing key for
+    ///   `noiseKey` — preventing zero-click Nostr identity/route hijacking and
+    ///   group key exfiltration against BLE-known peers.
+    @MainActor
+    func canBindNostrIdentityFromUnauthenticatedChannel(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> Bool {
+        guard nostrBindingStoresLoaded,
+              noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+              signingKey.count == 32,
+              let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub) else {
+            return false
+        }
+        if let existingOwner = favoriteNoiseKey(forNostrPubkey: nostrNpub),
+           existingOwner != noiseKey {
+            return false
+        }
+        if storedNostrPubkeyDiffers(forNoiseKey: noiseKey, from: nostrNpub) {
+            return false
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
+        let existingPinned = identityManager
+            .getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+            .first(where: { $0.fingerprint == fingerprint })?
+            .signingPublicKey
+        if let existingPinned,
+           existingPinned != signingKey {
+            return false
+        }
+        if let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
+           authSigningKey != signingKey {
+            return false
+        }
+
+        // Check whether this Noise key already has this exact Nostr pubkey bound.
+        let alreadyBoundToSameNpub: Bool = {
+            if let favHex = FavoritesPersistenceService.nostrPubkeyHex(
+                from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+            ), favHex == incomingHex {
+                return true
+            }
+            if nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) == incomingHex {
+                return true
+            }
+            return groupStore.groups.contains { group in
+                guard let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+                      let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
+                    return false
+                }
+                return verifiedHex == incomingHex
+            }
+        }()
+        if alreadyBoundToSameNpub {
+            return true
+        }
+
+        // Known BLE-only / unbound peer: require a verified Ed25519 co-signature
+        // from our locally Noise-authenticated signing key (never TOFU).
+        if isNoiseKeyLocallyKnown(noiseKey) {
+            guard hasVerifiedEd25519Binding,
+                  let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
+                  authSigningKey == signingKey else {
+                SecureLogger.warning(
+                    "🚫 Rejecting unauthenticated Nostr binding onto locally known BLE Noise key \(fingerprint.prefix(8))…",
+                    category: .security
+                )
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Waits for the first load of both stores. `false` when either stays unreadable.
+    @MainActor
+    func waitForNostrBindingStores() async -> Bool {
+        let routesReady = await nostrPeerRouteStore.waitForCompleteRouteState()
+        let groupsReady = await groupStore.waitForInboundState()
+        return routesReady && groupsReady
+    }
+
+    /// Runs `body` now when both stores have loaded; otherwise after their
+    /// first load. Drops `body` when either store stays unreadable.
+    @MainActor
+    func runAfterNostrBindingStoresLoad(_ body: @escaping @MainActor () -> Void) {
+        if nostrBindingStoresLoaded {
+            body()
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, await self.waitForNostrBindingStores() else { return }
+            body()
+        }
+    }
+
     @MainActor
     func acceptFriendInvite(_ invite: FriendInvite) -> Result<PeerID, FriendInviteError> {
         let myNoiseKey = meshService.noiseStaticPublicKeyData()
@@ -585,6 +779,15 @@ extension ChatViewModel {
         }
         if myNoiseKey == invite.noisePublicKey {
             return .failure(.cannotInviteSelf)
+        }
+        if !canBindNostrIdentityFromUnauthenticatedChannel(
+            noiseKey: invite.noisePublicKey,
+            signingKey: invite.signingPublicKey,
+            nostrNpub: invite.nostrNpub,
+            hasVerifiedEd25519Binding: invite.hasVerifiedEd25519Binding
+        ) {
+            SecureLogger.warning("🚫 Rejecting invite link with conflicting or unverified binding for a known Noise key", category: .security)
+            return .failure(.invalidLink)
         }
 
         let fingerprint = invite.noiseFingerprint
@@ -615,14 +818,26 @@ extension ChatViewModel {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
         }
 
-        if let myInvite = buildMyFriendInvite(),
+        // Emit the `:ed25519=` co-signature (encoded via `0x02` extended TLV over
+        // Nostr) when replying to a co-signed invite; preserve the 250-byte `0x01`
+        // legacy shape when accepting a legacy link from an older client.
+        let acceptancePayload = buildMyFriendInvite()?.favoriteAcceptancePayload(
+            includeEd25519Binding: invite.ed25519BindingSignature != nil
+        )
+        if isNostrDMRelayConnected(),
+           let acceptancePayload,
            let nostrTransport = messageRouter.nostrTransport {
             nostrTransport.sendFriendInviteAcceptance(
                 to: invite.stablePeerID,
-                payload: myInvite.favoriteAcceptancePayload()
+                payload: acceptancePayload
             )
         } else {
-            sendFavoriteNotificationViaNostr(noisePublicKey: invite.noisePublicKey, isFavorite: true)
+            messageRouter.sendFavoriteNotification(
+                to: invite.stablePeerID,
+                isFavorite: true,
+                recipientNpubHint: invite.nostrNpub,
+                customFavoritePayload: acceptancePayload
+            )
         }
         unifiedPeerService.refreshPeers()
         startPrivateChat(with: invite.stablePeerID)
@@ -630,13 +845,15 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
-        identityManager.upsertCryptographicIdentity(
-            fingerprint: invite.noiseFingerprint,
-            noisePublicKey: invite.noisePublicKey,
-            signingPublicKey: invite.signingPublicKey,
-            claimedNickname: invite.nickname
-        )
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool = true) {
+        if pinSigningKey {
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: invite.noiseFingerprint,
+                noisePublicKey: invite.noisePublicKey,
+                signingPublicKey: invite.signingPublicKey,
+                claimedNickname: invite.nickname
+            )
+        }
         nostrPeerRouteStore.upsert(
             noisePublicKey: invite.noisePublicKey,
             nostrPubkey: invite.nostrNpub,

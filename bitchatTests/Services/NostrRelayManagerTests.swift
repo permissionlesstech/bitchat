@@ -652,40 +652,144 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(results, [false])
     }
 
-    func test_sendEventImmediately_fansOutConfirmedEventToLateConnectingRelays() async throws {
+    func test_sendEventImmediately_flushesToConnectingRelaysBeforeOKWithoutEnteringPendingQueue() async throws {
         let fastRelay = "wss://confirmed-fast.example"
         let slowRelay = "wss://confirmed-slow.example"
+        let deadRelay = "wss://confirmed-dead.example"
         let context = makeContext(permission: .denied)
-        context.sessionFactory.deferPingCompletionsByURL.insert(slowRelay)
+        context.sessionFactory.deferPingCompletionsByURL = [slowRelay, deadRelay]
         context.manager.ensureConnections(to: [fastRelay])
         let fastConnected = await waitUntil {
             context.manager.relays.first(where: { $0.url == fastRelay })?.isConnected == true
         }
         XCTAssertTrue(fastConnected)
 
-        let event = try makeSignedEvent(content: "fan out after OK")
-        var results: [Bool] = []
-        context.manager.sendEventImmediately(event, to: [fastRelay, slowRelay]) { results.append($0) }
+        // 1. If the already-connected relay rejects with OK=false while slowRelay
+        // is still handshaking, slowRelay flushes on connect and rescues the send,
+        // while an unreachable third relay never leaks into the volatile pending queue.
+        let rescueEvent = try makeSignedEvent(content: "rescue on slow relay")
+        var rescueResults: [Bool] = []
+        context.manager.sendEventImmediately(rescueEvent, to: [fastRelay, slowRelay, deadRelay]) {
+            rescueResults.append($0)
+        }
 
-        try context.sessionFactory.latestConnection(for: fastRelay)?.emitOK(
-            eventID: event.id,
+        let fastConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: fastRelay))
+        try fastConnection.emitOK(
+            eventID: rescueEvent.id,
+            success: false,
+            reason: "rate-limited"
+        )
+        XCTAssertTrue(rescueResults.isEmpty)
+
+        let slowConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: slowRelay))
+        let completeSlowPing = try XCTUnwrap(slowConnection.popPendingPingHandler())
+        completeSlowPing(nil)
+        let slowSent = await waitUntil {
+            slowConnection.sentStrings.contains(where: { $0.contains(rescueEvent.id) })
+        }
+        XCTAssertTrue(slowSent)
+
+        try slowConnection.emitOK(
+            eventID: rescueEvent.id,
             success: true,
             reason: "accepted"
         )
-        let confirmed = await waitUntil { results == [true] }
-        XCTAssertTrue(confirmed)
-        // Slow relay is still connecting, so the confirmed event must be queued
-        // for it rather than stranded solely on fastRelay.
-        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 1)
+        let rescued = await waitUntil { rescueResults == [true] }
+        XCTAssertTrue(rescued)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
 
-        // When slowRelay completes its ping handshake, the queued event flushes to it.
-        let slowConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: slowRelay))
-        slowConnection.popPendingPingHandler()?(nil)
-        let slowFlushed = await waitUntil {
-            context.manager.debugPendingMessageQueueCount == 0
-                && slowConnection.sentStrings.contains(where: { $0.contains(event.id) })
+        // 2. When a connected relay confirms immediately while another relay is
+        // still connecting and deadRelay never completes its handshake, the caller
+        // succeeds right away, messageQueue stays empty, and the slower relay
+        // still receives the event as soon as its handshake finishes.
+        let delayedRelay = "wss://confirmed-delayed.example"
+        context.sessionFactory.deferPingCompletionsByURL.insert(delayedRelay)
+        let directEvent = try makeSignedEvent(content: "non-queueing confirmed send")
+        var directResults: [Bool] = []
+        context.manager.sendEventImmediately(directEvent, to: [fastRelay, delayedRelay, deadRelay]) {
+            directResults.append($0)
         }
-        XCTAssertTrue(slowFlushed)
+        try fastConnection.emitOK(
+            eventID: directEvent.id,
+            success: true,
+            reason: "accepted"
+        )
+        let directConfirmed = await waitUntil { directResults == [true] }
+        XCTAssertTrue(directConfirmed)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+
+        let delayedConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: delayedRelay))
+        let completeDelayedPing = try XCTUnwrap(delayedConnection.popPendingPingHandler())
+        completeDelayedPing(nil)
+        let delayedSent = await waitUntil {
+            delayedConnection.sentStrings.contains(where: { $0.contains(directEvent.id) })
+        }
+        XCTAssertTrue(delayedSent)
+        XCTAssertEqual(directResults, [true])
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEventImmediately_staleRejectionFromReplacedAttemptDoesNotFailRetry() async throws {
+        let relay = "wss://confirmed-retry-race.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relay])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relay })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relay))
+        let event = try makeSignedEvent(content: "same event id retry")
+        var firstResults: [Bool] = []
+        var secondResults: [Bool] = []
+
+        context.manager.sendEventImmediately(event, to: [relay]) { firstResults.append($0) }
+        context.manager.sendEventImmediately(event, to: [relay]) { secondResults.append($0) }
+        XCTAssertEqual(firstResults, [false])
+        XCTAssertTrue(secondResults.isEmpty)
+
+        // Late OK=false from Attempt 1's frame must not prematurely fail Attempt 2.
+        try connection.emitOK(eventID: event.id, success: false, reason: "rate-limited")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(secondResults.isEmpty)
+
+        // Attempt 2's own OK=true succeeds cleanly.
+        try connection.emitOK(eventID: event.id, success: true, reason: "accepted")
+        let secondConfirmed = await waitUntil { secondResults == [true] }
+        XCTAssertTrue(secondConfirmed)
+    }
+
+    func test_sendEventImmediately_failedSupersededWriteDoesNotDelayRetryRejection() async throws {
+        for rejectFirst in [false, true] {
+            let relay = "wss://confirmed-inherited-write.example"
+            let context = makeContext(permission: .denied)
+            context.manager.ensureConnections(to: [relay])
+            let connected = await waitUntil {
+                context.manager.relays.first(where: { $0.url == relay })?.isConnected == true
+            }
+            XCTAssertTrue(connected)
+            let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relay))
+            let event = try makeSignedEvent(content: "same event id with pending write")
+            var firstResults: [Bool] = []
+            var retryResults: [Bool] = []
+
+            connection.deferSendCompletions = true
+            context.manager.sendEventImmediately(event, to: [relay]) { firstResults.append($0) }
+            connection.deferSendCompletions = false
+            context.manager.sendEventImmediately(event, to: [relay]) { retryResults.append($0) }
+            XCTAssertEqual(firstResults, [false])
+            XCTAssertTrue(retryResults.isEmpty)
+
+            if rejectFirst {
+                try connection.emitOK(eventID: event.id, success: false, reason: "rejected")
+            }
+            connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+            if !rejectFirst {
+                try connection.emitOK(eventID: event.id, success: false, reason: "rejected")
+            }
+            let finished = await waitUntil { retryResults == [false] }
+            XCTAssertTrue(finished, "No ACK is outstanding, rejectFirst=\(rejectFirst)")
+        }
     }
 
     func test_subscribe_emptyTargetSetDoesNotPoisonCoalesceWindow() async throws {
@@ -734,6 +838,49 @@ final class NostrRelayManagerTests: XCTestCase {
         followedSubject.send(false)
         let policyClosed = await waitUntil { !context.manager.allowDefaultRelays }
         XCTAssertTrue(policyClosed)
+    }
+
+    func test_resolveIsolationContext_authorKeyedPublicReadsUseFeedContext() throws {
+        let context = makeContext(permission: .authorized)
+        let author = String(repeating: "b", count: 64)
+
+        func resolved(
+            _ filter: NostrFilter,
+            explicit: TorURLSession.IsolationContext? = nil
+        ) throws -> TorURLSession.IsolationContext {
+            let request = try JSONEncoder().encode(NostrRequest.subscribe(id: "sub", filters: [filter]))
+            return context.manager.resolveIsolationContext(
+                explicit: explicit,
+                forFilter: filter,
+                encodedRequestData: request
+            )
+        }
+
+        // Home Feed follow notes and kind-0 profile lookups: their own context.
+        XCTAssertEqual(try resolved(.authorNotes([author])), .nostrFeed)
+        XCTAssertEqual(try resolved(.authorProfiles([author])), .nostrFeed)
+
+        // An explicit context still wins (the per-place follow subscriptions).
+        XCTAssertEqual(try resolved(.authorNotes([author]), explicit: .nostrGeo("9q8yy")), .nostrGeo("9q8yy"))
+
+        // Everything else keeps its context.
+        XCTAssertEqual(try resolved(.giftWrapsFor(pubkey: author)), .nostrDM)
+        XCTAssertEqual(try resolved(.geohashFeed(["9q8yy"])), .nostrGeo("9q8yy"))
+
+        var otherKind = NostrFilter()
+        otherKind.authors = [author]
+        otherKind.kinds = [10_050]
+        XCTAssertEqual(try resolved(otherKind), .nostrDM)
+
+        var mixedKinds = NostrFilter()
+        mixedKinds.authors = [author]
+        mixedKinds.kinds = [
+            NostrProtocol.EventKind.textNote.rawValue,
+            NostrProtocol.EventKind.reaction.rawValue
+        ]
+        XCTAssertEqual(try resolved(mixedKinds), .nostrDM)
+
+        XCTAssertEqual(try resolved(.authorNotes([])), .nostrDM)
     }
 
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
@@ -1106,7 +1253,7 @@ final class NostrRelayManagerTests: XCTestCase {
             torIsReady: true,
             torIsForeground: false
         )
-        let defaultRelay = "wss://relay.damus.io"
+        let defaultRelay = NostrRelayManager.builtInRelays[0]
 
         context.manager.subscribe(filter: makeFilter(), id: "queued-default", handler: { _ in })
 
@@ -2590,22 +2737,69 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {
-        let relayURL = "wss://panic-connected.example"
-        let context = makeContext(permission: .denied)
+        let adHocRelayURL = "wss://panic-connected.example"
+        let standingRelayURL = NostrRelayManager.builtInRelays[0]
+        let context = makeContext(permission: .authorized)
 
-        context.manager.ensureConnections(to: [relayURL])
+        context.manager.connect()
+        context.manager.ensureConnections(to: [adHocRelayURL])
         let connected = await waitUntil {
-            context.manager.isConnected &&
-                context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+            context.manager.isConnected
+                && context.manager.relays.first(where: { $0.url == standingRelayURL })?.isConnected == true
+                && context.manager.relays.first(where: { $0.url == adHocRelayURL })?.isConnected == true
         }
         XCTAssertTrue(connected)
 
         context.manager.resetForPanicWipe()
 
         XCTAssertFalse(context.manager.isConnected)
-        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, false)
-        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 0)
-        XCTAssertNil(context.manager.relays.first(where: { $0.url == relayURL })?.lastError)
+        XCTAssertNil(
+            context.manager.relays.first(where: { $0.url == adHocRelayURL }),
+            "Ad-hoc session relays must be evicted on panic wipe so restart cannot reconnect to peer DM relays"
+        )
+        let standingRelay = context.manager.relays.first(where: { $0.url == standingRelayURL })
+        XCTAssertNotNil(standingRelay)
+        XCTAssertEqual(standingRelay?.isConnected, false)
+        XCTAssertEqual(standingRelay?.reconnectAttempts, 0)
+        XCTAssertNil(standingRelay?.lastError)
+    }
+
+    func test_resetForPanicWipe_fencesStaleEpochInboundEventAndOKDeliveries() throws {
+        let standingRelayURL = NostrRelayManager.builtInRelays[0]
+        let poolKey = RelayPoolKey(url: standingRelayURL, context: .nostrDM)
+        let context = makeContext(permission: .authorized)
+        let preWipeEpoch = context.manager.inboundRouter.currentResetEpoch()
+        let staleEvent = try makeSignedEvent(content: "verified right before panic wipe")
+
+        context.manager.resetForPanicWipe()
+
+        // Re-registering the static account subscription ID after wipe must not
+        // accept a pre-wipe verified event hopping onto @MainActor from an old epoch.
+        var postWipeDeliveredEvents: [String] = []
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "chat-messages",
+            relayUrls: [standingRelayURL],
+            handler: { postWipeDeliveredEvents.append($0.id) }
+        )
+        let postWipeGiftWrapID = "post-wipe-giftwrap-\(UUID().uuidString)"
+        NostrRelayManager.registerPendingGiftWrap(id: postWipeGiftWrapID)
+        defer { _ = NostrRelayManager.removePendingGiftWrap(id: postWipeGiftWrapID) }
+
+        context.manager.deliverVerifiedInboundEvent(
+            subscriptionID: "chat-messages",
+            event: staleEvent,
+            from: poolKey,
+            expectedResetEpoch: preWipeEpoch
+        )
+        context.manager.handleParsedMessage(
+            .ok(eventId: postWipeGiftWrapID, success: false, reason: "blocked"),
+            from: poolKey,
+            expectedResetEpoch: preWipeEpoch
+        )
+
+        XCTAssertTrue(postWipeDeliveredEvents.isEmpty)
+        XCTAssertTrue(NostrRelayManager.pendingGiftWrapIDs.contains(postWipeGiftWrapID))
     }
 
     func test_reconnectBackoff_appliesJitterWithinConfiguredBounds() async {
@@ -2709,7 +2903,11 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(dropped)
         // The built-in relays are untouched by a custom-relay removal.
-        XCTAssertTrue(context.manager.relays.contains { $0.url == "wss://nos.lol" })
+        XCTAssertTrue(
+            NostrRelayManager.builtInRelays.allSatisfy { builtIn in
+                context.manager.relays.contains { $0.url == builtIn }
+            }
+        )
     }
 
     func test_verificationFingerprint_distinguishesUnicodeNormalizedContentAndTagsAndMatchesBridgedNSString() throws {
@@ -3228,10 +3426,14 @@ final class NostrRelayManagerTests: XCTestCase {
 
     func test_timeoutConfirmedSend_coalescesWithInFlightKeepaliveWithoutResettingDeadlineOrFalseDisconnect() async throws {
         let relayURL = "wss://confirmed-timeout-coalesce-keepalive.example"
+        let poolKey = RelayPoolKey(url: relayURL)
+        // No pong deadline may fire while this test steps through its state.
+        // A stalled runner outran a real 0.08 s deadline here, and the test
+        // then saw a disconnect that the product did not cause.
         let (context, connection) = try await connectAndDeferKeepalive(
             relayURL: relayURL,
             intervalSeconds: 0.01,
-            pongTimeoutSeconds: 0.25
+            pongTimeoutSeconds: TestConstants.unlosableInterval
         )
         connection.deferSendCompletions = true
 
@@ -3254,7 +3456,6 @@ final class NostrRelayManagerTests: XCTestCase {
         inFlightHandler(nil)
 
         // Single pong settles Ping #1 and schedules Ping #2 cleanly without disconnecting.
-        context.manager.keepalivePongTimeoutSeconds = 0.08
         let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(secondPingSent)
         XCTAssertEqual(connection.cancelCallCount, 0)
@@ -3262,6 +3463,8 @@ final class NostrRelayManagerTests: XCTestCase {
 
         // Now keep Ping #2 unanswered while repeated confirmed-send timeouts fire:
         // Ping #2's running pong deadline must NOT be cancelled/reset.
+        let secondPing = try XCTUnwrap(context.manager.keepalives[poolKey])
+        let secondPingDeadline = try XCTUnwrap(secondPing.task)
         for index in 0..<3 {
             let repeatedEvent = try makeSignedEvent(content: "blackhole-probe-\(index)")
             var repeatedResults: [Bool] = []
@@ -3271,7 +3474,15 @@ final class NostrRelayManagerTests: XCTestCase {
             XCTAssertTrue(repeatedTimedOut)
         }
         XCTAssertEqual(connection.pendingPingHandlers.count, 1)
+        let keepaliveAfterProbes = try XCTUnwrap(context.manager.keepalives[poolKey])
+        XCTAssertEqual(keepaliveAfterProbes.token, secondPing.token)
+        XCTAssertEqual(keepaliveAfterProbes.task, secondPingDeadline)
+        XCTAssertFalse(secondPingDeadline.isCancelled)
+        XCTAssertEqual(connection.cancelCallCount, 0)
 
+        // Ping #2 is still the live probe: its failure takes the socket down once.
+        let secondPingHandler = try XCTUnwrap(connection.popPendingPingHandler())
+        secondPingHandler(URLError(.timedOut))
         let disconnected = await waitUntil {
             connection.cancelCallCount == 1 &&
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
@@ -3315,6 +3526,42 @@ final class NostrRelayManagerTests: XCTestCase {
         let reconnected = await waitUntil {
             context.sessionFactory.connectionsByURL[relayURL]?.count == 2 &&
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(reconnected)
+    }
+
+    func test_connectToRelay_defersInboundPipelineUntilConnected() async throws {
+        let relayURL = "wss://deferred-pipeline.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.deferPingCompletionsByURL.insert(relayURL)
+
+        context.manager.ensureConnections(to: [relayURL])
+        let initialCreated = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.pendingPingHandlers.count == 1
+        }
+        XCTAssertTrue(initialCreated)
+
+        // While initial ping/handshake is still pending, no inbound verify pipeline task should be running.
+        XCTAssertFalse(context.manager.inboundRouter.hasRunningPipeline(for: relayURL))
+
+        // Failing the connect handshake must tear down without ever starting the pipeline.
+        let failedConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let failedPing = try XCTUnwrap(failedConnection.popPendingPingHandler())
+        failedPing(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+
+        let disconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts == 1 &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+        XCTAssertFalse(context.manager.inboundRouter.hasRunningPipeline(for: relayURL))
+
+        // Once a retry actually connects (pong succeeds), the inbound pipeline starts.
+        context.sessionFactory.deferPingCompletionsByURL.remove(relayURL)
+        context.scheduler.runNext()
+        let reconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true &&
+            context.manager.inboundRouter.hasRunningPipeline(for: relayURL)
         }
         XCTAssertTrue(reconnected)
     }
@@ -4087,6 +4334,511 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(reconnected)
     }
 
+    func test_feedPoolWithFollowSubscription_schedulesCooldownRecoveryAfterPermanentDNSFailure() async {
+        let context = makeContext(permission: .authorized)
+        context.manager.connect()
+        let dmConnected = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(dmConnected)
+
+        // DNS now fails for new sockets. The durable follow request opens the feed pools.
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        let author = String(repeating: "b", count: 64)
+        context.manager.subscribe(filter: .authorNotes([author]), id: "homefeed-following") { _ in }
+
+        func feedPools() -> [NostrRelayManager.Relay] {
+            context.manager.relays.filter { $0.isolationContext == .nostrFeed }
+        }
+        func cooldownRetries() -> Int {
+            context.scheduler.scheduled.filter { $0.delay >= TransportConfig.nostrRelayFailureCooldownSeconds }.count
+        }
+        let cooldownScheduled = await waitUntil {
+            feedPools().count == self.expectedDefaultRelayCount &&
+            feedPools().allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts } &&
+            cooldownRetries() == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(cooldownScheduled)
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "homefeed-following"))
+        XCTAssertFalse(context.manager.isFeedRelayConnected)
+
+        // When the cooldown elapses and DNS heals, the feed pools recover and the request goes out again.
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = nil
+        }
+        context.clock.now = context.clock.now.addingTimeInterval(TransportConfig.nostrRelayFailureCooldownSeconds + 2)
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+        let reconnected = await waitUntil { context.manager.isFeedRelayConnected }
+        XCTAssertTrue(reconnected)
+    }
+
+    func test_idleFeedPool_schedulesNoCooldownRecoveryAfterPermanentDNSFailure() async {
+        let context = makeContext(permission: .authorized)
+        context.manager.connect()
+        let dmConnected = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(dmConnected)
+
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        // A one-shot profile lookup opens the feed pools and ends before they fail.
+        let author = String(repeating: "b", count: 64)
+        context.manager.subscribe(filter: .authorProfiles([author]), id: "profiles") { _ in }
+        context.manager.unsubscribe(id: "profiles")
+
+        let failed = await waitUntil {
+            let feedPools = context.manager.relays.filter { $0.isolationContext == .nostrFeed }
+            return feedPools.count == self.expectedDefaultRelayCount &&
+                feedPools.allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts }
+        }
+        XCTAssertTrue(failed)
+        await drainMainQueue()
+        // No registered request needs these pools, so nothing reopens them.
+        XCTAssertTrue(context.scheduler.scheduled.allSatisfy {
+            $0.delay < TransportConfig.nostrRelayFailureCooldownSeconds
+        })
+    }
+
+    func test_receiveEvent_forgedSignatureStrikeThresholdDisconnectsAndEscalatesCooldownWithoutAffectingSiblingRelay() async throws {
+        let badRelay = "wss://forged-flood-bad.example"
+        let goodRelay = "wss://forged-flood-good.example"
+        let context = makeContext(permission: .denied)
+        var receivedIDs: [String] = []
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "strike-sub",
+            relayUrls: [badRelay, goodRelay]
+        ) { event in
+            receivedIDs.append(event.id)
+        }
+
+        let initialSubscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: badRelay)?.sentStrings.count == 1 &&
+            context.sessionFactory.latestConnection(for: goodRelay)?.sentStrings.count == 1 &&
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == true &&
+            context.manager.relays.first(where: { $0.url == goodRelay })?.isConnected == true
+        }
+        XCTAssertTrue(initialSubscribed)
+
+        let badConn1 = try XCTUnwrap(context.sessionFactory.latestConnection(for: badRelay))
+        let goodConn = try XCTUnwrap(context.sessionFactory.latestConnection(for: goodRelay))
+
+        // Below threshold (7 strikes within 60s): relay stays connected and still delivers valid events.
+        for i in 0..<(TransportConfig.nostrInvalidSignatureStrikeThreshold - 1) {
+            let forged = invalidSignatureCopy(of: try makeSignedEvent(content: "forged-pre-\(i)"))
+            try badConn1.emitEventMessage(subscriptionID: "strike-sub", event: forged)
+        }
+        let preThresholdValid = try makeSignedEvent(content: "valid-before-ban")
+        try badConn1.emitEventMessage(subscriptionID: "strike-sub", event: preThresholdValid)
+
+        let preThresholdSettled = await waitUntil {
+            receivedIDs == [preThresholdValid.id] &&
+            context.manager.debugInvalidSignatureStrikeCount(for: badRelay)
+                == TransportConfig.nostrInvalidSignatureStrikeThreshold - 1
+        }
+        XCTAssertTrue(preThresholdSettled)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == badRelay })?.isConnected, true)
+
+        // Advance past the 60s rolling strike window: older strikes expire so 1 more forged event does not ban.
+        context.clock.now = context.clock.now.addingTimeInterval(
+            TransportConfig.nostrInvalidSignatureStrikeWindowSeconds + 1
+        )
+        try badConn1.emitEventMessage(
+            subscriptionID: "strike-sub",
+            event: invalidSignatureCopy(of: try makeSignedEvent(content: "forged-new-window-0"))
+        )
+        let postWindowValid = try makeSignedEvent(content: "valid-after-window")
+        try badConn1.emitEventMessage(subscriptionID: "strike-sub", event: postWindowValid)
+
+        let windowReset = await waitUntil {
+            receivedIDs == [preThresholdValid.id, postWindowValid.id] &&
+            context.manager.debugInvalidSignatureStrikeCount(for: badRelay) == 1
+        }
+        XCTAssertTrue(windowReset)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == badRelay })?.isConnected, true)
+
+        // 7 more forged events within the window hit strike #8 -> quarantine + 60s cooldown (ban #1).
+        for i in 1..<TransportConfig.nostrInvalidSignatureStrikeThreshold {
+            let forged = invalidSignatureCopy(of: try makeSignedEvent(content: "forged-ban1-\(i)"))
+            try badConn1.emitEventMessage(subscriptionID: "strike-sub", event: forged)
+        }
+
+        let firstBan = await waitUntil {
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == false &&
+            badConn1.cancelCallCount >= 1 &&
+            context.scheduler.scheduled.last?.delay == 60.0
+        }
+        XCTAssertTrue(firstBan)
+        XCTAssertEqual(
+            context.manager.relays.first(where: { $0.url == badRelay })?.nextReconnectTime,
+            context.clock.now.addingTimeInterval(60.0)
+        )
+
+        // Cooldown blocks premature reconnect attempts, including network recovery kicks.
+        let badRequestsAtBan1 = context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0
+        context.manager.ensureConnections(to: [badRelay])
+        context.manager.resetForNetworkRecovery()
+        context.manager.recoverFailedRelays()
+        XCTAssertEqual(context.sessionFactory.connectionsByURL[badRelay]?.count, badRequestsAtBan1)
+
+        // Healthy sibling relay remains connected and delivers valid events undisturbed.
+        let siblingEvent = try makeSignedEvent(content: "healthy-sibling")
+        try goodConn.emitEventMessage(subscriptionID: "strike-sub", event: siblingEvent)
+        let siblingDelivered = await waitUntil {
+            receivedIDs.contains(siblingEvent.id)
+        }
+        XCTAssertTrue(siblingDelivered)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == goodRelay })?.isConnected, true)
+
+        // Escalating cooldown ladder: 60s -> 120s -> 300s -> 300s (capped).
+        let expectedEscalations: [TimeInterval] = [120.0, 300.0, 300.0]
+        var priorCooldown: TimeInterval = 60.0
+        for (step, expectedCooldown) in expectedEscalations.enumerated() {
+            context.clock.now = context.clock.now.addingTimeInterval(priorCooldown)
+            let connCountBefore = context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0
+            context.scheduler.runFirst(matchingDelay: priorCooldown)
+
+            let reconnected = await waitUntil {
+                (context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0) == connCountBefore + 1 &&
+                context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == true
+            }
+            XCTAssertTrue(reconnected, "expected reconnect after \(priorCooldown)s cooldown")
+
+            let badConn = try XCTUnwrap(context.sessionFactory.latestConnection(for: badRelay))
+            for i in 0..<TransportConfig.nostrInvalidSignatureStrikeThreshold {
+                let forged = invalidSignatureCopy(of: try makeSignedEvent(content: "forged-step-\(step)-\(i)"))
+                try badConn.emitEventMessage(subscriptionID: "strike-sub", event: forged)
+            }
+
+            let banned = await waitUntil {
+                context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == false &&
+                badConn.cancelCallCount >= 1 &&
+                context.scheduler.scheduled.last?.delay == expectedCooldown
+            }
+            XCTAssertTrue(banned, "expected escalated cooldown \(expectedCooldown)s at step \(step)")
+            priorCooldown = expectedCooldown
+        }
+
+        // Healthy connection interval resets escalation back to 60s.
+        context.clock.now = context.clock.now.addingTimeInterval(priorCooldown)
+        let connCountBeforeHealthy = context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0
+        context.scheduler.runFirst(matchingDelay: priorCooldown)
+        let reconnectedHealthy = await waitUntil {
+            (context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0) == connCountBeforeHealthy + 1 &&
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == true
+        }
+        XCTAssertTrue(reconnectedHealthy)
+
+        context.clock.now = context.clock.now.addingTimeInterval(
+            TransportConfig.nostrInvalidSignatureHealthyResetSeconds
+        )
+        let badConnHealthy = try XCTUnwrap(context.sessionFactory.latestConnection(for: badRelay))
+        let healthyEvent = try makeSignedEvent(content: "healthy-after-cooldown")
+        try badConnHealthy.emitEventMessage(subscriptionID: "strike-sub", event: healthyEvent)
+        let healthyDelivered = await waitUntil { receivedIDs.contains(healthyEvent.id) }
+        XCTAssertTrue(healthyDelivered)
+
+        for i in 0..<TransportConfig.nostrInvalidSignatureStrikeThreshold {
+            let forged = invalidSignatureCopy(of: try makeSignedEvent(content: "forged-after-reset-\(i)"))
+            try badConnHealthy.emitEventMessage(subscriptionID: "strike-sub", event: forged)
+        }
+        let resetToInitialCooldown = await waitUntil {
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == false &&
+            context.scheduler.scheduled.last?.delay == 60.0
+        }
+        XCTAssertTrue(resetToInitialCooldown)
+
+        // Clean disconnect resets active strike cooldown so reconnect works immediately.
+        let connCountBeforeDisconnect = context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0
+        context.manager.disconnect()
+        context.manager.ensureConnections(to: [badRelay])
+        let reconnectedAfterDisconnect = await waitUntil {
+            (context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0) == connCountBeforeDisconnect + 1 &&
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == true
+        }
+        XCTAssertTrue(reconnectedAfterDisconnect)
+    }
+
+    func test_receiveEvent_forgedSignatureStrikesResetOnPanicWipe() async throws {
+        let badRelay = "wss://forged-panic.example"
+        let context = makeContext(permission: .denied)
+        context.manager.subscribe(filter: makeFilter(), id: "panic-strike-sub", relayUrls: [badRelay]) { _ in }
+
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let badConn = try XCTUnwrap(context.sessionFactory.latestConnection(for: badRelay))
+        for i in 0..<TransportConfig.nostrInvalidSignatureStrikeThreshold {
+            try badConn.emitEventMessage(
+                subscriptionID: "panic-strike-sub",
+                event: invalidSignatureCopy(of: try makeSignedEvent(content: "panic-forged-\(i)"))
+            )
+        }
+
+        let banned = await waitUntil {
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == false &&
+            context.scheduler.scheduled.last?.delay == 60.0
+        }
+        XCTAssertTrue(banned)
+
+        context.manager.resetForPanicWipe()
+        XCTAssertEqual(context.manager.debugInvalidSignatureStrikeCount(for: badRelay), 0)
+
+        let connCountBefore = context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0
+        context.manager.ensureConnections(to: [badRelay])
+        let reconnected = await waitUntil {
+            (context.sessionFactory.connectionsByURL[badRelay]?.count ?? 0) == connCountBefore + 1 &&
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == true
+        }
+        XCTAssertTrue(reconnected)
+    }
+
+    func test_sendEvent_requeuesFailedAsyncWriteAndDeliversOnNextFlush() async throws {
+        let relayURL = "wss://write-retry-flush.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.setSendError(URLError(.networkConnectionLost))
+
+        let event = try makeSignedEvent(content: "retry on next flush")
+        context.manager.sendEvent(event, to: [relayURL])
+
+        let requeued = await waitUntil {
+            connection.sentStrings.count == 1 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 0 &&
+            context.manager.debugPendingMessageQueueCount == 1
+        }
+        XCTAssertTrue(requeued)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.messagesSent, 0)
+
+        connection.setSendError(nil)
+        context.manager.debugFlushMessageQueue()
+
+        let delivered = await waitUntil {
+            connection.sentStrings.count == 2 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 0 &&
+            context.manager.debugPendingMessageQueueCount == 0 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.messagesSent == 1
+        }
+        XCTAssertTrue(delivered)
+    }
+
+    func test_sendEvent_failedWriteRetriesBoundedByMaxRetryLimit() async throws {
+        let relayURL = "wss://write-retry-bound.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.setSendError(URLError(.networkConnectionLost))
+
+        let event = try makeSignedEvent(content: "bounded retry event")
+        context.manager.sendEvent(event, to: [relayURL])
+
+        // Initial send attempt fails -> re-queued for retry #1.
+        let initialFailed = await waitUntil {
+            connection.sentStrings.count == 1 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 0 &&
+            context.manager.debugPendingMessageQueueCount == 1
+        }
+        XCTAssertTrue(initialFailed)
+
+        for retryIndex in 1...TransportConfig.nostrPendingSendMaxRetries {
+            context.manager.debugFlushMessageQueue()
+            let expectedQueueCount = retryIndex < TransportConfig.nostrPendingSendMaxRetries ? 1 : 0
+            let settled = await waitUntil {
+                connection.sentStrings.count == retryIndex + 1 &&
+                context.manager.debugInFlightFireAndForgetWriteCount == 0 &&
+                context.manager.debugPendingMessageQueueCount == expectedQueueCount
+            }
+            XCTAssertTrue(settled, "unexpected state after retry #\(retryIndex)")
+        }
+
+        // Exhausted retries must not re-send on subsequent flushes.
+        context.manager.debugFlushMessageQueue()
+        await drainMainQueue()
+        XCTAssertEqual(connection.sentStrings.count, TransportConfig.nostrPendingSendMaxRetries + 1)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEvent_alreadyOKdWriteIsNeverDuplicatedAndExpiredWriteIsDropped() async throws {
+        let relayURL = "wss://write-ok-and-ttl.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.deferSendCompletions = true
+
+        // 1. Relay emits OK=true before the async socket write error arrives -> never re-queued.
+        let okEvent = try makeSignedEvent(content: "already accepted")
+        context.manager.sendEvent(okEvent, to: [relayURL])
+        let inFlight1 = await waitUntil {
+            connection.sentStrings.count == 1 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 1
+        }
+        XCTAssertTrue(inFlight1)
+
+        try connection.emitOK(eventID: okEvent.id, success: true, reason: "accepted")
+        let clearedByOK = await waitUntil {
+            context.manager.debugInFlightFireAndForgetWriteCount == 0
+        }
+        XCTAssertTrue(clearedByOK)
+
+        connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+        await drainMainQueue()
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+        context.manager.debugFlushMessageQueue()
+        await drainMainQueue()
+        XCTAssertEqual(connection.sentStrings.count, 1)
+
+        // 2. Write that fails after TTL expires is dropped instead of re-queued.
+        let expiredEvent = try makeSignedEvent(content: "expired before retry")
+        context.manager.sendEvent(expiredEvent, to: [relayURL])
+        let inFlight2 = await waitUntil {
+            connection.sentStrings.count == 2 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 1
+        }
+        XCTAssertTrue(inFlight2)
+
+        context.clock.now = context.clock.now.addingTimeInterval(TransportConfig.nostrPendingSendTTLSeconds + 1)
+        connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+        let expiredSettled = await waitUntil {
+            context.manager.debugInFlightFireAndForgetWriteCount == 0
+        }
+        XCTAssertTrue(expiredSettled)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEvent_inFlightWriteRescuedOnSocketDisconnectAndDeliveredOnReconnect() async throws {
+        let relayURL = "wss://write-disconnect-rescue.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let firstConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        firstConnection.deferSendCompletions = true
+
+        let event = try makeSignedEvent(content: "rescued across drop")
+        context.manager.sendEvent(event, to: [relayURL])
+        let inFlight = await waitUntil {
+            firstConnection.sentStrings.count == 1 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 1 &&
+            context.manager.debugPendingMessageQueueCount == 0
+        }
+        XCTAssertTrue(inFlight)
+
+        // Socket drops before async send completion returns -> write rescued onto messageQueue.
+        firstConnection.fail(error: URLError(.networkConnectionLost))
+        let rescued = await waitUntil {
+            context.manager.debugInFlightFireAndForgetWriteCount == 0 &&
+            context.manager.debugPendingMessageQueueCount == 1 &&
+            !context.scheduler.scheduled.isEmpty
+        }
+        XCTAssertTrue(rescued)
+
+        context.scheduler.runNext()
+        let redelivered = await waitUntil {
+            guard let secondConnection = context.sessionFactory.latestConnection(for: relayURL),
+                  secondConnection !== firstConnection else {
+                return false
+            }
+            return secondConnection.sentStrings.contains { $0.contains(event.id) } &&
+                context.manager.debugPendingMessageQueueCount == 0 &&
+                context.manager.debugInFlightFireAndForgetWriteCount == 0
+        }
+        XCTAssertTrue(redelivered)
+
+        // Late error from the closed socket must not re-queue the already redelivered event.
+        firstConnection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+        await drainMainQueue()
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_unsubscribe_invokesPendingEOSECallbackForActiveAndTorParkedSubscriptionsWithoutDoubleFire() async throws {
+        // 1. Active EOSE tracker on a live relay.
+        let liveRelay = "wss://unsubscribe-eose-active.example"
+        let liveContext = makeContext(permission: .denied)
+        var activeEOSECount = 0
+
+        liveContext.manager.subscribe(
+            filter: makeFilter(),
+            id: "active-eose-sub",
+            relayUrls: [liveRelay],
+            handler: { _ in },
+            onEOSE: {
+                activeEOSECount += 1
+                // Re-entrant unsubscribe must be a safe no-op without double-firing.
+                liveContext.manager.unsubscribe(id: "active-eose-sub")
+            }
+        )
+
+        let subscribed = await waitUntil {
+            liveContext.sessionFactory.latestConnection(for: liveRelay)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(subscribed)
+        XCTAssertEqual(activeEOSECount, 0)
+
+        liveContext.manager.unsubscribe(id: "active-eose-sub")
+        XCTAssertEqual(activeEOSECount, 1)
+
+        // Late EOSE frame and scheduled fallback timer must not double-fire.
+        try liveContext.sessionFactory.latestConnection(for: liveRelay)?.emitEOSE(subscriptionID: "active-eose-sub")
+        liveContext.scheduler.runFirst(matchingDelay: TransportConfig.nostrSubscriptionEOSEFallbackSeconds)
+        await drainMainQueue()
+        XCTAssertEqual(activeEOSECount, 1)
+
+        // 2. Tor-parked pending EOSE callback before Tor becomes ready.
+        let torRelay = "wss://unsubscribe-eose-tor.example"
+        let torContext = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
+        var parkedEOSECount = 0
+
+        torContext.manager.subscribe(
+            filter: makeFilter(),
+            id: "parked-eose-sub",
+            relayUrls: [torRelay],
+            handler: { _ in },
+            onEOSE: { parkedEOSECount += 1 }
+        )
+        XCTAssertEqual(torContext.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(parkedEOSECount, 0)
+
+        torContext.manager.unsubscribe(id: "parked-eose-sub")
+        XCTAssertEqual(parkedEOSECount, 1)
+        XCTAssertEqual(torContext.manager.debugPendingEOSECallbackCount, 0)
+
+        // Running the parked fallback timer and resolving Tor must not double-fire.
+        torContext.scheduler.runNext()
+        torContext.torWaiter.resolve(true)
+        await drainMainQueue()
+        XCTAssertEqual(parkedEOSECount, 1)
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],
@@ -4388,7 +5140,10 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol, @uncheck
 private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let pingError: Error?
-    private let sendError: Error?
+    private var _sendError: Error?
+    func setSendError(_ error: Error?) {
+        lock.withLock { _sendError = error }
+    }
     private var receiveHandler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
     private var _cancelCallCount = 0
     var cancelCallCount: Int { lock.withLock { _cancelCallCount } }
@@ -4407,7 +5162,7 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
 
     init(url _: String, pingError: Error? = nil, sendError: Error? = nil) {
         self.pingError = pingError
-        self.sendError = sendError
+        self._sendError = sendError
     }
 
     func resume() {}
@@ -4430,18 +5185,18 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
                 deferredSendCompletions.append(completionHandler)
                 return (false, nil)
             }
-            return (true, sendError)
+            return (true, _sendError)
         }
         if immediateError.shouldCall {
             completionHandler(immediateError.error)
         }
     }
 
-    func flushDeferredSendCompletions() {
+    func flushDeferredSendCompletions(errorOverride: Error? = nil) {
         let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
             let copy = deferredSendCompletions
             deferredSendCompletions = []
-            return (copy, sendError)
+            return (copy, errorOverride ?? _sendError)
         }
         pending.forEach { $0(error) }
     }

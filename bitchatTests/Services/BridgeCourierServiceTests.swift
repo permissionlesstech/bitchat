@@ -10,11 +10,27 @@ import BitFoundation
 import CryptoKit
 import Foundation
 import Testing
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import bitchat
 
 @Suite("Courier over the bridge")
 @MainActor
 struct BridgeCourierServiceTests {
+    private static func makeIsolatedDefaults() -> (
+        defaults: UserDefaults,
+        suiteName: String,
+        notificationCenter: NotificationCenter
+    ) {
+        let suiteName = "bridge-courier-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName, NotificationCenter())
+    }
+
     /// Closure-injected harness around `BridgeCourierService`.
     @MainActor
     private final class Fixture {
@@ -41,9 +57,42 @@ struct BridgeCourierServiceTests {
         private(set) var pendingPublishCompletions: [@MainActor (Bool) -> Void] = []
 
         let service: BridgeCourierService
+        private nonisolated let ownedSuiteName: String?
 
-        init(now: @escaping () -> Date = Date.init, dedupStore: BridgeDropDedupStore? = nil) {
-            service = BridgeCourierService(now: now, dedupStore: dedupStore)
+        init(
+            now: @escaping () -> Date = Date.init,
+            dedupStore: BridgeDropDedupStore? = nil,
+            fileURL: URL? = nil,
+            defaults: UserDefaults? = nil,
+            notificationCenter: NotificationCenter? = nil
+        ) {
+            let resolvedDefaults: UserDefaults
+            let ownedSuite: String?
+            if let defaults {
+                resolvedDefaults = defaults
+                ownedSuite = nil
+            } else {
+                let suite = "bridge-courier-fixture-\(UUID().uuidString)"
+                let isolated = UserDefaults(suiteName: suite)!
+                isolated.removePersistentDomain(forName: suite)
+                resolvedDefaults = isolated
+                ownedSuite = suite
+            }
+            let resolvedCenter = notificationCenter ?? NotificationCenter()
+            self.ownedSuiteName = ownedSuite
+            let resolvedStore = dedupStore ?? fileURL.map {
+                BridgeDropDedupStore(
+                    fileURL: $0,
+                    defaults: resolvedDefaults,
+                    notificationCenter: resolvedCenter
+                )
+            }
+            service = BridgeCourierService(
+                now: now,
+                dedupStore: resolvedStore,
+                defaults: resolvedDefaults,
+                notificationCenter: resolvedCenter
+            )
             service.bridgeEnabled = { [weak self] in self?.bridgeOn ?? false }
             service.relaysConnected = { [weak self] in self?.relaysConnected ?? false }
             service.publishEvent = { [weak self] event, completion in
@@ -83,6 +132,12 @@ struct BridgeCourierServiceTests {
             }
             service.scheduleTimer = { [weak self] delay, fire in
                 self?.scheduledTimers.append((delay, fire))
+            }
+        }
+
+        deinit {
+            if let ownedSuiteName {
+                UserDefaults(suiteName: ownedSuiteName)?.removePersistentDomain(forName: ownedSuiteName)
             }
         }
 
@@ -169,11 +224,15 @@ struct BridgeCourierServiceTests {
     @Test func relayRejectionDoesNotPersistDedupAndRetryCanSucceed() {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         let key = Fixture.randomKey()
         let messageID = UUID().uuidString
 
-        let failed = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let failed = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         failed.sealResult = makeEnvelope(recipientKey: key)
         failed.automaticPublishResult = false
         var failedResults: [Bool] = []
@@ -185,7 +244,7 @@ struct BridgeCourierServiceTests {
         #expect(failed.publishedEvents.count == 1)
 
         // A relaunch over the failed attempt must be allowed to send again.
-        let retry = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let retry = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         retry.sealResult = makeEnvelope(recipientKey: key)
         var retryResults: [Bool] = []
         retry.service.depositDrop(content: "retry", messageID: messageID, recipientNoiseKey: key) {
@@ -196,7 +255,7 @@ struct BridgeCourierServiceTests {
         #expect(retry.publishedEvents.count == 1)
 
         // Only confirmed relay acceptance consumes durable dedup.
-        let confirmed = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let confirmed = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         confirmed.sealResult = makeEnvelope(recipientKey: key)
         confirmed.service.depositDrop(content: "retry", messageID: messageID, recipientNoiseKey: key)
         #expect(confirmed.publishedEvents.isEmpty)
@@ -206,14 +265,18 @@ struct BridgeCourierServiceTests {
     @Test func sameMessageIDIsScopedByRecipientAcrossRejectedActiveAndPersistedState() {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         let rejectedKey = Fixture.randomKey()
         let firstKey = Fixture.randomKey()
         let secondKey = Fixture.randomKey()
         let thirdKey = Fixture.randomKey()
         let messageID = "recipient-scoped-collision"
 
-        let fixture = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         fixture.sealResult = makeEnvelope(
             recipientKey: rejectedKey,
             ciphertext: Data(
@@ -263,7 +326,9 @@ struct BridgeCourierServiceTests {
         fixture.service.flushDedupSnapshot()
 
         let relaunched = Fixture(
-            dedupStore: BridgeDropDedupStore(fileURL: fileURL)
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
         )
         relaunched.sealResult = makeEnvelope(recipientKey: thirdKey)
         var relaunchResults: [Bool] = []
@@ -292,11 +357,19 @@ struct BridgeCourierServiceTests {
     @Test func legacyPublishedMessageIDIsWildcardUntilItsOriginalExpiry() {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         var date = Date()
         let messageID = "legacy-wildcard"
         let recipientKey = Fixture.randomKey()
-        let store = BridgeDropDedupStore(fileURL: fileURL)
+        let store = BridgeDropDedupStore(
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
         store.save(BridgeDropDedupStore.Snapshot(
             publishedDropKeys: [messageID: date],
             seenDropEventIDs: [:]
@@ -304,7 +377,9 @@ struct BridgeCourierServiceTests {
 
         let fixture = Fixture(
             now: { date },
-            dedupStore: BridgeDropDedupStore(fileURL: fileURL)
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
         )
         fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
         var results: [Bool] = []
@@ -326,7 +401,11 @@ struct BridgeCourierServiceTests {
         #expect(fixture.publishedEvents.count == 1)
         fixture.service.flushDedupSnapshot()
 
-        let snapshot = BridgeDropDedupStore(fileURL: fileURL).load()
+        let snapshot = BridgeDropDedupStore(
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        ).load()
         #expect(snapshot.publishedDropKeys[messageID] == nil)
         #expect(snapshot.publishedDropKeys.count == 1)
     }
@@ -334,10 +413,14 @@ struct BridgeCourierServiceTests {
     @Test func panicWipeInvalidatesInFlightPublishCompletion() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         let key = Fixture.randomKey()
         let messageID = UUID().uuidString
-        let fixture = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         fixture.sealResult = makeEnvelope(recipientKey: key)
         fixture.automaticPublishResult = nil
         var results: [Bool] = []
@@ -355,7 +438,7 @@ struct BridgeCourierServiceTests {
         fixture.service.flushDedupSnapshot()
         #expect(results == [false])
 
-        let relaunched = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         relaunched.sealResult = makeEnvelope(recipientKey: key)
         relaunched.service.depositDrop(content: "retry", messageID: messageID, recipientNoiseKey: key)
         #expect(relaunched.publishedEvents.count == 1)
@@ -490,11 +573,15 @@ struct BridgeCourierServiceTests {
         // message as a fresh drop, and relays hold each for 24h.
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         let recipientKey = Fixture.randomKey()
         let messageID = UUID().uuidString
 
-        let fixture = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
         var publishResults: [Bool] = []
         fixture.service.depositDrop(content: "hello", messageID: messageID, recipientNoiseKey: recipientKey) { publishResults.append($0) }
@@ -506,7 +593,7 @@ struct BridgeCourierServiceTests {
 
         // "Relaunch": a fresh service over the same store must refuse to
         // publish the same message ID again (before even re-sealing it).
-        let relaunched = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         relaunched.sealResult = makeEnvelope(recipientKey: recipientKey)
         var relaunchResults: [Bool] = []
         relaunched.service.depositDrop(content: "hello", messageID: messageID, recipientNoiseKey: recipientKey) { relaunchResults.append($0) }
@@ -521,9 +608,13 @@ struct BridgeCourierServiceTests {
         // events it already handled.
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
 
-        let fixture = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         let myKey = try #require(fixture.myKey)
         fixture.service.refresh()
         let event = try makeDropEvent(for: makeEnvelope(recipientKey: myKey))
@@ -531,7 +622,7 @@ struct BridgeCourierServiceTests {
         #expect(fixture.openedEnvelopes.count == 1)
         fixture.service.flushDedupSnapshot()
 
-        let relaunched = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         relaunched.myKey = myKey
         relaunched.service.refresh()
         relaunched.service.handleDropEvent(event)
@@ -546,11 +637,15 @@ struct BridgeCourierServiceTests {
         // the message would silently never reach a relay.
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         let recipientKey = Fixture.randomKey()
         let messageID = UUID().uuidString
 
-        let fixture = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         fixture.relaysConnected = false
         fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
         fixture.service.depositDrop(content: "later", messageID: messageID, recipientNoiseKey: recipientKey)
@@ -559,7 +654,7 @@ struct BridgeCourierServiceTests {
         fixture.service.flushDedupSnapshot()
 
         // "App killed before relays connected": pendingDrops were memory-only.
-        let relaunched = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         relaunched.sealResult = makeEnvelope(recipientKey: recipientKey)
         relaunched.service.depositDrop(content: "later", messageID: messageID, recipientNoiseKey: recipientKey)
         #expect(relaunched.publishedEvents.count == 1)
@@ -570,11 +665,15 @@ struct BridgeCourierServiceTests {
         // its key becomes durable and a relaunch must not republish.
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
         let recipientKey = Fixture.randomKey()
         let messageID = UUID().uuidString
 
-        let fixture = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         fixture.relaysConnected = false
         fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
         fixture.service.depositDrop(content: "later", messageID: messageID, recipientNoiseKey: recipientKey)
@@ -583,7 +682,7 @@ struct BridgeCourierServiceTests {
         #expect(fixture.publishedEvents.count == 1)
         fixture.service.flushDedupSnapshot()
 
-        let relaunched = Fixture(dedupStore: BridgeDropDedupStore(fileURL: fileURL))
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         relaunched.sealResult = makeEnvelope(recipientKey: recipientKey)
         var relaunchResults: [Bool] = []
         relaunched.service.depositDrop(content: "later", messageID: messageID, recipientNoiseKey: recipientKey) { relaunchResults.append($0) }
@@ -873,5 +972,251 @@ struct BridgeCourierServiceTests {
         fixture.service.handleDropEvent(try makeDropEvent(for: expired))
 
         #expect(fixture.openedEnvelopes.isEmpty)
+    }
+
+    // MARK: - Stealth & RAM-only persistence policy
+
+    private var lifecycleFlushNotifications: [Notification.Name] {
+        #if os(iOS)
+        [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification]
+        #else
+        [NSApplication.willTerminateNotification]
+        #endif
+    }
+
+    @Test func ramOnlyAndStealthColdLaunchIgnoreAndScrubStaleFileAndSuppressFlushes() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-cold-launch-\(UUID().uuidString).json")
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        let recipientKey = Fixture.randomKey()
+        let staleMessageID = "stale-everyday-message"
+
+        // Seed durable Everyday records on disk first.
+        let everyday = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let myKey = try #require(everyday.myKey)
+        everyday.sealResult = makeEnvelope(recipientKey: recipientKey)
+        everyday.service.refresh()
+        everyday.service.depositDrop(content: "stale", messageID: staleMessageID, recipientNoiseKey: recipientKey)
+        let staleEvent = try makeDropEvent(for: makeEnvelope(recipientKey: myKey))
+        everyday.service.handleDropEvent(staleEvent)
+        everyday.service.flushDedupSnapshot()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // RAM-only Everyday launch: scrubs stale file, ignores stale entries, keeps new drops in RAM only.
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
+        let ramOnly = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        ramOnly.myKey = myKey
+        ramOnly.sealResult = makeEnvelope(recipientKey: recipientKey)
+        ramOnly.service.refresh()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Because stale disk was ignored, the message/event are fresh in this RAM-only session
+        // and dedup in memory without touching disk.
+        ramOnly.service.depositDrop(content: "ram-only", messageID: staleMessageID, recipientNoiseKey: recipientKey)
+        ramOnly.service.depositDrop(content: "ram-only-dup", messageID: staleMessageID, recipientNoiseKey: recipientKey)
+        #expect(ramOnly.publishedEvents.count == 1)
+
+        ramOnly.service.handleDropEvent(staleEvent)
+        ramOnly.service.handleDropEvent(staleEvent)
+        #expect(ramOnly.openedEnvelopes.count == 1)
+
+        ramOnly.service.flushDedupSnapshot()
+        for name in lifecycleFlushNotifications {
+            notificationCenter.post(name: name, object: nil)
+        }
+        AppSupportFileStore.drainPendingWrites()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Re-seed and verify Stealth cold launch also scrubs stale disk and refuses background/terminate writes.
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: NotificationCenter())
+        let reseeded = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        reseeded.sealResult = makeEnvelope(recipientKey: recipientKey)
+        reseeded.service.depositDrop(content: "reseeded", messageID: staleMessageID, recipientNoiseKey: recipientKey)
+        reseeded.service.flushDedupSnapshot()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
+        let stealth = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        stealth.service.flushDedupSnapshot()
+        for name in lifecycleFlushNotifications {
+            notificationCenter.post(name: name, object: nil)
+        }
+        AppSupportFileStore.drainPendingWrites()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test func runtimeSwitchToStealthAndRamOnlyCancelsPendingTaskAndScrubsDisk() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-runtime-switch-\(UUID().uuidString).json")
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        let recipientKey = Fixture.randomKey()
+
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let myKey = try #require(fixture.myKey)
+        fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+        fixture.service.refresh()
+
+        // Persist first entry to disk, then record a second drop to leave a coalesced 1s Task pending.
+        fixture.service.depositDrop(content: "first", messageID: "msg-first", recipientNoiseKey: recipientKey)
+        fixture.service.flushDedupSnapshot()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        fixture.service.depositDrop(content: "second", messageID: "msg-second", recipientNoiseKey: recipientKey)
+
+        // Transition Everyday -> RAM-only: immediately scrubs file and cancels pending coalesced persist.
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Wait past Limits.dedupPersistCoalesceSeconds (1.0s) to confirm cancelled persist Task stays silent.
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        AppSupportFileStore.drainPendingWrites()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Active session keeps in-memory dedup working in RAM-only mode without writing to disk.
+        fixture.service.depositDrop(content: "dup-second", messageID: "msg-second", recipientNoiseKey: recipientKey)
+        #expect(fixture.publishedEvents.count == 2)
+        let ramEvent = try makeDropEvent(for: makeEnvelope(recipientKey: myKey))
+        fixture.service.handleDropEvent(ramEvent)
+        fixture.service.handleDropEvent(ramEvent)
+        #expect(fixture.openedEnvelopes.count == 1)
+        for name in lifecycleFlushNotifications {
+            notificationCenter.post(name: name, object: nil)
+        }
+        AppSupportFileStore.drainPendingWrites()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Switch back to Everyday, publish & flush to seed disk again, then test Everyday -> Stealth.
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
+        fixture.service.depositDrop(content: "third", messageID: "msg-third", recipientNoiseKey: recipientKey)
+        fixture.service.flushDedupSnapshot()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        fixture.service.depositDrop(content: "fourth", messageID: "msg-fourth", recipientNoiseKey: recipientKey)
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        for name in lifecycleFlushNotifications {
+            notificationCenter.post(name: name, object: nil)
+        }
+        AppSupportFileStore.drainPendingWrites()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test func returnFromStealthToEverydayReenablesPersistenceWithoutResurrectingStaleEntries() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-re-enable-\(UUID().uuidString).json")
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        let recipientKey = Fixture.randomKey()
+        let staleID = "stale-before-stealth"
+        let freshID = "fresh-after-everyday"
+
+        // Seed stale record while in Everyday mode.
+        let seeder = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        seeder.sealResult = makeEnvelope(recipientKey: recipientKey)
+        seeder.service.depositDrop(content: "stale", messageID: staleID, recipientNoiseKey: recipientKey)
+        seeder.service.flushDedupSnapshot()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Cold-launch in Stealth, then switch Stealth -> Everyday in the same session.
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
+        let serviceFixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Stale pre-switch entry was not resurrected; new Everyday drop persists on lifecycle flush.
+        serviceFixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+        serviceFixture.service.depositDrop(content: "stale-again", messageID: staleID, recipientNoiseKey: recipientKey)
+        serviceFixture.service.depositDrop(content: "fresh", messageID: freshID, recipientNoiseKey: recipientKey)
+        #expect(serviceFixture.publishedEvents.count == 2)
+
+        for name in lifecycleFlushNotifications {
+            notificationCenter.post(name: name, object: nil)
+        }
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        relaunched.sealResult = makeEnvelope(recipientKey: recipientKey)
+        relaunched.service.depositDrop(content: "fresh-dup", messageID: freshID, recipientNoiseKey: recipientKey)
+        #expect(relaunched.publishedEvents.isEmpty)
+    }
+
+    @Test func returnFromRamOnlyToEverydayPersistsActiveSessionDedupEntries() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-ram-to-everyday-\(UUID().uuidString).json")
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        let recipientKey = Fixture.randomKey()
+        let ramMessageID = "ram-session-msg"
+
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+        fixture.service.depositDrop(content: "ram", messageID: ramMessageID, recipientNoiseKey: recipientKey)
+        #expect(fixture.publishedEvents.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Turning persistence back on schedules coalesced persistence for active RAM-only dedup state.
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
+        let persisted = await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            return FileManager.default.fileExists(atPath: fileURL.path)
+        }
+        #expect(persisted)
+
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        relaunched.sealResult = makeEnvelope(recipientKey: recipientKey)
+        relaunched.service.depositDrop(content: "ram-dup", messageID: ramMessageID, recipientNoiseKey: recipientKey)
+        #expect(relaunched.publishedEvents.isEmpty)
+    }
+
+    @Test func wipeCancelsPendingPersistTaskAndDeinitDetachesObservers() async throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-wipe-deinit-\(UUID().uuidString).json")
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        let recipientKey = Fixture.randomKey()
+
+        weak var weakService: BridgeCourierService?
+        do {
+            let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+            weakService = fixture.service
+            fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+
+            fixture.service.depositDrop(content: "queued-persist", messageID: "wipe-msg", recipientNoiseKey: recipientKey)
+            fixture.service.wipe()
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+            AppSupportFileStore.drainPendingWrites()
+            #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        }
+        #expect(weakService == nil)
+
+        // Posting lifecycle and privacy notifications after deinit must not crash or write files.
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
+        for name in lifecycleFlushNotifications {
+            notificationCenter.post(name: name, object: nil)
+        }
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 }

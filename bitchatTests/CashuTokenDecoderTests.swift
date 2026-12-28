@@ -914,4 +914,50 @@ struct CashuTokenDecoderTests {
         #expect("just talking about cashu here".extractCashuLinks().isEmpty)
         #expect("cashuAshort".extractCashuLinks().isEmpty)
     }
+
+    /// A token from bitchat's own V4 encoder whose text ends in `-`. With no
+    /// DLEQ, the encoder ends the payload with the proof's `C` bytes, so when
+    /// the payload is a whole number of 3-byte groups the last character is
+    /// the low six bits of `C`'s last byte. `0x3E` is 62, which base64url
+    /// writes as `-`. About one token in 192 ends this way.
+    private func encodedV4TokenEndingInDash() throws -> String {
+        // Lengthen the secret a byte at a time to reach a whole group.
+        let candidates = try (0..<3).map { extra in
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: "https://mint.example.com",
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(
+                    id: "00ad268c4d1f5826",
+                    amount: 8,
+                    secret: "secret" + String(repeating: "x", count: extra),
+                    C: "02" + String(repeating: "ab", count: 31) + "3e"
+                )]
+            ))
+        }
+        return try #require(candidates.first { $0.hasSuffix("-") })
+    }
+
+    @Test func detectionKeepsTheTrailingDashOfAToken() throws {
+        let token = try encodedV4TokenEndingInDash()
+        let truncated = String(token.dropLast())
+        // The chip's amount and the Claim button both decode the token. One
+        // character short, the chip has no amount and Claim fails.
+        #expect(CashuTokenDecoder.decode(token)?.amount == 8)
+        #expect(CashuTokenDecoder.decode(truncated)?.amount == nil)
+        #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 8)
+        #expect(throws: CashuProtocolError.self) {
+            _ = try CashuProtocol.decodeTokens(from: truncated)
+        }
+
+        for message in [
+            token,
+            "here you go: \(token)",
+            "here you go: \(token).",
+            "(\(token))",
+            "cashu:\(token) enjoy!"
+        ] {
+            #expect(message.extractCashuLinks() == [token], "\(message)")
+        }
+    }
 }
