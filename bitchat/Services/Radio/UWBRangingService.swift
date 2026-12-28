@@ -350,6 +350,7 @@ final class UWBRangingService {
         let remoteTokenData: Data
         let measuredDistanceMeters: Float
         var awaitingReconciliation: Bool
+        var reconciledSASCode: String?
     }
 
     private(set) var isEnabled: Bool
@@ -571,6 +572,8 @@ final class UWBRangingService {
             return false
         }
 
+        stashReconciledPostConfirmIfReplacing(for: shortPeer)
+
         let localNonce = Self.randomNonce()
         verificationState = .awaitingToken(peerID: shortPeer)
 
@@ -641,6 +644,7 @@ final class UWBRangingService {
         }
         verificationProgress = nil
         verificationState = .idle
+        surfacePendingPostConfirmReconciliationIfIdle()
     }
 
     /// Consumes a completed `.readyToConfirm` proximity proof ONLY when the
@@ -671,8 +675,12 @@ final class UWBRangingService {
                 localTokenData: progress.localTokenData,
                 remoteTokenData: confirmedRemoteToken,
                 measuredDistanceMeters: measuredDistance,
-                awaitingReconciliation: false
+                awaitingReconciliation: false,
+                reconciledSASCode: nil
             )
+        } else {
+            postConfirmContexts[shortPeer]?.awaitingReconciliation = false
+            postConfirmContexts[shortPeer]?.reconciledSASCode = nil
         }
         verificationProgress = nil
         verificationState = .idle
@@ -680,6 +688,7 @@ final class UWBRangingService {
         // (e.g. still at 2/3 sub-35 cm readings) continues receiving U1/U2
         // ranging responses to reach 3/3 before bounded teardown.
         schedulePostConfirmSessionCleanup(for: shortPeer)
+        surfacePendingPostConfirmReconciliationIfIdle()
         return (peerID, fingerprint)
     }
 
@@ -701,6 +710,7 @@ final class UWBRangingService {
                 // Keep ready state until UI dismisses or consumes it.
             } else {
                 verificationState = .idle
+                surfacePendingPostConfirmReconciliationIfIdle()
             }
         }
         if existed && notifyPeer,
@@ -768,6 +778,7 @@ final class UWBRangingService {
             if activePeer == shortPeer {
                 verificationProgress = nil
                 verificationState = .idle
+                surfacePendingPostConfirmReconciliationIfIdle()
             }
         case .idle, .failed:
             break
@@ -1142,7 +1153,6 @@ final class UWBRangingService {
                           postConfirm.confirmedRemoteNonce != remoteNonce {
                     postConfirm.awaitingReconciliation = false
                     postConfirm.confirmedRemoteNonce = remoteNonce
-                    postConfirmContexts[shortPeer] = postConfirm
                     let reconciledSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
                         localFingerprint: postConfirm.localFingerprint,
                         remoteFingerprint: postConfirm.remoteFingerprint,
@@ -1151,12 +1161,32 @@ final class UWBRangingService {
                         localTokenData: postConfirm.localTokenData,
                         remoteTokenData: postConfirm.remoteTokenData
                     )
-                    verificationState = .readyToConfirm(
-                        peerID: shortPeer,
-                        fingerprint: postConfirm.remoteFingerprint,
-                        measuredDistanceMeters: postConfirm.measuredDistanceMeters,
-                        sasCode: reconciledSAS
-                    )
+                    let anotherPeerVerificationActive: Bool = {
+                        if let activeProgress = verificationProgress, activeProgress.peerID != shortPeer {
+                            return true
+                        }
+                        switch verificationState {
+                        case .awaitingToken(let activePeer),
+                             .ranging(let activePeer, _, _, _),
+                             .readyToConfirm(let activePeer, _, _, _):
+                            return activePeer != shortPeer
+                        case .idle, .failed:
+                            return false
+                        }
+                    }()
+                    if anotherPeerVerificationActive {
+                        postConfirm.reconciledSASCode = reconciledSAS
+                        postConfirmContexts[shortPeer] = postConfirm
+                    } else {
+                        postConfirm.reconciledSASCode = nil
+                        postConfirmContexts[shortPeer] = postConfirm
+                        verificationState = .readyToConfirm(
+                            peerID: shortPeer,
+                            fingerprint: postConfirm.remoteFingerprint,
+                            measuredDistanceMeters: postConfirm.measuredDistanceMeters,
+                            sasCode: reconciledSAS
+                        )
+                    }
                 }
                 return
             }
@@ -1228,6 +1258,7 @@ final class UWBRangingService {
             activeSessionPeers.insert(shortPeer)
 
             if let nextProgress {
+                stashReconciledPostConfirmIfReplacing(for: shortPeer)
                 verificationProgress = nextProgress
                 verificationState = .ranging(
                     peerID: shortPeer,
@@ -1238,6 +1269,7 @@ final class UWBRangingService {
             } else if verificationProgress?.peerID == shortPeer {
                 verificationProgress = nil
                 verificationState = .idle
+                surfacePendingPostConfirmReconciliationIfIdle()
             }
 
             if let reply = UWBHandshakePayload(
@@ -1299,6 +1331,7 @@ final class UWBRangingService {
            let remoteNonce = payload.challengeNonce,
            let localFP = localFPForVerify,
            let remoteFP = remoteFPForVerify {
+            stashReconciledPostConfirmIfReplacing(for: shortPeer)
             verificationProgress = VerificationProgress(
                 peerID: shortPeer,
                 localFingerprint: localFP,
@@ -1356,6 +1389,33 @@ final class UWBRangingService {
         }
         set.insert(nonce)
         retiredAttemptNonces[peerID] = set
+    }
+
+    private func stashReconciledPostConfirmIfReplacing(for shortPeer: PeerID) {
+        if case let .readyToConfirm(readyPeer, _, _, readySAS) = verificationState,
+           readyPeer != shortPeer,
+           postConfirmContexts[readyPeer] != nil {
+            postConfirmContexts[readyPeer]?.reconciledSASCode = readySAS
+        }
+    }
+
+    private func surfacePendingPostConfirmReconciliationIfIdle() {
+        guard verificationProgress == nil, case .idle = verificationState else { return }
+        for (peerID, var context) in postConfirmContexts {
+            guard postConfirmCleanupTasks[peerID] != nil,
+                  let reconciledSAS = context.reconciledSASCode else {
+                continue
+            }
+            context.reconciledSASCode = nil
+            postConfirmContexts[peerID] = context
+            verificationState = .readyToConfirm(
+                peerID: peerID,
+                fingerprint: context.remoteFingerprint,
+                measuredDistanceMeters: context.measuredDistanceMeters,
+                sasCode: reconciledSAS
+            )
+            return
+        }
     }
 
     private func schedulePostConfirmSessionCleanup(for shortPeer: PeerID) {

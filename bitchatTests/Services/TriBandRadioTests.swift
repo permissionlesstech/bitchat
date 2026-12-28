@@ -3013,9 +3013,12 @@ struct UWBRangingServiceTests {
                 return
             }
             #expect(updated.consumeConfirmedProximityVerification(confirmedSASCode: sasCode) != nil)
-            // Mirror `VerificationSheetView` `.onDisappear` callbacks on dismissal.
+            // Mirror `VerificationSheetView` dismissal after Codes Match: `didConfirmInSheet == true`
+            // skips `cancelProximityVerification()`, preserving a reconciled SAS even if repair
+            // completes before `.onDisappear` runs.
+            #expect(!VerificationSheetView.shouldCancelProximityVerificationOnDismiss(didConfirmInSheet: true))
+            #expect(VerificationSheetView.shouldCancelProximityVerificationOnDismiss(didConfirmInSheet: false))
             updated.clearProximityVerifySheetPeer(legacyID)
-            updated.cancelProximityVerification()
             #expect(updated.verificationState == .idle)
             #expect(updatedBackend.activeRunningPeers.contains(legacyID))
 
@@ -3033,7 +3036,8 @@ struct UWBRangingServiceTests {
             deliverLegacy(toLegacy.removeFirst())
             #expect(legacyRemoteToken == Data("updated-grace-repair-2".utf8))
             // Legacy's reply with its fresh responder nonce reconciles `.readyToConfirm` to the exact
-            // replacement SAS while bounded grace cleanup still tears down the live session.
+            // replacement SAS (preserved across successful sheet dismissal) while bounded grace
+            // cleanup still tears down the live session.
             updated.handleInboundHandshakePayload(toUpdated.removeFirst(), from: legacyID)
             guard case let .readyToConfirm(peerID: reconciledPeer, _, _, reconciledSAS) = updated.verificationState else {
                 Issue.record("Expected reconciled .readyToConfirm after post-confirm legacy reply, got \(updated.verificationState)")
@@ -3056,7 +3060,165 @@ struct UWBRangingServiceTests {
             #expect(cleanedUp)
         }
 
-        // 9. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
+        // 9. Post-confirm legacy repair for peer B must NOT overwrite peer C's active verification
+        //    state: B's reconciled SAS is deferred while C ranges and completes, then surfaces
+        //    cleanly once C finishes.
+        do {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+            var tokIdx = 0
+            let updatedBackend = MockUWBBackend()
+            updatedBackend.tokenGenerator = {
+                tokIdx += 1
+                return Data("updated-multi-\(tokIdx)".utf8)
+            }
+            let peerC = PeerID(str: "cccccccccccccccc")
+            let peerCFP = String(repeating: "c", count: 64)
+            let updated = UWBRangingService(
+                backend: updatedBackend,
+                now: { currentTime },
+                userDefaults: defaults,
+                tokenExchangeTimeoutSeconds: 10.0,
+                postConfirmSessionGraceSeconds: 5.0,
+                crewRadarRetryDelaySeconds: 0.03
+            )
+            updated.setEnabled(true)
+            updated.localFingerprintProvider = { updatedFP }
+            updated.peerFingerprintProvider = { peer in peer == peerC ? peerCFP : legacyFP }
+            updated.hasEstablishedNoiseSession = { _ in true }
+            updated.peerSupportsUWB = { _ in true }
+            updated.isPeerAuthorizedForCrewRanging = { _, _ in false }
+
+            let legacyToken = Data("legacy-b-multi-tok".utf8)
+            let peerCToken = Data("peer-c-tok".utf8)
+            let peerCNonce = Data(repeating: 0xC1, count: 16)
+            var legacyRemoteToken: Data?
+            var legacyLocalNonce: Data?
+            var legacyRemoteNonce: Data?
+            var seq: UInt8 = 0x90
+            var toLegacy: [Data] = []
+            var toUpdatedFromLegacy: [Data] = []
+            var toPeerC: [Data] = []
+            updated.sendHandshakePayload = { payload, dest in
+                if dest == legacyID {
+                    toLegacy.append(payload)
+                } else if dest == peerC {
+                    toPeerC.append(payload)
+                }
+            }
+
+            let deliverLegacy: (Data) -> Void = { raw in
+                guard let payload = UWBHandshakePayload.decode(raw),
+                      payload.purpose == .proximityVerify,
+                      let remoteNonce = payload.challengeNonce,
+                      payload.inReplyToNonce == nil,
+                      legacyRemoteToken != payload.discoveryTokenData else {
+                    return
+                }
+                seq &+= 1
+                let fresh = Data(repeating: seq, count: 16)
+                legacyRemoteToken = payload.discoveryTokenData
+                legacyLocalNonce = fresh
+                legacyRemoteNonce = remoteNonce
+                if let reply = UWBHandshakePayload(
+                    purpose: .proximityVerify,
+                    discoveryTokenData: legacyToken,
+                    challengeNonce: fresh,
+                    inReplyToNonce: remoteNonce,
+                    groupID: nil,
+                    timestampMs: 1_765_000_600_000
+                ) {
+                    toUpdatedFromLegacy.append(reply.encode())
+                }
+            }
+
+            // Confirm legacy peer B on retry M2.
+            let legacyOffer = try #require(UWBHandshakePayload(
+                purpose: .crewRadar,
+                discoveryTokenData: legacyToken,
+                challengeNonce: nil,
+                groupID: groupID,
+                timestampMs: 1_765_000_000_000
+            ))
+            updated.handleInboundHandshakePayload(legacyOffer.encode(), from: legacyID)
+            #expect(updated.startProximityVerification(with: legacyID))
+            let rotated = await TestHelpers.waitUntil { toLegacy.count == 2 }
+            #expect(rotated)
+            let m1B = toLegacy.removeFirst()
+            let m2B = toLegacy.removeFirst()
+            deliverLegacy(m2B)
+            updated.handleInboundHandshakePayload(toUpdatedFromLegacy.removeFirst(), from: legacyID)
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: legacyID, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(_, _, _, sasB) = updated.verificationState else {
+                Issue.record("Expected .readyToConfirm for B, got \(updated.verificationState)")
+                return
+            }
+            #expect(updated.consumeConfirmedProximityVerification(confirmedSASCode: sasB) != nil)
+
+            // Immediately start verifying peer C during B's grace window.
+            #expect(updated.startProximityVerification(with: peerC))
+            let cInit = try #require(UWBHandshakePayload.decode(toPeerC.removeFirst()))
+            let cReply = try #require(UWBHandshakePayload(
+                purpose: .proximityVerify,
+                discoveryTokenData: peerCToken,
+                challengeNonce: peerCNonce,
+                inReplyToNonce: cInit.challengeNonce,
+                groupID: nil,
+                timestampMs: 1_765_000_610_000
+            ))
+            updated.handleInboundHandshakePayload(cReply.encode(), from: peerC)
+            if case .ranging(peerID: peerC, _, _, _) = updated.verificationState {
+                // Expected
+            } else {
+                Issue.record("Expected .ranging for C, got \(updated.verificationState)")
+            }
+
+            // While C is ranging, obsolete M1 overwrites B -> R1 -> repair M2 -> B replies with new nonce.
+            deliverLegacy(m1B)
+            updated.handleInboundHandshakePayload(toUpdatedFromLegacy.removeFirst(), from: legacyID)
+            deliverLegacy(toLegacy.removeFirst())
+            updated.handleInboundHandshakePayload(toUpdatedFromLegacy.removeFirst(), from: legacyID)
+
+            // C's active ranging state MUST remain undisturbed and complete 3 close samples!
+            if case .ranging(peerID: peerC, _, _, _) = updated.verificationState {
+                // Expected
+            } else {
+                Issue.record("Peer B post-confirm reply clobbered peer C verification state: \(updated.verificationState)")
+            }
+            for _ in 0..<3 {
+                updatedBackend.emitSample(for: peerC, distance: 0.20)
+                currentTime = currentTime.addingTimeInterval(0.3)
+            }
+            guard case let .readyToConfirm(peerID: readyPeerC, _, _, sasC) = updated.verificationState else {
+                Issue.record("Expected .readyToConfirm for C after 3 close samples, got \(updated.verificationState)")
+                return
+            }
+            #expect(readyPeerC == peerC)
+
+            // Once C is confirmed, B's deferred reconciled SAS surfaces cleanly.
+            #expect(updated.consumeConfirmedProximityVerification(confirmedSASCode: sasC) != nil)
+            guard case let .readyToConfirm(peerID: surfacedB, _, _, reconciledSASB) = updated.verificationState else {
+                Issue.record("Expected deferred reconciled .readyToConfirm for B after C confirmed, got \(updated.verificationState)")
+                return
+            }
+            #expect(surfacedB == legacyID)
+            let expectedReconciledB = UWBProximityVerificationPolicy.deriveShortAuthCode(
+                localFingerprint: legacyFP,
+                remoteFingerprint: updatedFP,
+                localNonce: try #require(legacyLocalNonce),
+                remoteNonce: try #require(legacyRemoteNonce),
+                localTokenData: legacyToken,
+                remoteTokenData: try #require(legacyRemoteToken)
+            )
+            #expect(reconciledSASB == expectedReconciledB)
+            updated.stopAllSessions(notifyPeers: false)
+        }
+
+        // 10. Cancelling Point-to-Verify before the legacy retry delay cancels the pending retry cleanly.
         let cancelDefaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: cancelDefaults)
         let cancelService = UWBRangingService(

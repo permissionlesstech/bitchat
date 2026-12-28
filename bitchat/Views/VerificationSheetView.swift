@@ -13,6 +13,7 @@ struct VerificationSheetView: View {
     @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
+    @State private var didConfirmUWBVerification = false
     @ThemedPalette private var palette
 
     private var uwbService: UWBRangingService { viewServices.triBandRadioCoordinator.uwbService }
@@ -71,7 +72,10 @@ struct VerificationSheetView: View {
         .themedSheetBackground()
         .onDisappear {
             showingScanner = false
-            uwbService.cancelProximityVerification()
+            if Self.shouldCancelProximityVerificationOnDismiss(didConfirmInSheet: didConfirmUWBVerification) {
+                uwbService.cancelProximityVerification()
+            }
+            didConfirmUWBVerification = false
         }
     }
 
@@ -343,6 +347,7 @@ struct VerificationSheetView: View {
                         .tint(.red)
                         Button {
                             if viewServices.triBandRadioCoordinator.confirmUWBProximityVerification(confirmedSASCode: sasCode) {
+                                didConfirmUWBVerification = true
                                 isPresented = false
                             }
                         } label: {
@@ -369,6 +374,10 @@ struct VerificationSheetView: View {
         .onDisappear {
             uwbService.clearProximityVerifySheetPeer(peerID)
         }
+    }
+
+    static func shouldCancelProximityVerificationOnDismiss(didConfirmInSheet: Bool) -> Bool {
+        !didConfirmInSheet
     }
 
     static func resolvedUWBVerificationPeerID(
