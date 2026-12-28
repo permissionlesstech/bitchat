@@ -438,6 +438,7 @@ extension ChatViewModel {
                 || encryptedHistoryStore.timer(for: oldPeerID) != .off else { return }
         encryptedHistoryStore.migrateTimer(from: oldPeerID, to: newPeerID)
         conversations.migrateConversation(from: .directPeer(oldPeerID), to: .directPeer(newPeerID))
+        ChessSessionManager.shared.migratePeerKey(from: oldPeerID.id, to: newPeerID.id)
         pruneExpiredPrivateMessages(for: newPeerID)
         scheduleNextExpirationSweep()
     }

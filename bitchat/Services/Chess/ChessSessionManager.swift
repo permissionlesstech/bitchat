@@ -89,6 +89,15 @@ public final class ChessSessionManager {
         ratingProfile = FideRatingProfile()
     }
 
+    /// Migrates chess sessions when a private chat alias changes across BLE/Nostr transports.
+    public func migratePeerKey(from oldPeerKey: String, to newPeerKey: String) {
+        guard oldPeerKey != newPeerKey else { return }
+        for (id, var session) in matches where session.peerKey == oldPeerKey {
+            session.peerKey = newPeerKey
+            matches[id] = session
+        }
+    }
+
     /// Closure wired by the app to send a private message to a peer key.
     public var onSendWireMessage: ((String, String) -> Void)?
 
