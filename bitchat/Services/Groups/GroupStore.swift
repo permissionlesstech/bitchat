@@ -55,6 +55,7 @@ final class GroupStore {
         let groups: [BitchatGroup]
         let verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]]
         let locallyParticipatedGroupHexes: [String]
+        let unsolicitedInviterByGroupHex: [String: String]
         let pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]]
 
         private enum CodingKeys: String, CodingKey {
@@ -63,6 +64,7 @@ final class GroupStore {
             case groups
             case verifiedMemberBindingsByGroupHex
             case locallyParticipatedGroupHexes
+            case unsolicitedInviterByGroupHex
             case pendingKeyDeliveriesByGroupHex
         }
 
@@ -72,6 +74,7 @@ final class GroupStore {
             groups: [BitchatGroup],
             verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]],
             locallyParticipatedGroupHexes: [String],
+            unsolicitedInviterByGroupHex: [String: String] = [:],
             pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:]
         ) {
             self.version = version
@@ -79,6 +82,7 @@ final class GroupStore {
             self.groups = groups
             self.verifiedMemberBindingsByGroupHex = verifiedMemberBindingsByGroupHex
             self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
+            self.unsolicitedInviterByGroupHex = unsolicitedInviterByGroupHex
             self.pendingKeyDeliveriesByGroupHex = pendingKeyDeliveriesByGroupHex
         }
 
@@ -95,6 +99,10 @@ final class GroupStore {
                 [String].self,
                 forKey: .locallyParticipatedGroupHexes
             ) ?? []
+            self.unsolicitedInviterByGroupHex = try container.decodeIfPresent(
+                [String: String].self,
+                forKey: .unsolicitedInviterByGroupHex
+            ) ?? [:]
             self.pendingKeyDeliveriesByGroupHex = try container.decodeIfPresent(
                 [String: [String: PendingKeyDelivery]].self,
                 forKey: .pendingKeyDeliveriesByGroupHex
@@ -149,6 +157,7 @@ final class GroupStore {
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
     @ObservationIgnored private let writeGate = GenerationFence()
     private(set) var locallyParticipatedGroupIDs: Set<Data> = []
+    @ObservationIgnored private var unsolicitedInviterByGroupID: [Data: String] = [:]
     @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
@@ -357,9 +366,18 @@ final class GroupStore {
         locallyParticipatedGroupIDs.contains(groupID)
     }
 
+    /// Returns the authenticated sender fingerprint that delivered an unsolicited
+    /// group invite, or nil when the local user created or participated in it.
+    func unsolicitedInviterFingerprint(forGroupID groupID: Data) -> String? {
+        guard !locallyParticipatedGroupIDs.contains(groupID) else { return nil }
+        return unsolicitedInviterByGroupID[groupID]
+    }
+
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
-        guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
+        let removedInviter = unsolicitedInviterByGroupID.removeValue(forKey: groupID) != nil
+        let inserted = locallyParticipatedGroupIDs.insert(groupID).inserted
+        guard inserted || removedInviter else { return }
         persist()
     }
 
@@ -519,8 +537,19 @@ final class GroupStore {
     /// or signing key) of a group already held, so no caller can hand a known
     /// groupID to a different creator.
     @discardableResult
-    func upsert(_ group: BitchatGroup, key: Data, isUnsolicitedInvite: Bool = false) -> Bool {
-        upsert(group, key: key, isUnsolicitedInvite: isUnsolicitedInvite, shouldPersist: true)
+    func upsert(
+        _ group: BitchatGroup,
+        key: Data,
+        isUnsolicitedInvite: Bool = false,
+        inviterFingerprint: String? = nil
+    ) -> Bool {
+        upsert(
+            group,
+            key: key,
+            isUnsolicitedInvite: isUnsolicitedInvite,
+            inviterFingerprint: inviterFingerprint,
+            shouldPersist: true
+        )
     }
 
     @discardableResult
@@ -528,6 +557,7 @@ final class GroupStore {
         _ group: BitchatGroup,
         key: Data,
         isUnsolicitedInvite: Bool = false,
+        inviterFingerprint: String? = nil,
         shouldPersist: Bool
     ) -> Bool {
         guard key.count == BitchatGroup.keyLength,
@@ -538,6 +568,9 @@ final class GroupStore {
         }
         if isRemoved(groupID: group.groupID, throughEpoch: group.epoch) { return false }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
+        let effectiveInviter: String? = isUnsolicitedInvite
+            ? ((inviterFingerprint?.isEmpty == false) ? inviterFingerprint! : group.creatorFingerprint)
+            : nil
         if let existingIndex {
             let existing = groups[existingIndex]
             if !existing.hasSameCreator(as: group) {
@@ -550,10 +583,26 @@ final class GroupStore {
         } else {
             if isUnsolicitedInvite {
                 let unsolicitedGroups = groups.filter { !locallyParticipatedGroupIDs.contains($0.groupID) }
-                let fromCreatorCount = unsolicitedGroups.filter { $0.creatorFingerprint == group.creatorFingerprint }.count
-                if fromCreatorCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator {
+                let fromCreatorCount = unsolicitedGroups.filter {
+                    $0.creatorFingerprint == group.creatorFingerprint
+                        || unsolicitedInviterByGroupID[$0.groupID] == group.creatorFingerprint
+                }.count
+                let fromInviterCount: Int
+                if let effectiveInviter, effectiveInviter != group.creatorFingerprint {
+                    fromInviterCount = unsolicitedGroups.filter {
+                        $0.creatorFingerprint == effectiveInviter
+                            || unsolicitedInviterByGroupID[$0.groupID] == effectiveInviter
+                    }.count
+                } else {
+                    fromInviterCount = fromCreatorCount
+                }
+                if fromCreatorCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator
+                    || fromInviterCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator {
+                    let quotaPeer = (fromInviterCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator)
+                        ? (effectiveInviter ?? group.creatorFingerprint)
+                        : group.creatorFingerprint
                     SecureLogger.warning(
-                        "Refusing unsolicited group invite from \(group.creatorFingerprint.prefix(8))…: per-creator quota (\(BitchatGroup.maxUnsolicitedGroupsPerCreator)) reached",
+                        "Refusing unsolicited group invite from \(quotaPeer.prefix(8))…: per-creator quota (\(BitchatGroup.maxUnsolicitedGroupsPerCreator)) reached",
                         category: .security
                     )
                     return false
@@ -592,6 +641,9 @@ final class GroupStore {
         if let existingIndex {
             groups[existingIndex] = sanitized
         } else {
+            if let effectiveInviter, !locallyParticipatedGroupIDs.contains(sanitized.groupID) {
+                unsolicitedInviterByGroupID[sanitized.groupID] = effectiveInviter
+            }
             groups.append(sanitized)
         }
         if shouldPersist {
@@ -753,6 +805,7 @@ final class GroupStore {
         keyCache.removeValue(forKey: groupID)
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
         locallyParticipatedGroupIDs.remove(groupID)
+        unsolicitedInviterByGroupID.removeValue(forKey: groupID)
         pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
         persist()
@@ -780,6 +833,7 @@ final class GroupStore {
         removedMemberships.removeAll()
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
+        unsolicitedInviterByGroupID.removeAll()
         pendingKeyDeliveriesByGroupID.removeAll()
         AppSupportFileStore.drainPendingWrites()
         if let fileURL = fileStore.fileURL {
@@ -946,6 +1000,11 @@ final class GroupStore {
             .filter { validGroupIDs.contains($0) }
             .map { $0.hexEncodedString() }
             .sorted()
+        var encodedUnsolicitedInviters: [String: String] = [:]
+        for (groupID, inviterFP) in unsolicitedInviterByGroupID
+        where validGroupIDs.contains(groupID) && !locallyParticipatedGroupIDs.contains(groupID) && !inviterFP.isEmpty {
+            encodedUnsolicitedInviters[groupID.hexEncodedString()] = inviterFP
+        }
         var encodedPendingDeliveries: [String: [String: PendingKeyDelivery]] = [:]
         for (groupID, map) in pendingKeyDeliveriesByGroupID where validGroupIDs.contains(groupID) && !map.isEmpty {
             encodedPendingDeliveries[groupID.hexEncodedString()] = map
@@ -956,6 +1015,7 @@ final class GroupStore {
             groups: groups,
             verifiedMemberBindingsByGroupHex: encodedBindings,
             locallyParticipatedGroupHexes: participatedHexes,
+            unsolicitedInviterByGroupHex: encodedUnsolicitedInviters,
             pendingKeyDeliveriesByGroupHex: encodedPendingDeliveries
         )
     }
@@ -1114,6 +1174,7 @@ final class GroupStore {
                     removedMemberships: [RemovedMembership],
                     verifiedBindings: [Data: [String: VerifiedMemberNostrBinding]],
                     participatedIDs: Set<Data>,
+                    unsolicitedInviters: [Data: String],
                     pendingDeliveries: [Data: [String: PendingKeyDelivery]],
                     encryptionKey: SymmetricKey?,
                     migratedFromPlaintext: Bool
@@ -1190,6 +1251,12 @@ final class GroupStore {
                             decodedParticipated.insert(gid)
                         }
                     }
+                    var decodedInviters: [Data: String] = [:]
+                    for (groupHex, inviterFP) in envelope.unsolicitedInviterByGroupHex where !inviterFP.isEmpty {
+                        if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                            decodedInviters[gid] = inviterFP
+                        }
+                    }
                     var decodedPending: [Data: [String: PendingKeyDelivery]] = [:]
                     for (groupHex, map) in envelope.pendingKeyDeliveriesByGroupHex {
                         if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
@@ -1201,6 +1268,7 @@ final class GroupStore {
                         removedMemberships: envelope.removedMemberships,
                         verifiedBindings: decodedBindings,
                         participatedIDs: decodedParticipated,
+                        unsolicitedInviters: decodedInviters,
                         pendingDeliveries: decodedPending,
                         encryptionKey: loadedSymKey,
                         migratedFromPlaintext: migrated
@@ -1216,7 +1284,7 @@ final class GroupStore {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let unsolicitedInviters, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
                     }
@@ -1234,6 +1302,8 @@ final class GroupStore {
                         }
                         if participatedIDs.contains(group.groupID) {
                             self.locallyParticipatedGroupIDs.insert(group.groupID)
+                        } else if let inviterFP = unsolicitedInviters[group.groupID] {
+                            self.unsolicitedInviterByGroupID[group.groupID] = inviterFP
                         }
                         if let groupPending = pendingDeliveries[group.groupID] {
                             self.pendingKeyDeliveriesByGroupID[group.groupID] = groupPending
@@ -1297,6 +1367,12 @@ final class GroupStore {
                 decodedParticipated.insert(gid)
             }
         }
+        var decodedInviters: [Data: String] = [:]
+        for (groupHex, inviterFP) in envelope.unsolicitedInviterByGroupHex where !inviterFP.isEmpty {
+            if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                decodedInviters[gid] = inviterFP
+            }
+        }
         var decodedPending: [Data: [String: PendingKeyDelivery]] = [:]
         for (groupHex, map) in envelope.pendingKeyDeliveriesByGroupHex {
             if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
@@ -1318,6 +1394,8 @@ final class GroupStore {
                 }
                 if decodedParticipated.contains(group.groupID) {
                     locallyParticipatedGroupIDs.insert(group.groupID)
+                } else if let inviterFP = decodedInviters[group.groupID] {
+                    unsolicitedInviterByGroupID[group.groupID] = inviterFP
                 }
                 if let groupPending = decodedPending[group.groupID] {
                     pendingKeyDeliveriesByGroupID[group.groupID] = groupPending

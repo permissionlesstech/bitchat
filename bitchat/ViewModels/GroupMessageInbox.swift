@@ -123,7 +123,10 @@ final class GroupMessageInbox {
         guard plaintext.senderSigningKey != context.mySigningPublicKey() else { return true }
         // Honor /block inside groups too: drop display + notification for a
         // blocked member, consistent with every other inbound path.
-        guard !context.isFingerprintBlocked(member.fingerprint) else {
+        let isVerifiedNostrBlocked = context.groupStore
+            .verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member)
+            .map { context.isNostrPubkeyBlocked($0) } ?? false
+        guard !context.isFingerprintBlocked(member.fingerprint), !isVerifiedNostrBlocked else {
             SecureLogger.debug("Dropping group message from blocked member", category: .security)
             return true
         }
@@ -344,8 +347,13 @@ private extension GroupMessageInbox {
         guard let context else { return }
         let myFingerprint = context.myNoiseFingerprint()
         let target = SyncTarget(groupID: group.groupID, adminFingerprint: adminFP)
+        let isAdminNostrBlocked = group.members
+            .first(where: { $0.fingerprint == target.adminFingerprint })
+            .flatMap { context.groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: $0) }
+            .map { context.isNostrPubkeyBlocked($0) } ?? false
         guard !myFingerprint.isEmpty,
-              !context.isFingerprintBlocked(target.adminFingerprint) else {
+              !context.isFingerprintBlocked(target.adminFingerprint),
+              !isAdminNostrBlocked else {
             return
         }
         if !bypassCooldown,

@@ -77,6 +77,9 @@ extension ChatMediaTransferCoordinator {
             abortInactiveGroupTransfer(peerID: peerID, messageID: messageID)
             return
         }
+        if peerID.isGroup {
+            context.markGroupLocallyParticipated(peerID)
+        }
         // Groups and remote (non-BLE-reachable) 1:1 DMs upload AES-256-GCM
         // encrypted blobs to Blossom and transmit the key+hash descriptor
         // inside the E2EE Nostr / GroupCrypto message envelope.

@@ -51,6 +51,8 @@ protocol ChatGroupContext: AnyObject {
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String?
     /// Whether the user has blocked the identity with this Noise fingerprint.
     func isFingerprintBlocked(_ fingerprint: String) -> Bool
+    /// Whether the user has blocked this 64-hex Nostr public key.
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool
 
     // MARK: Transport
     func isNostrDMRelayConnected() -> Bool
@@ -123,6 +125,7 @@ extension ChatGroupContext {
     func myNostrPubkeyHex() -> String? { nil }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool { false }
     func isNostrDMRelayConnected() -> Bool { true }
     func sendGroupStateViaNostrConfirmed(
         _ payload: Data,
@@ -286,7 +289,39 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func isFingerprintBlocked(_ fingerprint: String) -> Bool {
-        identityManager.isBlocked(fingerprint: fingerprint)
+        guard !fingerprint.isEmpty else { return false }
+        if identityManager.isBlocked(fingerprint: fingerprint)
+            || identityManager.getSocialIdentity(for: fingerprint)?.isBlocked == true {
+            return true
+        }
+        let blockedNostr = identityManager.getBlockedNostrPubkeys()
+        guard !blockedNostr.isEmpty else { return false }
+        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey),
+           blockedNostr.contains(hex) {
+            return true
+        }
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex),
+           blockedNostr.contains(hex) {
+            return true
+        }
+        let shortID = PeerID(str: String(fingerprint.prefix(16)))
+        if let authenticatedSigningKey = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+            .first(where: { $0.fingerprint == fingerprint })?.signingPublicKey {
+            for bindings in groupStore.verifiedMemberBindingsByGroupID.values {
+                if let binding = bindings[fingerprint],
+                   binding.signingKey == authenticatedSigningKey,
+                   blockedNostr.contains(binding.nostrPubkeyHex) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool {
+        identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
     }
 
     /// Group state rides both the mesh's Noise sessions and Nostr gift-wraps.

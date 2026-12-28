@@ -53,6 +53,7 @@ protocol CommandContextProvider: AnyObject {
     /// A /block or /unblock by name changed which geohash participants are
     /// hidden; the roster re-filters instead of waiting for its timer.
     func geohashBlockListDidChange()
+    func didUpdateBlockedPeers()
     func resolvePeerFingerprint(for peerID: PeerID) -> String?
     var usesUnifiedBlockTargetResolution: Bool { get }
     func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)?
@@ -167,6 +168,8 @@ extension CommandContextProvider {
     }
 
     func blockedPeerNicknames() -> [String] { [] }
+
+    func didUpdateBlockedPeers() {}
 
     func blockUser(_: PeerID, nickname _: String) -> String? { nil }
 
@@ -489,6 +492,7 @@ final class CommandProcessor {
                     fallbackNoiseKey: fallbackNoiseKey,
                     identityManager: identityManager
                 )
+                contextProvider?.didUpdateBlockedPeers()
                 return .success(message: String(format: String(localized: "command.block.already", defaultValue: "%@ is already blocked", comment: "Reply when /block targets an already-blocked nickname"), locale: .current, nickname))
             }
             if contextProvider?.blockUser(peerID, nickname: nickname) == nil {
@@ -505,6 +509,7 @@ final class CommandProcessor {
                     identityManager: identityManager
                 )
                 meshArchive?.purgeArchivedPublicMessages(from: peerID)
+                contextProvider?.didUpdateBlockedPeers()
             }
             return .success(message: String(format: String(localized: "command.block.done", defaultValue: "blocked %@. you will no longer see their messages", comment: "Confirmation after blocking a mesh peer"), locale: .current, nickname))
         }
@@ -852,7 +857,7 @@ final class CommandProcessor {
         return false
     }
 
-    fileprivate static func fallbackNoiseKey(
+    static func fallbackNoiseKey(
         for peerID: PeerID,
         fingerprint: String,
         identityManager: SecureIdentityStateManagerProtocol
@@ -891,7 +896,7 @@ final class CommandProcessor {
 
     /// Marks the peer's social identity as blocked and clears any associated
     /// favorite relationship (including `theyFavoritedUs` / mutual state).
-    fileprivate static func markIdentityBlockedAndClearFavorites(
+    static func markIdentityBlockedAndClearFavorites(
         fingerprint: String,
         nickname: String,
         fallbackNoiseKey: Data?,
@@ -939,7 +944,7 @@ final class CommandProcessor {
     /// Unblocks the Noise identity, clears any remaining favorite-linked Nostr
     /// block, and notifies observers when `setBlocked(false)` removed an
     /// associated Nostr key directly.
-    fileprivate static func unblockIdentityAndAssociatedNostr(
+    static func unblockIdentityAndAssociatedNostr(
         fingerprint: String,
         identityManager: SecureIdentityStateManagerProtocol,
         performUnblock: () -> Void
@@ -1144,9 +1149,29 @@ extension ChatViewModel {
 
     func resolvePeerFingerprint(for peerID: PeerID) -> String? {
         guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup else { return nil }
-        return unifiedPeerService.getFingerprint(for: peerID)
+        if let direct = unifiedPeerService.getFingerprint(for: peerID)
             ?? getFingerprint(for: peerID)
-            ?? peerID.noiseKey?.sha256Fingerprint()
+            ?? peerID.noiseKey?.sha256Fingerprint() {
+            return direct
+        }
+        if peerID.isShort {
+            let prefix = peerID.bare.lowercased()
+            var matches = Set(
+                identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).map(\.fingerprint)
+            )
+            let myFP = myNoiseFingerprint()
+            for group in groupStore.groups {
+                let originatorFP = groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID)
+                    ?? group.creatorFingerprint
+                if originatorFP != myFP, originatorFP.lowercased().hasPrefix(prefix) {
+                    matches.insert(originatorFP)
+                }
+            }
+            if matches.count == 1 {
+                return matches.first
+            }
+        }
+        return nil
     }
 
     var usesUnifiedBlockTargetResolution: Bool { true }
@@ -1213,6 +1238,21 @@ extension ChatViewModel {
                 ?? meshService.peerNickname(peerID: peerID)?.trimmedOrNilIfEmpty
             let candidateNick = (rawSender == "Unknown") ? "" : (rawSender ?? "")
             recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: candidateNick)
+        }
+        let myFingerprint = myNoiseFingerprint()
+        for group in groupStore.groups {
+            let originatorFP = groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID)
+                ?? group.creatorFingerprint
+            for member in group.members where member.fingerprint != myFingerprint {
+                let shortPeerID = PeerID(str: String(member.fingerprint.prefix(16)))
+                let cryptoNoiseKey = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+                    .first(where: { $0.fingerprint == member.fingerprint })?.publicKey
+                guard cryptoNoiseKey != nil || member.fingerprint == originatorFP else { continue }
+                let candidatePeerID = cryptoNoiseKey.flatMap {
+                    $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? PeerID(hexData: $0) : nil
+                } ?? shortPeerID
+                recordCandidate(peerID: candidatePeerID, fingerprint: member.fingerprint, rawNickname: member.nickname)
+            }
         }
         if includeBlocked {
             for social in identityManager.getBlockedSocialIdentities() where social.isBlocked {
@@ -1315,10 +1355,15 @@ extension ChatViewModel {
         _ = unifiedPeerService.setBlocked(peerID, blocked: true)
         (meshService as? MeshPublicArchiving)?.purgeArchivedPublicMessages(from: peerID)
         nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+        _ = groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers()
         syncDirectNostrRoutes()
         unifiedPeerService.refreshPeers()
         handleTriBandPeerBlocked(peerID)
         return fingerprint
+    }
+
+    func didUpdateBlockedPeers() {
+        pruneUnsolicitedGroupsFromBlockedPeers()
     }
 
     @discardableResult

@@ -2605,3 +2605,250 @@ struct ChatViewModelOpenReplyIdentityTests {
         #expect(viewModel.privateChats[peerA]?.contains { $0.content == "Reply intended for B" } != true)
     }
 }
+
+struct ChatViewModelGroupCreatorBlockCleanupTests {
+    private struct PeerFixture {
+        let noiseKey: Data
+        let fingerprint: String
+        let shortPeerID: PeerID
+        let signingKey: Curve25519.Signing.PrivateKey
+        let nickname: String
+
+        init(seed: UInt8, nickname: String) {
+            self.noiseKey = Data(repeating: seed, count: 32)
+            self.fingerprint = noiseKey.sha256Fingerprint()
+            self.shortPeerID = PeerID(publicKey: noiseKey)
+            self.signingKey = Curve25519.Signing.PrivateKey()
+            self.nickname = nickname
+        }
+
+        func member(nostrPubkeyHex: String? = nil) -> GroupMember {
+            GroupMember(
+                fingerprint: fingerprint,
+                signingKey: signingKey.publicKey.rawRepresentation,
+                nickname: nickname,
+                nostrPubkeyHex: nostrPubkeyHex
+            )
+        }
+
+        func sign(_ data: Data) -> Data? {
+            try? signingKey.signature(for: data)
+        }
+    }
+
+    @MainActor
+    private func deliverUnsolicitedInvite(
+        from creator: PeerFixture,
+        creatorNostrHex: String? = nil,
+        groupSeed: UInt8,
+        name: String,
+        to viewModel: ChatViewModel,
+        transport: MockTransport
+    ) throws -> BitchatGroup {
+        let meMember = GroupMember(
+            fingerprint: viewModel.myNoiseFingerprint(),
+            signingKey: viewModel.mySigningPublicKey(),
+            nickname: viewModel.nickname
+        )
+        let groupID = Data(repeating: groupSeed, count: BitchatGroup.groupIDLength)
+        let key = Data(repeating: groupSeed &+ 1, count: BitchatGroup.keyLength)
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: name,
+            epoch: 1,
+            members: [creator.member(nostrPubkeyHex: creatorNostrHex), meMember],
+            creatorFingerprint: creator.fingerprint
+        )
+        let payload = try #require(GroupStatePayload.makeSigned(group: group, key: key, sign: creator.sign)?.encode())
+        transport.peerFingerprints[creator.shortPeerID] = creator.fingerprint
+        transport.peerNicknames[creator.shortPeerID] = creator.nickname
+        viewModel.groupCoordinator.handleGroupInvitePayload(from: creator.shortPeerID, payload: payload)
+        return group
+    }
+
+    @Test("Blocking a creator via UI action or /block frees unsolicited group slots and cleans up inbox state")
+    @MainActor
+    func blockViaUIAndSlashCommandFreesUnsolicitedSlotsEvenAfterDisconnect() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let uiSpammer = PeerFixture(seed: 0x31, nickname: "uispam")
+            let cmdSpammer = PeerFixture(seed: 0x32, nickname: "cmdspam")
+            let extraSpammerA = PeerFixture(seed: 0x33, nickname: "extA")
+            let extraSpammerB = PeerFixture(seed: 0x34, nickname: "extB")
+            let friend = PeerFixture(seed: 0x35, nickname: "ally")
+
+            // Fill all 8 unsolicited slots across 4 creators (2 each).
+            let uiGroup1 = try deliverUnsolicitedInvite(from: uiSpammer, groupSeed: 0x11, name: "ui-1", to: viewModel, transport: transport)
+            let uiGroup2 = try deliverUnsolicitedInvite(from: uiSpammer, groupSeed: 0x12, name: "ui-2", to: viewModel, transport: transport)
+            let cmdGroup1 = try deliverUnsolicitedInvite(from: cmdSpammer, groupSeed: 0x21, name: "cmd-1", to: viewModel, transport: transport)
+            let cmdParticipated = try deliverUnsolicitedInvite(from: cmdSpammer, groupSeed: 0x22, name: "cmd-active", to: viewModel, transport: transport)
+            _ = try deliverUnsolicitedInvite(from: extraSpammerA, groupSeed: 0x31, name: "ext-a1", to: viewModel, transport: transport)
+            _ = try deliverUnsolicitedInvite(from: extraSpammerA, groupSeed: 0x32, name: "ext-a2", to: viewModel, transport: transport)
+            _ = try deliverUnsolicitedInvite(from: extraSpammerB, groupSeed: 0x41, name: "ext-b1", to: viewModel, transport: transport)
+            _ = try deliverUnsolicitedInvite(from: extraSpammerB, groupSeed: 0x42, name: "ext-b2", to: viewModel, transport: transport)
+            #expect(viewModel.groupStore.groups.count == BitchatGroup.maxTotalUnsolicitedGroups)
+
+            // Deliver a spam message + pin/mute/timer into uiGroup1 to verify full inbox teardown.
+            let uiGroup1Key = try #require(viewModel.groupStore.key(forGroupID: uiGroup1.groupID))
+            let spamMsg = try GroupCrypto.sealMessage(
+                content: "buy coins",
+                messageID: "spam-msg-1",
+                senderNickname: uiSpammer.nickname,
+                senderSigningKey: uiSpammer.signingKey.publicKey.rawRepresentation,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: uiGroup1.groupID,
+                epoch: 1,
+                key: uiGroup1Key,
+                sign: uiSpammer.sign
+            )
+            viewModel.isAppActive = false
+            viewModel.groupCoordinator.handleGroupMessagePayload(spamMsg, timestamp: Date())
+            viewModel.encryptedHistoryStore.setTimer(.hours24, for: uiGroup1.peerID)
+            InboxPinnedChats.toggle(uiGroup1.peerID.id)
+            InboxMutedChats.toggle(uiGroup1.peerID.id)
+            defer {
+                InboxPinnedChats.unpin(uiGroup1.peerID.id)
+                InboxMutedChats.unmute(uiGroup1.peerID.id)
+            }
+            #expect(viewModel.privateChats[uiGroup1.peerID]?.count == 1)
+            #expect(viewModel.unreadPrivateMessages.contains(uiGroup1.peerID))
+
+            // Both spammers walk out of BLE range before the user blocks them.
+            transport.peerFingerprints.removeValue(forKey: uiSpammer.shortPeerID)
+            transport.peerNicknames.removeValue(forKey: uiSpammer.shortPeerID)
+            transport.peerFingerprints.removeValue(forKey: cmdSpammer.shortPeerID)
+            transport.peerNicknames.removeValue(forKey: cmdSpammer.shortPeerID)
+
+            // 1. UI block action (`blockMeshPeer`) cleans up both unsolicited groups from uiSpammer.
+            viewModel.blockMeshPeer(peerID: uiSpammer.shortPeerID, displayName: uiSpammer.nickname)
+            #expect(viewModel.identityManager.isBlocked(fingerprint: uiSpammer.fingerprint))
+            #expect(viewModel.groupStore.group(withID: uiGroup1.groupID) == nil)
+            #expect(viewModel.groupStore.group(withID: uiGroup2.groupID) == nil)
+            #expect(viewModel.privateChats[uiGroup1.peerID] == nil)
+            #expect(!viewModel.unreadPrivateMessages.contains(uiGroup1.peerID))
+            #expect(viewModel.encryptedHistoryStore.timer(for: uiGroup1.peerID) == .off)
+            #expect(!InboxPinnedChats.isPinned(uiGroup1.peerID.id))
+            #expect(!InboxMutedChats.isMuted(uiGroup1.peerID.id))
+
+            // Friend invite now succeeds into one of the freed unsolicited slots.
+            let friendJoined = try deliverUnsolicitedInvite(from: friend, groupSeed: 0x51, name: "friend-crew", to: viewModel, transport: transport)
+            #expect(viewModel.groupStore.group(withID: friendJoined.groupID) != nil)
+
+            // 2. Participate in `cmd-active`, then run `/block @cmdspam` while cmdSpammer is offline:
+            //    unsolicited `cmd-1` is removed, while participated `cmd-active` stays!
+            viewModel.groupCoordinator.sendGroupMessage("staying here", to: cmdParticipated.peerID)
+            #expect(viewModel.groupStore.isLocallyParticipated(groupID: cmdParticipated.groupID))
+
+            let slashResult = viewModel.commandProcessor.process("/block @\(cmdSpammer.nickname)")
+            if case .error(let err) = slashResult {
+                Issue.record("Expected /block @\(cmdSpammer.nickname) to succeed offline, got error: \(err)")
+            }
+            #expect(viewModel.identityManager.isBlocked(fingerprint: cmdSpammer.fingerprint))
+            #expect(viewModel.groupStore.group(withID: cmdGroup1.groupID) == nil)
+            #expect(viewModel.groupStore.group(withID: cmdParticipated.groupID) != nil)
+        }
+    }
+
+    @Test("Blocking a Nostr identity via UI, /block, or Feed WoT leaves unsolicited groups bound to that Nostr key")
+    @MainActor
+    func nostrBlocksLeaveBoundUnsolicitedGroupsAcrossEntryPoints() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+
+            // Path A: Spammer with a learned Nostr route blocked via `blockGeohashUser`.
+            let routeSpammer = PeerFixture(seed: 0x61, nickname: "routespam")
+            let routeNostr = try NostrIdentity.generate()
+            #expect(viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeSpammer.noiseKey,
+                nostrPubkey: routeNostr.publicKeyHex,
+                nickname: routeSpammer.nickname
+            ))
+            let routeGroup = try deliverUnsolicitedInvite(
+                from: routeSpammer,
+                groupSeed: 0x71,
+                name: "route-spam",
+                to: viewModel,
+                transport: transport
+            )
+            #expect(viewModel.groupStore.group(withID: routeGroup.groupID) != nil)
+
+            viewModel.blockGeohashUser(
+                pubkeyHexLowercased: routeNostr.publicKeyHex,
+                displayName: routeSpammer.nickname
+            )
+            #expect(viewModel.groupStore.group(withID: routeGroup.groupID) == nil)
+
+            // Path B: Spammer who proved their Nostr key inside a group message (`SignedNostrBinding`),
+            // blocked via geohash `/block` (`geohashBlockListDidChange`).
+            let bindingSpammer = PeerFixture(seed: 0x62, nickname: "bindingspam")
+            let bindingNostr = try NostrIdentity.generate()
+            let bindingGroup = try deliverUnsolicitedInvite(
+                from: bindingSpammer,
+                groupSeed: 0x72,
+                name: "binding-spam",
+                to: viewModel,
+                transport: transport
+            )
+            let bindingKey = try #require(viewModel.groupStore.key(forGroupID: bindingGroup.groupID))
+            let proof = try #require(GroupCrypto.makeSignedNostrBinding(
+                senderSigningKey: bindingSpammer.signingKey.publicKey.rawRepresentation,
+                nostrIdentity: bindingNostr,
+                signWithEd25519: bindingSpammer.sign
+            ))
+            let boundMsg = try GroupCrypto.sealMessage(
+                content: "hello from nostr",
+                messageID: "bound-msg-1",
+                senderNickname: bindingSpammer.nickname,
+                senderSigningKey: bindingSpammer.signingKey.publicKey.rawRepresentation,
+                senderNostrBinding: proof,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: bindingGroup.groupID,
+                epoch: 1,
+                key: bindingKey,
+                sign: bindingSpammer.sign
+            )
+            viewModel.groupCoordinator.handleGroupMessagePayload(boundMsg, timestamp: Date())
+            #expect(viewModel.groupStore.group(withID: bindingGroup.groupID) != nil)
+
+            viewModel.identityManager.setNostrBlocked(bindingNostr.publicKeyHex, isBlocked: true)
+            viewModel.geohashBlockListDidChange()
+            #expect(viewModel.groupStore.group(withID: bindingGroup.groupID) == nil)
+
+            // Path C: Spammer advertising a Nostr key in signed invite routing,
+            // blocked via Feed WoT (`blockedUsersDidChangeNotification`).
+            let feedSpammer = PeerFixture(seed: 0x63, nickname: "feedspam")
+            let feedNostr = try NostrIdentity.generate()
+            let feedGroup = try deliverUnsolicitedInvite(
+                from: feedSpammer,
+                creatorNostrHex: feedNostr.publicKeyHex.lowercased(),
+                groupSeed: 0x73,
+                name: "feed-spam",
+                to: viewModel,
+                transport: transport
+            )
+            #expect(viewModel.groupStore.group(withID: feedGroup.groupID) != nil)
+
+            viewModel.identityManager.setNostrBlocked(feedNostr.publicKeyHex, isBlocked: true)
+            NotificationCenter.default.post(
+                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil
+            )
+            let feedCleaned = await TestHelpers.waitUntil(
+                { viewModel.groupStore.group(withID: feedGroup.groupID) == nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(feedCleaned)
+
+            // Subsequent invite from that Nostr-blocked creator is also dropped on arrival.
+            let secondAttempt = try deliverUnsolicitedInvite(
+                from: feedSpammer,
+                creatorNostrHex: feedNostr.publicKeyHex.lowercased(),
+                groupSeed: 0x74,
+                name: "feed-spam-2",
+                to: viewModel,
+                transport: transport
+            )
+            #expect(viewModel.groupStore.group(withID: secondAttempt.groupID) == nil)
+        }
+    }
+}

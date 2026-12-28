@@ -888,6 +888,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+                self?.pruneUnsolicitedGroupsFromBlockedPeers()
             }
             .store(in: &cancellables)
 

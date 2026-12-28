@@ -218,6 +218,7 @@ extension ChatViewModel {
                 capture: capture
             )
         case .group(let groupID, let peers):
+            groupStore.markLocallyParticipated(groupID: groupID)
             return PTTLiveVoiceSession(
                 sendPacket: { packet in
                     for peerID in peers {
@@ -268,6 +269,9 @@ extension ChatViewModel {
 
     @MainActor
     func enqueueMediaMessage(content: String, targetPeer: PeerID?) -> BitchatMessage {
+        if let groupID = targetPeer?.groupIDData {
+            groupStore.markLocallyParticipated(groupID: groupID)
+        }
         let message = mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
         if let targetPeer {
             privateConversationCoordinator.maybeExchangeNostrRouteOverNoise(with: targetPeer)

@@ -1091,4 +1091,91 @@ struct GroupStoreTests {
         #expect(r2.group.adminFingerprints == [creator.fingerprint])
         #expect(!r2.group.crewModeEnabled)
     }
+
+    @Test func unsolicitedInviterQuotaPreventsCoAdminFakeCreatorBypassAndPersists() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
+        let me = makeMember(seed: 0x01, nickname: "me")
+        let spammerCoAdmin = makeMember(seed: 0x99, nickname: "spammer")
+        let key = Data(repeating: 0x55, count: BitchatGroup.keyLength)
+
+        // Spammer signs unsolicited invites under distinct fake creator fingerprints.
+        for idx in 0..<4 {
+            let fakeCreator = makeMember(seed: UInt8(0x10 + idx), nickname: "fake-\(idx)")
+            let group = BitchatGroup(
+                groupID: Data(repeating: UInt8(0xA0 + idx), count: BitchatGroup.groupIDLength),
+                name: "spam-\(idx)",
+                epoch: 1,
+                members: [fakeCreator, spammerCoAdmin, me],
+                creatorFingerprint: fakeCreator.fingerprint,
+                adminFingerprints: [fakeCreator.fingerprint, spammerCoAdmin.fingerprint]
+            )
+            let accepted = store.upsert(
+                group,
+                key: key,
+                isUnsolicitedInvite: true,
+                inviterFingerprint: spammerCoAdmin.fingerprint
+            )
+            #expect(accepted == (idx < BitchatGroup.maxUnsolicitedGroupsPerCreator))
+        }
+
+        #expect(store.groups.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        let firstID = store.groups[0].groupID
+        let secondID = store.groups[1].groupID
+        #expect(store.unsolicitedInviterFingerprint(forGroupID: firstID) == spammerCoAdmin.fingerprint)
+        #expect(store.unsolicitedInviterFingerprint(forGroupID: secondID) == spammerCoAdmin.fingerprint)
+
+        // Reloading from disk preserves unsolicitedInviterFingerprint (sync + async).
+        AppSupportFileStore.drainPendingWrites()
+        let reloadedSync = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
+        #expect(reloadedSync.unsolicitedInviterFingerprint(forGroupID: firstID) == spammerCoAdmin.fingerprint)
+
+        let reloadedAsync = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: false
+        )
+        #expect(await reloadedAsync.waitForInboundState())
+        #expect(reloadedAsync.unsolicitedInviterFingerprint(forGroupID: secondID) == spammerCoAdmin.fingerprint)
+
+        // Local participation clears unsolicited status and frees an unsolicited slot.
+        store.markLocallyParticipated(groupID: firstID)
+        #expect(store.isLocallyParticipated(groupID: firstID))
+        #expect(store.unsolicitedInviterFingerprint(forGroupID: firstID) == nil)
+
+        let extraCreator = makeMember(seed: 0x30, nickname: "fake-extra")
+        let extraGroup = BitchatGroup(
+            groupID: Data(repeating: 0xE1, count: BitchatGroup.groupIDLength),
+            name: "spam-extra",
+            epoch: 1,
+            members: [extraCreator, spammerCoAdmin, me],
+            creatorFingerprint: extraCreator.fingerprint,
+            adminFingerprints: [extraCreator.fingerprint, spammerCoAdmin.fingerprint]
+        )
+        #expect(store.upsert(
+            extraGroup,
+            key: key,
+            isUnsolicitedInvite: true,
+            inviterFingerprint: spammerCoAdmin.fingerprint
+        ))
+    }
 }
