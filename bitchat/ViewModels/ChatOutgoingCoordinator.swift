@@ -70,8 +70,6 @@ final class ChatOutgoingCoordinator {
         self.context = context
     }
 
-    func resetForPanic() {}
-
     /// Returns true once the command or message has been handed off locally.
     /// Transport acknowledgements are tracked separately.
     @discardableResult
@@ -79,9 +77,7 @@ final class ChatOutgoingCoordinator {
         guard let trimmed = content.trimmedOrNilIfEmpty, let context else { return false }
 
         if content.hasPrefix("/") {
-            Task { @MainActor [weak self] in
-                self?.context?.handleCommand(content)
-            }
+            context.handleCommand(content)
             return true
         }
 
