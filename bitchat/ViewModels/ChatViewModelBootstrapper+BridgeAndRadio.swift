@@ -422,19 +422,44 @@ extension ChatViewModelBootstrapper {
 
     func registerObservers() {
         guard let viewModel else { return }
-        NotificationCenter.default.addObserver(
-            viewModel,
-            selector: #selector(ChatViewModel.handleFavoriteStatusChanged(_:)),
-            name: .favoriteStatusChanged,
-            object: nil
-        )
+        Self.subscribeFavoriteStatusChanges(for: viewModel)
+            .store(in: &viewModel.cancellables)
+        Self.subscribePeerStatusUpdates(for: viewModel)
+            .store(in: &viewModel.cancellables)
+    }
 
-        NotificationCenter.default.addObserver(
-            viewModel,
-            selector: #selector(ChatViewModel.handlePeerStatusUpdate(_:)),
-            name: .peerStatusUpdated,
-            object: nil
-        )
+    private nonisolated static func subscribeFavoriteStatusChanges(
+        for viewModel: ChatViewModel
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: .favoriteStatusChanged)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        viewModel?.handleFavoriteStatusChanged()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        viewModel?.handleFavoriteStatusChanged()
+                    }
+                }
+            }
+    }
+
+    private nonisolated static func subscribePeerStatusUpdates(
+        for viewModel: ChatViewModel
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: .peerStatusUpdated)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        viewModel?.handlePeerStatusUpdate()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        viewModel?.handlePeerStatusUpdate()
+                    }
+                }
+            }
     }
 }
 
