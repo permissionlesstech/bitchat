@@ -9,6 +9,7 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
@@ -404,6 +405,77 @@ struct IdentityCacheStrangerBoundTests {
         // A vouch record and the signing key it came with are kept.
         #expect(holdsEverythingAbout(vouchee, nickname: "peer", nextLaunch))
         #expect(nextLaunch.isVouched(fingerprint: vouchee.fingerprint))
+    }
+
+    @Test("Devices that an earlier build saved are removed when history is cleared during its first read")
+    @MainActor
+    func savedStrangersAreRemovedWhenHistoryIsClearedDuringItsFirstRead() async throws {
+        let keychain = MockKeychain()
+        _ = SecureIdentityStateManager(keychain)
+        let stranger = Peer()
+        var saved = IdentityCache()
+        saved.cryptographicIdentities[stranger.fingerprint] = CryptographicIdentity(
+            fingerprint: stranger.fingerprint,
+            publicKey: stranger.noiseKey,
+            signingPublicKey: stranger.signingKey,
+            firstSeen: Date()
+        )
+        try store(saved, in: keychain)
+        let manager = SecureIdentityStateManager(keychain)
+
+        let suiteName = "identity-cache-cleared-history-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The first read of the saved history stays in flight until the gate
+        // opens. The deadline only keeps a failure from blocking the queue
+        // that every history store reads on.
+        let readGate = DispatchSemaphore(value: 0)
+        defer { readGate.signal() }
+        let history = EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: directory.appendingPathComponent("history.enc"),
+            persistenceEnabledProvider: { true },
+            readData: { _ in
+                _ = readGate.wait(timeout: .now() + TestConstants.settleTimeout)
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+        )
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: manager,
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            encryptedHistoryStore: history,
+            panicMediaWipe: {}
+        )
+        #expect(viewModel.isInitialPrivateHistoryRestorePending)
+
+        // History is cleared, as on a switch to Stealth Mode, and the read
+        // comes back while that happens: after the store has said that no
+        // read is in flight, and before the clear returns.
+        withObservationTracking {
+            _ = history.hasPendingTimerLoad
+        } onChange: {
+            readGate.signal()
+        }
+        history.clearPersistedHistory()
+        // The restore has not been told yet, so a private chat may still name the stranger.
+        #expect(viewModel.isInitialPrivateHistoryRestorePending)
+        #expect(try storedCache(in: keychain).cryptographicIdentities[stranger.fingerprint] != nil)
+
+        let restoreSettled = await TestHelpers.waitUntil(
+            { !viewModel.isInitialPrivateHistoryRestorePending },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(restoreSettled)
+        let removed = await TestHelpers.waitUntil({
+            (try? storedCache(in: keychain))?.cryptographicIdentities[stranger.fingerprint] == nil
+        }, timeout: TestConstants.settleTimeout)
+        #expect(removed)
     }
 
     @Test("The time a contact was first heard is not written")

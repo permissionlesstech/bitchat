@@ -524,7 +524,9 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
     @ObservationIgnored var isRestoringPersistedHistory = false
-    @ObservationIgnored var isInitialPrivateHistoryRestorePending = false
+    /// Observed, because the identity store waits for the first restore to
+    /// end, and a read that was cancelled ends it without any other change.
+    var isInitialPrivateHistoryRestorePending = false
     /// Generation counter bumped whenever private history or its companion state
     /// (read receipts, timers, push-handoff ACKs) mutates, so silent background
     /// wakes with zero changes skip re-sealing the history archive.

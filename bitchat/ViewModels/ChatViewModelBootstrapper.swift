@@ -311,6 +311,7 @@ extension ChatViewModelBootstrapper {
             _ = viewModel.groupStore.groups
             _ = viewModel.groupStore.hasCompleteRosterState
             _ = viewModel.conversations.conversationIDs
+            _ = viewModel.isInitialPrivateHistoryRestorePending
             _ = viewModel.encryptedHistoryStore.timers
             _ = viewModel.encryptedHistoryStore.isLoadInFlight
             _ = viewModel.encryptedHistoryStore.isLoadUnavailable
