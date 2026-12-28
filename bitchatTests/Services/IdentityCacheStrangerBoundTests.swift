@@ -390,6 +390,44 @@ struct IdentityCacheStrangerBoundTests {
         }
     }
 
+    @Test("A group member is saved while local history is on, whatever the group's timer is")
+    @MainActor
+    func groupMembersAreSavedWithTheRosterWhateverTheTimer() throws {
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain)
+        let suiteName = "identity-cache-group-member-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: manager,
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            panicMediaWipe: {}
+        )
+        let member = Peer()
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x52, count: BitchatGroup.groupIDLength),
+            name: "crew",
+            epoch: 0,
+            members: [GroupMember(fingerprint: member.fingerprint, signingKey: member.signingKey, nickname: "peer")],
+            creatorFingerprint: member.fingerprint
+        )
+        #expect(viewModel.groupStore.upsert(group, key: Data(repeating: 3, count: BitchatGroup.keyLength)))
+        // RAM only covers the group's messages. The group store saves the
+        // roster with this member's fingerprint, signing key and nickname
+        // whatever the timer is, so the identity store keeps the member too.
+        viewModel.encryptedHistoryStore.setTimer(.ephemeral, for: group.peerID)
+        hear(member, on: manager)
+        authenticate(member, on: manager)
+
+        viewModel.syncPeerRelationshipsToIdentityStore()
+
+        #expect(holdsEverythingAbout(member, nickname: "peer", SecureIdentityStateManager(keychain)))
+    }
+
     @Test("A wiped identity store treats a chat partner as a stranger until it is told again that the chat exists")
     @MainActor
     func wipedStoreIsToldAgainWhichPeersHaveARelationship() async throws {

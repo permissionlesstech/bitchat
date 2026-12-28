@@ -26,7 +26,10 @@ extension ChatViewModel {
         }
 
         // Groups and private chats are saved only while local history is on,
-        // and a RAM-only chat is never saved.
+        // and a RAM-only private chat is never saved. A group's timer covers
+        // its messages only: the roster is saved with each member's
+        // fingerprint, signing key and nickname whatever the timer is, so
+        // the members of a RAM-only group are remembered with it.
         let historyIsSaved = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
         for group in groupStore.groups {
             for member in group.members {
