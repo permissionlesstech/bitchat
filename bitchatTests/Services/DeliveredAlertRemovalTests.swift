@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import BitNostrCore
 import Combine
 import Foundation
 import Testing
@@ -369,6 +370,223 @@ struct DeliveredAlertRemovalTests {
         #expect(NotificationService.isPastTimer(content: redacted, deliveredAt: before, expiries: expiries))
         #expect(!NotificationService.isPastTimer(content: own, deliveredAt: after, expiries: expiries))
         #expect(!NotificationService.isPastTimer(content: other, deliveredAt: before, expiries: expiries))
+    }
+
+    /// The push extension files a sender it has no peer ID for under the
+    /// sender's Nostr key, while the chat can have the Noise key of that contact.
+    @Test("The alerts of a contact are also removed under its Nostr key")
+    func contactAlertsAreRemovedUnderNostrKey() {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let peer = PeerID(hexData: TestHelpers.generateRandomData(length: 32))
+        let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+        let extensionThread = NotificationService.directThreadID(for: PeerID(nostr_: nostrKey).id)
+        viewModel.registerNostrKeyMapping(nostrKey, for: peer, syncRoutes: false)
+
+        viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+        viewModel.pruneAllExpiredPrivateMessages()
+        #expect(harness.removals.pastTimers.last?.contains { $0.threadIdentifiers.contains(extensionThread) } == true)
+
+        viewModel.setDisappearingTimer(.ephemeral, for: peer)
+        #expect(harness.removals.removedThreads.contains(extensionThread))
+    }
+
+    /// With previews hidden the push extension leaves an alert in the generic
+    /// thread and names no peer in it. The alert still holds the sealed
+    /// message, which only the account it was sent to can open.
+    @Test("A push alert with hidden previews is removed with the conversation of its sender")
+    func redactedPushAlertIsRemovedWithItsConversation() throws {
+        let sender = try NostrIdentity.generate()
+        let stranger = try NostrIdentity.generate()
+        let account = try NostrIdentity.generate()
+        let alert = try Self.redactedPushAlert(from: sender, to: account)
+        #expect(alert.threadIdentifier == NotificationService.redactedPrivateThreadID)
+        #expect(alert.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(alert.userInfo["peerID"] == nil)
+
+        let ownThreads: Set<String> = [
+            NotificationService.directThreadID(for: PeerID(nostr_: sender.publicKeyHex).id)
+        ]
+        let otherThreads: Set<String> = [
+            NotificationService.directThreadID(for: PeerID(nostr_: stranger.publicKeyHex).id)
+        ]
+        #expect(Self.clearRemoves(alert, threads: ownThreads, accountKey: account.privateKey))
+        #expect(!Self.clearRemoves(alert, threads: otherThreads, accountKey: account.privateKey))
+        // Another key cannot open the message, so it cannot tell whose alert this is.
+        #expect(!Self.clearRemoves(alert, threads: ownThreads, accountKey: stranger.privateKey))
+        #expect(!Self.clearRemoves(alert, threads: ownThreads, accountKey: nil))
+
+        let cutoff = Date()
+        let expiries = [NotificationService.DeliveredAlertExpiry(threadIdentifiers: ownThreads, deliveredBefore: cutoff)]
+        #expect(Self.timerRemoves(alert, deliveredAt: cutoff.addingTimeInterval(-1), expiries: expiries, accountKey: account.privateKey))
+        #expect(!Self.timerRemoves(alert, deliveredAt: cutoff.addingTimeInterval(1), expiries: expiries, accountKey: account.privateKey))
+    }
+
+    @Test("A post that is taken back leaves a newer alert with the same identifier", arguments: [false, true])
+    func postTakenBackLeavesNewerAlert(clearedByPrivacySwitch: Bool) async {
+        let thread = NotificationService.directThreadID(for: "aabbccddeeff00aa")
+        let center = OneAlertPerIdentifierCenter()
+        let generation = NotificationPostGeneration()
+        let postsInFlight = NotificationPostsInFlight()
+
+        // The center has taken the older post, and the post still waits for it.
+        let olderPostedIn = generation.current
+        let olderPost = postsInFlight.begin(Self.catchUpRequest(body: "older", thread: thread).content)
+        let olderDelivery = Task {
+            await NotificationService.deliver(
+                Self.catchUpRequest(body: "older", thread: thread),
+                postedIn: olderPostedIn,
+                to: center,
+                generation: generation,
+                post: olderPost,
+                postsInFlight: postsInFlight
+            )
+        }
+        await center.firstAddIsHeld()
+
+        if clearedByPrivacySwitch {
+            generation.invalidate()
+        } else {
+            postsInFlight.clear(threadIdentifiers: [thread])
+        }
+        center.removeDeliveredNotifications(withIdentifiers: [Self.catchUpIdentifier(thread: thread)])
+
+        // A newer message of the same conversation is posted after the clear.
+        let newerPost = postsInFlight.begin(Self.catchUpRequest(body: "newer", thread: thread).content)
+        await NotificationService.deliver(
+            Self.catchUpRequest(body: "newer", thread: thread),
+            postedIn: generation.current,
+            to: center,
+            generation: generation,
+            post: newerPost,
+            postsInFlight: postsInFlight
+        )
+
+        center.releaseFirstAdd()
+        await olderDelivery.value
+
+        #expect(center.deliveredBody(for: Self.catchUpIdentifier(thread: thread)) == "newer")
+    }
+
+    /// Catch-up posts of one conversation share a request identifier.
+    private nonisolated static func catchUpIdentifier(thread: String) -> String {
+        "private-catchup-\(thread)"
+    }
+
+    private nonisolated static func catchUpRequest(body: String, thread: String) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.body = body
+        content.threadIdentifier = thread
+        return UNNotificationRequest(identifier: catchUpIdentifier(thread: thread), content: content, trigger: nil)
+    }
+
+    /// The alert that the push extension leaves for a message from `sender`
+    /// when previews are hidden.
+    private static func redactedPushAlert(
+        from sender: NostrIdentity,
+        to account: NostrIdentity
+    ) throws -> UNNotificationContent {
+        let giftWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "text",
+            recipientPubkey: account.publicKeyHex,
+            senderIdentity: sender
+        )
+        let suiteName = "delivered-alerts-push-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        let content = UNMutableNotificationContent()
+        content.userInfo = [
+            "event_id": giftWrap.id,
+            "gw": ["p": giftWrap.pubkey, "c": giftWrap.content]
+        ]
+        let decrypted = NotificationServiceProcessor.process(
+            content: content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: account.privateKey
+        )
+        #expect(decrypted?.senderPubkeyHex == sender.publicKeyHex)
+        return content
+    }
+
+    /// Whether a clear of `threads` removes the delivered `alert`.
+    private static func clearRemoves(_ alert: UNNotificationContent, threads: Set<String>, accountKey: Data?) -> Bool {
+        NotificationService.matchesClearedThreads(content: alert, threadIdentifiers: threads)
+    }
+
+    /// Whether a timer pass removes the delivered `alert`.
+    private static func timerRemoves(
+        _ alert: UNNotificationContent,
+        deliveredAt: Date,
+        expiries: [NotificationService.DeliveredAlertExpiry],
+        accountKey: Data?
+    ) -> Bool {
+        NotificationService.isPastTimer(content: alert, deliveredAt: deliveredAt, expiries: expiries)
+    }
+
+    /// A notification center that keeps one delivered alert per request
+    /// identifier, as the system does, and holds the first `add` open after it
+    /// has taken the request.
+    private final class OneAlertPerIdentifierCenter: NotificationCenterPosting, @unchecked Sendable {
+        private let lock = NSLock()
+        private var bodies: [String: String] = [:]
+        private var holdsNextAdd = true
+        private var isHolding = false
+        private var holdWaiter: CheckedContinuation<Void, Never>?
+        private var heldAdd: CheckedContinuation<Void, Never>?
+
+        func deliveredBody(for identifier: String) -> String? {
+            lock.withLock { bodies[identifier] }
+        }
+
+        /// Returns when the center has taken the first request and holds its `add` open.
+        func firstAddIsHeld() async {
+            await withCheckedContinuation { continuation in
+                let alreadyHolding = lock.withLock { () -> Bool in
+                    if isHolding { return true }
+                    holdWaiter = continuation
+                    return false
+                }
+                if alreadyHolding { continuation.resume() }
+            }
+        }
+
+        func releaseFirstAdd() {
+            let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                defer { heldAdd = nil }
+                return heldAdd
+            }
+            continuation?.resume()
+        }
+
+        func add(_ request: UNNotificationRequest) async throws {
+            let holds = lock.withLock { () -> Bool in
+                bodies[request.identifier] = request.content.body
+                defer { holdsNextAdd = false }
+                return holdsNextAdd
+            }
+            guard holds else { return }
+            await withCheckedContinuation { continuation in
+                let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    heldAdd = continuation
+                    isHolding = true
+                    defer { holdWaiter = nil }
+                    return holdWaiter
+                }
+                waiter?.resume()
+            }
+        }
+
+        func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+            lock.withLock {
+                for identifier in identifiers {
+                    bodies[identifier] = nil
+                }
+            }
+        }
+
+        func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {}
     }
 
     private func makeIsolatedNetworkActivation(storage: UserDefaults) -> NetworkActivationService {
