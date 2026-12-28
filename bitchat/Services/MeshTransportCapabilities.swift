@@ -233,7 +233,7 @@ protocol MeshBridgingTransport: AnyObject {
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool
     func verifiedPeersWithNoiseKeys() -> [(peerID: PeerID, noiseKey: Data)]
     /// Fired (off-main) when a signature-verified announce is processed.
-    var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? { get set }
+    var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? { get set }
 }
 
 /// Outcome of submitting a mesh packet to an external off-grid radio bridge.

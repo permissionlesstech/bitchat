@@ -1522,13 +1522,15 @@ struct WiFiBulkTransferServiceTests {
             }
         }
         var declinedFallback = false
-        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true }))
+        let startedDecline = sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true })
+        #expect(startedDecline)
         #expect(await TestHelpers.waitUntil { declinedFallback })
 
         // Case 2: Peer never responds -> timeout triggers BLE fallback
         sender.sendOfferPayload = { _, _ in }
         var timeoutFallback = false
-        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true }))
+        let startedTimeout = sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true })
+        #expect(startedTimeout)
         #expect(await TestHelpers.waitUntil { timeoutFallback })
     }
 
@@ -1615,7 +1617,8 @@ struct WiFiBulkTransferServiceTests {
             content: Data(repeating: 0x3C, count: 32_768)
         )
 
-        #expect(senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {}))
+        let startedPreExec = senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {})
+        #expect(startedPreExec)
         senderA.resetForPanic()
 
         for _ in 0..<4 { await Task.yield() }
@@ -1639,12 +1642,13 @@ struct WiFiBulkTransferServiceTests {
         senderB.sendOfferPayload = { data, _ in sentOffersB.append(data) }
 
         var fallbackCalledB = false
-        #expect(senderB.startBulkSend(
+        let startedInFlight = senderB.startBulkSend(
             packet,
             to: bob,
             transferID: "in-flight-stealth",
             onFallbackToBLE: { fallbackCalledB = true }
-        ))
+        )
+        #expect(startedInFlight)
 
         // Wait until `startSenderListener` has entered and is deterministically suspended.
         #expect(await TestHelpers.waitUntil {
@@ -1695,13 +1699,14 @@ struct WiFiBulkTransferServiceTests {
             mimeType: "image/jpeg",
             content: imageBytes
         )
-        #expect(sender.startBulkSend(
+        let startedAuthBurst = sender.startBulkSend(
             packet,
             to: bob,
             transferID: "auth-burst-1",
             onSucceeded: { senderSucceeded = true },
             onFallbackToBLE: { Issue.record("Unexpected BLE fallback") }
-        ))
+        )
+        #expect(startedAuthBurst)
 
         #expect(await TestHelpers.waitUntil { capturedOfferData != nil })
         let offerData = try #require(capturedOfferData)
@@ -1856,11 +1861,13 @@ struct WiFiBulkTransferServiceTests {
         sender.setEnabled(true)
 
         let cancelledProgressLock = OSAllocatedUnfairLock(initialState: [String]())
-        let progressCancellable = progressManager.publisher.sink { event in
-            if case .cancelled(let id, _, _) = event {
-                cancelledProgressLock.withLock { $0.append(id) }
+        let progressCancellable = progressManager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                if case .cancelled(let id, _, _) = event {
+                    cancelledProgressLock.withLock { $0.append(id) }
+                }
             }
-        }
         defer { progressCancellable.cancel() }
 
         let bob = PeerID(str: "2222222222222222")
@@ -1889,18 +1896,20 @@ struct WiFiBulkTransferServiceTests {
 
         var bobFallback = false
         var carolFallback = false
-        #expect(sender.startBulkSend(
+        let startedBob = sender.startBulkSend(
             packet,
             to: bob,
             transferID: "outbound-bob",
             onFallbackToBLE: { bobFallback = true }
-        ))
-        #expect(sender.startBulkSend(
+        )
+        #expect(startedBob)
+        let startedCarol = sender.startBulkSend(
             packet,
             to: carol,
             transferID: "outbound-carol",
             onFallbackToBLE: { carolFallback = true }
-        ))
+        )
+        #expect(startedCarol)
         #expect(progressManager.snapshot(id: "outbound-bob") != nil)
         #expect(progressManager.snapshot(id: "outbound-carol") != nil)
 
@@ -1937,12 +1946,13 @@ struct WiFiBulkTransferServiceTests {
         // Verify Gate 2 async `isPeerBlocked` check cancels without BLE fallback and notifies callback.
         let dave = PeerID(str: "4444444444444444")
         var daveFallback = false
-        #expect(sender.startBulkSend(
+        let startedDave = sender.startBulkSend(
             packet,
             to: dave,
             transferID: "outbound-dave-gate2",
             onFallbackToBLE: { daveFallback = true }
-        ))
+        )
+        #expect(startedDave)
         let daveListenerStarted = await TestHelpers.waitUntil({
             outboundGate.hasEntered("outbound-dave-gate2")
         })
@@ -1958,12 +1968,13 @@ struct WiFiBulkTransferServiceTests {
         #expect(!sentOffers.contains { $0.1 == dave })
 
         // Verify startBulkSend fails closed synchronously once peer is blocked.
-        #expect(!sender.startBulkSend(
+        let startedAfterBlock = sender.startBulkSend(
             packet,
             to: dave,
             transferID: "outbound-dave-after-block",
             onFallbackToBLE: { daveFallback = true }
-        ))
+        )
+        #expect(!startedAfterBlock)
 
         // Late decline from already-blocked Bob must NOT trigger BLE fallback.
         if let decline = WiFiBulkAcceptPayload(transferID: "outbound-bob", accepted: false, declineReason: .busy) {
@@ -2026,12 +2037,13 @@ struct WiFiBulkTransferServiceTests {
             senderB.handleInboundAcceptPayload(acceptData, from: bob)
         }
 
-        #expect(senderB.startBulkSend(
+        let startedRace = senderB.startBulkSend(
             packet,
             to: bob,
             transferID: "inbound-race-tx",
             onFallbackToBLE: {}
-        ))
+        )
+        #expect(startedRace)
 
         let reachedReturnGate = await TestHelpers.waitUntil({
             gateLock.withLock { $0.entered && $0.continuation != nil }
@@ -2128,7 +2140,8 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fellBack1 = false
-        #expect(sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true }))
+        let startedDenied = sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true })
+        #expect(startedDenied)
         #expect(await TestHelpers.waitUntil { fellBack1 })
         #expect(receivedAccepts1.count == 1)
         #expect(receivedAccepts1.first?.accepted == false)
@@ -2174,7 +2187,8 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fellBack2 = false
-        #expect(sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true }))
+        let startedHang = sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true })
+        #expect(startedHang)
         #expect(await TestHelpers.waitUntil { fellBack2 })
         #expect(!prematureAcceptSent)
         #expect(sender2.activeTransferCount == 0)
@@ -2219,12 +2233,13 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fallbackCount = 0
-        #expect(sender.startBulkSend(
+        let startedDup = sender.startBulkSend(
             file,
             to: bob,
             transferID: "dup-accept-1",
             onFallbackToBLE: { fallbackCount += 1 }
-        ))
+        )
+        #expect(startedDup)
 
         #expect(await TestHelpers.waitUntil { offerSent })
         // Second duplicate `accepted: true` after `armOfferTimeout` has completed.
@@ -2613,15 +2628,17 @@ struct LoRaBridgeServiceTests {
         @MainActor
         final class SyncCounter {
             private var cancelled = false
+            private let track: @MainActor () -> Void
             var count = 0
 
             init(_ track: @escaping @MainActor () -> Void) {
-                arm(track)
+                self.track = track
+                arm()
             }
 
             func cancel() { cancelled = true }
 
-            private func arm(_ track: @escaping @MainActor () -> Void) {
+            private func arm() {
                 guard !cancelled else { return }
                 withObservationTracking {
                     track()
@@ -2629,7 +2646,7 @@ struct LoRaBridgeServiceTests {
                     MainActor.assumeIsolated {
                         guard let self, !self.cancelled else { return }
                         self.count += 1
-                        self.arm(track)
+                        self.arm()
                     }
                 }
             }
@@ -3111,8 +3128,8 @@ struct LoRaBridgeServiceTests {
         )
         #expect(storeCheck.claimNextEnvelopeForExternalRadioBridge() == nil)
 
-        let pkt1 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
-        let pkt2 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
+        let pkt1 = try #require(aliceBLE.engine.makeExternalLoRaCourierPacket(validEnvelope))
+        let pkt2 = try #require(aliceBLE.engine.makeExternalLoRaCourierPacket(validEnvelope))
         let id1 = LoRaFrameCodec.stablePacketID(for: pkt1)
         let id2 = LoRaFrameCodec.stablePacketID(for: pkt2)
         #expect(id1 == id2)
@@ -3133,7 +3150,7 @@ struct LoRaBridgeServiceTests {
             signature: nil,
             ttl: 3
         )
-        #expect(gatewayBLE.handleCourierEnvelope(prekeyBroadcast, from: PeerID(str: "5555555555555555")))
+        #expect(gatewayBLE.engine.handleCourierEnvelope(prekeyBroadcast, from: PeerID(str: "5555555555555555")))
     }
 
     @Test func carriedCourierEnvelopesKeepFreshBLETimestampAndRetryLoRaForwardAfterQueueSaturation() async throws {
@@ -3196,8 +3213,8 @@ struct LoRaBridgeServiceTests {
             ciphertext: Data((0..<120).map { UInt8(($0 * 37 + 11) & 0xFF) }),
             copies: 4
         )
-        let wrappedByGateway = try #require(gatewayBLE.makeExternalLoRaCourierPacket(agedEnvelope))
-        let wrappedByCarol = try #require(carolBLE.makeExternalLoRaCourierPacket(agedEnvelope.withCopies(1)))
+        let wrappedByGateway = try #require(gatewayBLE.engine.makeExternalLoRaCourierPacket(agedEnvelope))
+        let wrappedByCarol = try #require(carolBLE.engine.makeExternalLoRaCourierPacket(agedEnvelope.withCopies(1)))
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
         let hopValidation = BLEIngressPacketGuard.validatePayload(
@@ -3443,7 +3460,7 @@ struct LoRaBridgeServiceTests {
                 recipientNoiseKey: bobBLE.noiseStaticPublicKeyData()
             )
         )
-        let unsignedBroadcast = try #require(aliceBLE.makeExternalLoRaCourierPacket(envelope))
+        let unsignedBroadcast = try #require(aliceBLE.engine.makeExternalLoRaCourierPacket(envelope))
         let rawDirected = BitchatPacket(
             type: MessageType.courierEnvelope.rawValue,
             senderID: aliceBLE.myPeerID.routingData ?? Data(),
@@ -4183,12 +4200,13 @@ struct TriBandRadioCoordinatorTests {
             content: Data(repeating: 0x2A, count: 24_000)
         )
         var bobFallback = false
-        #expect(wifi.startBulkSend(
+        let startedCoord = wifi.startBulkSend(
             filePacket,
             to: bobShort,
             transferID: "coord-bob-tx",
             onFallbackToBLE: { bobFallback = true }
-        ))
+        )
+        #expect(startedCoord)
         let listenerStarted = await TestHelpers.waitUntil({
             coordGate.hasEntered("coord-bob-tx")
         })
@@ -4479,9 +4497,12 @@ struct TriBandRadioCoordinatorTests {
             )
 
             var bobFallback = false
-            #expect(wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true }))
-            #expect(wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true }))
-            #expect(wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {}))
+            let startedRetained = wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true })
+            let startedUnretained = wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true })
+            let startedCarolPeer = wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {})
+            #expect(startedRetained)
+            #expect(startedUnretained)
+            #expect(startedCarolPeer)
 
             let progressActive = await TestHelpers.waitUntil({
                 if case .partiallyDelivered = viewModel.privateChats[bobID]?.first(where: { $0.id == bobRetainedMsgID })?.deliveryStatus,
@@ -4495,11 +4516,13 @@ struct TriBandRadioCoordinatorTests {
             #expect(progressActive)
 
             let cancelledLock = OSAllocatedUnfairLock(initialState: Set<String>())
-            let cancelSink = TransferProgressManager.shared.publisher.sink { event in
-                if case .cancelled(let id, _, _) = event {
-                    cancelledLock.withLock { _ = $0.insert(id) }
+            let cancelSink = TransferProgressManager.shared.publisher
+                .receive(on: DispatchQueue.main)
+                .sink { event in
+                    if case .cancelled(let id, _, _) = event {
+                        cancelledLock.withLock { _ = $0.insert(id) }
+                    }
                 }
-            }
             defer { cancelSink.cancel() }
 
             viewModel.blockMeshPeer(peerID: bobID, displayName: "bob")

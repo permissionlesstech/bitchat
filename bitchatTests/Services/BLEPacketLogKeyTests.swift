@@ -27,7 +27,7 @@ struct BLEPacketLogKeyTests {
     }
 
     private func key(_ packet: BitchatPacket) -> String {
-        String(BLEService.packetLogKey(BLEIngressLinkRegistry.messageID(for: packet)))
+        String(BLEMeshEngine.packetLogKey(BLEIngressLinkRegistry.messageID(for: packet)))
     }
 
     @Test func keyDropsTheSenderID() {
@@ -50,6 +50,6 @@ struct BLEPacketLogKeyTests {
     }
 
     @Test func idWithoutSenderSeparatorIsKeptWhole() {
-        #expect(BLEService.packetLogKey("plainid") == "plainid")
+        #expect(BLEMeshEngine.packetLogKey("plainid") == "plainid")
     }
 }

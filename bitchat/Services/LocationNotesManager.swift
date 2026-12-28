@@ -189,14 +189,14 @@ final class LocationNotesManager {
         // The relay directory may load after init (remote fetch over Tor);
         // retry automatically instead of staying stuck on "no relays".
         directoryUpdateCancellable = dependencies.relayDirectoryUpdates
-            .sink { [weak self] in
+            .sink { @Sendable [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.state == .noRelays else { return }
                     self.subscribe()
                 }
             }
         networkAvailableCancellable = dependencies.networkBecameAvailable()
-            .sink { [weak self] in
+            .sink { @Sendable [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.state == .connecting || self.state == .loading else { return }
                     self.refresh()

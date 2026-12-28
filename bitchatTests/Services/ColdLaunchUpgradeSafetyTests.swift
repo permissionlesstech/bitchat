@@ -436,4 +436,100 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         let esLoc = CompressedLocalizations(compressedData: compressed, preferredLanguages: ["es"])
         XCTAssertEqual(esLoc.lookup("hello.key"), "Hola")
     }
+
+    func test_nostrPeerRouteStore_offMainPrivacyNotificationDoesNotCrashAndSyncsPersistence() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("peer_routes.sealed")
+        let notificationCenter = NotificationCenter()
+        final class PersistenceFlag: @unchecked Sendable {
+            var enabled = true
+        }
+        let flag = PersistenceFlag()
+
+        let store = NostrPeerRouteStore(
+            keychain: keychain,
+            notificationCenter: notificationCenter,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: true,
+            persistenceEnabledProvider: { flag.enabled }
+        )
+        let key = Data(repeating: 0x33, count: 32)
+        let pubkey = String(repeating: "c", count: 64)
+        XCTAssertTrue(store.upsert(noisePublicKey: key, nostrPubkey: pubkey, nickname: "carol"))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Post PrivacyModeSettings.didChangeNotification from a background queue:
+        // Swift 6 must not assert MainActor isolation inside the Combine sink closure.
+        flag.enabled = false
+        nonisolated(unsafe) let centerBox = notificationCenter
+        let posted = expectation(description: "off-main notification posted")
+        DispatchQueue.global(qos: .utility).async {
+            centerBox.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+            posted.fulfill()
+        }
+        await fulfillment(of: [posted], timeout: TestConstants.settleTimeout)
+
+        let cleared = await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            return !FileManager.default.fileExists(atPath: fileURL.path)
+        }
+        XCTAssertTrue(cleared, "Off-main privacy notification should scrub persisted peer routes on MainActor")
+    }
+
+    #if os(iOS)
+    func test_appDelegate_backgroundRefreshLaunchDispatchRunsSafelyOffMainThread() async {
+        final class FakeTask: @unchecked Sendable {
+            var completedWith: Bool?
+        }
+
+        let appDelegate = AppDelegate()
+        let fakeTask = FakeTask()
+        let finished = expectation(description: "off-main BGTask dispatch completed")
+        DispatchQueue.global(qos: .utility).async {
+            AppDelegate.dispatchBackgroundRefreshLaunch(
+                fakeTask,
+                appDelegate: appDelegate,
+                asRefreshTask: { _ in nil },
+                complete: { task, success in
+                    task.completedWith = success
+                }
+            )
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(fakeTask.completedWith, false)
+    }
+    #endif
+
+    func test_chatViewModel_offMainFavoriteAndPeerStatusNotificationsDoNotCrash() async {
+        let keychain = MockKeychain()
+        let suiteName = "off-main-notif-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: SecureIdentityStateManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            panicMediaWipe: {}
+        )
+        defer { _ = viewModel }
+
+        let posted = expectation(description: "off-main notifications posted")
+        DispatchQueue.global(qos: .utility).async {
+            NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+            NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
+            posted.fulfill()
+        }
+        await fulfillment(of: [posted], timeout: TestConstants.settleTimeout)
+        await Task.yield()
+    }
 }
