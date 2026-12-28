@@ -30,8 +30,8 @@ final class GroupStore {
     /// Who signed the states this device applied for a group. The creator's
     /// word on who is an admin is final, so a state the creator signs can
     /// replace later states whose signers do not trace back to the admins it
-    /// names. The states themselves do not say who they build on, so this
-    /// record keeps it.
+    /// names. Only the latest state is stored, so this record keeps who
+    /// signed the earlier ones and which admins each of them names.
     struct StateLineage: Codable, Equatable, Sendable {
         /// A state that an admin other than the creator signed.
         struct Step: Codable, Equatable, Sendable {
@@ -93,11 +93,18 @@ final class GroupStore {
 
         /// Whether the stored state stands once the creator has signed a state
         /// at `epoch` that names `admins`. It stands when the creator would
-        /// accept it too: the first signer above `epoch` is one of `admins`,
-        /// and each later signer is an admin named by the step before it. A
-        /// step at `epoch` itself was made without the creator's state, so it
-        /// gives no one the role. As the stored state it stands only when the
-        /// creator's state names its signer, and the key order then decides.
+        /// accept it too: its signer is one of `admins`, or holds the role
+        /// through steps above `epoch` that begin with one of `admins`, each
+        /// signed by an admin that the one before it names. A step whose
+        /// signer has no such role gives no one the role, and it does not
+        /// count against a later step either. A state is a full copy of the
+        /// group and does not say which state it replaced, so the stored one
+        /// stands on its own signer. Otherwise the answer would depend on the
+        /// order of arrival: a device that receives the later state first
+        /// never applies the earlier one. A step at `epoch` itself was made
+        /// without the creator's state, so it gives no one the role. As the
+        /// stored state it stands only when the creator's state names its
+        /// signer, and the key order then decides.
         func stands(
             againstCreatorStateAt epoch: UInt32,
             naming admins: [String],
@@ -108,11 +115,14 @@ final class GroupStore {
             if epoch == currentEpoch, let stored = steps.last {
                 return authorized.contains(stored.signer ?? localSigner)
             }
+            var storedSignerHoldsRole = false
             for step in steps where step.epoch > epoch {
-                guard authorized.contains(step.signer ?? localSigner) else { return false }
-                authorized = Set(step.admins)
+                storedSignerHoldsRole = authorized.contains(step.signer ?? localSigner)
+                if storedSignerHoldsRole {
+                    authorized = Set(step.admins)
+                }
             }
-            return true
+            return storedSignerHoldsRole
         }
     }
 

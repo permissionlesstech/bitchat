@@ -383,6 +383,61 @@ struct GroupRemovedAdminStateTests {
         }
     }
 
+    @Test(
+        "A later state from a co-admin the creator kept stands, whether the removed admin's state arrived before it or not, in every order",
+        arguments: [false, true]
+    )
+    func coAdminsLaterStateStandsWhateverArrivedBeforeIt(stillNamesTheFormerAdmin: Bool) throws {
+        // The co-admin signs above the former admin's state. Either it has
+        // applied the removal, or it has not heard of it and still names the
+        // former admin. Nothing in a state says which state it replaced.
+        let coAdminKey = Data(repeating: 0x05, count: 32)
+        let deliveries = [
+            Delivery(sender: creator, payload: try removal(epoch: joinedEpoch + 1)),
+            Delivery(sender: formerAdmin, payload: try formerAdminState(epoch: joinedEpoch + 2, key: formerAdminKey)),
+            Delivery(sender: coAdmin, payload: try state(
+                epoch: joinedEpoch + 3,
+                key: coAdminKey,
+                members: stillNamesTheFormerAdmin ? everyone : [creator, coAdmin, me],
+                admins: stillNamesTheFormerAdmin ? [creator, formerAdmin, coAdmin] : [creator, coAdmin],
+                signedBy: coAdmin
+            ))
+        ]
+        for order in everyOrder(of: deliveries) {
+            let (device, coordinator) = try makeJoinedDevice()
+            deliver(order, to: coordinator)
+
+            let group = device.groupStore.group(withID: groupID)
+            let names = order.map(\.sender.nickname).joined(separator: ", ")
+            #expect(group?.epoch == joinedEpoch + 3, "\(names)")
+            #expect(device.groupStore.key(forGroupID: groupID) == coAdminKey, "\(names)")
+            #expect(group?.isAdmin(fingerprint: formerAdmin.fingerprint) == stillNamesTheFormerAdmin, "\(names)")
+        }
+    }
+
+    @Test("Many states from an admin that only the removed admin named do not hide where its role comes from")
+    func removalOutranksALongRunFromAnAdminNamedOnlyByTheRemovedAdmin() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
+            epoch: joinedEpoch + 2,
+            key: formerAdminKey,
+            members: everyone + [newcomer],
+            admins: [creator, formerAdmin, coAdmin, newcomer],
+            signedBy: formerAdmin
+        ))
+        let lastEpoch = try rotateManyTimes(
+            by: newcomer,
+            after: joinedEpoch + 2,
+            members: everyone + [newcomer],
+            on: coordinator
+        )
+        #expect(device.groupStore.group(withID: groupID)?.epoch == lastEpoch)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
+
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
     @Test("A repeat of the removal wins when the removed admin's smaller key replaced a co-admin's state")
     func repeatedRemovalOutranksTheRemovedAdminsSmallerKey() throws {
         let (device, coordinator) = try makeJoinedDevice()
@@ -443,8 +498,8 @@ struct GroupRemovedAdminStateTests {
         }
     }
 
-    @Test("Many changes by a co-admin on top of the removed admin's state do not hide that state")
-    func removalOutranksTheRemovedAdminsStateUnderManyLaterChanges() throws {
+    @Test("Many changes by a co-admin the creator kept stand, also when the removed admin's state arrived before them")
+    func coAdminsLongRunStandsAfterTheRemovedAdminsState() throws {
         let (device, coordinator) = try makeJoinedDevice()
         coordinator.handleGroupKeyUpdatePayload(
             from: formerAdmin.peerID,
@@ -455,7 +510,9 @@ struct GroupRemovedAdminStateTests {
 
         coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
 
-        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+        // A device that received only the co-admin's last state holds it too.
+        #expect(device.groupStore.group(withID: groupID)?.epoch == lastEpoch)
+        #expect(device.groupStore.key(forGroupID: groupID) == Data(repeating: 0x30, count: 32))
     }
 
     /// Lets `admin` sign more states than a device remembers. Each one names
@@ -503,8 +560,8 @@ struct GroupRemovedAdminStateTests {
         #expect(device.groupStore.key(forGroupID: groupID) == coAdminKey)
     }
 
-    @Test("A co-admin's own change on top of the removed admin's state gives way too")
-    func removalOutranksMyOwnChangeOnTopOfTheRemovedAdminsState() throws {
+    @Test("My own change as a co-admin the creator kept stands, also when the removed admin's state arrived before it")
+    func myOwnChangeStandsAfterTheRemovedAdminsState() throws {
         let (device, coordinator) = try makeJoinedDevice(as: coAdmin)
         coordinator.handleGroupKeyUpdatePayload(
             from: formerAdmin.peerID,
@@ -516,8 +573,10 @@ struct GroupRemovedAdminStateTests {
 
         coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
 
-        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
-        #expect(device.groupStore.group(withID: groupID)?.isAdmin(fingerprint: me.fingerprint) == false)
+        // The members that received my change hold it, whatever arrived
+        // before it, so this device holds it too.
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 501)
+        #expect(device.groupStore.group(withID: groupID)?.isAdmin(fingerprint: me.fingerprint) == true)
     }
 
     @Test("The removal still wins when the app restarts between the two states")
@@ -866,8 +925,12 @@ struct GroupRemovedAdminStateTests {
         record(epoch: full + 1, signer: first)
 
         #expect(lineage.steps.count == GroupStore.StateLineage.maxSteps)
-        #expect(!lineage.stands(againstCreatorStateAt: full - 1, naming: [first], localSigner: me.fingerprint))
+        // The first admin signed the stored state. When the creator's state
+        // names only the second one, the step before the last is what gives
+        // the first admin the role.
         #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [second], localSigner: me.fingerprint))
+        #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [first], localSigner: me.fingerprint))
+        #expect(!lineage.stands(againstCreatorStateAt: full - 1, naming: [newcomer.fingerprint], localSigner: me.fingerprint))
     }
 
     @Test("A state the creator signed before I joined never replaces my state")
