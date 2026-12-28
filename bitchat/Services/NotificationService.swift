@@ -48,6 +48,9 @@ final class NotificationPostGeneration: Sendable {
 /// posts out, so a post that is not delivered yet can detect the clear.
 final class NotificationPostsInFlight: Sendable {
     private let posts = Mutex<[UUID: UNNotificationContent]>([:])
+    /// The deliveries that wait for a running delivery with their request
+    /// identifier. An identifier has an entry while one of its deliveries runs.
+    private let waitingDeliveries = Mutex<[String: [@Sendable () async -> Void]]>([:])
 
     func begin(_ content: UNNotificationContent) -> UUID {
         let id = UUID()
@@ -67,6 +70,36 @@ final class NotificationPostsInFlight: Sendable {
         posts.withLock { posts in
             posts = posts.filter {
                 !NotificationService.matchesClearedThreads(content: $0.value, threadIdentifiers: threadIdentifiers)
+            }
+        }
+    }
+
+    /// Runs the deliveries of one request identifier one after another, in
+    /// the order they arrive. A delivery that takes its alert back removes it
+    /// by that identifier, so it has to end before a later post adds its own
+    /// alert, or it would remove that one. A delivery that arrives while
+    /// another one runs is left to the running one, and this call returns.
+    func deliverInTurn(identifier: String, _ delivery: @escaping @Sendable () async -> Void) async {
+        let runsNow = waitingDeliveries.withLock { waiting -> Bool in
+            guard waiting[identifier] == nil else {
+                waiting[identifier]?.append(delivery)
+                return false
+            }
+            waiting[identifier] = []
+            return true
+        }
+        guard runsNow else { return }
+        var next: (@Sendable () async -> Void)? = delivery
+        while let current = next {
+            await current()
+            next = waitingDeliveries.withLock { waiting -> (@Sendable () async -> Void)? in
+                guard var queued = waiting[identifier], !queued.isEmpty else {
+                    waiting[identifier] = nil
+                    return nil
+                }
+                let first = queued.removeFirst()
+                waiting[identifier] = queued
+                return first
             }
         }
     }
@@ -255,7 +288,9 @@ final class NotificationService: @unchecked Sendable {
     /// (and, for nearby-peer alerts, concurrent Stealth Mode activation) and
     /// against a clear of its own conversation: drops the post if invalidated
     /// before `add`, and immediately removes it from delivered/pending queues if
-    /// invalidated while `add` was in flight.
+    /// invalidated while `add` was in flight. That removal is by request
+    /// identifier, so posts that share one reach the center one at a time: a
+    /// post made after the clear is added only when the earlier one is done.
     static func deliver(
         _ request: UNNotificationRequest,
         postedIn: UInt,
@@ -265,6 +300,43 @@ final class NotificationService: @unchecked Sendable {
         nearbyGeneration: NotificationPostGeneration? = nil,
         post: UUID? = nil,
         postsInFlight: NotificationPostsInFlight? = nil
+    ) async {
+        guard let postsInFlight else {
+            await deliverNow(
+                request,
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration,
+                post: post,
+                postsInFlight: nil
+            )
+            return
+        }
+        await postsInFlight.deliverInTurn(identifier: request.identifier) {
+            await deliverNow(
+                request,
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration,
+                post: post,
+                postsInFlight: postsInFlight
+            )
+        }
+    }
+
+    private static func deliverNow(
+        _ request: UNNotificationRequest,
+        postedIn: UInt,
+        to center: NotificationCenterPosting,
+        generation: NotificationPostGeneration,
+        nearbyPostedIn: UInt?,
+        nearbyGeneration: NotificationPostGeneration?,
+        post: UUID?,
+        postsInFlight: NotificationPostsInFlight?
     ) async {
         defer {
             if let post { postsInFlight?.end(post) }
