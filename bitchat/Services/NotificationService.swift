@@ -199,7 +199,10 @@ final class NotificationService: @unchecked Sendable {
             center: UNUserNotificationCenter = .current(),
             generation: NotificationPostGeneration = NotificationPostGeneration(),
             nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration(),
-            postsInFlight: NotificationPostsInFlight = NotificationPostsInFlight()
+            postsInFlight: NotificationPostsInFlight = NotificationPostsInFlight(),
+            pushRecipientKey: @escaping @Sendable () -> Data? = {
+                try? NostrIdentityBridge.shared.getCurrentNostrIdentity()?.privateKey
+            }
         ) -> Dependencies {
             Dependencies(
                 requestAuthorization: { options, completion in
@@ -254,12 +257,15 @@ final class NotificationService: @unchecked Sendable {
                     // Clear first: a post that ends before this line is in the list read below.
                     postsInFlight.clear(threadIdentifiers: threadIdentifiers)
                     Task {
-                        let delivered = await center.deliveredNotifications()
-                        let matchingIDs = delivered
-                            .filter { NotificationService.matchesClearedThreads(content: $0.request.content, threadIdentifiers: threadIdentifiers) }
-                            .map(\.request.identifier)
-                        if !matchingIDs.isEmpty {
-                            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+                        await NotificationService.removeDelivered(
+                            from: center,
+                            pushRecipientKey: pushRecipientKey
+                        ) { notification, pushSenderThread in
+                            NotificationService.matchesClearedThreads(
+                                content: notification.request.content,
+                                threadIdentifiers: threadIdentifiers,
+                                pushSenderThread: pushSenderThread
+                            )
                         }
                     }
                 },
@@ -271,16 +277,54 @@ final class NotificationService: @unchecked Sendable {
                 removeDeliveredPastTimers: { expiries in
                     guard !expiries.isEmpty else { return }
                     Task {
-                        let delivered = await center.deliveredNotifications()
-                        let matchingIDs = delivered
-                            .filter { NotificationService.isPastTimer(content: $0.request.content, deliveredAt: $0.date, expiries: expiries) }
-                            .map(\.request.identifier)
-                        if !matchingIDs.isEmpty {
-                            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+                        await NotificationService.removeDelivered(
+                            from: center,
+                            pushRecipientKey: pushRecipientKey
+                        ) { notification, pushSenderThread in
+                            NotificationService.isPastTimer(
+                                content: notification.request.content,
+                                deliveredAt: notification.date,
+                                expiries: expiries,
+                                pushSenderThread: pushSenderThread
+                            )
                         }
                     }
                 }
             )
+        }
+    }
+
+    /// Removes the delivered alerts that `isCleared` selects. The alerts that
+    /// can be told by their thread or routing peer ID go first, as one removal.
+    /// Opening a redacted push alert to learn its sender takes time, so those
+    /// go second. The system gives a push alert its identifier and no local
+    /// post uses it, so that wait cannot remove an alert that is posted
+    /// meanwhile.
+    private static func removeDelivered(
+        from center: UNUserNotificationCenter,
+        pushRecipientKey: @Sendable () -> Data?,
+        where isCleared: (_ notification: UNNotification, _ pushSenderThread: String?) -> Bool
+    ) async {
+        let delivered = await center.deliveredNotifications()
+        let matchingIDs = delivered
+            .filter { isCleared($0, nil) }
+            .map(\.request.identifier)
+        if !matchingIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+        }
+        let pushIDs = delivered
+            .filter { notification in
+                guard let senderThread = pushSenderThread(
+                    of: notification.request.content,
+                    recipientPrivateKey: pushRecipientKey()
+                ) else {
+                    return false
+                }
+                return isCleared(notification, senderThread)
+            }
+            .map(\.request.identifier)
+        if !pushIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: pushIDs)
         }
     }
 
@@ -382,12 +426,19 @@ final class NotificationService: @unchecked Sendable {
     /// Matches both canonical per-conversation thread identifiers and redacted
     /// generic thread identifiers (via their routing `userInfo`) so opening a
     /// chat or geohash channel clears its delivered alerts even when previews
-    /// and thread grouping are hidden.
+    /// and thread grouping are hidden. A redacted push alert has no routing
+    /// `userInfo`; it matches through `pushSenderThread`, when that is known.
     static func matchesClearedThreads(
         content: UNNotificationContent,
-        threadIdentifiers: Set<String>
+        threadIdentifiers: Set<String>,
+        pushSenderThread: String? = nil
     ) -> Bool {
         if threadIdentifiers.contains(content.threadIdentifier) {
+            return true
+        }
+        if content.threadIdentifier == redactedPrivateThreadID,
+           let pushSenderThread,
+           threadIdentifiers.contains(pushSenderThread) {
             return true
         }
         if content.threadIdentifier == redactedPrivateThreadID,
@@ -415,6 +466,37 @@ final class NotificationService: @unchecked Sendable {
         return false
     }
 
+    /// The thread that holds the push alerts of a sender whom the notification
+    /// extension has no peer ID for.
+    static func pushThreadID(forNostrPubkey pubkey: String) -> String {
+        directThreadID(for: PeerID(nostr_: pubkey).id)
+    }
+
+    /// The thread of the sender of a push alert that the notification
+    /// extension left in the generic thread, with no name and no peer ID
+    /// (previews hidden). Nothing in the alert tells them apart for a reader,
+    /// but the alert still holds the sealed message. Only the Nostr key of the
+    /// account opens it, and opening it proves who sent it.
+    static func pushSenderThread(
+        of content: UNNotificationContent,
+        recipientPrivateKey: @autoclosure () -> Data?
+    ) -> String? {
+        guard content.threadIdentifier == redactedPrivateThreadID,
+              content.userInfo["peerID"] == nil,
+              let giftWrap = content.userInfo["gw"] as? [String: Any],
+              let ephemeralPubkey = giftWrap["p"] as? String,
+              let ciphertext = giftWrap["c"] as? String,
+              let accountKey = recipientPrivateKey(),
+              let message = NotificationServiceProcessor.decryptGiftWrap(
+                  ephemeralPubkeyHex: ephemeralPubkey,
+                  ciphertext: ciphertext,
+                  recipientPrivateKey: accountKey
+              ) else {
+            return nil
+        }
+        return pushThreadID(forNostrPubkey: message.senderPubkeyHex)
+    }
+
     /// The notification threads of one conversation with a disappearing timer,
     /// and the time before which an alert delivered into them is past that timer.
     struct DeliveredAlertExpiry: Equatable, Sendable {
@@ -427,11 +509,16 @@ final class NotificationService: @unchecked Sendable {
     static func isPastTimer(
         content: UNNotificationContent,
         deliveredAt: Date,
-        expiries: [DeliveredAlertExpiry]
+        expiries: [DeliveredAlertExpiry],
+        pushSenderThread: String? = nil
     ) -> Bool {
         expiries.contains { expiry in
             deliveredAt < expiry.deliveredBefore
-                && matchesClearedThreads(content: content, threadIdentifiers: expiry.threadIdentifiers)
+                && matchesClearedThreads(
+                    content: content,
+                    threadIdentifiers: expiry.threadIdentifiers,
+                    pushSenderThread: pushSenderThread
+                )
         }
     }
 

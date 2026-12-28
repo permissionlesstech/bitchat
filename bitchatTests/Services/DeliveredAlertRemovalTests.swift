@@ -512,7 +512,11 @@ struct DeliveredAlertRemovalTests {
 
     /// Whether a clear of `threads` removes the delivered `alert`.
     private static func clearRemoves(_ alert: UNNotificationContent, threads: Set<String>, accountKey: Data?) -> Bool {
-        NotificationService.matchesClearedThreads(content: alert, threadIdentifiers: threads)
+        NotificationService.matchesClearedThreads(
+            content: alert,
+            threadIdentifiers: threads,
+            pushSenderThread: NotificationService.pushSenderThread(of: alert, recipientPrivateKey: accountKey)
+        )
     }
 
     /// Whether a timer pass removes the delivered `alert`.
@@ -522,7 +526,12 @@ struct DeliveredAlertRemovalTests {
         expiries: [NotificationService.DeliveredAlertExpiry],
         accountKey: Data?
     ) -> Bool {
-        NotificationService.isPastTimer(content: alert, deliveredAt: deliveredAt, expiries: expiries)
+        NotificationService.isPastTimer(
+            content: alert,
+            deliveredAt: deliveredAt,
+            expiries: expiries,
+            pushSenderThread: NotificationService.pushSenderThread(of: alert, recipientPrivateKey: accountKey)
+        )
     }
 
     /// A notification center that keeps one delivered alert per request

@@ -336,7 +336,8 @@ extension ChatViewModel {
     }
 
     /// The notification threads that can hold delivered alerts of these
-    /// conversations. A redacted alert is matched through its routing peer ID.
+    /// conversations. A redacted alert is matched through its routing peer ID,
+    /// and a redacted push alert through the Nostr key of its sender.
     func notificationThreadIdentifiers(
         forConversations peerIDs: some Sequence<PeerID>,
         includingVerification: Bool = true
@@ -352,9 +353,22 @@ extension ChatViewModel {
             } else {
                 threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: peerID)))
                 // The push extension groups a favorite's alerts under the full Noise key.
-                if let favorite = favoriteRelationship(forPeerID: peerID) {
+                let favorite = favoriteRelationship(forPeerID: peerID)
+                if let favorite {
                     let fullPeerID = PeerID(hexData: favorite.peerNoisePublicKey)
                     threads.insert(NotificationService.directThreadID(for: fullPeerID.id))
+                }
+                // It groups a sender it has no peer ID for under the Nostr key,
+                // and a push alert with hidden previews resolves to that thread.
+                let nostrKeys = [
+                    nostrKeyMapping[peerID],
+                    favorite?.peerNostrPublicKey,
+                    nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex
+                ]
+                for nostrKey in nostrKeys {
+                    if let pubkey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrKey) {
+                        threads.insert(NotificationService.pushThreadID(forNostrPubkey: pubkey))
+                    }
                 }
             }
         }
