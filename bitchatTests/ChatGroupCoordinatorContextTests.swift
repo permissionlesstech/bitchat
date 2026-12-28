@@ -1889,4 +1889,83 @@ struct ChatGroupCoordinatorContextTests {
         #expect(ctx.groupStore.group(withID: activeGroup.groupID)?.epoch == 2)
         #expect(ctx.groupStore.key(forGroupID: activeGroup.groupID) == rotatedKey)
     }
+
+    @Test
+    func coAdminInviteSpoofingLocalUserAsCreatorIsRemovedAndFreesQuotaOnBlock() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        let coAdminSpammer = TestIdentity(seed: 0xCA, nickname: "spoofadmin")
+        ctx.fingerprintsByPeerID[coAdminSpammer.peerID] = coAdminSpammer.fingerprint
+
+        // Spammer lists `me` as `creatorFingerprint` and themselves as co-admin signer.
+        for idx in 0..<3 {
+            let gid = Data(repeating: UInt8(0xB0 + idx), count: BitchatGroup.groupIDLength)
+            let spoofed = BitchatGroup(
+                groupID: gid,
+                name: "spoof-me-\(idx)",
+                epoch: 1,
+                members: [me.member, coAdminSpammer.member],
+                creatorFingerprint: me.fingerprint,
+                adminFingerprints: [me.fingerprint, coAdminSpammer.fingerprint]
+            )
+            let encoded = try #require(GroupStatePayload.makeSigned(
+                group: spoofed,
+                key: groupKey,
+                signerFingerprint: coAdminSpammer.fingerprint,
+                sign: coAdminSpammer.sign
+            )?.encode())
+            coord.handleGroupInvitePayload(from: coAdminSpammer.peerID, payload: encoded)
+        }
+
+        // Still capped at 2 unsolicited groups, with the real inviter pinned.
+        #expect(ctx.groupStore.groups.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        for group in ctx.groupStore.groups {
+            #expect(group.creatorFingerprint == me.fingerprint)
+            #expect(!ctx.groupStore.isLocallyParticipated(groupID: group.groupID))
+            #expect(ctx.groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID) == coAdminSpammer.fingerprint)
+        }
+
+        // Blocking the co-admin inviter must remove the spoofed groups and free their slots.
+        ctx.blockedFingerprints.insert(coAdminSpammer.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        #expect(ctx.groupStore.groups.isEmpty)
+    }
+
+    @Test
+    func unflaggedGroupWithPriorLocalMessagePromotesToParticipatedAndSurvivesFounderBlock() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+
+        // Simulate a pre-upgrade group missing `locallyParticipatedGroupIDs`
+        // where chat history already holds an outgoing message from `me`.
+        let legacyActive = BitchatGroup(
+            groupID: groupID,
+            name: "upgraded-crew",
+            epoch: 2,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(ctx.groupStore.upsert(legacyActive, key: groupKey))
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: groupID))
+
+        let priorOutgoing = BitchatMessage(
+            id: "legacy-local-1",
+            sender: ctx.nickname,
+            content: "[image] sunset.jpg",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: legacyActive.name,
+            senderPeerID: ctx.myPeerID
+        )
+        #expect(ctx.appendPrivateMessage(priorOutgoing, to: legacyActive.peerID))
+
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.isEmpty)
+        #expect(ctx.groupStore.isLocallyParticipated(groupID: groupID))
+        #expect(ctx.groupStore.group(withID: groupID) == legacyActive)
+        #expect(ctx.groupStore.key(forGroupID: groupID) == groupKey)
+    }
 }

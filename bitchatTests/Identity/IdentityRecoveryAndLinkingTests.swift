@@ -677,6 +677,172 @@ struct IdentityRecoveryAndLinkingTests {
             try IdentityRecoveryKit.validateKeyMaterial(badGroupKeyPayload)
         }
     }
+
+    @Test @MainActor
+    func snapshotRestoreAndDeviceLinkPreserveParticipationAndFailSafeOnLegacyBackups() throws {
+        let myNoise = Curve25519.KeyAgreement.PrivateKey()
+        let myEd = Curve25519.Signing.PrivateKey()
+        let myNostr = try NostrIdentity.generate()
+        let myFP = myNoise.publicKey.rawRepresentation.sha256Fingerprint()
+        let meMember = GroupMember(
+            fingerprint: myFP,
+            signingKey: myEd.publicKey.rawRepresentation,
+            nickname: "me",
+            nostrPubkeyHex: myNostr.publicKeyHex
+        )
+
+        let founderEd = Curve25519.Signing.PrivateKey()
+        let founderMember = GroupMember(
+            fingerprint: Data(repeating: 0xF1, count: 32).hexEncodedString(),
+            signingKey: founderEd.publicKey.rawRepresentation,
+            nickname: "founder"
+        )
+        let spammerEd = Curve25519.Signing.PrivateKey()
+        let spammerMember = GroupMember(
+            fingerprint: Data(repeating: 0x5A, count: 32).hexEncodedString(),
+            signingKey: spammerEd.publicKey.rawRepresentation,
+            nickname: "spammer"
+        )
+
+        // Seed primary device with keys, a participated founder-created group,
+        // and an unparticipated unsolicited spam group.
+        let primaryKeychain = PreviewKeychainManager()
+        #expect(primaryKeychain.saveIdentityKey(myNoise.rawRepresentation, forKey: "noiseStaticKey"))
+        #expect(primaryKeychain.saveIdentityKey(myEd.rawRepresentation, forKey: "ed25519SigningKey"))
+        let primaryBridge = NostrIdentityBridge(keychain: primaryKeychain)
+        #expect(try primaryBridge.importNostrIdentity(myNostr, deviceSeed: nil))
+
+        let primaryStore = GroupStore(keychain: primaryKeychain, persistsToDisk: false)
+        let activeKey = Data(repeating: 0xA1, count: BitchatGroup.keyLength)
+        let spamKey = Data(repeating: 0xB2, count: BitchatGroup.keyLength)
+        let activeShared = BitchatGroup(
+            groupID: Data(repeating: 0x11, count: BitchatGroup.groupIDLength),
+            name: "ActiveShared",
+            epoch: 2,
+            members: [founderMember, meMember],
+            creatorFingerprint: founderMember.fingerprint
+        )
+        let unsolicitedSpam = BitchatGroup(
+            groupID: Data(repeating: 0x22, count: BitchatGroup.groupIDLength),
+            name: "UnsolicitedSpam",
+            epoch: 1,
+            members: [spammerMember, meMember],
+            creatorFingerprint: spammerMember.fingerprint
+        )
+        #expect(primaryStore.upsert(activeShared, key: activeKey, isUnsolicitedInvite: true, inviterFingerprint: founderMember.fingerprint))
+        primaryStore.markLocallyParticipated(groupID: activeShared.groupID)
+        #expect(primaryStore.upsert(unsolicitedSpam, key: spamKey, isUnsolicitedInvite: true, inviterFingerprint: spammerMember.fingerprint))
+
+        let snapshot = try IdentityRecoveryKit.snapshotCurrentIdentity(
+            nickname: "me",
+            keychain: primaryKeychain,
+            idBridge: primaryBridge,
+            favorites: FavoritesPersistenceService(keychain: primaryKeychain),
+            groupStore: primaryStore
+        )
+
+        // Round-trip through DeviceLinkingService into a fresh linked device + ChatViewModel.
+        let clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let primaryLink = DeviceLinkingService(keychain: primaryKeychain, now: { clock })
+        let secondaryKeychain = PreviewKeychainManager()
+        let secondaryLink = DeviceLinkingService(keychain: secondaryKeychain, now: { clock })
+        let offer = try primaryLink.createLinkOffer(
+            payload: snapshot,
+            sourceDeviceName: "Primary",
+            sourcePlatform: "iOS"
+        )
+        let (linkedPayload, _) = try secondaryLink.openLinkCode(offer.codeURL.absoluteString, pin: offer.pin)
+
+        let secondaryBridge = NostrIdentityBridge(keychain: secondaryKeychain)
+        let secondaryIdentity = MockIdentityManager(secondaryKeychain)
+        let secondaryTransport = MockTransport()
+        let isolatedDefaults = try #require(UserDefaults(suiteName: "link-restore-\(UUID().uuidString)"))
+        let linkedVM = ChatViewModel(
+            keychain: secondaryKeychain,
+            idBridge: secondaryBridge,
+            identityManager: secondaryIdentity,
+            transport: secondaryTransport,
+            locationManager: LocationChannelManager(storage: isolatedDefaults),
+            favoritesService: FavoritesPersistenceService(keychain: secondaryKeychain),
+            userDefaults: isolatedDefaults,
+            panicMediaWipe: {}
+        )
+        _ = try IdentityRecoveryKit.restore(
+            payload: linkedPayload,
+            keychain: secondaryKeychain,
+            idBridge: secondaryBridge,
+            favorites: FavoritesPersistenceService(keychain: secondaryKeychain),
+            groupStore: linkedVM.groupStore
+        )
+
+        #expect(linkedVM.groupStore.isLocallyParticipated(groupID: activeShared.groupID))
+        #expect(!linkedVM.groupStore.isLocallyParticipated(groupID: unsolicitedSpam.groupID))
+        #expect(linkedVM.groupStore.unsolicitedInviterFingerprint(forGroupID: unsolicitedSpam.groupID) == spammerMember.fingerprint)
+
+        // Blocking both founder and spammer preserves ActiveShared and removes UnsolicitedSpam.
+        secondaryIdentity.setBlocked(founderMember.fingerprint, isBlocked: true)
+        secondaryIdentity.setBlocked(spammerMember.fingerprint, isBlocked: true)
+        let removedFromLinked = linkedVM.groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removedFromLinked.map(\.groupID) == [unsolicitedSpam.groupID])
+        #expect(linkedVM.groupStore.group(withID: activeShared.groupID) == activeShared)
+        #expect(linkedVM.groupStore.key(forGroupID: activeShared.groupID) == activeKey)
+        #expect(linkedVM.groupStore.group(withID: unsolicitedSpam.groupID) == nil)
+
+        // Re-importing an older backup where UnsolicitedSpam had `isLocallyParticipated == false`
+        // after participating locally must never downgrade participation back to false.
+        let monotonicStore = GroupStore(keychain: PreviewKeychainManager(), persistsToDisk: false)
+        #expect(monotonicStore.upsert(unsolicitedSpam, key: spamKey, isUnsolicitedInvite: true))
+        monotonicStore.markLocallyParticipated(groupID: unsolicitedSpam.groupID)
+        monotonicStore.restoreFromBackupBatch(linkedPayload.groups)
+        #expect(monotonicStore.isLocallyParticipated(groupID: unsolicitedSpam.groupID))
+
+        // Legacy backup JSON omitting `isLocallyParticipated` fails safe as participated on restore.
+        struct LegacyBackedUpGroupShape: Codable {
+            let group: BitchatGroup
+            let symmetricKey: Data
+        }
+        let legacyJSON = try JSONEncoder().encode([
+            LegacyBackedUpGroupShape(group: activeShared, symmetricKey: activeKey)
+        ])
+        let decodedLegacyGroups = try JSONDecoder().decode([BackedUpGroup].self, from: legacyJSON)
+        #expect(decodedLegacyGroups.first?.isLocallyParticipated == nil)
+
+        let legacyPayload = IdentityBackupPayload(
+            nickname: "me",
+            noiseStaticPrivateKey: myNoise.rawRepresentation,
+            ed25519SigningPrivateKey: myEd.rawRepresentation,
+            nostrPrivateKey: myNostr.privateKey,
+            favorites: [],
+            groups: decodedLegacyGroups
+        )
+        let legacyKeychain = PreviewKeychainManager()
+        let legacyBridge = NostrIdentityBridge(keychain: legacyKeychain)
+        let legacyIdentity = MockIdentityManager(legacyKeychain)
+        let legacyDefaults = try #require(UserDefaults(suiteName: "legacy-restore-\(UUID().uuidString)"))
+        let legacyVM = ChatViewModel(
+            keychain: legacyKeychain,
+            idBridge: legacyBridge,
+            identityManager: legacyIdentity,
+            transport: secondaryTransport,
+            locationManager: LocationChannelManager(storage: legacyDefaults),
+            favoritesService: FavoritesPersistenceService(keychain: legacyKeychain),
+            userDefaults: legacyDefaults,
+            panicMediaWipe: {}
+        )
+        _ = try IdentityRecoveryKit.restore(
+            payload: legacyPayload,
+            keychain: legacyKeychain,
+            idBridge: legacyBridge,
+            favorites: FavoritesPersistenceService(keychain: legacyKeychain),
+            groupStore: legacyVM.groupStore
+        )
+
+        #expect(legacyVM.groupStore.isLocallyParticipated(groupID: activeShared.groupID))
+        legacyIdentity.setBlocked(founderMember.fingerprint, isBlocked: true)
+        #expect(legacyVM.groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        #expect(legacyVM.groupStore.group(withID: activeShared.groupID) == activeShared)
+        #expect(legacyVM.groupStore.key(forGroupID: activeShared.groupID) == activeKey)
+    }
 }
 
 /// A temporary group file and isolated defaults for group stores that persist.

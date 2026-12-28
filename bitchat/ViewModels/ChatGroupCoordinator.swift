@@ -346,12 +346,16 @@ final class ChatGroupCoordinator {
             }
             return []
         }
-        let myFingerprint = context.myNoiseFingerprint()
         var removed: [BitchatGroup] = []
         for group in store.groups {
-            guard group.creatorFingerprint != myFingerprint,
-                  !store.isLocallyParticipated(groupID: group.groupID),
-                  isUnsolicitedGroupOriginatorBlocked(group, in: store, context: context) else {
+            guard !store.isLocallyParticipated(groupID: group.groupID) else {
+                continue
+            }
+            if hasLocalOutgoingMessage(in: group.peerID, context: context) {
+                store.markLocallyParticipated(groupID: group.groupID)
+                continue
+            }
+            guard isUnsolicitedGroupOriginatorBlocked(group, in: store, context: context) else {
                 continue
             }
             teardownLocalGroupState(group, closeChatAlways: false)
@@ -608,18 +612,32 @@ private extension ChatGroupCoordinator {
         return context.groupStore.group(for: selected)
     }
 
+    func hasLocalOutgoingMessage(
+        in groupPeerID: PeerID,
+        context: any ChatGroupContext
+    ) -> Bool {
+        let myShortID = context.myPeerID.toShort()
+        return context.privateMessages(for: groupPeerID).contains { message in
+            guard message.sender != "system", let senderID = message.senderPeerID else {
+                return false
+            }
+            return senderID.toShort() == myShortID
+        }
+    }
+
     func isUnsolicitedGroupOriginatorBlocked(
         _ group: BitchatGroup,
         in store: GroupStore,
         context: any ChatGroupContext
     ) -> Bool {
+        let myFingerprint = context.myNoiseFingerprint()
         var originators = [group.creatorFingerprint]
         if let inviterFP = store.unsolicitedInviterFingerprint(forGroupID: group.groupID),
            !inviterFP.isEmpty,
            inviterFP != group.creatorFingerprint {
             originators.append(inviterFP)
         }
-        for fp in originators {
+        for fp in originators where !fp.isEmpty && fp != myFingerprint {
             if context.isFingerprintBlocked(fp) {
                 return true
             }
@@ -795,6 +813,9 @@ private extension ChatGroupCoordinator {
         ) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
+        }
+        if senderFingerprint == myFingerprint {
+            context.groupStore.markLocallyParticipated(groupID: state.groupID)
         }
 
         if replacedConcurrentKey {

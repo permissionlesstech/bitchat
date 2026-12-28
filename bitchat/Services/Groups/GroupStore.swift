@@ -513,20 +513,55 @@ final class GroupStore {
     /// Batch-restores groups from an identity recovery backup, persisting the
     /// sealed group envelope once instead of once per group.
     func restoreFromBackupBatch(_ items: [(group: BitchatGroup, key: Data)]) {
+        restoreFromBackupBatch(
+            items.map {
+                BackedUpGroup(
+                    group: $0.group,
+                    symmetricKey: $0.key,
+                    isLocallyParticipated: true
+                )
+            }
+        )
+    }
+
+    /// Batch-restores groups from a backup or device-link payload. Legacy
+    /// entries with `isLocallyParticipated == nil` fail safe as participated.
+    func restoreFromBackupBatch(_ items: [BackedUpGroup]) {
         guard !items.isEmpty else { return }
         if (isInitialLoadPending || loadUnavailable) && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             loadFromDisk()
         }
-        var restoredAny = false
+        var changedAny = false
         for item in items {
-            if let current = self.group(withID: item.group.groupID), current.epoch > item.group.epoch {
+            let groupID = item.group.groupID
+            let wasParticipated = locallyParticipatedGroupIDs.contains(groupID)
+            let shouldMarkParticipated = wasParticipated || (item.isLocallyParticipated ?? true)
+            let normalizedInviter = Self.validatedFingerprintHex(item.unsolicitedInviterFingerprint)
+            if let current = self.group(withID: groupID), current.epoch > item.group.epoch {
+                if shouldMarkParticipated && !wasParticipated {
+                    locallyParticipatedGroupIDs.insert(groupID)
+                    unsolicitedInviterByGroupID.removeValue(forKey: groupID)
+                    changedAny = true
+                }
                 continue
             }
-            if upsert(item.group, key: item.key, shouldPersist: false) {
-                restoredAny = true
+            if upsert(
+                item.group,
+                key: item.symmetricKey,
+                isUnsolicitedInvite: !shouldMarkParticipated,
+                inviterFingerprint: shouldMarkParticipated ? nil : normalizedInviter,
+                shouldPersist: false
+            ) {
+                if shouldMarkParticipated {
+                    locallyParticipatedGroupIDs.insert(groupID)
+                    unsolicitedInviterByGroupID.removeValue(forKey: groupID)
+                } else if unsolicitedInviterByGroupID[groupID] == nil {
+                    unsolicitedInviterByGroupID[groupID] = normalizedInviter ?? item.group.creatorFingerprint
+                }
+                changedAny = true
             }
         }
-        if restoredAny {
+        if changedAny {
             persist()
         }
     }
@@ -762,6 +797,13 @@ final class GroupStore {
     }
 
     private static func validatedNostrPubkeyHex(_ raw: String) -> String? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.count == 64, Data(hexString: lower)?.count == 32 else { return nil }
+        return lower
+    }
+
+    private static func validatedFingerprintHex(_ raw: String?) -> String? {
+        guard let raw else { return nil }
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard lower.count == 64, Data(hexString: lower)?.count == 32 else { return nil }
         return lower

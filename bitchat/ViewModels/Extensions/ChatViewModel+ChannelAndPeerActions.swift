@@ -464,7 +464,8 @@ extension ChatViewModel {
         let myFingerprint = myNoiseFingerprint()
         return groupStore.groups.contains { group in
             guard group.members.count > 1 else { return false }
-            if group.creatorFingerprint == myFingerprint
+            if (group.creatorFingerprint == myFingerprint
+                && groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID) == nil)
                 || groupStore.isLocallyParticipated(groupID: group.groupID) {
                 return true
             }

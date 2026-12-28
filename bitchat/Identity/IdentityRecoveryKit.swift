@@ -42,6 +42,23 @@ import Security
 struct BackedUpGroup: Codable, Equatable, Sendable {
     let group: BitchatGroup
     let symmetricKey: Data
+    /// Nil in backups created before participation provenance was exported.
+    /// Restoring nil fails safe as true so legacy backups keep shared groups on block.
+    let isLocallyParticipated: Bool?
+    /// Authenticated inviter fingerprint for unparticipated invites, if known.
+    let unsolicitedInviterFingerprint: String?
+
+    init(
+        group: BitchatGroup,
+        symmetricKey: Data,
+        isLocallyParticipated: Bool? = nil,
+        unsolicitedInviterFingerprint: String? = nil
+    ) {
+        self.group = group
+        self.symmetricKey = symmetricKey
+        self.isLocallyParticipated = isLocallyParticipated
+        self.unsolicitedInviterFingerprint = unsolicitedInviterFingerprint
+    }
 }
 
 struct IdentityBackupPayload: Codable, Sendable {
@@ -390,11 +407,21 @@ enum IdentityRecoveryKit {
         }
 
         let backedUpGroups: [BackedUpGroup] = (groupStore?.groups ?? []).compactMap { group in
-            guard let symKey = groupStore?.key(forGroupID: group.groupID),
+            guard let groupStore,
+                  let symKey = groupStore.key(forGroupID: group.groupID),
                   symKey.count == BitchatGroup.keyLength else {
                 return nil
             }
-            return BackedUpGroup(group: group, symmetricKey: symKey)
+            let isParticipated = groupStore.isLocallyParticipated(groupID: group.groupID)
+            let inviterFP = isParticipated
+                ? nil
+                : groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID)
+            return BackedUpGroup(
+                group: group,
+                symmetricKey: symKey,
+                isLocallyParticipated: isParticipated,
+                unsolicitedInviterFingerprint: inviterFP
+            )
         }
 
         let prekeysV1 = LocalPrekeyStore(keychain: keychain).exportSerialized(mintIfNeeded: true)
@@ -512,7 +539,7 @@ enum IdentityRecoveryKit {
         favorites.importBackupRelationships(payload.favorites)
 
         if let groupStore {
-            groupStore.restoreFromBackupBatch(payload.groups.map { ($0.group, $0.symmetricKey) })
+            groupStore.restoreFromBackupBatch(payload.groups)
         }
 
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
