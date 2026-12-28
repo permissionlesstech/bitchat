@@ -199,6 +199,7 @@ extension ChatViewModel {
 
     @MainActor
     func pruneUnsolicitedGroupsFromBlockedPeers() {
+        guard !groupStore.isInitialLoadSettled || !groupStore.groups.isEmpty else { return }
         let removed = groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers()
         if !removed.isEmpty {
             syncDirectNostrRoutes()

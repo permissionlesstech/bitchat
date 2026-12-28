@@ -341,7 +341,10 @@ final class ChatGroupCoordinator {
             scheduleDeferredBlockedGroupPruneIfNeeded(store: store)
             return []
         }
-        guard !store.groups.isEmpty else { return [] }
+        guard !store.groups.isEmpty,
+              context.isPrivateHistoryReadyForGroupPruning else {
+            return []
+        }
         var removed: [BitchatGroup] = []
         for group in store.groups {
             guard !store.isLocallyParticipated(groupID: group.groupID) else {
@@ -626,11 +629,21 @@ private extension ChatGroupCoordinator {
         context: any ChatGroupContext
     ) -> Bool {
         let myShortID = context.myPeerID.toShort()
+        guard !myShortID.isEmpty else { return false }
         return context.privateMessages(for: groupPeerID).contains { message in
-            guard message.sender != "system", let senderID = message.senderPeerID else {
+            guard message.sender != "system",
+                  let senderID = message.senderPeerID,
+                  senderID.toShort() == myShortID else {
                 return false
             }
-            return senderID.toShort() == myShortID
+            switch message.deliveryStatus {
+            case .sent, .carried, .delivered, .read, .failed, .partiallyDelivered:
+                return true
+            case .sending:
+                return context.hasPendingLocalGroupSend(messageID: message.id, in: groupPeerID)
+            case .notSentYet:
+                return false
+            }
         }
     }
 

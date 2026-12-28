@@ -119,8 +119,12 @@ final class GroupMessageInbox {
             SecureLogger.warning("Dropping group message from non-roster sender", category: .security)
             return true
         }
-        // Our own broadcast echoed back via relay or sync replay.
-        guard plaintext.senderSigningKey != context.mySigningPublicKey() else { return true }
+        // Drop our own broadcast echo and any roster entry forged with our
+        // Noise fingerprint under a foreign signing key.
+        guard plaintext.senderSigningKey != context.mySigningPublicKey(),
+              member.fingerprint != context.myNoiseFingerprint() else {
+            return true
+        }
         // Honor /block inside groups too: drop display + notification for a
         // blocked member, consistent with every other inbound path.
         let isVerifiedNostrBlocked = context.groupStore

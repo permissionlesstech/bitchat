@@ -2866,4 +2866,217 @@ struct ChatViewModelGroupCreatorBlockCleanupTests {
             #expect(viewModel.groupStore.group(withID: secondAttempt.groupID) == nil)
         }
     }
+
+    @Test("Spoofed roster entry matching victim peer ID and forged receipt never promote participation or block cleanup")
+    @MainActor
+    func forgedRosterEntryAndFakeReceiptNeverMarkUnsolicitedGroupParticipated() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let spammer = PeerFixture(seed: 0x81, nickname: "forger")
+            let secondAttackerKey = Curve25519.Signing.PrivateKey()
+            let thirdAttackerKey = Curve25519.Signing.PrivateKey()
+
+            let myFingerprint = viewModel.myNoiseFingerprint()
+            transport.myPeerID = PeerID(str: String(myFingerprint.prefix(16)))
+            let exactImpersonation = GroupMember(
+                fingerprint: myFingerprint,
+                signingKey: secondAttackerKey.publicKey.rawRepresentation,
+                nickname: viewModel.nickname
+            )
+            let shortIDImpersonation = GroupMember(
+                fingerprint: String(myFingerprint.prefix(16)) + String(repeating: "a", count: 48),
+                signingKey: thirdAttackerKey.publicKey.rawRepresentation,
+                nickname: viewModel.nickname
+            )
+
+            let forgedID = Data(repeating: 0x82, count: BitchatGroup.groupIDLength)
+            let forgedKey = Data(repeating: 0x83, count: BitchatGroup.keyLength)
+            let forgedGroup = BitchatGroup(
+                groupID: forgedID,
+                name: "spoofed-self",
+                epoch: 1,
+                members: [spammer.member(), exactImpersonation, shortIDImpersonation],
+                creatorFingerprint: spammer.fingerprint
+            )
+            let invitePayload = try #require(
+                GroupStatePayload.makeSigned(group: forgedGroup, key: forgedKey, sign: spammer.sign)?.encode()
+            )
+            transport.peerFingerprints[spammer.shortPeerID] = spammer.fingerprint
+            transport.peerNicknames[spammer.shortPeerID] = spammer.nickname
+            viewModel.groupCoordinator.handleGroupInvitePayload(from: spammer.shortPeerID, payload: invitePayload)
+            #expect(viewModel.groupStore.group(withID: forgedID) != nil)
+
+            let exactForgeryMsg = try GroupCrypto.sealMessage(
+                content: "impersonated exact fingerprint",
+                messageID: "forged-vm-exact",
+                senderNickname: viewModel.nickname,
+                senderSigningKey: secondAttackerKey.publicKey.rawRepresentation,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: forgedID,
+                epoch: 1,
+                key: forgedKey,
+                sign: { try? secondAttackerKey.signature(for: $0) }
+            )
+            viewModel.groupCoordinator.handleGroupMessagePayload(exactForgeryMsg, timestamp: Date())
+            #expect(viewModel.privateChats[forgedGroup.peerID, default: []].isEmpty)
+
+            let shortForgeryMsg = try GroupCrypto.sealMessage(
+                content: "impersonated short peer ID",
+                messageID: "forged-vm-short",
+                senderNickname: viewModel.nickname,
+                senderSigningKey: thirdAttackerKey.publicKey.rawRepresentation,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: forgedID,
+                epoch: 1,
+                key: forgedKey,
+                sign: { try? thirdAttackerKey.signature(for: $0) }
+            )
+            viewModel.groupCoordinator.handleGroupMessagePayload(shortForgeryMsg, timestamp: Date())
+            #expect(viewModel.privateChats[forgedGroup.peerID]?.first?.senderPeerID == viewModel.myPeerID)
+
+            // Forged remote delivery/read receipts cannot upgrade an inbound group row's status.
+            #expect(!viewModel.deliveryCoordinator.updateAcknowledgedMessageDeliveryStatus(
+                "forged-vm-short",
+                status: .delivered(to: spammer.nickname, at: Date()),
+                from: [spammer.shortPeerID]
+            ))
+            #expect(viewModel.privateChats[forgedGroup.peerID]?.first?.deliveryStatus == .sending)
+            #expect(!viewModel.groupStore.isLocallyParticipated(groupID: forgedID))
+            #expect(!viewModel.shouldActivateHybridNostr(forRoutes: [:]))
+
+            viewModel.blockMeshPeer(peerID: spammer.shortPeerID, displayName: spammer.nickname)
+            #expect(!viewModel.groupStore.isLocallyParticipated(groupID: forgedID))
+            #expect(viewModel.groupStore.group(withID: forgedID) == nil)
+            #expect(viewModel.privateChats[forgedGroup.peerID] == nil)
+        }
+    }
+
+    @Test("Blocking founder while persisted private history is locked defers pruning until unlock restores legacy outgoing voice provenance")
+    @MainActor
+    func blockingFounderWhileHistoryLockedPreservesLegacyVoiceGroupOnUnlock() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let suiteName = "group-block-history-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent(suiteName, isDirectory: true)
+            let historyURL = tempDir.appendingPathComponent("private-chats.sealed")
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+
+            let keychain = MockKeychain()
+            let notificationCenter = NotificationCenter()
+            let transport = MockTransport()
+            let founder = PeerFixture(seed: 0x91, nickname: "founder")
+
+            let legacyVoiceID = Data(repeating: 0x92, count: BitchatGroup.groupIDLength)
+            let legacyVoiceKey = Data(repeating: 0x93, count: BitchatGroup.keyLength)
+            let legacyVoicePeerID = PeerID(groupID: legacyVoiceID)
+
+            // Pre-populate sealed private history on disk with a pre-upgrade local outgoing BLE PTT voice note.
+            let seededConversations = ConversationStore()
+            _ = seededConversations.append(
+                BitchatMessage(
+                    id: "legacy-ptt-voice-1",
+                    sender: "me",
+                    content: "[voice] voice_0102030405060708.m4a",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "legacy-voice-crew",
+                    senderPeerID: transport.myPeerID,
+                    deliveryStatus: .sent
+                ),
+                to: .directPeer(legacyVoicePeerID)
+            )
+            let writer = EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true },
+                notificationCenter: NotificationCenter()
+            )
+            writer.save(from: seededConversations, nostrKeyMapping: [:], synchronous: true)
+            #expect(FileManager.default.fileExists(atPath: historyURL.path))
+
+            // Simulate cold launch while the private-history Keychain item is still locked.
+            keychain.simulatedReadError = .deviceLocked
+            keychain.simulatedReadErrorKeys = [EncryptedHistoryStore.encryptionKeyName]
+            let historyStore = EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true },
+                notificationCenter: notificationCenter
+            )
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: keychain),
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                locationManager: LocationChannelManager(storage: defaults),
+                userDefaults: defaults,
+                readReceiptsDefaults: defaults,
+                encryptedHistoryStore: historyStore
+            )
+
+            let lockedSettled = await TestHelpers.waitUntil(
+                { historyStore.hasPendingProtectedDataLoad && !historyStore.isLoadInFlight },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(lockedSettled)
+            #expect(!viewModel.isPrivateHistoryReadyForGroupPruning)
+
+            let meMember = GroupMember(
+                fingerprint: viewModel.myNoiseFingerprint(),
+                signingKey: viewModel.mySigningPublicKey(),
+                nickname: viewModel.nickname
+            )
+            let legacyVoiceGroup = BitchatGroup(
+                groupID: legacyVoiceID,
+                name: "legacy-voice-crew",
+                epoch: 1,
+                members: [founder.member(), meMember],
+                creatorFingerprint: founder.fingerprint
+            )
+            #expect(viewModel.groupStore.upsert(legacyVoiceGroup, key: legacyVoiceKey))
+            #expect(!viewModel.groupStore.isLocallyParticipated(groupID: legacyVoiceID))
+
+            let spamGroup = try deliverUnsolicitedInvite(
+                from: founder,
+                groupSeed: 0x94,
+                name: "founder-spam",
+                to: viewModel,
+                transport: transport
+            )
+
+            // Block founder BEFORE history unlocks: destructive pruning must wait for history provenance.
+            viewModel.blockMeshPeer(peerID: founder.shortPeerID, displayName: founder.nickname)
+            #expect(viewModel.identityManager.isBlocked(fingerprint: founder.fingerprint))
+            #expect(viewModel.groupStore.group(withID: legacyVoiceID) != nil)
+            #expect(viewModel.groupStore.key(forGroupID: legacyVoiceID) == legacyVoiceKey)
+            #expect(viewModel.groupStore.group(withID: spamGroup.groupID) != nil)
+
+            // Unlock protected data: history restores the outgoing voice message, promotes
+            // `legacy-voice-crew` to participated, and prunes `founder-spam`.
+            keychain.simulatedReadError = nil
+            keychain.simulatedReadErrorKeys = nil
+            notificationCenter.post(
+                name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+                object: nil
+            )
+
+            let unlockedAndPruned = await TestHelpers.waitUntil({
+                viewModel.isPrivateHistoryReadyForGroupPruning
+                    && viewModel.groupStore.group(withID: spamGroup.groupID) == nil
+            }, timeout: TestConstants.settleTimeout)
+            #expect(unlockedAndPruned)
+            #expect(viewModel.groupStore.isLocallyParticipated(groupID: legacyVoiceID))
+            #expect(viewModel.groupStore.group(withID: legacyVoiceID) != nil)
+            #expect(viewModel.groupStore.key(forGroupID: legacyVoiceID) == legacyVoiceKey)
+            #expect(viewModel.privateChats[legacyVoicePeerID]?.map(\.id) == ["legacy-ptt-voice-1"])
+            #expect(viewModel.groupStore.key(forGroupID: spamGroup.groupID) == nil)
+        }
+    }
 }

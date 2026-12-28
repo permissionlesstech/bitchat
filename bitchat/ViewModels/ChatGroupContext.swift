@@ -20,6 +20,9 @@ protocol ChatGroupContext: AnyObject {
     var isStealthMode: Bool { get }
     var groupStore: GroupStore { get }
     var groupOutboxStore: GroupOutboxStore? { get }
+    /// True once persisted private-chat history restoration has settled so
+    /// legacy group participation checks see any saved local sends.
+    var isPrivateHistoryReadyForGroupPruning: Bool { get }
 
     /// Fingerprint of our own Noise static identity key.
     func myNoiseFingerprint() -> String
@@ -77,6 +80,9 @@ protocol ChatGroupContext: AnyObject {
 
     // MARK: Conversation intents (group chats are direct-keyed)
     func privateMessages(for peerID: PeerID) -> [BitchatMessage]
+    /// True when `messageID` is tracked locally as an active outgoing send for
+    /// `groupPeerID` (durable group outbox or outgoing media transfer).
+    func hasPendingLocalGroupSend(messageID: String, in groupPeerID: PeerID) -> Bool
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
@@ -112,6 +118,13 @@ extension ChatGroupContext {
         markPrivateChatUnread(peerID)
     }
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
+    func hasPendingLocalGroupSend(messageID: String, in groupPeerID: PeerID) -> Bool {
+        guard let groupID = groupPeerID.groupIDData else { return false }
+        return groupOutboxStore?.entries.contains {
+            $0.groupID == groupID && $0.messageID == messageID
+        } ?? false
+    }
+    var isPrivateHistoryReadyForGroupPruning: Bool { true }
     func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
     }
@@ -391,6 +404,23 @@ extension ChatViewModel: ChatGroupContext {
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
         _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
+    }
+
+    var isPrivateHistoryReadyForGroupPruning: Bool {
+        !isInitialPrivateHistoryRestorePending
+            && !isRestoringPersistedHistory
+            && !encryptedHistoryStore.isLoadInFlight
+            && !encryptedHistoryStore.hasPendingProtectedDataLoad
+    }
+
+    func hasPendingLocalGroupSend(messageID: String, in groupPeerID: PeerID) -> Bool {
+        if let groupID = groupPeerID.groupIDData,
+           groupOutboxStore?.entries.contains(where: {
+               $0.groupID == groupID && $0.messageID == messageID
+           }) == true {
+            return true
+        }
+        return mediaTransferCoordinator.messageIDToTransferId[messageID] != nil
     }
 
     func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {

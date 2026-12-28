@@ -25,6 +25,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     let myPeerID: PeerID
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
+    var isPrivateHistoryReadyForGroupPruning = true
     let groupStore: GroupStore
     var groupOutboxStore: GroupOutboxStore?
 
@@ -1953,12 +1954,13 @@ struct ChatGroupCoordinatorContextTests {
         let priorOutgoing = BitchatMessage(
             id: "legacy-local-1",
             sender: ctx.nickname,
-            content: "[image] sunset.jpg",
+            content: "[voice] voice_0102030405060708.m4a",
             timestamp: Date(),
             isRelay: false,
             isPrivate: true,
             recipientNickname: legacyActive.name,
-            senderPeerID: ctx.myPeerID
+            senderPeerID: ctx.myPeerID,
+            deliveryStatus: .sent
         )
         #expect(ctx.appendPrivateMessage(priorOutgoing, to: legacyActive.peerID))
 
@@ -1968,6 +1970,138 @@ struct ChatGroupCoordinatorContextTests {
         #expect(ctx.groupStore.isLocallyParticipated(groupID: groupID))
         #expect(ctx.groupStore.group(withID: groupID) == legacyActive)
         #expect(ctx.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
+    @Test
+    func spoofedRosterSelfImpersonationAndPrefixCollisionDoNotInferParticipation() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        // Second attacker key whose roster fingerprint shares our 16-hex short peer ID.
+        let prefixColliderKey = Curve25519.Signing.PrivateKey()
+        let collidingFingerprint = String(me.fingerprint.prefix(16)) + String(repeating: "f", count: 48)
+        let prefixCollideMember = GroupMember(
+            fingerprint: collidingFingerprint,
+            signingKey: prefixColliderKey.publicKey.rawRepresentation,
+            nickname: me.nickname
+        )
+
+        let forgedGroup = BitchatGroup(
+            groupID: groupID,
+            name: "forged-roster",
+            epoch: 1,
+            members: [
+                creator.member,
+                me.impersonated(by: attacker),
+                prefixCollideMember
+            ],
+            creatorFingerprint: creator.fingerprint
+        )
+        let invite = try #require(GroupStatePayload.makeSigned(group: forgedGroup, key: groupKey, sign: creator.sign)?.encode())
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        #expect(ctx.groupStore.group(withID: groupID) != nil)
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: groupID))
+
+        // 1. Exact self-fingerprint impersonation under a foreign signing key is dropped on ingest.
+        let exactFingerprintForgery = try GroupCrypto.sealMessage(
+            content: "spoofed exact fingerprint",
+            messageID: "forged-exact-1",
+            senderNickname: me.nickname,
+            senderSigningKey: attacker.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: groupID,
+            epoch: 1,
+            key: groupKey,
+            sign: attacker.sign
+        )
+        coord.handleGroupMessagePayload(exactFingerprintForgery, timestamp: Date())
+        #expect(ctx.privateMessages(for: forgedGroup.peerID).isEmpty)
+
+        // 2. Prefix-colliding roster entry produces `senderPeerID == me.peerID` on an inbound
+        //    message, yet lacks local send provenance so it must never promote participation.
+        let prefixCollisionForgery = try GroupCrypto.sealMessage(
+            content: "spoofed short peer ID",
+            messageID: "forged-prefix-1",
+            senderNickname: me.nickname,
+            senderSigningKey: prefixColliderKey.publicKey.rawRepresentation,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: groupID,
+            epoch: 1,
+            key: groupKey,
+            sign: { try? prefixColliderKey.signature(for: $0) }
+        )
+        coord.handleGroupMessagePayload(prefixCollisionForgery, timestamp: Date())
+        let storedInbound = try #require(ctx.privateMessages(for: forgedGroup.peerID).first)
+        #expect(storedInbound.senderPeerID == ctx.myPeerID)
+        #expect(storedInbound.deliveryStatus == .sending)
+
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.map(\.groupID) == [groupID])
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: groupID))
+        #expect(ctx.groupStore.groups.isEmpty)
+    }
+
+    @Test
+    func deferredPrivateHistoryRestorePreservesLegacyParticipatedGroupAndPrunesUnsolicited() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        ctx.isPrivateHistoryReadyForGroupPruning = false
+        let coord = ChatGroupCoordinator(context: ctx)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        let legacyVoiceID = Data(repeating: 0x61, count: BitchatGroup.groupIDLength)
+        let legacyVoiceKey = Data(repeating: 0x62, count: BitchatGroup.keyLength)
+        let legacyVoiceGroup = BitchatGroup(
+            groupID: legacyVoiceID,
+            name: "legacy-ptt",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(ctx.groupStore.upsert(legacyVoiceGroup, key: legacyVoiceKey))
+
+        let spamID = Data(repeating: 0x63, count: BitchatGroup.groupIDLength)
+        let spamKey = Data(repeating: 0x64, count: BitchatGroup.keyLength)
+        let spamGroup = BitchatGroup(
+            groupID: spamID,
+            name: "unsolicited-spam",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        let spamInvite = try #require(GroupStatePayload.makeSigned(group: spamGroup, key: spamKey, sign: creator.sign)?.encode())
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: spamInvite)
+
+        // Blocking while private history is still restoring must defer destructive pruning.
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        #expect(coord.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        #expect(ctx.groupStore.group(withID: legacyVoiceID) != nil)
+        #expect(ctx.groupStore.key(forGroupID: legacyVoiceID) == legacyVoiceKey)
+        #expect(ctx.groupStore.group(withID: spamID) != nil)
+
+        // History restore finishes and merges a pre-upgrade outgoing BLE PTT voice message.
+        let restoredVoice = BitchatMessage(
+            id: "restored-ptt-1",
+            sender: ctx.nickname,
+            content: "[voice] voice_fedcba9876543210.m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: legacyVoiceGroup.name,
+            senderPeerID: ctx.myPeerID,
+            deliveryStatus: .sent
+        )
+        #expect(ctx.appendPrivateMessage(restoredVoice, to: legacyVoiceGroup.peerID))
+        ctx.isPrivateHistoryReadyForGroupPruning = true
+
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.map(\.groupID) == [spamID])
+        #expect(ctx.groupStore.isLocallyParticipated(groupID: legacyVoiceID))
+        #expect(ctx.groupStore.group(withID: legacyVoiceID) == legacyVoiceGroup)
+        #expect(ctx.groupStore.key(forGroupID: legacyVoiceID) == legacyVoiceKey)
+        #expect(ctx.groupStore.group(withID: spamID) == nil)
+        #expect(ctx.groupStore.key(forGroupID: spamID) == nil)
     }
 
     @Test
