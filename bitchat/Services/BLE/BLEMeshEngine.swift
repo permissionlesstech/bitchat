@@ -279,6 +279,19 @@ final class BLEMeshEngine: @unchecked Sendable {
     // MARK: - Queues, Caches & Protocol Handlers
 
     var pendingNoiseSessionQueues = BLENoiseSessionQueues()
+    // Opt-in hybrid post-quantum session upgrade progress, per generation.
+    let hybridRekeyAttempts = BLEHybridRekeyAttemptStore()
+    private let hybridRekeyKEMProviderLock = NSLock()
+    private var _hybridRekeyKEMProvider: @Sendable () -> NoiseHybridKEM? = {
+        PostQuantumSettings.offeredKEM()
+    }
+    /// The KEM offered for the hybrid upgrade; nil when the user has not
+    /// opted in or the OS lacks X-Wing. Lock-backed so tests can replace it
+    /// while engines run.
+    var hybridRekeyKEMProvider: @Sendable () -> NoiseHybridKEM? {
+        get { hybridRekeyKEMProviderLock.withLock { _hybridRekeyKEMProvider } }
+        set { hybridRekeyKEMProviderLock.withLock { _hybridRekeyKEMProvider = newValue } }
+    }
     var scheduledRelays = BLEScheduledRelayStore()
     let recentTrafficTracker: BLERecentTrafficMonitor
     var ingressLinks = BLEIngressLinkRegistry()
@@ -504,6 +517,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             }
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            hybridRekeyAttempts.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
@@ -557,6 +571,7 @@ final class BLEMeshEngine: @unchecked Sendable {
         let panicReset = onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            hybridRekeyAttempts.removeAll()
             let transfers = outboundFragmentTransfers.removeAll()
             fragmentAssemblyBuffer.removeAll()
             pendingDirectedRelays.removeAll()

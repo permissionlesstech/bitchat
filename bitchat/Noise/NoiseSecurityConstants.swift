@@ -61,6 +61,14 @@ enum NoiseSecurityConstants {
     // legitimate peer converges through the one manager-owned local retry.
     static let ordinaryReconnectRollbackCooldown: TimeInterval = 60
     
+    // After a hybrid post-quantum rekey, the replaced receive keys stay valid
+    // for this long once the peer proves it sends only on the new keys, and
+    // each successful old-key decryption extends the window again. A private
+    // file is one ciphertext that opens only after its last fragment lands,
+    // and a ~1.1 MiB file needs about a minute of fragments (longer when
+    // queued behind others or relayed), so the window is generous.
+    static let hybridRekeyRetiredReceiveGrace: TimeInterval = 600
+
     // Session timeout - sessions older than this should be renegotiated
     static let sessionTimeout: TimeInterval = 86400 // 24 hours
     

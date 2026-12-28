@@ -318,3 +318,4 @@ extension BLEService: MeshBackgroundLifecycleControlling {}
 extension BLEService: PanicResettingTransport {}
 extension BLEService: MeshBridgingTransport {}
 extension BLEService: MeshTriBandTransporting {}
+extension BLEService: MeshPostQuantumUpgrading {}

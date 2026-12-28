@@ -506,6 +506,12 @@ extension BLEService {
         get { engine.onOutboundMeshPacketForBridge }
         set { engine.onOutboundMeshPacketForBridge = newValue }
     }
+
+    // MARK: MeshPostQuantumUpgrading
+
+    func refreshHybridRekeyPreference() {
+        engine.refreshHybridRekeyPreference()
+    }
 }
 
 // MARK: - PrivateMediaDeletionPersisting

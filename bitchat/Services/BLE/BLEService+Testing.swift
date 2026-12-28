@@ -12,6 +12,11 @@ extension BLEService {
     var meshTopology: MeshTopologyTracker { engine.meshTopology }
     var peerRegistry: BLEPeerRegistryStore { engine.peerRegistry }
     var privateMediaSessions: BLEPrivateMediaSessionStore { engine.privateMediaSessions }
+    var hybridRekeyAttempts: BLEHybridRekeyAttemptStore { engine.hybridRekeyAttempts }
+    var hybridRekeyKEMProvider: @Sendable () -> NoiseHybridKEM? {
+        get { engine.hybridRekeyKEMProvider }
+        set { engine.hybridRekeyKEMProvider = newValue }
+    }
     var requestSyncManager: RequestSyncManager { engine.requestSyncManager }
 
     func getConnectedPeers() -> [PeerID] {

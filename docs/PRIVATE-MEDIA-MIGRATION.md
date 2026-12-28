@@ -14,8 +14,11 @@ peer's Noise session before BLE fragmentation.
 - `NoisePayloadType.authenticatedPeerState` is permanently assigned `0x21`.
   It is emitted after every completed/rekeyed Noise XX session and echoed at
   most once when the remote state arrives, so message-3/proof reordering over
-  different mesh links converges. This type is part of the protocol security
-  boundary and is not removed when the media migration ends.
+  different mesh links converges. It is also re-sent to live sessions when the
+  user toggles the opt-in post-quantum upgrade, whose `hybridPQRekey`
+  capability bit rides only this payload (see `BRING_THE_NOISE.md`). This type
+  is part of the protocol security boundary and is not removed when the media
+  migration ends.
 - The `0x21` payload starts with version `0x01`, followed by one-byte
   type/length/value fields. Version 1 requires canonical TLV `0x01` (the
   minimal little-endian `PeerCapabilities` bitfield, 1-8 bytes) and TLV `0x02`

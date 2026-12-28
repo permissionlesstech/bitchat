@@ -72,6 +72,7 @@ struct AppInfoView: View {
     @State var privacyMode = PrivacyModeSettings.mode
     @State var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    @State var postQuantumEnabled = PostQuantumSettings.storedEnabled()
     #if os(iOS)
     @State var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
     #endif
@@ -274,6 +275,9 @@ struct AppInfoView: View {
             .frame(width: layout.trailingWidth)
             .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
         }
+        .onReceive(NotificationCenter.default.publisher(for: PostQuantumSettings.didChangeNotification)) { _ in
+            postQuantumEnabled = PostQuantumSettings.storedEnabled()
+        }
         .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
             privacyMode = PrivacyModeSettings.mode
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
@@ -376,6 +380,9 @@ struct AppInfoView: View {
                     scrollBody
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PostQuantumSettings.didChangeNotification)) { _ in
+            postQuantumEnabled = PostQuantumSettings.storedEnabled()
         }
         .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
             privacyMode = PrivacyModeSettings.mode

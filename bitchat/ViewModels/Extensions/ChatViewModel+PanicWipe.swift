@@ -177,6 +177,7 @@ extension ChatViewModel {
         expirationSweepTask = nil
         encryptedHistoryStore.wipe()
         PrivacyModeSettings.resetForPanic(in: userDefaults)
+        PostQuantumSettings.resetForPanic(in: userDefaults)
         messageRouter.wipeOutbox()
         let gossipArchiveWipeCompleted = GossipMessageArchive.wipeDefault()
         if !gossipArchiveWipeCompleted {

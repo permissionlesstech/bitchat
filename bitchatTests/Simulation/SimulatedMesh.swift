@@ -76,6 +76,9 @@ final class SimulatedMesh: @unchecked Sendable {
             noiseResponderHandshakeTimeout: noiseResponderHandshakeTimeout,
             engineScheduler: scheduler
         )
+        // Keep the opt-in post-quantum upgrade off unless a test turns it on,
+        // so a host app's saved preference never changes unrelated tests.
+        service.hybridRekeyKEMProvider = { nil }
         let index = nodes.count
         let node = Node(service: service, scheduler: scheduler)
         // An earlier node's engine can fire its tap (which reads `emitted`
