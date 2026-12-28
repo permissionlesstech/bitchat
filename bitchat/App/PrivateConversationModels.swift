@@ -786,13 +786,12 @@ final class PrivateConversationModel {
         }
         .store(in: &observations)
 
-        notificationCenter.publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated {
-                    _ = self?.refreshMultiDeviceSelfCopySync()
-                }
-            }
-            .store(in: &cancellables)
+        Self.subscribeDeviceLinkingChanges(
+            center: notificationCenter,
+            linkingService: linkingService,
+            model: self
+        )
+        .store(in: &cancellables)
 
         notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
             .receive(on: DispatchQueue.main)
@@ -817,6 +816,26 @@ final class PrivateConversationModel {
             self?.settingsRevision &+= 1
         }
         .store(in: &observations)
+    }
+
+    private nonisolated static func subscribeDeviceLinkingChanges(
+        center: NotificationCenter,
+        linkingService: DeviceLinkingService,
+        model: PrivateConversationModel
+    ) -> AnyCancellable {
+        center
+            .publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
+            .sink { [weak model] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        _ = model?.refreshMultiDeviceSelfCopySync()
+                    }
+                } else {
+                    Task { @MainActor [weak model] in
+                        _ = model?.refreshMultiDeviceSelfCopySync()
+                    }
+                }
+            }
     }
 
     private func observePeerIdentityStore() {
