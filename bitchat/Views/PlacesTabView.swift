@@ -245,10 +245,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     )
                     VStack(alignment: .leading, spacing: 20) {
                         if appChromeModel.panicWipeBlocked {
-                            ConnectivityStatusBanner(issue: .panicWipeBlocked)
+                            ConnectivityStatusBanner(issue: .panicWipeBlocked, isInset: true)
                         }
                         if let torIssue {
-                            ConnectivityStatusBanner(issue: torIssue)
+                            ConnectivityStatusBanner(issue: torIssue, isInset: true)
                                 .transition(.opacity)
                         }
 
@@ -398,7 +398,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                             title: primaryTitle,
                             subtitle: "\(channel.level.displayName) · \(coverage) · #\(channel.geohash)",
                             count: count,
-                            isHighPrecision: channel.level == .neighborhood || channel.level == .block || channel.level == .building,
                             geohash: channel.geohash
                         ) {
                             locationChannelsModel.markTeleported(for: channel.geohash, false)
@@ -528,7 +527,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         title: title,
                         subtitle: "\(level.displayName) · \(coverage) · #\(gh)",
                         count: count,
-                        isHighPrecision: gh.count >= 6,
                         geohash: gh
                     ) {
                         activeLocationTitle = resolvedName
@@ -656,7 +654,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         title: String,
         subtitle: String,
         count: Int,
-        isHighPrecision: Bool,
         geohash: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -679,11 +676,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                                     .padding(.vertical, 2)
                                     .background(palette.locationAccent.opacity(0.14))
                                     .clipShape(Capsule())
-                            } else if isHighPrecision {
-                                Text(verbatim: "?")
-                                    .bitchatFont(size: 11)
-                                    .foregroundColor(palette.secondary)
-                                    .accessibilityHidden(true)
                             }
                         }
                         Text(subtitle)
