@@ -954,7 +954,10 @@ final class CommandProcessor {
         if identityManager.getBlockedNostrPubkeys() != blockedNostrBefore {
             NotificationCenter.default.post(
                 name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil
+                object: nil,
+                userInfo: [
+                    SecureIdentityStateManager.managerIDUserInfoKey: ObjectIdentifier(identityManager as AnyObject)
+                ]
             )
         }
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites

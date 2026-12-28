@@ -25,14 +25,15 @@ private final class MockChatGroupContext: ChatGroupContext {
     let myPeerID: PeerID
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
-    let groupStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+    let groupStore: GroupStore
     var groupOutboxStore: GroupOutboxStore?
 
     private let identity: TestIdentity
 
-    init(identity: TestIdentity) {
+    init(identity: TestIdentity, groupStore: GroupStore? = nil) {
         self.identity = identity
         self.myPeerID = identity.peerID
+        self.groupStore = groupStore ?? GroupStore(keychain: MockKeychain(), persistsToDisk: false)
     }
 
     func myNoiseFingerprint() -> String { identity.fingerprint }
@@ -1967,5 +1968,93 @@ struct ChatGroupCoordinatorContextTests {
         #expect(ctx.groupStore.isLocallyParticipated(groupID: groupID))
         #expect(ctx.groupStore.group(withID: groupID) == legacyActive)
         #expect(ctx.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
+    @Test
+    func lockedGroupStorePruneDoesNotTriggerAsyncDiskReadsAndPendingLoadCoalesces() async throws {
+        let keychain = MockKeychain()
+        let suiteName = "locked-prune-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true)
+            .appendingPathComponent("groups.json")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        // Write a persisted group on disk, then simulate a locked-Keychain launch.
+        let writer = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        let spamGroup = BitchatGroup(
+            groupID: groupID,
+            name: "locked-spam",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(writer.upsert(spamGroup, key: groupKey, isUnsolicitedInvite: true))
+        AppSupportFileStore.drainPendingWrites()
+
+        var asyncReadCount = 0
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = ["groupStoreEncryptionKey"]
+        let lockedStore = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: true,
+            readRosterAsync: { completion in
+                asyncReadCount += 1
+                completion(.success(nil))
+            }
+        )
+        #expect(lockedStore.isInitialLoadSettled)
+        #expect(!lockedStore.hasCompleteRosterState)
+
+        let lockedCtx = MockChatGroupContext(identity: me, groupStore: lockedStore)
+        lockedCtx.blockedFingerprints.insert(creator.fingerprint)
+        let lockedCoord = ChatGroupCoordinator(context: lockedCtx)
+        for _ in 0..<5 {
+            #expect(lockedCoord.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        }
+        // Must NEVER spawn background roster reads while Keychain is locked.
+        #expect(asyncReadCount == 0)
+
+        // While initial async load IS pending, repeated prune requests coalesce
+        // onto the single in-flight read and prune once it settles.
+        keychain.simulatedReadError = nil
+        keychain.simulatedReadErrorKeys = nil
+        var pendingCompletion: GroupStore.RosterReadCompletion?
+        var pendingReadCalls = 0
+        let pendingStore = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: false,
+            readRosterAsync: { completion in
+                pendingReadCalls += 1
+                pendingCompletion = completion
+            }
+        )
+        #expect(!pendingStore.isInitialLoadSettled)
+        #expect(pendingReadCalls == 1)
+
+        let pendingCtx = MockChatGroupContext(identity: me, groupStore: pendingStore)
+        pendingCtx.blockedFingerprints.insert(creator.fingerprint)
+        let pendingCoord = ChatGroupCoordinator(context: pendingCtx)
+        for _ in 0..<5 {
+            #expect(pendingCoord.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        }
+        #expect(pendingReadCalls == 1)
+
+        let rawOnDisk = try Data(contentsOf: fileURL)
+        pendingCompletion?(.success(rawOnDisk))
+        let prunedAfterSettle = await TestHelpers.waitUntil {
+            pendingStore.isInitialLoadSettled && pendingStore.groups.isEmpty
+        }
+        #expect(prunedAfterSettle)
+        #expect(pendingReadCalls == 1)
     }
 }

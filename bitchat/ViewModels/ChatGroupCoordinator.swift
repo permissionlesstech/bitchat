@@ -23,6 +23,7 @@ final class ChatGroupCoordinator {
     private let keyDelivery: GroupKeyDelivery
     private let crewRadarStore: CrewRadarStore
     private var wipeGeneration: UInt64 = 0
+    private var isDeferredBlockedGroupPruneScheduled = false
 
     private lazy var messages = GroupMessageDelivery(
         context: context,
@@ -62,6 +63,7 @@ final class ChatGroupCoordinator {
 
     func resetForPanic() {
         wipeGeneration &+= 1
+        isDeferredBlockedGroupPruneScheduled = false
         keyDelivery.didDisconnectNostrRelay()
         inbox.resetForPanic()
         messages.resetForPanic()
@@ -335,17 +337,11 @@ final class ChatGroupCoordinator {
     func leaveUnsolicitedGroupsFromBlockedPeers() -> [BitchatGroup] {
         guard let context else { return [] }
         let store = context.groupStore
-        guard store.hasCompleteRosterState else {
-            let generation = wipeGeneration
-            Task { @MainActor [weak self] in
-                guard await store.waitForInboundState(),
-                      let self,
-                      self.context != nil,
-                      self.wipeGeneration == generation else { return }
-                _ = self.leaveUnsolicitedGroupsFromBlockedPeers()
-            }
+        if !store.isInitialLoadSettled {
+            scheduleDeferredBlockedGroupPruneIfNeeded(store: store)
             return []
         }
+        guard !store.groups.isEmpty else { return [] }
         var removed: [BitchatGroup] = []
         for group in store.groups {
             guard !store.isLocallyParticipated(groupID: group.groupID) else {
@@ -610,6 +606,19 @@ private extension ChatGroupCoordinator {
     func selectedGroup() -> BitchatGroup? {
         guard let context, let selected = context.selectedPrivateChatPeer, selected.isGroup else { return nil }
         return context.groupStore.group(for: selected)
+    }
+
+    func scheduleDeferredBlockedGroupPruneIfNeeded(store: GroupStore) {
+        guard !isDeferredBlockedGroupPruneScheduled else { return }
+        isDeferredBlockedGroupPruneScheduled = true
+        let generation = wipeGeneration
+        Task { @MainActor [weak self] in
+            let ready = await store.waitForInboundState()
+            guard let self, self.wipeGeneration == generation else { return }
+            self.isDeferredBlockedGroupPruneScheduled = false
+            guard ready, self.context != nil else { return }
+            _ = self.leaveUnsolicitedGroupsFromBlockedPeers()
+        }
     }
 
     func hasLocalOutgoingMessage(

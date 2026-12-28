@@ -442,7 +442,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         // Blocks, verifications, vouches and pins from earlier sessions are visible again.
         let managerID = ObjectIdentifier(self)
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            NotificationCenter.default.post(
+                name: Self.blockedUsersDidChangeNotification,
+                object: nil,
+                userInfo: [Self.managerIDUserInfoKey: managerID]
+            )
             NotificationCenter.default.post(
                 name: Self.identityStateDidRecoverNotification,
                 object: nil,
@@ -1047,8 +1051,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.saveIdentityCache(recording: .setNostrBlocked(pubkeyHex: key, isBlocked: isBlocked))
         }
         if didChange {
+            let managerID = ObjectIdentifier(self)
             DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+                NotificationCenter.default.post(
+                    name: Self.blockedUsersDidChangeNotification,
+                    object: nil,
+                    userInfo: [Self.managerIDUserInfoKey: managerID]
+                )
             }
         }
     }
@@ -1090,8 +1099,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.saveIdentityCache(recording: .setAssociatedNostrBlock(fingerprint: fingerprint, nostrPubkeyHex: key))
         }
         if didChange {
+            let managerID = ObjectIdentifier(self)
             DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+                NotificationCenter.default.post(
+                    name: Self.blockedUsersDidChangeNotification,
+                    object: nil,
+                    userInfo: [Self.managerIDUserInfoKey: managerID]
+                )
             }
         }
     }
@@ -1131,8 +1145,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.discardPersistedCacheOnRecovery = !saved
             SecureLogger.logKeyOperation(.generate, keyType: "identity cache encryption key", success: saved)
         }
+        let managerID = ObjectIdentifier(self)
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            NotificationCenter.default.post(
+                name: Self.blockedUsersDidChangeNotification,
+                object: nil,
+                userInfo: [Self.managerIDUserInfoKey: managerID]
+            )
         }
     }
     

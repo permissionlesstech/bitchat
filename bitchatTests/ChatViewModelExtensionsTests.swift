@@ -2829,9 +2829,24 @@ struct ChatViewModelGroupCreatorBlockCleanupTests {
             #expect(viewModel.groupStore.group(withID: feedGroup.groupID) != nil)
 
             viewModel.identityManager.setNostrBlocked(feedNostr.publicKeyHex, isBlocked: true)
+            // Foreign manager notifications from parallel sessions must be ignored.
+            let foreignManager = MockIdentityManager(MockKeychain())
             NotificationCenter.default.post(
                 name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil
+                object: nil,
+                userInfo: [
+                    SecureIdentityStateManager.managerIDUserInfoKey: ObjectIdentifier(foreignManager)
+                ]
+            )
+            try await Task.sleep(nanoseconds: 20_000_000)
+            #expect(viewModel.groupStore.group(withID: feedGroup.groupID) != nil)
+
+            NotificationCenter.default.post(
+                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil,
+                userInfo: [
+                    SecureIdentityStateManager.managerIDUserInfoKey: ObjectIdentifier(viewModel.identityManager as AnyObject)
+                ]
             )
             let feedCleaned = await TestHelpers.waitUntil(
                 { viewModel.groupStore.group(withID: feedGroup.groupID) == nil },
