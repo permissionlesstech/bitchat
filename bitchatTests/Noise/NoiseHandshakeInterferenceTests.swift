@@ -279,6 +279,122 @@ struct NoiseHandshakeInterferenceTests {
         #expect(alice._test_hasPendingHandshakeRecovery(for: bobID))
     }
 
+    /// What makes Alice start a handshake of her own while she holds an
+    /// established session with Bob. Nothing in any of them is authenticated.
+    enum HandshakeCause: CaseIterable, CustomTestStringConvertible {
+        /// A message 1 that Alice answers, and then one that she rejects.
+        case aRejectedMessageOneAfterAnAnswer
+        /// A message 1 that Alice answers and that nobody completes.
+        case anAnswerThatNobodyCompletes
+        /// A message 1 that Alice defers, because she has just completed a
+        /// handshake as the initiator.
+        case aDeferredMessageOne
+
+        var testDescription: String {
+            switch self {
+            case .aRejectedMessageOneAfterAnAnswer: "a rejected message one after an answer"
+            case .anAnswerThatNobodyCompletes: "an answer that nobody completes"
+            case .aDeferredMessageOne: "a deferred message one"
+            }
+        }
+    }
+
+    @Test(
+        "A handshake that the peer does not answer leaves the session they share in use",
+        arguments: HandshakeCause.allCases
+    )
+    func aHandshakeThePeerDoesNotAnswerKeepsTheSharedSession(
+        startedBy cause: HandshakeCause
+    ) async throws {
+        let pair = orderedServices()
+        let alice = pair.lower, aliceID = pair.lowerPeerID
+        let bob = pair.higher, bobID = pair.higherPeerID
+        if cause == .aDeferredMessageOne {
+            // Alice holds the lower ID and completes as the initiator, so
+            // the grace period after it defers a message 1 in Bob's name.
+            try establish(initiator: alice, aliceID, responder: bob, bobID)
+        } else {
+            // Bob completes as the initiator and holds the higher ID, so
+            // neither of them defers a message 1 to a grace period.
+            try establish(initiator: bob, bobID, responder: alice, aliceID)
+        }
+
+        // A handshake in Alice's name that cannot prove her key puts Bob
+        // into his rollback cooldown. He keeps the session, and until the
+        // cooldown ends he answers no message 1 that claims to be hers.
+        let mallory = makeNoiseService()
+        let forged1 = try mallory.initiateHandshake(with: bobID)
+        let forged2 = try #require(
+            try bob.processHandshakeMessage(from: aliceID, message: forged1)
+        )
+        let forged3 = try #require(
+            try mallory.processHandshakeMessage(from: bobID, message: forged2)
+        )
+        #expect(throws: NoiseSessionError.peerIdentityMismatch) {
+            try bob.processHandshakeMessage(from: aliceID, message: forged3)
+        }
+
+        let recovery = CallbackRecorder<NoiseHandshakeRecoveryRequest>()
+        alice.onHandshakeRecoveryRequired = recovery.record(_:)
+        let wellFormedMessage1 =
+            Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        switch cause {
+        case .aRejectedMessageOneAfterAnAnswer, .anAnswerThatNobodyCompletes:
+            let answer = try #require(
+                try alice.processHandshakeMessage(from: bobID, message: wellFormedMessage1)
+            )
+            // Bob started no handshake, so the answer means nothing to him.
+            #expect(try bob.processHandshakeMessage(from: aliceID, message: answer) == nil)
+            if cause == .aRejectedMessageOneAfterAnAnswer {
+                #expect(throws: (any Error).self) {
+                    try alice.processHandshakeMessage(
+                        from: bobID,
+                        message: Data(count: NoiseSecurityConstants.xxInitialMessageSize)
+                    )
+                }
+            } else {
+                #expect(alice._test_fireOrdinaryResponderTimeout(for: bobID))
+            }
+        case .aDeferredMessageOne:
+            #expect(
+                try alice.processHandshakeMessage(from: bobID, message: wellFormedMessage1) == nil
+            )
+            alice._test_fireSuppressedInitiationRecovery(for: bobID)
+        }
+
+        // Alice now owes Bob a handshake of her own. A request is recorded
+        // before its callback is dispatched, so its absence shows at once.
+        try #require(alice._test_hasPendingHandshakeRecovery(for: bobID))
+        let requested = await TestHelpers.waitUntil(
+            { recovery.values.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(requested)
+        let request = try #require(recovery.values.first)
+        let preparation = try #require(try alice.prepareHandshakeRecovery(request))
+        guard case .ordinary(let initiation) = preparation else {
+            Issue.record("Expected Alice to start her own handshake")
+            return
+        }
+        let message1 = try #require(
+            alice.claimHandshakeInitiation(initiation, for: bobID)
+        )
+        #expect(try bob.processHandshakeMessage(from: aliceID, message: message1) == nil)
+
+        // Bob still holds the keys he shared with Alice, and she reads what
+        // he sends on them while her handshake waits for him.
+        let sentMeanwhile = try bob.encrypt(Data("while the handshake waits".utf8), for: aliceID)
+        #expect(
+            (try? alice.decrypt(sentMeanwhile, from: bobID))
+                == Data("while the handshake waits".utf8)
+        )
+
+        // The handshake runs into its deadline without an answer. Nothing
+        // has replaced the session, so both of them go on using it.
+        #expect(alice._test_fireOrdinaryInitiatorTimeout(for: bobID))
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
     /// The same interference at the real engine. Two nodes re-handshake
     /// while a third link delivers bytes in the name of one of them, as a
     /// relay several hops from the sender would.
