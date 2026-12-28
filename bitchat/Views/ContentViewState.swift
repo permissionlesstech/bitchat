@@ -102,15 +102,8 @@ struct ChildModalPresentationAction: Sendable {
     }
 }
 
-private struct ChildModalPresentationActionKey: EnvironmentKey {
-    static let defaultValue = ChildModalPresentationAction()
-}
-
 extension EnvironmentValues {
-    var reportChildModalPresentation: ChildModalPresentationAction {
-        get { self[ChildModalPresentationActionKey.self] }
-        set { self[ChildModalPresentationActionKey.self] = newValue }
-    }
+    @Entry var reportChildModalPresentation = ChildModalPresentationAction()
 }
 
 enum MediaPickerMode: Equatable {
