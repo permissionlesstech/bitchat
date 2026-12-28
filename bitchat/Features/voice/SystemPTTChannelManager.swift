@@ -13,6 +13,7 @@
 
 import Foundation
 import Observation
+import Synchronization
 #if os(iOS)
 import AVFoundation
 import BitLogger
@@ -81,20 +82,19 @@ final class SystemPTTChannelManager {
 
     /// Thread-safe cache of last joined channel metadata for synchronous
     /// `PTChannelRestorationDelegate` queries.
-    private final class ChannelNameCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var namesByUUID: [UUID: String] = [:]
+    private final class ChannelNameCache: Sendable {
+        private let namesByUUID = Mutex<[UUID: String]>([:])
 
         func set(_ name: String, for uuid: UUID) {
-            lock.withLock { namesByUUID[uuid] = name }
+            namesByUUID.withLock { $0[uuid] = name }
         }
 
         func name(for uuid: UUID) -> String? {
-            lock.withLock { namesByUUID[uuid] }
+            namesByUUID.withLock { $0[uuid] }
         }
 
         func removeAll() {
-            lock.withLock { namesByUUID.removeAll() }
+            namesByUUID.withLock { $0.removeAll() }
         }
     }
 

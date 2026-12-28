@@ -10,8 +10,8 @@ import BitFoundation
 import BitSecp256k1
 import CryptoKit
 import Foundation
-import os
 import Security
+import Synchronization
 
 // MARK: - Crypto
 
@@ -70,7 +70,7 @@ enum GroupCrypto {
     }
 
     private static let maxCachedVerifiedBindings = 256
-    private static let verifiedBindingCache = OSAllocatedUnfairLock(initialState: VerifiedBindingCacheState())
+    private static let verifiedBindingCache = Mutex(VerifiedBindingCacheState())
 
     static func clearVerifiedBindingCacheForPanic() {
         verifiedBindingCache.withLock { state in
