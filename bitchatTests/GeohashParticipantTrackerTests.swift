@@ -14,17 +14,19 @@ import Testing
 @MainActor
 private final class SyncObservationCounter {
     private var cancelled = false
+    private let track: @MainActor () -> Void
     private(set) var count = 0
 
     init(_ track: @escaping @MainActor () -> Void) {
-        arm(track)
+        self.track = track
+        arm()
     }
 
     func cancel() {
         cancelled = true
     }
 
-    private func arm(_ track: @escaping @MainActor () -> Void) {
+    private func arm() {
         guard !cancelled else { return }
         withObservationTracking {
             track()
@@ -32,7 +34,7 @@ private final class SyncObservationCounter {
             MainActor.assumeIsolated {
                 guard let self, !self.cancelled else { return }
                 self.count += 1
-                self.arm(track)
+                self.arm()
             }
         }
     }
