@@ -18,6 +18,7 @@ import BitLogger
 import BitSecp256k1
 import CryptoKit
 import Foundation
+import Synchronization
 import Tor
 
 struct CashuKeysetInfo: Codable, Equatable, Sendable {
@@ -103,7 +104,7 @@ extension CashuMintClientProtocol {
     }
 }
 
-final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
+final class CashuMintClient: CashuMintClientProtocol, Sendable {
     struct Dependencies: Sendable {
         var isNetworkActivationAllowed: @Sendable () async -> Bool
         var isTorEnabled: @Sendable () -> Bool
@@ -141,8 +142,7 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     static let maxResponseBytes = 256 * 1024
 
     private let dependencies: Dependencies
-    private let panicGenerationLock = NSLock()
-    private var panicGeneration: UInt64 = 0
+    private let panicGeneration = Mutex<UInt64>(0)
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
@@ -152,15 +152,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     /// panic wipe so it cannot proceed to `performRequest` if Tor later
     /// becomes ready (including under a temporary post-panic Tor lease).
     func resetForPanic() {
-        panicGenerationLock.lock()
-        panicGeneration &+= 1
-        panicGenerationLock.unlock()
+        panicGeneration.withLock { $0 &+= 1 }
     }
 
     private func currentPanicGeneration() -> UInt64 {
-        panicGenerationLock.lock()
-        defer { panicGenerationLock.unlock() }
-        return panicGeneration
+        panicGeneration.withLock { $0 }
     }
 
     static func validatedMintBaseURL(_ raw: String, allowOnion: Bool) -> URL? {

@@ -10,6 +10,7 @@ import BitLogger
 import CryptoKit
 import Foundation
 import BitFoundation
+import Synchronization
 
 struct NoiseHandshakeProcessingResult {
     let response: Data?
@@ -163,38 +164,42 @@ final class NoiseSessionManager: @unchecked Sendable {
         let value: Value
     }
 
-    private let callbackLock = NSLock()
-    private var _onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
-    private var _onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)?
-    private var _onSessionFailed: ((PeerID, Error) -> Void)?
-    private var _onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)?
+    private struct Callbacks: @unchecked Sendable {
+        var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
+        var onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)?
+        var onSessionFailed: ((PeerID, Error) -> Void)?
+        var onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)?
+    }
+
+    private let callbacks = Mutex(Callbacks())
 
     // Callbacks
     var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)? {
-        get { callbackLock.withLock { _onSessionEstablished } }
-        set { setCallback(\._onSessionEstablished, to: newValue) }
+        get { callbacks.withLock { UncheckedSendable(value: $0.onSessionEstablished) }.value }
+        set { setCallback(\.onSessionEstablished, to: newValue) }
     }
     var onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)? {
-        get { callbackLock.withLock { _onSessionRestored } }
-        set { setCallback(\._onSessionRestored, to: newValue) }
+        get { callbacks.withLock { UncheckedSendable(value: $0.onSessionRestored) }.value }
+        set { setCallback(\.onSessionRestored, to: newValue) }
     }
     var onSessionFailed: ((PeerID, Error) -> Void)? {
-        get { callbackLock.withLock { _onSessionFailed } }
-        set { setCallback(\._onSessionFailed, to: newValue) }
+        get { callbacks.withLock { UncheckedSendable(value: $0.onSessionFailed) }.value }
+        set { setCallback(\.onSessionFailed, to: newValue) }
     }
     var onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)? {
-        get { callbackLock.withLock { _onHandshakeRecoveryRequired } }
-        set { setCallback(\._onHandshakeRecoveryRequired, to: newValue) }
+        get { callbacks.withLock { $0.onHandshakeRecoveryRequired } }
+        set { setCallback(\.onHandshakeRecoveryRequired, to: newValue) }
     }
 
     private func setCallback<T>(
-        _ keyPath: ReferenceWritableKeyPath<NoiseSessionManager, T>,
+        _ keyPath: WritableKeyPath<Callbacks, T>,
         to newValue: T
     ) {
-        let previous = callbackLock.withLock {
-            let old = self[keyPath: keyPath]
-            self[keyPath: keyPath] = newValue
-            return old
+        let boxedNew = UncheckedSendable(value: newValue)
+        let previous = callbacks.withLock { state -> UncheckedSendable<T> in
+            let old = state[keyPath: keyPath]
+            state[keyPath: keyPath] = boxedNew.value
+            return UncheckedSendable(value: old)
         }
         withExtendedLifetime(previous) {}
     }
@@ -360,8 +365,8 @@ final class NoiseSessionManager: @unchecked Sendable {
             // Start before retiring a working transport. If preparation fails,
             // the established session and its generation are untouched.
             mutateSlot(for: peerID) { slot in
-                slot.session?.reset()
-                slot.quarantinedTransport?.session.reset()
+                slot.session?.reset(reason: .replaced)
+                slot.quarantinedTransport?.session.reset(reason: .replaced)
                 slot.quarantinedTransport = nil
                 slot.cancelOrdinaryInitiatorTimeout()
                 slot.cancelOrdinaryResponderTimeout()
@@ -525,6 +530,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     func initiateReconnectHandshake(
         with peerID: PeerID,
         notifyOnTimeout: Bool,
+        resetReason: NoiseSession.ResetReason = .replaced,
         authorize: () throws -> Void
     ) throws -> NoiseHandshakeInitiation {
         let peerID = slotKey(for: peerID)
@@ -567,7 +573,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
             }
-            established.reset()
+            established.reset(reason: resetReason)
             scheduleOrdinaryInitiatorTimeoutLocked(
                 next,
                 for: peerID,
@@ -752,7 +758,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                             slot.generation = UUID()
                             return prior
                         }
-                        priorQuarantined?.session.reset()
+                        priorQuarantined?.session.reset(reason: .replaced)
                     } else {
                         inheritedResponderShouldRetry =
                             slots[peerID]?.ordinaryResponderRetryNotification ?? false
@@ -767,7 +773,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                             slot.session = replacement
                             slot.generation = UUID()
                         }
-                        existing.reset()
+                        existing.reset(reason: .replaced)
                     }
                     session = replacement
                 } else {
@@ -827,7 +833,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.cancelDelayedHandshakeRecovery()
                         return (quarantined, slot.generation)
                     }
-                    quarantined?.session.reset()
+                    quarantined?.session.reset(reason: .replaced)
                     guard let generation else {
                         throw NoiseEncryptionError.sessionNotEstablished
                     }
@@ -1522,6 +1528,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         try initiateReconnectHandshake(
             with: peerID,
             notifyOnTimeout: true,
+            resetReason: .expired,
             authorize: {}
         )
     }

@@ -721,7 +721,7 @@ private final class NoopLocationGeocoder: LocationStateGeocoding {
 private final class StubMeshBridgingTransport: MeshBridgingTransport {
     private(set) var advertisedCell: String?
     var onNostrCarrierPacket: (@MainActor (Data, PeerID, Bool) -> Void)?
-    var onVerifiedPeerAnnounce: ((PeerID) -> Void)?
+    var onVerifiedPeerAnnounce: (@Sendable (PeerID) -> Void)?
 
     func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool) {}
     func setLocalBridgeGeohash(_ cell: String?) { advertisedCell = cell }
