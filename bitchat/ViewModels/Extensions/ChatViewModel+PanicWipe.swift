@@ -153,7 +153,7 @@ extension ChatViewModel {
 
         // Clear favorites and peer mappings
         // Clear through SecureIdentityStateManager instead of directly
-        identityManager.clearAllIdentityData()
+        clearIdentityStore()
         peerIdentityStore.clearAll()
         unifiedPeerService.resetForPanic()
         allPeers = []

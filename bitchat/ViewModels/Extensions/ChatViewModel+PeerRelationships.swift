@@ -59,4 +59,18 @@ extension ChatViewModel {
             isComplete: storesHaveLoaded
         )
     }
+
+    /// Erases the identity store. With everything else it forgets which peers
+    /// the other stores refer to, so it is told again on the next main-actor
+    /// turn, when the caller has finished with those stores: a panic wipe
+    /// has emptied them, a restored identity keeps them.
+    @MainActor
+    func clearIdentityStore() {
+        identityManager.clearAllIdentityData()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.syncPeerRelationshipsToIdentityStore()
+            }
+        }
+    }
 }

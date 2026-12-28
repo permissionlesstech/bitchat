@@ -389,7 +389,7 @@ final class PrivateConversationModel {
             chatViewModel.clearReadReceiptsForPanic()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
-            chatViewModel.identityManager.clearAllIdentityData()
+            chatViewModel.clearIdentityStore()
             chatViewModel.peerIdentityStore.clearAll()
             if peerIdentityStore !== chatViewModel.peerIdentityStore {
                 peerIdentityStore.clearAll()

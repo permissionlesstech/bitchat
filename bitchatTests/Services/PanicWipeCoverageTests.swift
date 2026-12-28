@@ -456,6 +456,61 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertFalse(relaunched.isBlocked(fingerprint: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"))
     }
 
+    /// The identity store is told which peers the favorites, group and
+    /// private-chat stores refer to. A wipe must forget that too, or a device
+    /// that is still in range has its keys and nickname saved again.
+    func test_secureIdentityStateManager_clearAllIdentityData_forgetsThePeersOfOtherStores() {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var date = Date(timeIntervalSince1970: 1_800_000_000)
+            var now: Date { lock.withLock { date } }
+            func advance() { lock.withLock { date = date.addingTimeInterval(1) } }
+        }
+        let clock = Clock()
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain, now: { clock.now })
+        let favoriteKey = TestHelpers.generateRandomData(length: 32)
+        let chatPartnerKey = TestHelpers.generateRandomData(length: 32)
+        func hear(_ noiseKey: Data) {
+            clock.advance()
+            manager.upsertCryptographicIdentity(
+                fingerprint: noiseKey.sha256Fingerprint(),
+                noisePublicKey: noiseKey,
+                signingPublicKey: Data(noiseKey.reversed()),
+                claimedNickname: "peer"
+            )
+        }
+        func knows(_ noiseKey: Data, _ manager: SecureIdentityStateManager) -> Bool {
+            !manager.getCryptoIdentitiesByPeerIDPrefix(PeerID(publicKey: noiseKey)).isEmpty
+                || manager.getSocialIdentity(for: noiseKey.sha256Fingerprint()) != nil
+        }
+
+        // Pre-panic: a favorite is saved, a partner of a RAM-only chat is held in memory.
+        manager.setPeerRelationships(
+            remembered: [PeerID(publicKey: favoriteKey)],
+            sessionOnly: [PeerID(publicKey: chatPartnerKey)],
+            isComplete: true
+        )
+        hear(favoriteKey)
+        hear(chatPartnerKey)
+        XCTAssertTrue(knows(favoriteKey, SecureIdentityStateManager(keychain)))
+
+        manager.clearAllIdentityData()
+
+        // Both devices are still in range and announce again.
+        hear(favoriteKey)
+        hear(chatPartnerKey)
+        XCTAssertNil(keychain.getIdentityKey(forKey: "bitchat.identityCache.v2"))
+        XCTAssertFalse(knows(favoriteKey, SecureIdentityStateManager(keychain)))
+
+        // Neither is exempt from the bound on strangers any more.
+        for _ in 0..<SecureIdentityStateManager.maxStrangerIdentities {
+            hear(TestHelpers.generateRandomData(length: 32))
+        }
+        XCTAssertFalse(knows(favoriteKey, manager))
+        XCTAssertFalse(knows(chatPartnerKey, manager))
+    }
+
     func test_publicMessagePipeline_resetDropsBufferedMessages() {
         final class RecordingDelegate: PublicMessagePipelineDelegate {
             var committed: [BitchatMessage] = []

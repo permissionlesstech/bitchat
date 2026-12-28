@@ -93,6 +93,9 @@ protocol SecureIdentityStateManagerProtocol {
     ///     identities stay in memory, outside the bound.
     ///   - isComplete: `false` while a store has not loaded. Nothing already
     ///     in the Keychain is removed until every store has loaded.
+    ///
+    /// `clearAllIdentityData()` forgets these peers too, so they are named
+    /// again after a wipe.
     func setPeerRelationships(remembered: Set<PeerID>, sessionOnly: Set<PeerID>, isComplete: Bool)
 }
 
@@ -1170,6 +1173,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.fingerprintsByShortPrefix.removeAll()
             self.persistedFingerprints.removeAll()
             self.strangerSince.removeAll()
+            // Which peers the other stores referred to is from before the
+            // wipe as well. A peer heard from here on is a stranger until
+            // `setPeerRelationships` names it again.
+            self.rememberedPeerIDs.removeAll()
+            self.sessionOnlyPeerIDs.removeAll()
+            self.peerRelationshipsAreComplete = false
             self.cacheReadUnavailable = false
             self.pendingSave = false
             // Nothing from before the wipe may come back through a replay.

@@ -350,6 +350,57 @@ struct IdentityCacheStrangerBoundTests {
         }
     }
 
+    @Test("A wiped identity store treats a chat partner as a stranger until it is told again that the chat exists")
+    @MainActor
+    func wipedStoreIsToldAgainWhichPeersHaveARelationship() async throws {
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain)
+        let suiteName = "identity-cache-wiped-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: manager,
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            panicMediaWipe: {}
+        )
+        let partner = Peer()
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "chat-partner-wiped",
+                sender: "peer",
+                content: "hello",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: partner.peerID
+            ),
+            to: .directPeer(partner.peerID)
+        )
+        // The new chat reaches the identity store on the next main-queue turn.
+        await TestHelpers.waitForMainQueueTurn()
+        hear(partner, on: manager)
+        #expect(knows(partner, SecureIdentityStateManager(keychain)))
+
+        // The identity store is wiped while another store still names the
+        // peer, as when a restored identity keeps the favorites and groups.
+        viewModel.clearIdentityStore()
+        hear(partner, on: manager)
+        authenticate(partner, on: manager)
+        #expect(knows(partner, manager))
+        #expect(!knows(partner, SecureIdentityStateManager(keychain)))
+
+        // The wipe deleted the saved cache, and a stranger causes no write.
+        let savedAgain = await TestHelpers.waitUntil({
+            keychain.getIdentityKey(forKey: Self.cacheKey) != nil
+        }, timeout: TestConstants.settleTimeout)
+        #expect(savedAgain)
+        #expect(holdsEverythingAbout(partner, nickname: "peer", SecureIdentityStateManager(keychain)))
+    }
+
     // MARK: - Caches written by earlier builds
 
     @Test("Devices that an earlier build saved are removed once every store has loaded, and not before")
