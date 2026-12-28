@@ -1008,6 +1008,10 @@ final class NoiseEncryptionService: @unchecked Sendable {
     func _test_hasPendingHandshakeRecovery(for peerID: PeerID) -> Bool {
         sessionManager._test_hasPendingHandshakeRecovery(for: peerID)
     }
+
+    func _test_fireDelayedHandshakeRecovery(for peerID: PeerID) -> Bool {
+        sessionManager._test_fireDelayedHandshakeRecovery(for: peerID)
+    }
     #endif
     
     deinit {

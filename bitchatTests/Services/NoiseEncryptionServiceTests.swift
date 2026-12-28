@@ -821,7 +821,7 @@ struct NoiseEncryptionServiceTests {
         #expect(timedOut)
     }
 
-    @Test("Lost reconnect message three restores then retries once")
+    @Test("Lost reconnect message three restores, retries, and keeps the session while the retry gets no answer")
     func lostReconnectCompletionGetsOneLocalRetry() async throws {
         let alice = makeNoiseService()
         let bob = makeNoiseService()
@@ -861,13 +861,14 @@ struct NoiseEncryptionServiceTests {
             timeout: TestConstants.settleTimeout
         )
         try #require(retryPrepared)
-        // "Once": a request is recorded before its callback is dispatched;
-        // with nothing left to answer it, one minted by the expiring retry
-        // would stay on record.
+        // The retry expires without an answer. Nothing told Bob which keys
+        // Alice holds, so he goes back to the session he kept, and the next
+        // attempt waits out the rollback cooldown: it is on record and not
+        // yet delivered.
         bob.onHandshakeRecoveryRequired = nil
         #expect(bob._test_fireOrdinaryInitiatorTimeout(for: alicePeerID))
-        #expect(!bob.hasSession(with: alicePeerID))
-        #expect(!bob._test_hasPendingHandshakeRecovery(for: alicePeerID))
+        #expect(bob.hasEstablishedSession(with: alicePeerID))
+        #expect(bob._test_hasPendingHandshakeRecovery(for: alicePeerID))
         #expect(recovery.timeoutCount == 1)
         #expect(recovery.errorCount == 0)
     }

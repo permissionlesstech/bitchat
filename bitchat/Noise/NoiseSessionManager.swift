@@ -46,7 +46,8 @@ enum NoiseSessionRestoreReason: Equatable, Sendable {
     /// mandatory convergence retry. The counterpart may already hold
     /// replacement keys that discarded the restored ones, so outbound queue
     /// drains must wait for the retry to conclude. They also wait when a
-    /// recovery was already pending before message 1 was rejected.
+    /// recovery was already pending before message 1 was rejected, and when
+    /// the retry itself got no answer and is tried again later.
     case pendingConvergence
 }
 
@@ -60,7 +61,9 @@ final class NoiseSessionManager: @unchecked Sendable {
         /// Set when a duplicate message 1 replaces a responder that had
         /// already answered. An XX initiator finishes on that answer, so the
         /// peer may hold replacement keys even when the attempt that finally
-        /// fails in this window is a forgery.
+        /// fails in this window is a forgery. Also set for a session that a
+        /// recovery's own handshake keeps: that handshake exists because the
+        /// peer may be on other keys.
         var peerMayHoldReplacementKeys = false
     }
 
@@ -86,7 +89,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         var ordinaryResponderCreatedByYield = false
         var recentOrdinaryInitiatorCompletion: Date?
         /// Receive-only rollback state while an unauthenticated inbound
-        /// message 1 proves the claimed static identity.
+        /// message 1 proves the claimed static identity, or while a
+        /// recovery's own handshake waits for its answer.
         var quarantinedTransport: QuarantinedTransport?
         var quarantineRollbackCooldownUntil: Date?
         var suppressedInitiationRecoveryTimeout: DispatchWorkItem?
@@ -313,6 +317,11 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// handshake currently owns the peer, or starts the generation's single
     /// retry. The request token prevents stale transport callbacks from
     /// creating additional attempts.
+    ///
+    /// The retry does not delete an established session. Every reason for a
+    /// recovery can be produced by unauthenticated packets, and a peer in its
+    /// rollback cooldown answers no message 1, so the session stays behind
+    /// as receive-only rollback state until the retry completes.
     func prepareHandshakeRecovery(
         _ request: NoiseHandshakeRecoveryRequest,
         authorizeAttempt: () throws -> Void
@@ -371,12 +380,24 @@ final class NoiseSessionManager: @unchecked Sendable {
             }
 
             let attemptID = UUID()
-            // Start before retiring a working transport. If preparation fails,
-            // the established session and its generation are untouched.
+            // Start before setting a working transport aside. If preparation
+            // fails, the established session and its generation are untouched.
             mutateSlot(for: peerID) { slot in
-                slot.session?.reset(reason: .replaced)
                 slot.quarantinedTransport?.session.reset(reason: .replaced)
                 slot.quarantinedTransport = nil
+                if let established = slot.session,
+                   established.isEstablished(),
+                   let generation = slot.generation {
+                    slot.quarantinedTransport = QuarantinedTransport(
+                        session: established,
+                        generation: generation,
+                        rollbackDeadline: .now()
+                            + ordinaryResponderHandshakeTimeout,
+                        peerMayHoldReplacementKeys: true
+                    )
+                } else {
+                    slot.session?.reset(reason: .replaced)
+                }
                 slot.cancelOrdinaryInitiatorTimeout()
                 slot.cancelOrdinaryResponderTimeout()
                 slot.cancelSuppressedInitiationRecovery()
@@ -388,8 +409,10 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
             }
-            // This is the one retry owned by `request`; it may time out but
-            // must not recursively mint another generation.
+            // This is the one retry owned by `request`. Without a session
+            // to go back to it may time out but must not recursively mint
+            // another generation. With one, its timeout restores the session
+            // and asks again after the rollback cooldown.
             scheduleOrdinaryInitiatorTimeoutLocked(
                 next,
                 for: peerID,
@@ -1062,24 +1085,59 @@ final class NoiseSessionManager: @unchecked Sendable {
             return
         }
 
-        let notifyOnTimeout = mutateSlot(for: peerID) { slot -> Bool in
+        let (restored, notifyOnTimeout) = mutateSlot(
+            for: peerID
+        ) { slot -> (QuarantinedTransport?, Bool) in
             let shouldNotify = slot.ordinaryInitiatorRetryNotification
             slot.session = nil
             slot.generation = nil
             slot.ordinaryInitiationID = nil
             slot.cancelOrdinaryInitiatorTimeout()
             slot.recentOrdinaryInitiatorCompletion = nil
-            return shouldNotify
+
+            if let quarantined = slot.quarantinedTransport {
+                slot.quarantinedTransport = nil
+                slot.session = quarantined.session
+                slot.generation = quarantined.generation
+                return (quarantined, shouldNotify)
+            }
+            return (nil, shouldNotify)
         }
         session.reset()
         SecureLogger.debug(
-            "Ordinary initiator handshake with \(peerID) timed out",
+            restored == nil
+                ? "Ordinary initiator handshake with \(peerID) timed out"
+                : "Ordinary initiator handshake with \(peerID) timed out; restored quarantined transport",
             category: .session
         )
 
-        if notifyOnTimeout {
-            requestHandshakeRecovery(for: peerID)
+        guard let restored else {
+            if notifyOnTimeout {
+                requestHandshakeRecovery(for: peerID)
+            }
+            return
         }
+
+        // A recovery's handshake kept the session it was to replace, and no
+        // answer does not show which keys the peer holds. It may have turned
+        // message 1 away during its own rollback cooldown and still be on
+        // the restored keys, so they go back into use. It may as well be on
+        // replacement keys and have missed message 1, so the handshake is
+        // tried again once such a cooldown has passed, and queue drains wait
+        // for it.
+        let restoredGeneration = restored.generation
+        let sessionRestoredHandler = UncheckedSendable(value: onSessionRestored)
+        callbackQueue.async {
+            sessionRestoredHandler.value?(
+                peerID,
+                restoredGeneration,
+                .pendingConvergence
+            )
+        }
+        requestHandshakeRecovery(
+            for: peerID,
+            after: ordinaryReconnectRollbackCooldown
+        )
     }
 
     private func scheduleOrdinaryResponderTimeoutLocked(
@@ -1181,7 +1239,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         }
 
         // A rollback always owns one local convergence attempt. The retry
-        // retires the restored session atomically, so an attacker cannot
+        // sets the restored session aside atomically, so an attacker cannot
         // pace unauthenticated message 1 packets to pause outbound forever.
         if notifyOnTimeout || restored != nil {
             requestHandshakeRecovery(for: peerID)
@@ -1324,6 +1382,31 @@ final class NoiseSessionManager: @unchecked Sendable {
         let peerID = slotKey(for: peerID)
         return managerQueue.sync {
             slots[peerID]?.ordinaryResponderDeadline
+        }
+    }
+
+    /// Delivers a recovery request that is waiting out a delay, as its
+    /// timer would. A retry that is repeated after the rollback cooldown
+    /// waits that long, and tests inject a cooldown no run can outlive.
+    ///
+    /// Returns whether such a request was waiting.
+    func _test_fireDelayedHandshakeRecovery(for peerID: PeerID) -> Bool {
+        let peerID = slotKey(for: peerID)
+        return firePendingTimer(
+            for: peerID,
+            workItem: \.delayedHandshakeRecoveryWorkItem,
+            id: \.handshakeRecoveryCallbackID
+        ) { _, callbackID in
+            guard let recoveryID = slots[peerID]?.pendingHandshakeRecoveryID else {
+                return
+            }
+            deliverHandshakeRecoveryCallbackLocked(
+                NoiseHandshakeRecoveryRequest(
+                    peerID: peerID,
+                    recoveryID: recoveryID
+                ),
+                expectedCallbackID: callbackID
+            )
         }
     }
 
@@ -1515,10 +1598,10 @@ final class NoiseSessionManager: @unchecked Sendable {
             // Quarantine is receive-only: old keys cannot encrypt, advertise
             // an established generation, or authorize outbound state, but
             // legitimate in-flight ciphertext from the retained peer may
-            // still advance and later resume on rollback.
-            if let responder = slot?.session,
-               responder.role == .responder,
-               responder.getState() == .handshaking,
+            // still advance and later resume on rollback. That holds next to
+            // a responder and next to a recovery's own initiator.
+            if let handshaking = slot?.session,
+               handshaking.getState() == .handshaking,
                let quarantined = slot?.quarantinedTransport {
                 try authorizeDecrypt()
                 return (
@@ -1541,9 +1624,8 @@ final class NoiseSessionManager: @unchecked Sendable {
             if slot.session?.isEstablished() == true {
                 return true
             }
-            guard let responder = slot.session,
-                  responder.role == .responder,
-                  responder.getState() == .handshaking else {
+            guard let handshaking = slot.session,
+                  handshaking.getState() == .handshaking else {
                 return false
             }
             return slot.quarantinedTransport?.session.isEstablished() == true

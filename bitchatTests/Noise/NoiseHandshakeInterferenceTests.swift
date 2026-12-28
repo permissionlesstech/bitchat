@@ -395,6 +395,69 @@ struct NoiseHandshakeInterferenceTests {
         try expectSharedKeys(alice, aliceID, bob, bobID)
     }
 
+    @Test("A handshake that got no answer is tried again until the peers share keys")
+    func aHandshakeThatGotNoAnswerIsTriedAgain() async throws {
+        // Bob holds the higher ID, so the grace period after a handshake he
+        // completes does not defer the ones that Alice starts below.
+        let pair = orderedServices()
+        let alice = pair.lower, aliceID = pair.lowerPeerID
+        let bob = pair.higher, bobID = pair.higherPeerID
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+
+        let recovery = CallbackRecorder<NoiseHandshakeRecoveryRequest>()
+        alice.onHandshakeRecoveryRequired = recovery.record(_:)
+
+        // Bob really re-handshakes and finishes on Alice's answer, so he
+        // holds new keys. A rejected message 1 in his name has replaced the
+        // responder that wrote the answer, and his message 3 finds nothing.
+        let message1 = try bob.initiateReconnectHandshake(with: aliceID).payload
+        let message2 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: message1)
+        )
+        _ = try? alice.processHandshakeMessage(
+            from: bobID,
+            message: Data(count: NoiseSecurityConstants.xxInitialMessageSize)
+        )
+        let message3 = try #require(
+            try bob.processHandshakeMessage(from: aliceID, message: message2)
+        )
+        _ = try? alice.processHandshakeMessage(from: bobID, message: message3)
+
+        // The handshake that Alice starts is lost on the way to Bob.
+        let firstRequested = await TestHelpers.waitUntil(
+            { recovery.values.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstRequested)
+        let firstRequest = try #require(recovery.values.last)
+        _ = try startHandshake(alice, with: bobID, for: firstRequest)
+        #expect(alice._test_fireOrdinaryInitiatorTimeout(for: bobID))
+
+        // Alice is back on the session she kept, which Bob no longer holds.
+        // She still owes the handshake, and it waits out the cooldown that
+        // may have made Bob ignore the first one.
+        #expect(alice.hasEstablishedSession(with: bobID))
+        #expect(alice._test_fireDelayedHandshakeRecovery(for: bobID))
+        let secondRequested = await TestHelpers.waitUntil(
+            { recovery.values.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(secondRequested)
+
+        let secondRequest = try #require(recovery.values.last)
+        let retry1 = try startHandshake(alice, with: bobID, for: secondRequest)
+        let retry2 = try #require(
+            try bob.processHandshakeMessage(from: aliceID, message: retry1)
+        )
+        let retry3 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: retry2)
+        )
+        #expect(try bob.processHandshakeMessage(from: aliceID, message: retry3) == nil)
+
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+        #expect(!alice._test_hasPendingHandshakeRecovery(for: bobID))
+    }
+
     /// The same interference at the real engine. Two nodes re-handshake
     /// while a third link delivers bytes in the name of one of them, as a
     /// relay several hops from the sender would.
@@ -482,6 +545,20 @@ struct NoiseHandshakeInterferenceTests {
             try initiator.processHandshakeMessage(from: responderID, message: message2)
         )
         #expect(try responder.processHandshakeMessage(from: initiatorID, message: message3) == nil)
+    }
+
+    /// Starts the handshake that a recovery request asks for and returns
+    /// its message 1.
+    private func startHandshake(
+        _ service: NoiseEncryptionService,
+        with peerID: PeerID,
+        for request: NoiseHandshakeRecoveryRequest
+    ) throws -> Data {
+        let preparation = try #require(try service.prepareHandshakeRecovery(request))
+        guard case .ordinary(let initiation) = preparation else {
+            throw NoiseSessionError.invalidState
+        }
+        return try #require(service.claimHandshakeInitiation(initiation, for: peerID))
     }
 
     /// Both ends report an established session, so each must read the other.
