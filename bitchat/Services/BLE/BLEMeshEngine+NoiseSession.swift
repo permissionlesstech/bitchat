@@ -533,23 +533,29 @@ extension BLEMeshEngine {
         case NoisePayloadType.nostrRouteExchange.rawValue:
             return PrivacyModeSettings.currentMode() != .stealth
         case NoisePayloadType.vouch.rawValue:
-            return VouchSettings.isEnabled() && isVouchAllowed(payload, to: peerID)
+            guard let fingerprints = vouchFingerprints(in: payload, to: peerID) else { return false }
+            return isVouchAllowed(naming: fingerprints, to: peerID)
         default:
             return true
         }
     }
 
-    /// False when the user has blocked, or no longer verifies, the recipient
-    /// or a contact in the list. A list can wait long for its handshake.
-    private func isVouchAllowed(_ payload: Data, to peerID: PeerID) -> Bool {
-        guard !isMeshPeerBlocked(peerID) else { return false }
-        if let recipientKey = noiseService.getPeerPublicKeyData(peerID.toShort()),
-           !identityManager.isVerified(fingerprint: recipientKey.sha256Fingerprint()) {
-            return false
-        }
-        return VouchAttestation.decodeList(from: Data(payload.dropFirst())).allSatisfy {
-            identityManager.isVerified(fingerprint: $0.voucheeFingerprintHex)
-                && !identityManager.isBlocked(fingerprint: $0.voucheeFingerprintHex)
+    /// The fingerprints a vouch depends on: the Noise key it goes to, once a
+    /// session names it, and the contacts it lists. Nil for another payload.
+    func vouchFingerprints(in typedPayload: Data, to peerID: PeerID) -> [String]? {
+        guard typedPayload.first == NoisePayloadType.vouch.rawValue else { return nil }
+        let recipient = noiseService.getPeerPublicKeyData(peerID.toShort())?.sha256Fingerprint()
+        let listed = VouchAttestation.decodeList(from: Data(typedPayload.dropFirst())).map(\.voucheeFingerprintHex)
+        return (recipient.map { [$0] } ?? []) + listed
+    }
+
+    /// False with vouching off or in Stealth Mode, and when the user has
+    /// blocked, or no longer verifies, the recipient or a contact in the
+    /// list. A list can wait long for its handshake, and then for a link.
+    func isVouchAllowed(naming fingerprints: [String], to peerID: PeerID) -> Bool {
+        guard VouchSettings.isEnabled(), !isMeshPeerBlocked(peerID) else { return false }
+        return fingerprints.allSatisfy {
+            identityManager.isVerified(fingerprint: $0) && !identityManager.isBlocked(fingerprint: $0)
         }
     }
 
@@ -597,7 +603,10 @@ extension BLEMeshEngine {
             return
         }
         do {
-            broadcastPacket(try makeEncryptedNoisePacket(typedPayload, to: peerID))
+            broadcastPacket(
+                try makeEncryptedNoisePacket(typedPayload, to: peerID),
+                vouchFingerprints: vouchFingerprints(in: typedPayload, to: peerID)
+            )
         } catch {
             SecureLogger.error("Failed to send \(logLabel): \(error)")
         }

@@ -12,7 +12,8 @@ extension BLEMeshEngine {
         requiresPrivateMediaAdmission: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        vouchFingerprints: [String]? = nil
     ) {
         guard !isPanicSuspended else {
             if requiresPrivateMediaAdmission, let transferId {
@@ -108,8 +109,12 @@ extension BLEMeshEngine {
 
         // Band 3: forward compact eligible mesh packets (Group SOS/Crew,
         // Courier envelopes, compact messages/notices) to an attached LoRa
-        // bridge without blocking BLE transmission.
-        forwardPacketToLoRaBridgeIfEligible(packetToSend)
+        // bridge without blocking BLE transmission. Not this device's own
+        // vouch: the bridge holds a packet until it has airtime, and nothing
+        // there can check the vouch again.
+        if vouchFingerprints == nil {
+            forwardPacketToLoRaBridgeIfEligible(packetToSend)
+        }
 
         if packetToSend.type == MessageType.fileTransfer.rawValue {
             sendFragmentedPacket(
@@ -160,7 +165,8 @@ extension BLEMeshEngine {
                 originatedFirstHop: originatedFirstHop,
                 precomputedMessageID: precomputedMessageID,
                 extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
+                spoolEnqueuedAt: spoolEnqueuedAt,
+                vouchFingerprints: vouchFingerprints
             )
             return
         }
@@ -182,7 +188,8 @@ extension BLEMeshEngine {
         originatedFirstHop: PeerID? = nil,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        vouchFingerprints: [String]? = nil
     ) {
         guard let recipientPeerID = PeerID(hexData: packet.recipientID) else { return }
         let linkTargetPeerID = originatedFirstHop ?? recipientPeerID
@@ -254,7 +261,8 @@ extension BLEMeshEngine {
                 directedOnlyPeer: linkTargetPeerID,
                 precomputedMessageID: precomputedMessageID,
                 extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
+                spoolEnqueuedAt: spoolEnqueuedAt,
+                vouchFingerprints: vouchFingerprints
             )
         }
     }
@@ -305,7 +313,8 @@ extension BLEMeshEngine {
         requireNoiseAuthenticatedPeerLink: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        vouchFingerprints: [String]? = nil
     ) -> Bool {
         guard !isPanicSuspended else { return false }
 
@@ -338,7 +347,8 @@ extension BLEMeshEngine {
                         recipientPeerID: only,
                         precomputedMessageID: precomputedMessageID,
                         enqueuedAt: spoolEnqueuedAt ?? Date(),
-                        ingressPeerID: extraExcludedPeerID
+                        ingressPeerID: extraExcludedPeerID,
+                        vouchFingerprints: vouchFingerprints
                     )
                 }
             }
@@ -423,7 +433,8 @@ extension BLEMeshEngine {
                 recipientPeerID: only,
                 precomputedMessageID: resolvedMessageID,
                 enqueuedAt: spoolEnqueuedAt ?? Date(),
-                ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID
+                ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID,
+                vouchFingerprints: vouchFingerprints
             )
         }
 
@@ -507,7 +518,8 @@ extension BLEMeshEngine {
         recipientPeerID: PeerID,
         precomputedMessageID: String? = nil,
         enqueuedAt: Date = Date(),
-        ingressPeerID: PeerID? = nil
+        ingressPeerID: PeerID? = nil,
+        vouchFingerprints: [String]? = nil
     ) {
         let msgID = precomputedMessageID ?? BLEOutboundPacketPolicy.messageID(for: packet)
         onEngine {
@@ -516,7 +528,8 @@ extension BLEMeshEngine {
                 recipient: recipientPeerID,
                 messageID: msgID,
                 enqueuedAt: enqueuedAt,
-                ingressPeerID: ingressPeerID
+                ingressPeerID: ingressPeerID,
+                vouchFingerprints: vouchFingerprints
             ) {
                 SecureLogger.debug("🧳 Spooling directed packet for \(recipientPeerID) mid=\(msgID.prefix(8))…", category: .ble)
             }
@@ -536,10 +549,20 @@ extension BLEMeshEngine {
                 window: TransportConfig.bleDirectedSpoolWindowSeconds
             )
             for entry in toSend {
+                // The user can change a setting while a vouch waits for a
+                // link. One that may no longer leave is dropped here.
+                if let fingerprints = entry.vouchFingerprints,
+                   !self.isVouchAllowed(
+                       naming: fingerprints,
+                       to: PeerID(hexData: entry.packet.recipientID) ?? entry.recipient
+                   ) {
+                    continue
+                }
                 self.broadcastPacket(
                     entry.packet,
                     extraExcludedPeerID: entry.ingressPeerID,
-                    spoolEnqueuedAt: entry.enqueuedAt
+                    spoolEnqueuedAt: entry.enqueuedAt,
+                    vouchFingerprints: entry.vouchFingerprints
                 )
             }
         }

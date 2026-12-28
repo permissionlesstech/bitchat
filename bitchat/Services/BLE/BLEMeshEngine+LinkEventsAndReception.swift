@@ -1159,7 +1159,8 @@ extension BLEMeshEngine {
                 broadcastPacket(
                     packet,
                     transferId: pending.transferId,
-                    requiresPrivateMediaAdmission: privateMediaTransferId != nil
+                    requiresPrivateMediaAdmission: privateMediaTransferId != nil,
+                    vouchFingerprints: vouchFingerprints(in: pending.payload, to: peerID)
                 )
             } catch {
                 SecureLogger.error("❌ Failed to send pending noise payload to \(peerID.id.prefix(8))…: \(error)")
