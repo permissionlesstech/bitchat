@@ -257,7 +257,7 @@ struct BLEPendingDeliveryTests {
         )
         func pending() -> [BLEPendingPrivateMessage] {
             sender.onEngine {
-                var snapshot = sender.pendingNoiseSessionQueues
+                var snapshot = sender.engine.pendingNoiseSessionQueues
                 return snapshot.takePrivateMessages(for: short)
             }
         }
@@ -308,7 +308,7 @@ struct BLEPendingDeliveryTests {
         router.flushOutbox(for: short)
         func pendingIDs() -> [String] {
             sender.onEngine {
-                var snapshot = sender.pendingNoiseSessionQueues
+                var snapshot = sender.engine.pendingNoiseSessionQueues
                 return snapshot.takePrivateMessages(for: short).map(\.messageID)
             }
         }
@@ -386,11 +386,11 @@ struct BLEPendingDeliveryTests {
         let id = "unacknowledged"
         router.sendPrivate("hello", to: peer, recipientNickname: "Receiver", messageID: id)
         await sender._test_drainAllPipelines()
-        let parked = sender.onEngine { sender.pendingNoiseSessionQueues.rateLimitedDrains[peer] != nil }
+        let parked = sender.onEngine { sender.engine.pendingNoiseSessionQueues.rateLimitedDrains[peer] != nil }
         try #require(parked == rateLimited)
         func queueIsEmpty() -> Bool {
             sender.onEngine {
-                var copy = sender.pendingNoiseSessionQueues
+                var copy = sender.engine.pendingNoiseSessionQueues
                 return copy.takePrivateMessages(for: peer).isEmpty
             }
         }
@@ -405,7 +405,7 @@ struct BLEPendingDeliveryTests {
             // Let the real sliding window clear but hold the manual timer.
             // A replacement session must drain the DM before that timer runs.
             try await Task.sleep(for: .seconds(NoiseSecurityConstants.messageRateLimitWindow))
-            receiver.clearNoiseSession(for: sender.myPeerID)
+            receiver.engine.clearNoiseSession(for: sender.myPeerID)
             try await handshake()
             try #require(sender.noiseService.sessionGeneration(for: peer) != original)
             try #require(queueIsEmpty())
@@ -423,7 +423,7 @@ struct BLEPendingDeliveryTests {
             #expect(queueIsEmpty())
         }
         // The receiver starts a new handshake in place. No reconnect, ACK or flush.
-        receiver.clearNoiseSession(for: sender.myPeerID)
+        receiver.engine.clearNoiseSession(for: sender.myPeerID)
         try await handshake()
         let second = try #require(sender.noiseService.sessionGeneration(for: peer))
         try #require(second != first && sender.isPeerConnected(peer))
@@ -457,7 +457,7 @@ struct BLEPendingDeliveryTests {
             try #require(removed)
         }
         let queued = sender.onEngine { () -> Int in
-            var snapshot = sender.pendingNoiseSessionQueues
+            var snapshot = sender.engine.pendingNoiseSessionQueues
             return snapshot.takePrivateMessages(for: peer).filter { $0.messageID == id }.count
         }
 

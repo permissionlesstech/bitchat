@@ -333,11 +333,7 @@ protocol TransportPeerEventsDelegate: AnyObject {
     @MainActor func didUpdatePeerSnapshots(_: [TransportPeerSnapshot])
 }
 
-extension BLEService: PendingPrivateMessageTransport {
-    func privateMessageSessionGeneration(for peerID: PeerID) -> UUID? {
-        noiseService.sessionGeneration(for: peerID.toShort())
-    }
-}
+extension BLEService: PendingPrivateMessageTransport {}
 extension BLEService: MeshFileTransferring {}
 extension BLEService: MeshVoiceStreaming {}
 extension BLEService: MeshCourierTransporting {}
