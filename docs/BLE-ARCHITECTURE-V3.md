@@ -2,9 +2,20 @@
 
 The [app layer](ARCHITECTURE_V2.md) uses `Transport` and optional
 [mesh capabilities](../bitchat/Services/MeshTransportCapabilities.swift).
-Inside [BLEService](../bitchat/Services/BLE/BLEService.swift), a serial
-engine owns protocol state and a second queue manages physical links.
-The link event and identity migrations are complete.
+Inside [BLEService](../bitchat/Services/BLE/BLEService.swift), the transport
+is split into two compile-time-isolated types behind a thin `Transport` and
+app-lifecycle facade:
+
+- [BLELinkLayer](../bitchat/Services/BLE/BLELinkLayer.swift) (`bleQueue`):
+  owns CoreBluetooth managers and delegates, [BLERadioController](../bitchat/Services/BLE/BLERadioController.swift),
+  `BLELinkStateStore`, and physical write/notification buffers.
+- [BLEMeshEngine](../bitchat/Services/BLE/BLEMeshEngine.swift) (`mesh.message`):
+  owns all mesh protocol state (`BLELinkAuthState`, `BLELinkBindings`,
+  routing, announce/rebind, fragmentation, Noise session queues, courier/board
+  handlers), consumes [BLELinkEvent](../bitchat/Services/BLE/BLELinkEvent.swift)
+  through `handleLinkEvent(_:) -> [BLELinkEffect]`, and issues downward
+  physical commands as typed [BLELinkEffect](../bitchat/Services/BLE/BLELinkEffect.swift)
+  values.
 
 The original service shared mutable state across several queues. Extracting
 handlers left each handler with dozens of callbacks into the service. The
@@ -64,31 +75,34 @@ connect admission so momentary RSSI dips on a held close link cannot leak the
 reserved slot, `AllowDuplicates` stays enabled while slot 6 is open, and
 background discovery/queue drains bypass the foreground reservation so
 single coalesced wakes are never dropped.
-The central and peripheral delegate extensions maintain physical state
-and report [BLELinkEvent](../bitchat/Services/BLE/BLELinkEvent.swift)
-through [emitLinkEvent](../bitchat/Services/BLE/BLEService+LinkEventsAndReception.swift).
+The central and peripheral delegate extensions on `BLELinkLayer` maintain
+physical state and report [BLELinkEvent](../bitchat/Services/BLE/BLELinkEvent.swift)
+through `BLELinkLayerDelegate` into [BLEMeshEngine.emitLinkEvent](../bitchat/Services/BLE/BLEMeshEngine+LinkEventsAndReception.swift).
 
-- **Frames.** `ingestDecodedPacket` captures the current lifecycle generation
-  and dispatches the packet and link ID to the engine. There,
-  `attributeAndHandlePacket` resolves the sender, records ingress and
-  calls the packet handlers. The two serial queues preserve per-link order.
+- **Frames.** `emitLinkEvent(.frameDecoded(...))` captures the current
+  lifecycle generation and dispatches onto `mesh.message`, where
+  `handleLinkEvent(_:) -> [BLELinkEffect]` runs `attributeAndHandlePacket`,
+  resolves the sender, records ingress, runs the packet handlers, and returns
+  the turn's synchronous downward effects for `BLELinkLayer.apply(_:)`.
+  The two serial queues preserve per-link order.
 - **Identity changes.** `rebindLinkAfterVerifiedDirectAnnounce` runs the
   binding change, proof retirement and reconnect decision together on
-  the engine. Debug builds check the queue on every `linkAuth` and
+  `BLEMeshEngine`. Debug builds check `messageQueue` on every `linkAuth` and
   `linkBindings` access.
 - **Sends.** The engine checks eligibility in
-  `notifyOrEnqueueIfAccepted` and `writeOrEnqueueIfAccepted`. The physical
-  write, notification or buffering operation runs on bleQueue.
-- **Disconnects.** The delegate retires the physical link first.
-  `handleLinkEvent` retires its identity on the engine and checks for
-  surviving links. A binding can briefly outlive its physical link.
-  Code that needs a live link reads the physical store via `readLinkState`.
+  `notifyOrEnqueueIfAccepted` and `writeOrEnqueueIfAccepted`, or emits
+  `BLELinkEffect.writePeripheral` / `BLELinkEffect.notifyCentrals` for
+  physical execution on `BLELinkLayer`'s `bleQueue`.
+- **Disconnects.** `BLELinkLayer` retires the physical link first and emits
+  a lifecycle `BLELinkEvent`. `BLEMeshEngine.handleLinkEvent(_:)` retires its
+  identity on the engine and checks for surviving links. A binding can briefly
+  outlive its physical link. Code that needs a live link reads the physical
+  store via `readLinkState`.
 
-The feature handlers now live in `BLEService` extensions including
-`+Courier`, `+NoiseSession` and `+Fragmentation` (#1906 and #1971).
-They share internal engine state under the same queue rules. The
-original proposal for a separate `BLELinkLayer` type and a
-`handle(event) -> [Effect]` API remains deferred.
+The feature handlers live in `BLEMeshEngine` extensions including
+`+Courier`, `+NoiseSession`, `+AnnounceAndRebind`, and `+Fragmentation`,
+keeping protocol state compile-time isolated from both `BLELinkLayer`
+(`bleQueue`) and the `BLEService` `Transport` facade.
 
 ## Verification
 
