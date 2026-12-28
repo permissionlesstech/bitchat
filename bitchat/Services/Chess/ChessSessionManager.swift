@@ -62,6 +62,20 @@ public final class ChessSessionManager {
     private static let minValidRating = 100
     private static let maxValidRating = 4_000
     private static let maxValidClockMs = ChessTimeControl.maxInitialSeconds * 1000
+    private static let maxPendingInvitesPerPeer = 10
+    private static let maxRetainedMatches = 100
+
+    private func pruneMatchesIfNeeded() {
+        guard matches.count > Self.maxRetainedMatches else { return }
+        let removable = matches.values
+            .filter { $0.status == .declined || $0.status == .finished }
+            .sorted { $0.updatedAt < $1.updatedAt }
+        var overflow = matches.count - Self.maxRetainedMatches
+        for item in removable where overflow > 0 {
+            matches.removeValue(forKey: item.id)
+            overflow -= 1
+        }
+    }
 
     private static func clampRating(_ raw: Int?) -> Int {
         guard let raw else { return FideRatingCalculator.initialRating }
@@ -290,10 +304,14 @@ public final class ChessSessionManager {
     }
 
     public func offerDraw(in gameId: String) {
-        guard var session = matches[gameId],
-              session.status == .active,
-              !session.state.outcome.isFinished,
-              session.outgoingDrawOfferPly == nil else { return }
+        guard var session = matches[gameId], session.status == .active, !session.state.outcome.isFinished else { return }
+        let now = Date()
+        applyElapsedClock(&session, until: now)
+        if session.status == .finished {
+            matches[gameId] = session
+            return
+        }
+        guard session.outgoingDrawOfferPly == nil else { return }
         let ply = session.state.moveHistory.count
         session.outgoingDrawOfferPly = ply
         session.updatedAt = Date()
@@ -317,6 +335,13 @@ public final class ChessSessionManager {
 
     public func respondToDrawOffer(in gameId: String, accept: Bool) {
         guard var session = matches[gameId], let offeredPly = session.incomingDrawOfferPly else { return }
+        let now = Date()
+        applyElapsedClock(&session, until: now)
+        if session.status == .finished {
+            session.incomingDrawOfferPly = nil
+            matches[gameId] = session
+            return
+        }
         session.incomingDrawOfferPly = nil
         if accept {
             session.state = session.state.agreedDraw()
@@ -384,6 +409,9 @@ public final class ChessSessionManager {
         switch wire.t {
         case .invite:
             guard matches[wire.g] == nil else { return true }
+            let pendingFromPeer = matches.values.filter { $0.peerKey == peerKey && $0.status == .incomingInvite }.count
+            guard pendingFromPeer < Self.maxPendingInvitesPerPeer else { return true }
+            pruneMatchesIfNeeded()
             let tc = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
             let pref = ChessColorPreference(rawValue: wire.col ?? "r") ?? .random
             let challengerColor = ChessWireMessage.resolveChallengerColor(preference: pref, gameId: wire.g)
