@@ -32,7 +32,15 @@ import Foundation
 ///
 /// The record is bounded: `Policy.capacity` newer messages push out the
 /// oldest one, and a copy of that one would then be delivered again.
-final class OpenedCourierMailStore {
+///
+/// What was opened while the record could not be saved, or could not be read,
+/// is in memory only and a relaunch would lose it. The store tries again on a
+/// timer, with a growing wait, until the keychain has it, so the record does
+/// not wait for more mail to arrive. Only a process that ends before a retry
+/// succeeds still loses it.
+///
+/// `@unchecked Sendable`: all mutable state is confined to `queue`.
+final class OpenedCourierMailStore: @unchecked Sendable {
     enum Policy {
         /// Opened messages remembered. Part of the stored format: a record of
         /// another size is replaced by a new one.
@@ -40,12 +48,21 @@ final class OpenedCourierMailStore {
         static let digestLength = 16
         /// A two-byte cursor, then the slots.
         static let serializedBytes = 2 + capacity * digestLength
+        /// How long after a save failed, or the record could not be read,
+        /// the store tries again. Each further failure doubles the wait, up
+        /// to `maxRetryDelay`.
+        static let firstRetryDelay: TimeInterval = 1
+        static let maxRetryDelay: TimeInterval = 60
     }
+
+    /// Runs the action after the delay, on any thread, never inside the call.
+    typealias Scheduler = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
     static let keychainKey = "courierOpenedV1"
 
     private let keychain: KeychainManagerProtocol
     private let digestKey: SymmetricKey
+    private let scheduleAfter: Scheduler
     private let queue = DispatchQueue(label: "chat.bitchat.courier.opened")
 
     // Guarded by `queue`.
@@ -58,10 +75,24 @@ final class OpenedCourierMailStore {
     private var unsaved: [Data] = []
     /// The last save failed, so the keychain holds an older record or none.
     private var needsSave = false
+    /// One retry is scheduled and has not run yet.
+    private var retryScheduled = false
+    /// The wait before the next retry.
+    private var retryDelay = Policy.firstRetryDelay
+    /// Changes when the scheduled retry is cancelled. A retry that was
+    /// scheduled under an earlier value does nothing when it runs.
+    private var retryGeneration: UInt64 = 0
 
-    init(keychain: KeychainManagerProtocol, digestKey: SymmetricKey) {
+    init(
+        keychain: KeychainManagerProtocol,
+        digestKey: SymmetricKey,
+        scheduleAfter: @escaping Scheduler = { delay, action in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: action)
+        }
+    ) {
         self.keychain = keychain
         self.digestKey = digestKey
+        self.scheduleAfter = scheduleAfter
     }
 
     /// Records that the message was opened. Returns false when the record
@@ -72,6 +103,7 @@ final class OpenedCourierMailStore {
         mac.update(data: Data(messageID.utf8))
         let digest = Data(mac.finalize()).prefix(Policy.digestLength)
         return queue.sync {
+            defer { scheduleRetryLocked() }
             let readable = loadLocked()
             guard !containsLocked(digest) else {
                 if needsSave { persistLocked() }
@@ -99,6 +131,7 @@ final class OpenedCourierMailStore {
             unsaved.removeAll()
             loaded = false
             needsSave = false
+            cancelRetryLocked()
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey)
         }
     }
@@ -160,6 +193,45 @@ final class OpenedCourierMailStore {
         needsSave = !keychain.saveIdentityKey(data, forKey: Self.keychainKey)
         if needsSave {
             SecureLogger.error("Failed to persist opened courier mail record", category: .keychain)
+        }
+    }
+
+    /// Keeps one retry scheduled for as long as the keychain lacks something
+    /// that was opened. Call after every change to `needsSave` or `unsaved`.
+    private func scheduleRetryLocked() {
+        guard needsSave || !unsaved.isEmpty else {
+            cancelRetryLocked()
+            return
+        }
+        guard !retryScheduled else { return }
+        retryScheduled = true
+        let generation = retryGeneration
+        let delay = retryDelay
+        retryDelay = min(delay * 2, Policy.maxRetryDelay)
+        scheduleAfter(delay) { [weak self] in
+            self?.retry(generation)
+        }
+    }
+
+    /// A retry that is still scheduled does nothing when it runs, and the
+    /// next failure starts with the short wait again.
+    private func cancelRetryLocked() {
+        retryGeneration &+= 1
+        retryScheduled = false
+        retryDelay = Policy.firstRetryDelay
+    }
+
+    private func retry(_ generation: UInt64) {
+        queue.sync {
+            guard generation == retryGeneration else { return }
+            retryScheduled = false
+            // A load that succeeds now has already saved what waited in
+            // `unsaved`. A load that fails writes nothing, as always.
+            let wasLoaded = loaded
+            if loadLocked(), wasLoaded, needsSave {
+                persistLocked()
+            }
+            scheduleRetryLocked()
         }
     }
 }
