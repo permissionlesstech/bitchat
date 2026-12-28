@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Foundation
+import Synchronization
 import Testing
 @testable import bitchat
 
@@ -271,5 +272,153 @@ struct BridgeRadioCopyTagMeshTests {
         #expect(bob.service.radioCopyTag(forPublicMessageID: messageID) == expected)
         // Nobody holds a tag for a message that was never on the radio.
         #expect(bob.service.radioCopyTag(forPublicMessageID: String(messageID.reversed())) == nil)
+    }
+
+    /// A neighbour's sync replay hands the engine a room's history at once,
+    /// and the engine authenticates it faster than the main actor takes it.
+    /// Each message must still reach the main actor with its tag. Without
+    /// the tag the bridge takes the bridged copy of a message this device
+    /// already shows for a new one: it shows it again and sends it back
+    /// over the radio.
+    @Test func everyMessageOfABurstReachesTheBridgeWithItsTag() async throws {
+        let mesh = SimulatedMesh()
+        let alice = mesh.addNode(nickname: "alice")
+        let bob = mesh.addNode(nickname: "bob")
+        mesh.connect(0, 1)
+        mesh.announceAll()
+        let receiver = await BridgingReceiver(transport: bob.service)
+        bob.service.eventDelegate = receiver
+
+        // As many public messages as one sync replay can carry.
+        let burst = (0..<TransportConfig.syncSeenCapacity).map { "burst \($0)" }
+        var takenWhileHeld = -1
+        await whileTheMainActorIsHeld {
+            for content in burst {
+                alice.service.sendMessage(content, mentions: [])
+            }
+            // Returns once bob's engine has authenticated every packet.
+            mesh.pump()
+            takenWhileHeld = receiver.deliveredCount.withLock { $0 }
+        }
+        // Queued behind every delivery the engine handed to the main actor.
+        await bob.service._test_drainAllPipelines()
+        // The engine was through with the whole burst before the main actor
+        // took its first message, and then the main actor took them all.
+        #expect(takenWhileHeld == 0)
+        let taken = receiver.deliveredCount.withLock { $0 }
+        #expect(taken == burst.count)
+
+        // What alice's bridge publishes with each message: the tag of the
+        // packet she signed for it.
+        var sentTags: [String: String] = [:]
+        for packet in mesh.emittedPackets(from: 0) where packet.type == MessageType.message.rawValue {
+            let content = try #require(String(data: packet.payload, encoding: .utf8))
+            let signature = try #require(packet.signature)
+            sentTags[content] = MeshMessageIdentity.radioCopyTag(signature: signature)
+        }
+        let deliveredTags = await receiver.tagsByContent
+        let untagged = burst.filter { sentTags[$0] == nil || deliveredTags[$0] != sentTags[$0] }
+        #expect(
+            untagged.isEmpty,
+            "\(untagged.count) of \(burst.count) messages reached the main actor without their tag, from \"\(untagged.first ?? "")\" to \"\(untagged.last ?? "")\""
+        )
+
+        // The first message of the burst is one this device shows, so its
+        // bridged copy is a duplicate: no second row, no airtime.
+        let oldest = try #require(burst.first)
+        let copyOfOldest = try NostrProtocol.createBridgeMeshEvent(
+            content: oldest,
+            cell: BridgingReceiver.cell,
+            senderIdentity: NostrIdentity.generate(),
+            nickname: "alice",
+            radioCopyTag: sentTags[oldest]
+        )
+        let duplicate = await receiver.hearFromRelay(copyOfOldest)
+        #expect(duplicate.shown.isEmpty)
+        #expect(duplicate.sentToMesh == 0)
+
+        // A message this device never heard is shown and carried once, so
+        // the bridge above was listening.
+        let neverHeard = try NostrProtocol.createBridgeMeshEvent(
+            content: "from another island",
+            cell: BridgingReceiver.cell,
+            senderIdentity: NostrIdentity.generate(),
+            nickname: "carol",
+            radioCopyTag: MeshMessageIdentity.radioCopyTag(signature: Data(repeating: 0xC4, count: 64))
+        )
+        let fresh = await receiver.hearFromRelay(neverHeard)
+        #expect(fresh.shown == ["from another island"])
+        #expect(fresh.sentToMesh == 1)
+    }
+
+    /// Keeps the main actor busy while `work` runs, the way a long timeline
+    /// update does, so that whatever is delivered to it meanwhile waits in
+    /// line. Returns with the main actor free again.
+    private func whileTheMainActorIsHeld(_ work: () -> Void) async {
+        let released = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { (held: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                held.resume()
+                released.wait()
+            }
+        }
+        work()
+        released.signal()
+    }
+
+    /// The main-actor half of a device that bridges. It hands every public
+    /// message the transport delivers to a bridge, the way the app does, and
+    /// records what the bridge then shows and sends.
+    @MainActor
+    private final class BridgingReceiver: TransportEventDelegate {
+        nonisolated static let cell = "u4pruy"
+
+        /// Content of a delivered message -> the tag the bridge had for it
+        /// when it was delivered.
+        private(set) var tagsByContent: [String: String] = [:]
+        /// Messages taken so far. Readable while the main actor is held.
+        nonisolated let deliveredCount = Mutex(0)
+        private var shownBridgedCopies: [String] = []
+        private var copiesSentToMesh = 0
+        private var timers: [@MainActor () -> Void] = []
+        private let transport: BLEService
+        private let bridge: BridgeService
+
+        init(transport: BLEService) {
+            self.transport = transport
+            let suite = "BridgeRadioCopyTagMeshTests-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defaults.removePersistentDomain(forName: suite)
+            bridge = BridgeService(defaults: defaults, notificationCenter: NotificationCenter())
+            bridge.locationCell = { Self.cell }
+            bridge.relaysConnected = { true }
+            bridge.scheduleTimer = { [weak self] _, work in self?.timers.append(work) }
+            bridge.injectInbound = { [weak self] message in self?.shownBridgedCopies.append(message.content) }
+            bridge.broadcastToMesh = { [weak self] _ in self?.copiesSentToMesh += 1 }
+            bridge.radioCopyTag = { [transport] messageID in
+                transport.radioCopyTag(forPublicMessageID: messageID)
+            }
+            bridge.setEnabled(true)
+        }
+
+        func didReceiveTransportEvent(_ event: TransportEvent) {
+            guard case let .publicMessageReceived(_, _, content, _, messageID) = event, let messageID else { return }
+            deliveredCount.withLock { $0 += 1 }
+            tagsByContent[content] = transport.radioCopyTag(forPublicMessageID: messageID)
+            bridge.handleAuthenticatedRadioMessage(messageID: messageID)
+        }
+
+        /// A bridged copy arrives from a relay and the downlink holdoff runs
+        /// out. Returns what the bridge did with it: the rows it showed and
+        /// how many packets it sent over the radio.
+        func hearFromRelay(_ event: NostrEvent) -> (shown: [String], sentToMesh: Int) {
+            shownBridgedCopies.removeAll()
+            copiesSentToMesh = 0
+            bridge.handleRendezvousEvent(event)
+            let due = timers
+            timers.removeAll()
+            for work in due { work() }
+            return (shownBridgedCopies, copiesSentToMesh)
+        }
     }
 }
