@@ -585,6 +585,9 @@ private extension ChatGroupCoordinator {
         }
         let existing = context.groupStore.group(withID: state.groupID)
         // Resolve the authenticated sender's Noise fingerprint over BLE or Nostr.
+        // `senderKnownFromStoredRosterOnly` is set when nothing but the stored
+        // roster ties the sender's Nostr key to that fingerprint.
+        var senderKnownFromStoredRosterOnly = false
         let senderFingerprint: String? = {
             if let direct = context.meshFingerprint(for: peerID) {
                 return direct
@@ -604,6 +607,7 @@ private extension ChatGroupCoordinator {
                     existing.isAdmin(fingerprint: $0.fingerprint)
                         && $0.nostrPubkeyHex?.lowercased() == senderNostrHex
                 }) {
+                    senderKnownFromStoredRosterOnly = true
                     return matchedAdmin.fingerprint
                 }
             }
@@ -675,16 +679,31 @@ private extension ChatGroupCoordinator {
             // members on a state of its own by signing far ahead or by
             // choosing its key. Every other state keeps the order below,
             // which deployed versions share.
-            replacesFormerAdminState = state.signerFingerprint == existing.creatorFingerprint
-                && context.groupStore.stateLineage(forGroupID: existing.groupID)?.stands(
+            let isCreatorsState = state.signerFingerprint == existing.creatorFingerprint
+            let storedStateStands = !isCreatorsState
+                || context.groupStore.stateLineage(forGroupID: existing.groupID)?.stands(
                     againstCreatorStateAt: state.epoch,
                     naming: state.adminFingerprints,
                     localSigner: myFingerprint
-                ) == false
+                ) != false
+            // Replacing it takes proof that the creator sent the state: a
+            // sender this device knows by itself, or the creator's own Nostr
+            // key in the state it signed. The stored roster is no proof. The
+            // admin in question may have written the creator's entry there,
+            // and that admin holds states the creator signed, such as the
+            // notice of its own removal, whose key it knows.
+            guard storedStateStands || !senderKnownFromStoredRosterOnly else {
+                SecureLogger.warning(
+                    "Dropping group state signed by the creator (epoch \(state.epoch), current \(existing.epoch)): only the stored roster names its sender, and the stored state comes from an admin it does not name",
+                    category: .security
+                )
+                return
+            }
+            replacesFormerAdminState = !storedStateStands
             // The stored state can also stand against the creator's state.
             // Note that, so that an older state from the creator, which
             // arrives late, does not replace it.
-            if state.signerFingerprint == existing.creatorFingerprint, !replacesFormerAdminState {
+            if isCreatorsState, storedStateStands {
                 context.groupStore.noteCreatorState(forGroupID: existing.groupID, atEpoch: state.epoch)
             }
             // Never regress the epoch: state travels over live Noise sessions,

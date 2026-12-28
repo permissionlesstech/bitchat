@@ -665,6 +665,124 @@ struct GroupRemovedAdminStateTests {
         expectCreatorsState(on: device, epoch: joinedEpoch + 2)
     }
 
+    /// The state as it reads without the signature that covers the roster's
+    /// Nostr keys: readers drop those keys, and the older signature, which
+    /// versions that sign no routing send alone, still verifies.
+    private func withoutRoutingSignature(_ payload: Data) throws -> Data {
+        let routingSignature: UInt8 = 0x0C
+        var stripped = Data()
+        for field in try #require(GroupTLV.parse(payload)) where field.type != routingSignature {
+            try GroupTLV.put(field.type, field.value, into: &stripped)
+        }
+        return stripped
+    }
+
+    @Test(
+        "A removal notice without its routing signature replaces nothing when it comes from the Nostr key another admin put in the creator's entry",
+        arguments: [1, 500] as [UInt32]
+    )
+    func noticeWithoutRoutingSignatureDoesNotReplaceTheStoredState(formerAdminAhead: UInt32) throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        // The former admin's state names its own Nostr key for the creator.
+        let forkEpoch = joinedEpoch + formerAdminAhead
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
+            epoch: forkEpoch,
+            key: formerAdminKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            creatorNostrKey: formerAdminNostrKey,
+            signedBy: formerAdmin
+        ))
+        // The notice of its removal: a state the creator signed, with a key
+        // that the former admin knows. Without the routing signature it no
+        // longer says which Nostr key the creator sends from. Its key is the
+        // smaller one, so at the former admin's own epoch the order between
+        // two keys would favour it.
+        let noticeKey = Data(repeating: 0x07, count: 32)
+        let notice = try state(
+            epoch: joinedEpoch + 1,
+            key: noticeKey,
+            members: [creator, coAdmin, me],
+            admins: [creator, coAdmin],
+            creatorNostrKey: creatorNostrKey,
+            signedBy: creator
+        )
+
+        coordinator.handleGroupKeyUpdatePayload(
+            from: relayPeer(sendingFrom: formerAdminNostrKey, on: device),
+            payload: try withoutRoutingSignature(notice)
+        )
+        #expect(device.groupStore.group(withID: groupID)?.epoch == forkEpoch)
+        #expect(device.groupStore.key(forGroupID: groupID) == formerAdminKey)
+
+        // The creator's own delivery of the removal still replaces that state.
+        let removal = try state(
+            epoch: joinedEpoch + 1,
+            key: creatorKey,
+            members: [creator, coAdmin, me],
+            admins: [creator, coAdmin],
+            creatorNostrKey: creatorNostrKey,
+            signedBy: creator
+        )
+        coordinator.handleGroupKeyUpdatePayload(
+            from: relayPeer(sendingFrom: creatorNostrKey, on: device),
+            payload: removal
+        )
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
+    @Test("A creator whose version signs no routing still moves the group forward over Nostr, and takes it back over a Noise session")
+    func creatorWithoutRoutingSignatureIsStillHeard() throws {
+        // A group as an earlier version stored it: the roster holds a Nostr
+        // key for the creator, and no state the creator signed says so.
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        #expect(store.upsert(
+            BitchatGroup(
+                groupID: groupID,
+                name: "trail crew",
+                epoch: joinedEpoch,
+                members: everyone.map { identity in
+                    var entry = identity.member
+                    if identity.fingerprint == creator.fingerprint {
+                        entry.nostrPubkeyHex = creatorNostrKey
+                    }
+                    return entry
+                },
+                creatorFingerprint: creator.fingerprint,
+                adminFingerprints: [creator, formerAdmin, coAdmin].map(\.fingerprint)
+            ),
+            key: joinedKey
+        ))
+        let (device, coordinator) = try makeJoinedDevice(groupStore: store)
+        let creatorOverNostr = relayPeer(sendingFrom: creatorNostrKey, on: device)
+
+        let rotationKey = Data(repeating: 0x21, count: 32)
+        let rotation = try state(
+            epoch: joinedEpoch + 1,
+            key: rotationKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            signedBy: creator
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creatorOverNostr, payload: try withoutRoutingSignature(rotation))
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 1)
+        #expect(device.groupStore.key(forGroupID: groupID) == rotationKey)
+
+        // Against a state the former admin signed far ahead, the same roster
+        // entry is not enough: any admin could have written it.
+        coordinator.handleGroupKeyUpdatePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 500, key: formerAdminKey)
+        )
+        let removal = try withoutRoutingSignature(try removal(epoch: joinedEpoch + 2))
+        coordinator.handleGroupKeyUpdatePayload(from: creatorOverNostr, payload: removal)
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 500)
+        #expect(device.groupStore.key(forGroupID: groupID) == formerAdminKey)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+        expectCreatorsState(on: device, epoch: joinedEpoch + 2)
+    }
+
     // MARK: - Admins in good standing
 
     @Test("An older state from the creator does not undo later states from admins it names")
