@@ -11,6 +11,7 @@
 
 import BitFoundation
 import Foundation
+import SwiftUI
 import Testing
 @testable import bitchat
 
@@ -787,5 +788,101 @@ struct MessageListScrollPolicyTests {
             isLandingInFlight: false,
             userScrolledUpSinceComposerFocus: true
         ))
+    }
+
+    // MARK: - ScrollViewportMetrics & ScrollViewportMonitor
+
+    @Test
+    func scrollViewportMetrics_rejectsEmptyOrNonFiniteViewport() {
+        let zeroHeight = ScrollGeometry(
+            contentOffset: .zero,
+            contentSize: CGSize(width: 320, height: 1200),
+            contentInsets: EdgeInsets(top: 56, leading: 0, bottom: 72, trailing: 0),
+            containerSize: CGSize(width: 320, height: 0)
+        )
+        let nanHeight = ScrollGeometry(
+            contentOffset: .zero,
+            contentSize: CGSize(width: 320, height: 1200),
+            contentInsets: EdgeInsets(),
+            containerSize: CGSize(width: 320, height: CGFloat.nan)
+        )
+
+        #expect(ScrollViewportMetrics(geometry: zeroHeight) == nil)
+        #expect(ScrollViewportMetrics(geometry: nanHeight) == nil)
+    }
+
+    @Test
+    func scrollViewportMetrics_detectsShortTimelineAndBottomTolerance() {
+        let insets = EdgeInsets(top: 50, leading: 0, bottom: 80, trailing: 0)
+
+        // Short timeline (200pt content in 470pt inset viewport): always at bottom, no overflow.
+        let shortTimeline = ScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: -50),
+            contentSize: CGSize(width: 300, height: 200),
+            contentInsets: insets,
+            containerSize: CGSize(width: 300, height: 600)
+        )
+        #expect(ScrollViewportMetrics(geometry: shortTimeline) == ScrollViewportMetrics(
+            isAtBottom: true,
+            hasScrollableOverflow: false
+        ))
+
+        // Tall timeline (1000pt content, maxY = 1000 - 600 + 80 = 480).
+        let atBottom = ScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: 472), // exactly at 8pt tolerance
+            contentSize: CGSize(width: 300, height: 1000),
+            contentInsets: insets,
+            containerSize: CGSize(width: 300, height: 600)
+        )
+        #expect(ScrollViewportMetrics(geometry: atBottom) == ScrollViewportMetrics(
+            isAtBottom: true,
+            hasScrollableOverflow: true
+        ))
+
+        let scrolledUp = ScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: 471), // 9pt above maxY
+            contentSize: CGSize(width: 300, height: 1000),
+            contentInsets: insets,
+            containerSize: CGSize(width: 300, height: 600)
+        )
+        #expect(ScrollViewportMetrics(geometry: scrolledUp) == ScrollViewportMetrics(
+            isAtBottom: false,
+            hasScrollableOverflow: true
+        ))
+    }
+
+    @Test @MainActor
+    func scrollViewportMonitor_tracksMetricsAndUserScrollPhases() {
+        let monitor = ScrollViewportMonitor()
+        #expect(monitor.isAtBottom == nil)
+        #expect(monitor.hasScrollableOverflow == nil)
+
+        let metrics = ScrollViewportMetrics(
+            geometry: ScrollGeometry(
+                contentOffset: CGPoint(x: 0, y: 480),
+                contentSize: CGSize(width: 300, height: 1000),
+                contentInsets: EdgeInsets(top: 50, leading: 0, bottom: 80, trailing: 0),
+                containerSize: CGSize(width: 300, height: 600)
+            )
+        )
+        monitor.update(metrics)
+        #expect(monitor.isAtBottom == true)
+        #expect(monitor.hasScrollableOverflow == true)
+
+        var interactionCount = 0
+        monitor.onUserInteraction = { interactionCount += 1 }
+
+        monitor.handleScrollPhaseChange(.idle)
+        monitor.handleScrollPhaseChange(.animating)
+        monitor.handleScrollPhaseChange(.decelerating)
+        #expect(interactionCount == 0)
+
+        monitor.handleScrollPhaseChange(.tracking)
+        monitor.handleScrollPhaseChange(.interacting)
+        #expect(interactionCount == 2)
+
+        monitor.reset()
+        #expect(monitor.isAtBottom == nil)
+        #expect(monitor.hasScrollableOverflow == nil)
     }
 }
