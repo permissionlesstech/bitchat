@@ -22,6 +22,7 @@ struct PendingPrivateChatClear {
     let localPeerID: PeerID
     let nickname: String
     let outgoingMedia: [BitchatMessage]
+    let flushSynchronously: Bool
 }
 
 extension ChatViewModel {
@@ -109,6 +110,11 @@ extension ChatViewModel {
     /// Empties the peer's chat but keeps the conversation alive (`/clear`).
     @MainActor
     func clearPrivateChat(_ peerID: PeerID) {
+        clearPrivateChat(peerID, flushSynchronously: false)
+    }
+
+    @MainActor
+    func clearPrivateChat(_ peerID: PeerID, flushSynchronously: Bool) {
         privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let sourceConversationID = ConversationID.directPeer(peerID)
         // An active live-voice row owns an open FileHandle and may be
@@ -142,7 +148,8 @@ extension ChatViewModel {
             ),
             localPeerID: localPeerID,
             nickname: currentNickname,
-            outgoingMedia: outgoingMedia
+            outgoingMedia: outgoingMedia,
+            flushSynchronously: flushSynchronously
         ))
         startNextPrivateChatClearIfNeeded()
     }
@@ -293,6 +300,8 @@ extension ChatViewModel {
                 return
             }
 
+            var didRemoveMessages = false
+
             // A stable receiver tombstone is global for that message ID.
             // Remove any alias that arrived while journal I/O was in flight.
             if !durableStableIDs.isEmpty {
@@ -303,7 +312,11 @@ extension ChatViewModel {
                     }
                 for conversationID in directConversationIDs {
                     conversations.removeMessages(from: conversationID) {
-                        durableStableIDs.contains($0.id)
+                        guard durableStableIDs.contains($0.id) else {
+                            return false
+                        }
+                        didRemoveMessages = true
+                        return true
                     }
                 }
             }
@@ -333,7 +346,11 @@ extension ChatViewModel {
                     }
                 for conversationID in directConversationIDs {
                     conversations.removeMessages(from: conversationID) {
-                        removableOutgoingIDs.contains($0.id)
+                        guard removableOutgoingIDs.contains($0.id) else {
+                            return false
+                        }
+                        didRemoveMessages = true
+                        return true
                     }
                 }
             }
@@ -347,11 +364,22 @@ extension ChatViewModel {
 
             for (conversationID, messageIDs) in finalPlan {
                 conversations.removeMessages(from: conversationID) {
-                    messageIDs.contains($0.id)
+                    guard messageIDs.contains($0.id) else {
+                        return false
+                    }
+                    didRemoveMessages = true
+                    return true
                 }
             }
             cleanupLegacyIncomingMediaPayloads(for: capturedIncomingMedia)
             cleanupRemoteEncryptedMediaPayloads(for: messagesToClear)
+            // Save only now: rows stay until the journal commit succeeds.
+            if didRemoveMessages,
+               request.flushSynchronously,
+               !encryptedHistoryStore.isLoadInFlight,
+               !encryptedHistoryStore.isLoadUnavailable {
+                flushPersistedPrivateHistorySynchronously()
+            }
             completion()
         }
 
