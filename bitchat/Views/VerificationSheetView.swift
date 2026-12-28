@@ -13,7 +13,6 @@ struct VerificationSheetView: View {
     @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
-    @State private var didConfirmUWBVerification = false
     @ThemedPalette private var palette
 
     private var uwbService: UWBRangingService { viewServices.triBandRadioCoordinator.uwbService }
@@ -72,10 +71,7 @@ struct VerificationSheetView: View {
         .themedSheetBackground()
         .onDisappear {
             showingScanner = false
-            if Self.shouldCancelProximityVerificationOnDismiss(didConfirmInSheet: didConfirmUWBVerification) {
-                uwbService.cancelProximityVerification()
-            }
-            didConfirmUWBVerification = false
+            uwbService.cancelProximityVerification()
         }
     }
 
@@ -347,7 +343,6 @@ struct VerificationSheetView: View {
                         .tint(.red)
                         Button {
                             if viewServices.triBandRadioCoordinator.confirmUWBProximityVerification(confirmedSASCode: sasCode) {
-                                didConfirmUWBVerification = true
                                 isPresented = false
                             }
                         } label: {
@@ -376,10 +371,6 @@ struct VerificationSheetView: View {
         }
     }
 
-    static func shouldCancelProximityVerificationOnDismiss(didConfirmInSheet: Bool) -> Bool {
-        !didConfirmInSheet
-    }
-
     static func resolvedUWBVerificationPeerID(
         selectedPeerID: PeerID?,
         verificationState: UWBProximityVerificationState,
@@ -400,20 +391,14 @@ struct VerificationSheetView: View {
             }
         }()
         if let selectedPeerID {
-            let targetPeer = resolveUWBPeerID(selectedPeerID)
-            if case .readyToConfirm(targetPeer, _, _, _) = verificationState {
-                return targetPeer
-            }
             guard !isPeerVerified(selectedPeerID) else { return nil }
+            let targetPeer = resolveUWBPeerID(selectedPeerID)
             if peerSupportsUWB(selectedPeerID) {
                 return targetPeer
             }
             return activeVerificationPeer == targetPeer ? targetPeer : nil
         }
         guard let activePeer = activeVerificationPeer else { return nil }
-        if case .readyToConfirm = verificationState {
-            return activePeer
-        }
         return isPeerVerified(activePeer) ? nil : activePeer
     }
 }

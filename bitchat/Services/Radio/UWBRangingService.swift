@@ -300,30 +300,13 @@ final class UWBRangingService {
     static let shared = UWBRangingService()
 
     static let maxActiveSessions = 6
-    static let maxTrackedLegacyPeers = 64
     static let defaultTokenExchangeTimeoutSeconds: TimeInterval = 8.0
     static let defaultPostConfirmSessionGraceSeconds: TimeInterval = 5.0
-    static let defaultCrewRadarRetryDelaySeconds: TimeInterval = 1.5
 
     private struct PeerSessionMeta {
         var purpose: UWBRangingPurpose
         let localTokenData: Data
         var localNonce: Data?
-        var groupID: Data?
-        /// Single-use pre-rotation initiation nonce. If a legacy peer without
-        /// timestamp fencing processes a reordered obsolete initiation after
-        /// our retry and replies echoing this nonce, we send at most one
-        /// bounded repair to restore convergence.
-        var supersededRetryNonce: Data?
-        /// Lower-generation initiation nonce for the same `localTokenData`
-        /// when re-sending an unacknowledged `.proximityVerify` retry with a
-        /// fresh `localNonce`. Accepted only until `localNonce` matches, after
-        /// which it is retired so obsolete responder replies cannot overwrite
-        /// the higher-generation responder nonce.
-        var priorSameTokenNonce: Data?
-        /// True once a reciprocal reply echoing our current `localNonce` has
-        /// been accepted, proving the peer already processed our active initiation.
-        var remoteMatchedLocalNonce: Bool
         var remoteTokenData: Data?
         var remoteTimestampMs: UInt64
         var remoteHasMonotonicTimestamp: Bool
@@ -334,23 +317,11 @@ final class UWBRangingService {
         let peerID: PeerID
         let localFingerprint: String
         let remoteFingerprint: String
-        var localNonce: Data
+        let localNonce: Data
         var remoteNonce: Data?
         let localTokenData: Data
         var remoteTokenData: Data?
         var closeSampleTimestamps: [Date]
-    }
-
-    private struct PostConfirmContext {
-        let localFingerprint: String
-        let remoteFingerprint: String
-        let localNonce: Data
-        var confirmedRemoteNonce: Data
-        let localTokenData: Data
-        let remoteTokenData: Data
-        let measuredDistanceMeters: Float
-        var awaitingReconciliation: Bool
-        var reconciledSASCode: String?
     }
 
     private(set) var isEnabled: Bool
@@ -363,7 +334,6 @@ final class UWBRangingService {
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let tokenExchangeTimeoutSeconds: TimeInterval
     @ObservationIgnored private let postConfirmSessionGraceSeconds: TimeInterval
-    @ObservationIgnored private let crewRadarRetryDelaySeconds: TimeInterval
     @ObservationIgnored private var sessions: [PeerID: PeerSessionMeta] = [:]
     @ObservationIgnored private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
     private static let crewRadarPublishMinInterval: TimeInterval = 0.10
@@ -371,13 +341,7 @@ final class UWBRangingService {
     @ObservationIgnored private var authorizedProximityVerifyPeer: PeerID?
     @ObservationIgnored private var tokenExchangeTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var postConfirmContexts: [PeerID: PostConfirmContext] = [:]
-    @ObservationIgnored private var crewRadarRetryTasks: [PeerID: Task<Void, Never>] = [:]
     @ObservationIgnored private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
-    /// Short peer IDs observed sending a pre-nonce-recovery `.crewRadar`
-    /// initiation (`challengeNonce == nil && inReplyToNonce == nil`). Only
-    /// these peers need the bounded legacy Subcase A→B compatibility retry.
-    @ObservationIgnored private var legacyCrewRadarPeers: Set<PeerID> = []
     @ObservationIgnored private var lastOutboundTimestampMs: UInt64 = 0
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
@@ -419,8 +383,7 @@ final class UWBRangingService {
         now: @escaping () -> Date = Date.init,
         userDefaults: UserDefaults = .standard,
         tokenExchangeTimeoutSeconds: TimeInterval = UWBRangingService.defaultTokenExchangeTimeoutSeconds,
-        postConfirmSessionGraceSeconds: TimeInterval = UWBRangingService.defaultPostConfirmSessionGraceSeconds,
-        crewRadarRetryDelaySeconds: TimeInterval = UWBRangingService.defaultCrewRadarRetryDelaySeconds
+        postConfirmSessionGraceSeconds: TimeInterval = UWBRangingService.defaultPostConfirmSessionGraceSeconds
     ) {
         if let backend {
             self.backend = backend
@@ -435,16 +398,12 @@ final class UWBRangingService {
         self.userDefaults = userDefaults
         self.tokenExchangeTimeoutSeconds = tokenExchangeTimeoutSeconds
         self.postConfirmSessionGraceSeconds = postConfirmSessionGraceSeconds
-        self.crewRadarRetryDelaySeconds = crewRadarRetryDelaySeconds
         self.isEnabled = TriBandRadioSettings.isUWBEnabled(in: userDefaults)
     }
 
     deinit {
         tokenExchangeTimeoutTask?.cancel()
         for task in postConfirmCleanupTasks.values {
-            task.cancel()
-        }
-        for task in crewRadarRetryTasks.values {
             task.cancel()
         }
     }
@@ -492,14 +451,6 @@ final class UWBRangingService {
         // dropped/refused initial offer when this side opens Crew Radar later
         // (without caching refused tokens) while preventing echo loops or
         // delayed replies from reopening stopped sessions.
-        let previousAwaitingNonce: Data? = {
-            guard let existing = sessions[shortPeer],
-                  existing.purpose == .crewRadar,
-                  existing.remoteTokenData == nil else {
-                return nil
-            }
-            return existing.localNonce
-        }()
         let localNonce = Self.randomNonce()
         guard let prepared = prepareSession(
             for: shortPeer,
@@ -509,20 +460,7 @@ final class UWBRangingService {
         ) else {
             return false
         }
-        if let previousAwaitingNonce {
-            sessions[shortPeer]?.supersededRetryNonce = previousAwaitingNonce
-            recordRetiredNonce(previousAwaitingNonce, for: shortPeer)
-        }
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
-        // Only schedule the bounded legacy retry when this peer was observed
-        // sending a pre-nonce-recovery `.crewRadar` offer (which can leave its
-        // awaiting Subcase A consuming our first token without replying).
-        if legacyCrewRadarPeers.contains(shortPeer),
-           sessions[shortPeer]?.purpose == .crewRadar,
-           sessions[shortPeer]?.remoteTokenData == nil,
-           sessions[shortPeer]?.localNonce == localNonce {
-            scheduleCrewRadarRetry(for: shortPeer, groupID: groupID, awaitingNonce: localNonce)
-        }
         return true
     }
 
@@ -572,8 +510,6 @@ final class UWBRangingService {
             return false
         }
 
-        stashReconciledPostConfirmIfReplacing(for: shortPeer)
-
         let localNonce = Self.randomNonce()
         verificationState = .awaitingToken(peerID: shortPeer)
 
@@ -607,18 +543,24 @@ final class UWBRangingService {
         tokenExchangeTimeoutTask = nil
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
         if case .awaitingToken(shortPeer) = verificationState {
-            scheduleTokenExchangeTimeout(for: shortPeer)
-            // Only schedule the bounded legacy retry when this peer previously
-            // sent a pre-nonce-recovery `.crewRadar` offer (leaving its awaiting
-            // Subcase A ready to consume our first `.proximityVerify` silently).
-            // Updated peers never trigger this retry, avoiding simultaneous
-            // verification rotation races.
-            if legacyCrewRadarPeers.contains(shortPeer),
-               crewRadarRetryDelaySeconds < tokenExchangeTimeoutSeconds,
-               sessions[shortPeer]?.purpose == .proximityVerify,
-               sessions[shortPeer]?.remoteTokenData == nil,
-               sessions[shortPeer]?.localNonce == localNonce {
-                scheduleProximityVerifyRetry(for: shortPeer, awaitingNonce: localNonce)
+            let timeoutNs = UInt64(max(0.02, tokenExchangeTimeoutSeconds) * 1_000_000_000)
+            tokenExchangeTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled,
+                      let self,
+                      case .awaitingToken(shortPeer) = self.verificationState else {
+                    return
+                }
+                if let timedOutNonce = self.sessions[shortPeer]?.localNonce {
+                    self.recordRetiredNonce(timedOutNonce, for: shortPeer)
+                }
+                let notify = PrivacyModeSettings.currentMode(in: self.userDefaults) != .stealth
+                self.stopSession(for: shortPeer, notifyPeer: notify)
+                self.verificationState = .failed(reason: String(
+                    localized: "verification.uwb.error.token_timeout",
+                    defaultValue: "Peer did not respond to Ultra Wideband verification (UWB may be off on their device).",
+                    comment: "Error message when a peer does not respond to a UWB verification token exchange before timeout"
+                ))
             }
         }
         return true
@@ -627,31 +569,21 @@ final class UWBRangingService {
     func cancelProximityVerification() {
         tokenExchangeTimeoutTask?.cancel()
         tokenExchangeTimeoutTask = nil
-        let activePeer: PeerID? = verificationProgress?.peerID ?? {
-            if case .readyToConfirm(let peerID, _, _, _) = verificationState {
-                return peerID
-            }
-            return nil
-        }()
-        if let peerID = activePeer {
+        if let peerID = verificationProgress?.peerID {
             if let cancelledNonce = sessions[peerID]?.localNonce {
                 recordRetiredNonce(cancelledNonce, for: peerID)
-            }
-            if let priorNonce = sessions[peerID]?.priorSameTokenNonce {
-                recordRetiredNonce(priorNonce, for: peerID)
             }
             stopSession(for: peerID, notifyPeer: true)
         }
         verificationProgress = nil
         verificationState = .idle
-        surfacePendingPostConfirmReconciliationIfIdle()
     }
 
     /// Consumes a completed `.readyToConfirm` proximity proof ONLY when the
     /// caller confirms the exact Noise-bound 6-digit SAS code displayed on both
     /// phones, returning `(peerID, fingerprint)` for verification persistence.
     func consumeConfirmedProximityVerification(confirmedSASCode: String) -> (peerID: PeerID, fingerprint: String)? {
-        guard case let .readyToConfirm(peerID, fingerprint, measuredDistance, expectedSAS) = verificationState,
+        guard case let .readyToConfirm(peerID, fingerprint, _, expectedSAS) = verificationState,
               confirmedSASCode == expectedSAS else {
             return nil
         }
@@ -663,40 +595,18 @@ final class UWBRangingService {
         tokenExchangeTimeoutTask?.cancel()
         tokenExchangeTimeoutTask = nil
         activeSamples.removeValue(forKey: shortPeer)
-        if let progress = verificationProgress,
-           progress.peerID == shortPeer,
-           let confirmedRemoteNonce = progress.remoteNonce,
-           let confirmedRemoteToken = progress.remoteTokenData {
-            postConfirmContexts[shortPeer] = PostConfirmContext(
-                localFingerprint: progress.localFingerprint,
-                remoteFingerprint: progress.remoteFingerprint,
-                localNonce: progress.localNonce,
-                confirmedRemoteNonce: confirmedRemoteNonce,
-                localTokenData: progress.localTokenData,
-                remoteTokenData: confirmedRemoteToken,
-                measuredDistanceMeters: measuredDistance,
-                awaitingReconciliation: false,
-                reconciledSASCode: nil
-            )
-        } else {
-            postConfirmContexts[shortPeer]?.awaitingReconciliation = false
-            postConfirmContexts[shortPeer]?.reconciledSASCode = nil
-        }
         verificationProgress = nil
         verificationState = .idle
         // Keep the underlying NISession alive briefly so a slower peer phone
         // (e.g. still at 2/3 sub-35 cm readings) continues receiving U1/U2
         // ranging responses to reach 3/3 before bounded teardown.
         schedulePostConfirmSessionCleanup(for: shortPeer)
-        surfacePendingPostConfirmReconciliationIfIdle()
         return (peerID, fingerprint)
     }
 
     func stopSession(for peerID: PeerID, notifyPeer: Bool = true) {
         let shortPeer = peerID.toShort()
         postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
-        postConfirmContexts.removeValue(forKey: shortPeer)
-        crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
         let existed = sessions.removeValue(forKey: shortPeer) != nil
         backend.invalidateSession(for: shortPeer)
         activeSessionPeers.remove(shortPeer)
@@ -710,7 +620,6 @@ final class UWBRangingService {
                 // Keep ready state until UI dismisses or consumes it.
             } else {
                 verificationState = .idle
-                surfacePendingPostConfirmReconciliationIfIdle()
             }
         }
         if existed && notifyPeer,
@@ -730,11 +639,6 @@ final class UWBRangingService {
             task.cancel()
         }
         postConfirmCleanupTasks.removeAll()
-        postConfirmContexts.removeAll()
-        for task in crewRadarRetryTasks.values {
-            task.cancel()
-        }
-        crewRadarRetryTasks.removeAll()
         let peers = Array(sessions.keys)
         for peer in peers {
             stopSession(for: peer, notifyPeer: notifyPeers)
@@ -749,9 +653,7 @@ final class UWBRangingService {
     }
 
     func handlePeerDisconnected(_ peerID: PeerID) {
-        let shortPeer = peerID.toShort()
-        legacyCrewRadarPeers.remove(shortPeer)
-        stopSession(for: shortPeer, notifyPeer: false)
+        stopSession(for: peerID.toShort(), notifyPeer: false)
     }
 
     func setProximityVerifySheetPeer(_ peerID: PeerID) {
@@ -766,7 +668,6 @@ final class UWBRangingService {
 
     func handlePeerBlocked(_ peerID: PeerID) {
         let shortPeer = peerID.toShort()
-        legacyCrewRadarPeers.remove(shortPeer)
         if authorizedProximityVerifyPeer == shortPeer {
             authorizedProximityVerifyPeer = nil
         }
@@ -778,7 +679,6 @@ final class UWBRangingService {
             if activePeer == shortPeer {
                 verificationProgress = nil
                 verificationState = .idle
-                surfacePendingPostConfirmReconciliationIfIdle()
             }
         case .idle, .failed:
             break
@@ -806,16 +706,6 @@ final class UWBRangingService {
                 ))
             }
             return
-        }
-
-        if payload.purpose == .crewRadar,
-           payload.groupID != nil,
-           PrivacyModeSettings.currentMode(in: userDefaults) != .stealth {
-            if payload.challengeNonce != nil {
-                legacyCrewRadarPeers.remove(shortPeer)
-            } else if payload.inReplyToNonce == nil {
-                recordLegacyCrewRadarPeer(shortPeer)
-            }
         }
 
         guard shouldAdvertiseCapability else {
@@ -865,146 +755,9 @@ final class UWBRangingService {
         // delayed reply arriving after timeout or cancellation must never reopen
         // a brand-new responder session or overwrite a terminal failure state.
         if let replyTo = payload.inReplyToNonce {
-            let matchesCurrentNonce = sessions[shortPeer]?.localNonce == replyTo
-            let matchesPriorSameTokenNonce = sessions[shortPeer]?.remoteMatchedLocalNonce == false
-                && sessions[shortPeer]?.priorSameTokenNonce == replyTo
-            let matchesLiveSession = (matchesCurrentNonce || matchesPriorSameTokenNonce)
+            let matchesLiveSession = sessions[shortPeer]?.localNonce == replyTo
                 && !(retiredAttemptNonces[shortPeer]?.contains(replyTo) ?? false)
-            if !matchesLiveSession {
-                // If a legacy peer without timestamp fencing processed a superseded
-                // pre-rotation initiation out of order after our retry, it replies
-                // echoing `supersededRetryNonce`. Send at most one bounded repair so
-                // both sides converge on a live token (and matching SAS nonces for
-                // `.proximityVerify`).
-                if payload.purpose == .crewRadar,
-                   var existing = sessions[shortPeer],
-                   existing.purpose == .crewRadar,
-                   existing.supersededRetryNonce == replyTo,
-                   let liveGroupID = existing.groupID,
-                   isPeerAuthorizedForCrewRanging?(shortPeer, liveGroupID) == true {
-                    existing.supersededRetryNonce = nil
-                    sessions[shortPeer] = existing
-                    if let repair = UWBHandshakePayload(
-                        purpose: .crewRadar,
-                        discoveryTokenData: existing.localTokenData,
-                        challengeNonce: existing.localNonce,
-                        inReplyToNonce: nil,
-                        groupID: liveGroupID,
-                        timestampMs: nextOutboundTimestampMs()
-                    ) {
-                        sendHandshakePayload?(repair.encode(), shortPeer)
-                    }
-                } else if payload.purpose == .proximityVerify,
-                          var existing = sessions[shortPeer],
-                          existing.purpose == .proximityVerify,
-                          existing.supersededRetryNonce == replyTo,
-                          shouldAdvertiseCapability,
-                          !(isPeerBlocked?(shortPeer) ?? false),
-                          peerSupportsUWB?(shortPeer) ?? false,
-                          hasEstablishedNoiseSession?(shortPeer) ?? true {
-                    if let currentProgress = verificationProgress,
-                       currentProgress.peerID == shortPeer {
-                        if !existing.remoteMatchedLocalNonce {
-                            // Our active retry (`M2`) has not yet been acknowledged by
-                            // a reply echoing `existing.localNonce`, so `M2` may still
-                            // be in flight. Re-send the same `localTokenData` once with
-                            // a fresh higher-generation `repairNonce`, retaining the
-                            // prior nonce in `priorSameTokenNonce` only until `repairNonce`
-                            // matches. If `M2` was still in flight, the peer drops the
-                            // duplicate token; if `M1` overwrote `M2` out of order,
-                            // `repairNonce` strictly outranks `priorSameTokenNonce` so an
-                            // obsolete `R2` arriving out of order cannot overwrite it.
-                            let repairNonce = Self.randomNonce()
-                            existing.priorSameTokenNonce = existing.localNonce
-                            existing.localNonce = repairNonce
-                            existing.supersededRetryNonce = nil
-                            sessions[shortPeer] = existing
-                            if var progress = verificationProgress, progress.peerID == shortPeer {
-                                progress.localNonce = repairNonce
-                                if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
-                                    progress.closeSampleTimestamps.removeAll()
-                                    verificationState = .ranging(
-                                        peerID: shortPeer,
-                                        distanceMeters: nil,
-                                        consecutiveCloseSamples: 0,
-                                        requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
-                                    )
-                                }
-                                verificationProgress = progress
-                            }
-                            if let repair = UWBHandshakePayload(
-                                purpose: .proximityVerify,
-                                discoveryTokenData: existing.localTokenData,
-                                challengeNonce: repairNonce,
-                                inReplyToNonce: nil,
-                                groupID: nil,
-                                timestampMs: nextOutboundTimestampMs()
-                            ) {
-                                sendHandshakePayload?(repair.encode(), shortPeer)
-                            }
-                        } else {
-                            // `remoteMatchedLocalNonce == true` proves the peer already
-                            // processed our active retry (`M2`) as well as `M1`, so
-                            // neither initiation is still in flight. Rotate once to a
-                            // fresh token/nonce so both sides converge with matching SAS.
-                            let repairNonce = Self.randomNonce()
-                            guard let prepared = prepareSession(
-                                for: shortPeer,
-                                purpose: .proximityVerify,
-                                groupID: nil,
-                                challengeNonce: repairNonce
-                            ) else {
-                                return
-                            }
-                            if let previousNonce = existing.localNonce {
-                                recordRetiredNonce(previousNonce, for: shortPeer)
-                            }
-                            verificationProgress = VerificationProgress(
-                                peerID: shortPeer,
-                                localFingerprint: currentProgress.localFingerprint,
-                                remoteFingerprint: currentProgress.remoteFingerprint,
-                                localNonce: repairNonce,
-                                remoteNonce: nil,
-                                localTokenData: prepared.localToken,
-                                remoteTokenData: nil,
-                                closeSampleTimestamps: []
-                            )
-                            verificationState = .awaitingToken(peerID: shortPeer)
-                            tokenExchangeTimeoutTask?.cancel()
-                            tokenExchangeTimeoutTask = nil
-                            sendHandshakePayload?(prepared.handshakeData, shortPeer)
-                            if case .awaitingToken(shortPeer) = verificationState {
-                                scheduleTokenExchangeTimeout(for: shortPeer)
-                            }
-                        }
-                    } else if postConfirmCleanupTasks[shortPeer] != nil {
-                        // We already confirmed on `M2` and dismissed our sheet, keeping
-                        // `existing.localTokenData` alive through the post-confirm grace
-                        // window so the slower peer can finish ranging. If obsolete `M1`
-                        // overwrote the legacy peer during this grace window, re-send
-                        // our still-live token once (and refresh the grace window) and
-                        // mark `awaitingReconciliation` so if the peer replies with a
-                        // new responder nonce we reconcile the replacement SAS; if `R1`
-                        // was merely delayed while the peer still holds `M2`, the peer
-                        // drops the identical token silently and we remain `.idle`.
-                        existing.supersededRetryNonce = nil
-                        sessions[shortPeer] = existing
-                        postConfirmContexts[shortPeer]?.awaitingReconciliation = true
-                        schedulePostConfirmSessionCleanup(for: shortPeer)
-                        if let repair = UWBHandshakePayload(
-                            purpose: .proximityVerify,
-                            discoveryTokenData: existing.localTokenData,
-                            challengeNonce: existing.localNonce,
-                            inReplyToNonce: nil,
-                            groupID: nil,
-                            timestampMs: nextOutboundTimestampMs()
-                        ) {
-                            sendHandshakePayload?(repair.encode(), shortPeer)
-                        }
-                    }
-                }
-                return
-            }
+            guard matchesLiveSession else { return }
         }
 
         if var existing = sessions[shortPeer] {
@@ -1023,9 +776,9 @@ final class UWBRangingService {
                 // Only apply the timestamp fence when the incoming `.crewRadar`
                 // initiation carries `challengeNonce` (updated senders guaranteeing
                 // monotonic `nextOutboundTimestampMs()` across purposes). Legacy
-                // (`18cfe41`) peers omit `challengeNonce` on `.crewRadar` and use raw
-                // wall-clock timestamps that can roll back before a dropped-`.stop`
-                // recovery; same-token, awaiting, and readyToConfirm guards still hold.
+                // peers omit `challengeNonce` on `.crewRadar` and send raw wall-clock
+                // timestamps that can roll back before a dropped-`.stop` recovery;
+                // same-token, awaiting, and readyToConfirm guards still hold.
                 let isStaleOrSameToken = existing.remoteTokenData == payload.discoveryTokenData
                     || (payload.challengeNonce != nil && payload.timestampMs < existing.remoteTimestampMs)
                 if isAwaitingReply || isReadyToConfirm || isStaleOrSameToken {
@@ -1039,30 +792,22 @@ final class UWBRangingService {
             // swallow an inbound Point-to-Verify upgrade.
             // When the peer's `.crewRadar` message is a fresh initiation (`inReplyToNonce == nil`)
             // (e.g. our earlier offer was refused before consent, dropped on BLE,
-            // cleared across UWB/privacy toggles, sent by a legacy peer, or both
-            // sides started simultaneously), send one reciprocal reply echoing
-            // `payload.challengeNonce` (if present) and `payload.groupID` so the peer
-            // converges on a mutually authorized group. Reciprocal replies carry
-            // `inReplyToNonce != nil` and terminate without further echoing (and a
-            // legacy peer that already holds our token drops duplicates in Subcase B).
+            // cleared across UWB/privacy toggles, sent by a legacy peer without a
+            // nonce, or both sides started simultaneously), send one reciprocal reply
+            // echoing `payload.challengeNonce` (if present) and `payload.groupID` so
+            // the peer converges on a mutually authorized group. Reciprocal replies
+            // carry `inReplyToNonce != nil` and terminate without further echoing
+            // (and a legacy peer that already holds our token drops duplicates in
+            // Subcase B).
             if existing.remoteTokenData == nil, existing.purpose == payload.purpose {
                 guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
                     SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
                     stopSession(for: shortPeer, notifyPeer: false)
                     return
                 }
-                crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
                 existing.remoteTokenData = payload.discoveryTokenData
                 existing.remoteTimestampMs = payload.timestampMs
                 existing.remoteHasMonotonicTimestamp = (payload.purpose == .crewRadar && payload.challengeNonce != nil)
-                let matchedReplyNonce = payload.inReplyToNonce
-                if let replyTo = matchedReplyNonce, replyTo == existing.localNonce {
-                    existing.remoteMatchedLocalNonce = true
-                    if let prior = existing.priorSameTokenNonce {
-                        recordRetiredNonce(prior, for: shortPeer)
-                        existing.priorSameTokenNonce = nil
-                    }
-                }
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
 
@@ -1070,10 +815,6 @@ final class UWBRangingService {
                    let remoteNonce = payload.challengeNonce,
                    var progress = verificationProgress,
                    progress.peerID == shortPeer {
-                    if let replyTo = matchedReplyNonce,
-                       replyTo == existing.localNonce || replyTo == existing.priorSameTokenNonce {
-                        progress.localNonce = replyTo
-                    }
                     progress.remoteNonce = remoteNonce
                     progress.remoteTokenData = payload.discoveryTokenData
                     verificationProgress = progress
@@ -1103,103 +844,17 @@ final class UWBRangingService {
             }
 
             // Subcase B: Session already had a peer token (e.g. Crew Radar was active,
-            // and the peer replaced its NISession to start Point-to-Verify).
-            // First, if this is a live `localNonce`-matched `.proximityVerify` reply
-            // whose token matches what we already installed (e.g. a legacy peer updated
-            // its responder nonce after a simultaneous retry or higher-generation repair),
-            // retire any lower-generation `priorSameTokenNonce`, sync `(localNonce, remoteNonce)`,
-            // and recompute a ready SAS if 3 close samples already locked in — without
-            // replying or looping.
-            if payload.purpose == .proximityVerify,
-               existing.purpose == .proximityVerify,
-               let replyTo = payload.inReplyToNonce,
-               replyTo == existing.localNonce,
-               existing.remoteTokenData == payload.discoveryTokenData,
-               let remoteNonce = payload.challengeNonce {
-                existing.remoteMatchedLocalNonce = true
-                if let prior = existing.priorSameTokenNonce {
-                    recordRetiredNonce(prior, for: shortPeer)
-                    existing.priorSameTokenNonce = nil
-                }
-                sessions[shortPeer] = existing
-                if var progress = verificationProgress, progress.peerID == shortPeer {
-                    if progress.localNonce != replyTo || progress.remoteNonce != remoteNonce {
-                        progress.localNonce = replyTo
-                        progress.remoteNonce = remoteNonce
-                        verificationProgress = progress
-                        if case let .readyToConfirm(shortPeer, _, measuredDistance, _) = verificationState,
-                           let remoteTokenData = progress.remoteTokenData {
-                            let recomputedSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
-                                localFingerprint: progress.localFingerprint,
-                                remoteFingerprint: progress.remoteFingerprint,
-                                localNonce: progress.localNonce,
-                                remoteNonce: remoteNonce,
-                                localTokenData: progress.localTokenData,
-                                remoteTokenData: remoteTokenData
-                            )
-                            verificationState = .readyToConfirm(
-                                peerID: shortPeer,
-                                fingerprint: progress.remoteFingerprint,
-                                measuredDistanceMeters: measuredDistance,
-                                sasCode: recomputedSAS
-                            )
-                        }
-                    }
-                } else if postConfirmCleanupTasks[shortPeer] != nil,
-                          var postConfirm = postConfirmContexts[shortPeer],
-                          postConfirm.awaitingReconciliation,
-                          postConfirm.localNonce == replyTo,
-                          postConfirm.remoteTokenData == payload.discoveryTokenData,
-                          postConfirm.confirmedRemoteNonce != remoteNonce {
-                    postConfirm.awaitingReconciliation = false
-                    postConfirm.confirmedRemoteNonce = remoteNonce
-                    let reconciledSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
-                        localFingerprint: postConfirm.localFingerprint,
-                        remoteFingerprint: postConfirm.remoteFingerprint,
-                        localNonce: replyTo,
-                        remoteNonce: remoteNonce,
-                        localTokenData: postConfirm.localTokenData,
-                        remoteTokenData: postConfirm.remoteTokenData
-                    )
-                    let anotherPeerVerificationActive: Bool = {
-                        if let activeProgress = verificationProgress, activeProgress.peerID != shortPeer {
-                            return true
-                        }
-                        switch verificationState {
-                        case .awaitingToken(let activePeer),
-                             .ranging(let activePeer, _, _, _),
-                             .readyToConfirm(let activePeer, _, _, _):
-                            return activePeer != shortPeer
-                        case .idle, .failed:
-                            return false
-                        }
-                    }()
-                    if anotherPeerVerificationActive {
-                        postConfirm.reconciledSASCode = reconciledSAS
-                        postConfirmContexts[shortPeer] = postConfirm
-                    } else {
-                        postConfirm.reconciledSASCode = nil
-                        postConfirmContexts[shortPeer] = postConfirm
-                        verificationState = .readyToConfirm(
-                            peerID: shortPeer,
-                            fingerprint: postConfirm.remoteFingerprint,
-                            measuredDistanceMeters: postConfirm.measuredDistanceMeters,
-                            sasCode: reconciledSAS
-                        )
-                    }
-                }
-                return
-            }
-            // Only reciprocate when the peer's discovery token or purpose actually changed
+            // and the peer replaced its NISession to start Point-to-Verify). Only
+            // reciprocate when the peer's discovery token or purpose actually changed
             // (a fresh NISession or mode upgrade), never on a reciprocal reply,
             // out-of-order obsolete initiation, or nonce-only update for the same token —
             // preventing both stale-token regressions and unbounded nonce ping-pong.
             guard payload.inReplyToNonce == nil else { return }
             // Only fence same-purpose `.crewRadar` initiations when both the active remote
             // token and the incoming initiation carry `challengeNonce` (updated senders
-            // guaranteeing monotonic `nextOutboundTimestampMs()`). Legacy (`18cfe41`) peers
-            // omit `challengeNonce` on `.crewRadar` and send raw wall-clock timestamps that
-            // can step backwards on NTP correction, so their replacements must not be dropped.
+            // guaranteeing monotonic `nextOutboundTimestampMs()`). Legacy peers omit
+            // `challengeNonce` on `.crewRadar` and send raw wall-clock timestamps that
+            // can step backwards on NTP correction, so their replacements are not fenced.
             if existing.purpose == .crewRadar,
                payload.purpose == .crewRadar,
                existing.remoteHasMonotonicTimestamp,
@@ -1243,14 +898,8 @@ final class UWBRangingService {
             }
 
             postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
-            postConfirmContexts.removeValue(forKey: shortPeer)
-            crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
             existing.purpose = payload.purpose
             existing.localNonce = replyNonce
-            existing.groupID = payload.groupID
-            existing.supersededRetryNonce = nil
-            existing.priorSameTokenNonce = nil
-            existing.remoteMatchedLocalNonce = false
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteTimestampMs = payload.timestampMs
             existing.remoteHasMonotonicTimestamp = (payload.purpose == .crewRadar && payload.challengeNonce != nil)
@@ -1258,7 +907,6 @@ final class UWBRangingService {
             activeSessionPeers.insert(shortPeer)
 
             if let nextProgress {
-                stashReconciledPostConfirmIfReplacing(for: shortPeer)
                 verificationProgress = nextProgress
                 verificationState = .ranging(
                     peerID: shortPeer,
@@ -1269,7 +917,6 @@ final class UWBRangingService {
             } else if verificationProgress?.peerID == shortPeer {
                 verificationProgress = nil
                 verificationState = .idle
-                surfacePendingPostConfirmReconciliationIfIdle()
             }
 
             if let reply = UWBHandshakePayload(
@@ -1331,7 +978,6 @@ final class UWBRangingService {
            let remoteNonce = payload.challengeNonce,
            let localFP = localFPForVerify,
            let remoteFP = remoteFPForVerify {
-            stashReconciledPostConfirmIfReplacing(for: shortPeer)
             verificationProgress = VerificationProgress(
                 peerID: shortPeer,
                 localFingerprint: localFP,
@@ -1357,13 +1003,11 @@ final class UWBRangingService {
     /// Tears down active UWB ranging and verification sessions bound to a
     /// replaced local identity without altering the user's UWB preference.
     func resetForIdentityChange() {
-        legacyCrewRadarPeers.removeAll()
         stopAllSessions(notifyPeers: false)
     }
 
     func resetForPanic() {
         retiredAttemptNonces.removeAll()
-        legacyCrewRadarPeers.removeAll()
         lastOutboundTimestampMs = 0
         stopAllSessions(notifyPeers: false)
         authorizedProximityVerifyPeer = nil
@@ -1374,14 +1018,6 @@ final class UWBRangingService {
 
     // MARK: - Internal Session Orchestration
 
-    private func recordLegacyCrewRadarPeer(_ peerID: PeerID) {
-        if legacyCrewRadarPeers.count >= Self.maxTrackedLegacyPeers,
-           !legacyCrewRadarPeers.contains(peerID) {
-            legacyCrewRadarPeers.removeAll()
-        }
-        legacyCrewRadarPeers.insert(peerID)
-    }
-
     private func recordRetiredNonce(_ nonce: Data, for peerID: PeerID) {
         var set = retiredAttemptNonces[peerID, default: []]
         if set.count >= 16 {
@@ -1389,33 +1025,6 @@ final class UWBRangingService {
         }
         set.insert(nonce)
         retiredAttemptNonces[peerID] = set
-    }
-
-    private func stashReconciledPostConfirmIfReplacing(for shortPeer: PeerID) {
-        if case let .readyToConfirm(readyPeer, _, _, readySAS) = verificationState,
-           readyPeer != shortPeer,
-           postConfirmContexts[readyPeer] != nil {
-            postConfirmContexts[readyPeer]?.reconciledSASCode = readySAS
-        }
-    }
-
-    private func surfacePendingPostConfirmReconciliationIfIdle() {
-        guard verificationProgress == nil, case .idle = verificationState else { return }
-        for (peerID, var context) in postConfirmContexts {
-            guard postConfirmCleanupTasks[peerID] != nil,
-                  let reconciledSAS = context.reconciledSASCode else {
-                continue
-            }
-            context.reconciledSASCode = nil
-            postConfirmContexts[peerID] = context
-            verificationState = .readyToConfirm(
-                peerID: peerID,
-                fingerprint: context.remoteFingerprint,
-                measuredDistanceMeters: context.measuredDistanceMeters,
-                sasCode: reconciledSAS
-            )
-            return
-        }
     }
 
     private func schedulePostConfirmSessionCleanup(for shortPeer: PeerID) {
@@ -1435,115 +1044,6 @@ final class UWBRangingService {
         }
     }
 
-    private func scheduleTokenExchangeTimeout(for shortPeer: PeerID) {
-        tokenExchangeTimeoutTask?.cancel()
-        let timeoutNs = UInt64(max(0.02, tokenExchangeTimeoutSeconds) * 1_000_000_000)
-        tokenExchangeTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: timeoutNs)
-            guard !Task.isCancelled,
-                  let self,
-                  case .awaitingToken(shortPeer) = self.verificationState else {
-                return
-            }
-            if let timedOutNonce = self.sessions[shortPeer]?.localNonce {
-                self.recordRetiredNonce(timedOutNonce, for: shortPeer)
-            }
-            if let priorNonce = self.sessions[shortPeer]?.priorSameTokenNonce {
-                self.recordRetiredNonce(priorNonce, for: shortPeer)
-            }
-            let notify = PrivacyModeSettings.currentMode(in: self.userDefaults) != .stealth
-            self.stopSession(for: shortPeer, notifyPeer: notify)
-            self.verificationState = .failed(reason: String(
-                localized: "verification.uwb.error.token_timeout",
-                defaultValue: "Peer did not respond to Ultra Wideband verification (UWB may be off on their device).",
-                comment: "Error message when a peer does not respond to a UWB verification token exchange before timeout"
-            ))
-        }
-    }
-
-    private func scheduleProximityVerifyRetry(for shortPeer: PeerID, awaitingNonce: Data) {
-        crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
-        let delayNs = UInt64(max(0.02, crewRadarRetryDelaySeconds) * 1_000_000_000)
-        crewRadarRetryTasks[shortPeer] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled, let self else { return }
-            self.crewRadarRetryTasks.removeValue(forKey: shortPeer)
-            guard case .awaitingToken(shortPeer) = self.verificationState,
-                  let session = self.sessions[shortPeer],
-                  session.purpose == .proximityVerify,
-                  session.remoteTokenData == nil,
-                  session.localNonce == awaitingNonce,
-                  let currentProgress = self.verificationProgress,
-                  currentProgress.peerID == shortPeer,
-                  currentProgress.localNonce == awaitingNonce else {
-                return
-            }
-            guard self.shouldAdvertiseCapability,
-                  !(self.isPeerBlocked?(shortPeer) ?? false),
-                  self.peerSupportsUWB?(shortPeer) ?? false,
-                  self.hasEstablishedNoiseSession?(shortPeer) ?? true else {
-                return
-            }
-            let retryNonce = Self.randomNonce()
-            guard let prepared = self.prepareSession(
-                for: shortPeer,
-                purpose: .proximityVerify,
-                groupID: nil,
-                challengeNonce: retryNonce
-            ) else {
-                return
-            }
-            self.sessions[shortPeer]?.supersededRetryNonce = awaitingNonce
-            self.recordRetiredNonce(awaitingNonce, for: shortPeer)
-            self.verificationProgress = VerificationProgress(
-                peerID: shortPeer,
-                localFingerprint: currentProgress.localFingerprint,
-                remoteFingerprint: currentProgress.remoteFingerprint,
-                localNonce: retryNonce,
-                remoteNonce: nil,
-                localTokenData: prepared.localToken,
-                remoteTokenData: nil,
-                closeSampleTimestamps: []
-            )
-            self.sendHandshakePayload?(prepared.handshakeData, shortPeer)
-        }
-    }
-
-    private func scheduleCrewRadarRetry(for shortPeer: PeerID, groupID: Data, awaitingNonce: Data) {
-        crewRadarRetryTasks.removeValue(forKey: shortPeer)?.cancel()
-        let delayNs = UInt64(max(0.02, crewRadarRetryDelaySeconds) * 1_000_000_000)
-        crewRadarRetryTasks[shortPeer] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled, let self else { return }
-            self.crewRadarRetryTasks.removeValue(forKey: shortPeer)
-            guard let session = self.sessions[shortPeer],
-                  session.purpose == .crewRadar,
-                  session.remoteTokenData == nil,
-                  session.localNonce == awaitingNonce else {
-                return
-            }
-            guard self.shouldAdvertiseCapability,
-                  !(self.isPeerBlocked?(shortPeer) ?? false),
-                  self.peerSupportsUWB?(shortPeer) ?? false,
-                  self.hasEstablishedNoiseSession?(shortPeer) ?? true,
-                  self.isPeerAuthorizedForCrewRanging?(shortPeer, groupID) ?? true else {
-                return
-            }
-            let retryNonce = Self.randomNonce()
-            guard let prepared = self.prepareSession(
-                for: shortPeer,
-                purpose: .crewRadar,
-                groupID: groupID,
-                challengeNonce: retryNonce
-            ) else {
-                return
-            }
-            self.sessions[shortPeer]?.supersededRetryNonce = awaitingNonce
-            self.recordRetiredNonce(awaitingNonce, for: shortPeer)
-            self.sendHandshakePayload?(prepared.handshakeData, shortPeer)
-        }
-    }
-
     private func nextOutboundTimestampMs() -> UInt64 {
         let wallMs = UInt64(max(0, now().timeIntervalSince1970) * 1000)
         let monotonic = max(wallMs, lastOutboundTimestampMs &+ 1)
@@ -1559,8 +1059,6 @@ final class UWBRangingService {
         inReplyToNonce: Data? = nil
     ) -> (localToken: Data, handshakeData: Data)? {
         postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
-        postConfirmContexts.removeValue(forKey: peerID)
-        crewRadarRetryTasks.removeValue(forKey: peerID)?.cancel()
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
             if let oldest = sessions.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
@@ -1597,10 +1095,6 @@ final class UWBRangingService {
             purpose: purpose,
             localTokenData: localToken,
             localNonce: challengeNonce,
-            groupID: groupID,
-            supersededRetryNonce: nil,
-            priorSameTokenNonce: nil,
-            remoteMatchedLocalNonce: false,
             remoteTokenData: nil,
             remoteTimestampMs: 0,
             remoteHasMonotonicTimestamp: false,
