@@ -19,7 +19,7 @@ public enum ChessMatchStatus: String, Codable, Hashable, Sendable {
 
 public struct ChessMatchSession: Identifiable, Hashable, Sendable {
     public let id: String
-    public let peerKey: String
+    public var peerKey: String
     public var opponentName: String
     public var opponentRating: Int
     public let localColor: ChessColor
