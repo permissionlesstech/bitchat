@@ -953,7 +953,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat benotzt d'Kamera, fir QR-Coden ze scannen, fir Peers ze verifizéieren oder Frënn bäizesetzen, a fir Fotoen ze maachen, déi s du a Mesh-Chats deele kanns."
+            "value": "bitchat benotzt d'Kamera, fir QR-Coden ze scannen, fir Peers ze verifizéieren oder Frënn bäizesetzen, a fir Fotoen ze maachen, déi s de a Mesh-Chats deele kanns."
           }
         },
         "ml": {
@@ -1330,7 +1330,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat benotzt däi Standuert fir optional Geohash-Kanäl, Bridge-Zellen, Nimm vu Plazen an der Géigend an Enn-zu-Enn-verschlësselt Crew-Radar-Pins, déi s du selwer aschalts."
+            "value": "bitchat benotzt däi Standuert fir optional Geohash-Kanäl, Bridge-Zellen, Nimm vu Plazen an der Géigend an Enn-zu-Enn-verschlësselt Crew-Radar-Pins, déi s de selwer aschalts."
           }
         },
         "ml": {
@@ -1707,7 +1707,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat benotzt de Mikro, wärend s du Sproochnoriichten ophëls oder Live-Push-to-Talk gedréckt häls, a schéckt deen Toun dann un dat Mesh-Gespréich, dat s du gewielt hues."
+            "value": "bitchat benotzt de Mikro, wärend s de Sproochnoriichten ophëls oder Live-Push-to-Talk gedréckt häls, a schéckt deen Toun dann un dat Mesh-Gespréich, dat s de gewielt hues."
           }
         },
         "ml": {
@@ -2084,7 +2084,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mat bitchat kanns du Biller aus denger Fotobibliothéik eraussichen, fir se mat Peers an der Géigend ze deelen."
+            "value": "Mat bitchat kanns de Biller aus denger Fotobibliothéik eraussichen, fir se mat Peers an der Géigend ze deelen."
           }
         },
         "ml": {
@@ -3215,7 +3215,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat späichert Biller nëmmen an denger Fotobibliothéik, wann s du e Bild späichere wëlls."
+            "value": "bitchat späichert Biller nëmmen an denger Fotobibliothéik, wann s de e Bild späichere wëlls."
           }
         },
         "ml": {
