@@ -129,7 +129,7 @@ struct PrekeyBundleSigningKeyBindingTests {
 
         bindBundleSigningKeyFromSession()
         let ownerPeerID = PeerID(publicKey: ownerNoiseKey)
-        service.onEngine { service.drainPendingPrekeyBundles(for: ownerPeerID) }
+        service.onEngine { service.engine.drainPendingPrekeyBundles(for: ownerPeerID) }
 
         let envelope = try #require(service.sealBridgeCourierEnvelope(
             message,
@@ -251,7 +251,7 @@ struct PrekeyBundleSigningKeyBindingTests {
 
     /// Hands the bundle to the service on its engine queue, as a relayed copy from the voucher.
     private func deliver(_ packet: BitchatPacket) -> Bool {
-        service.onEngine { service.handlePrekeyBundle(packet, from: voucherPeerID) }
+        service.onEngine { service.engine.handlePrekeyBundle(packet, from: voucherPeerID) }
     }
 
     private var staticSealPrologue: Data {
