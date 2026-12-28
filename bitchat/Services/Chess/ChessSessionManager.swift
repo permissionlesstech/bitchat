@@ -57,7 +57,8 @@ public final class ChessSessionManager {
     private var pendingDrawOfferByGameID: [String: Int] = [:]
     private var pendingResignByGameID: [String: Int] = [:]
     private var pendingTimeoutByGameID: [String: ChessColor] = [:]
-    private var crossedResignOfferByGameID: [String: (offeredPly: Int, priorProfile: FideRatingProfile)] = [:]
+    private var crossedResignOfferByGameID: [String: (offeredPly: Int, priorProfile: FideRatingProfile, resignedAt: Date)] = [:]
+    private var localDrawAcceptByGameID: [String: (ply: Int, priorProfile: FideRatingProfile, acceptedAt: Date)] = [:]
 
     private static let minValidRating = 100
     private static let maxValidRating = 4_000
@@ -98,6 +99,7 @@ public final class ChessSessionManager {
         pendingResignByGameID.removeAll()
         pendingTimeoutByGameID.removeAll()
         crossedResignOfferByGameID.removeAll()
+        localDrawAcceptByGameID.removeAll()
         onSendWireMessage = nil
         ratingStore.clear()
         ratingProfile = FideRatingProfile()
@@ -344,6 +346,9 @@ public final class ChessSessionManager {
         }
         session.incomingDrawOfferPly = nil
         if accept {
+            if !session.isComputerGame {
+                localDrawAcceptByGameID[gameId] = (session.state.moveHistory.count, ratingProfile, Date())
+            }
             session.state = session.state.agreedDraw()
             finalizeSession(&session)
             matches[gameId] = session
@@ -362,7 +367,7 @@ public final class ChessSessionManager {
     public func resign(in gameId: String) {
         guard var session = matches[gameId], session.status == .active, !session.state.outcome.isFinished else { return }
         if !session.isComputerGame, let pendingOfferPly = session.outgoingDrawOfferPly {
-            crossedResignOfferByGameID[gameId] = (pendingOfferPly, ratingProfile)
+            crossedResignOfferByGameID[gameId] = (pendingOfferPly, ratingProfile, Date())
         }
         session.state = session.state.resigned(by: session.localColor)
         finalizeSession(&session)
@@ -527,20 +532,25 @@ public final class ChessSessionManager {
                let crossed = crossedResignOfferByGameID[wire.g],
                (wire.ply == nil || (wire.ply ?? -1) >= crossed.offeredPly) {
                 crossedResignOfferByGameID.removeValue(forKey: wire.g)
-                // Revert only this match's category stats to the pre-resign snapshot so
-                // intervening results in other games/categories are preserved.
-                let category = session.timeControl.category
-                let priorStats = crossed.priorProfile.stats(for: category)
-                var nextProfile = ratingProfile
-                nextProfile.statsByCategory[category] = priorStats
-                ratingProfile = nextProfile
+                replayCategoryRatings(
+                    category: session.timeControl.category,
+                    from: crossed.priorProfile,
+                    excluding: wire.g,
+                    after: crossed.resignedAt
+                )
                 session.ratingApplied = false
+                session.localRatingUpdate = nil
                 session.state.outcome = .ongoing
                 session.state = session.state.agreedDraw()
                 session.incomingDrawOfferPly = nil
                 session.outgoingDrawOfferPly = nil
                 finalizeSession(&session)
                 matches[wire.g] = session
+                replayLaterCategoryResults(
+                    category: session.timeControl.category,
+                    excluding: wire.g,
+                    after: crossed.resignedAt
+                )
                 return true
             }
             guard session.status == .active,
@@ -595,7 +605,10 @@ public final class ChessSessionManager {
             matches[wire.g] = session
 
         case .rematch:
-            if let existing = matches[wire.g], existing.peerKey != peerKey { return true }
+            guard let existing = matches[wire.g], existing.peerKey == peerKey else { return true }
+            let pendingFromPeer = matches.values.filter { $0.peerKey == peerKey && $0.status == .incomingInvite }.count
+            guard pendingFromPeer < Self.maxPendingInvitesPerPeer else { return true }
+            pruneMatchesIfNeeded()
             let newId = String(wire.ng ?? String(UUID().uuidString.prefix(8).lowercased()))
             guard matches[newId] == nil else { return true }
             let tc = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
@@ -626,7 +639,84 @@ public final class ChessSessionManager {
         return true
     }
 
+    private func replayCategoryRatings(
+        category: ChessRatingCategory,
+        from priorProfile: FideRatingProfile,
+        excluding gameId: String,
+        after date: Date
+    ) {
+        var nextProfile = ratingProfile
+        nextProfile.statsByCategory[category] = priorProfile.stats(for: category)
+        ratingProfile = nextProfile
+        ratingStore.save(ratingProfile)
+    }
+
+    private func replayLaterCategoryResults(
+        category: ChessRatingCategory,
+        excluding gameId: String,
+        after date: Date
+    ) {
+        let later = matches.values
+            .filter {
+                $0.id != gameId
+                    && $0.ratingApplied
+                    && !$0.isComputerGame
+                    && $0.timeControl.category == category
+                    && $0.updatedAt >= date
+            }
+            .sorted { $0.updatedAt < $1.updatedAt }
+        for var item in later {
+            item.ratingApplied = false
+            item.localRatingUpdate = nil
+            guard let score = item.state.outcome.score(for: item.localColor) else { continue }
+            let update = ratingProfile.recordResult(
+                category: category,
+                opponentRating: item.opponentRating,
+                actualScore: score
+            )
+            item.ratingApplied = true
+            item.localRatingUpdate = update
+            matches[item.id] = item
+        }
+        ratingStore.save(ratingProfile)
+    }
+
     private func applyInboundMove(_ wire: ChessWireMessage, toGameID gameId: String, peerKey: String, now: Date) {
+        if var finished = matches[gameId],
+           finished.peerKey == peerKey,
+           finished.status == .finished,
+           case .draw(let reason) = finished.state.outcome,
+           reason == .drawAgreement,
+           let accepted = localDrawAcceptByGameID[gameId],
+           finished.state.moveHistory.count == accepted.ply,
+           let uci = wire.u,
+           let move = ChessMove(uci: uci) {
+            let expectedPly = finished.state.moveHistory.count + 1
+            if let wirePly = wire.ply, wirePly != expectedPly { return }
+            var probe = finished.state
+            probe.outcome = .ongoing
+            guard probe.activeColor != finished.localColor,
+                  let nextState = probe.applying(move),
+                  nextState.outcome.isFinished else { return }
+            localDrawAcceptByGameID.removeValue(forKey: gameId)
+            replayCategoryRatings(
+                category: finished.timeControl.category,
+                from: accepted.priorProfile,
+                excluding: gameId,
+                after: accepted.acceptedAt
+            )
+            finished.state = nextState
+            finished.ratingApplied = false
+            finished.localRatingUpdate = nil
+            finalizeSession(&finished)
+            matches[gameId] = finished
+            replayLaterCategoryResults(
+                category: finished.timeControl.category,
+                excluding: gameId,
+                after: accepted.acceptedAt
+            )
+            return
+        }
         guard var session = matches[gameId],
               session.peerKey == peerKey,
               session.status == .active,
