@@ -25,11 +25,13 @@ on:
       - "localPackages/Arti/**"
       - "docs/ARTI-BINARY-PROVENANCE.md"
       - ".github/workflows/arti-provenance.yml"
+      - "scripts/arti-build-inputs-digest.sh"
   pull_request:
     paths:
       - "localPackages/Arti/**"
       - "docs/ARTI-BINARY-PROVENANCE.md"
       - ".github/workflows/arti-provenance.yml"
+      - "scripts/arti-build-inputs-digest.sh"
   merge_group:
     types: [checks_requested]
 

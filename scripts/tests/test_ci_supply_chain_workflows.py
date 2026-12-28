@@ -177,6 +177,23 @@ class ArtiProvenanceWorkflowTests(unittest.TestCase):
             "Both push and pull_request path filters must include arti-provenance.yml",
         )
 
+    def test_workflow_triggers_on_every_script_it_runs(self) -> None:
+        scripts = sorted(set(re.findall(r"\bbash (scripts/[\w./-]+)", self.directives)))
+        self.assertTrue(scripts, "The workflow is expected to call a helper script")
+        for trigger in ("push", "pull_request"):
+            block = re.search(
+                rf"^  {trigger}:\n(.*?)(?=^  \S|^\S)",
+                self.directives,
+                re.MULTILINE | re.DOTALL,
+            )
+            self.assertIsNotNone(block)
+            for script in scripts:
+                self.assertIn(
+                    f'- "{script}"',
+                    block.group(1),
+                    f"The {trigger} path filter must include {script}",
+                )
+
     def test_hashes_entire_xcframework_tree_without_maxdepth(self) -> None:
         self.assertNotIn("-maxdepth", self.directives)
         self.assertIn(
