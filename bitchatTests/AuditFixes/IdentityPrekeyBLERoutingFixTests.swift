@@ -392,7 +392,7 @@ struct IdentityPrekeyBLERoutingFixTests {
             let oldNoisePub = ble.noiseStaticPublicKeyData()
 
             // Seed pre-reload transport state: prekey throttle, linkAuth, ingressLinks, privateMediaSessions.
-            ble.sendPrekeyBundle()
+            ble.engine.sendPrekeyBundle()
             let firstBundleSent = await TestHelpers.waitUntil(
                 { tap.first(ofType: .prekeyBundle) != nil },
                 timeout: TestConstants.settleTimeout
@@ -481,7 +481,7 @@ struct IdentityPrekeyBLERoutingFixTests {
             // Verify linkAuth, ingressLinks, and privateMediaSessions were cleared.
             #expect(ble.privateMediaSessions.currentGeneration(for: dummyPeer) == nil)
             let authCleared = ble.onEngine {
-                ble.linkAuth.links(ownedBy: dummyPeer).isEmpty && ble.ingressLinks.link(for: dummyPacket) == nil
+                ble.engine.linkAuth.links(ownedBy: dummyPeer).isEmpty && ble.engine.ingressLinks.link(for: dummyPacket) == nil
             }
             #expect(authCleared)
 
