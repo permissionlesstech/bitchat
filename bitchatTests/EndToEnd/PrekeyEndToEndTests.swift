@@ -525,7 +525,7 @@ struct PrekeyEndToEndTests {
         let tap = PacketTap()
         service._test_onOutboundPacket = tap.record
 
-        service.sendPrekeyBundle()
+        service.engine.sendPrekeyBundle()
         await service._test_drainAllPipelines()
         #expect(tap.first(ofType: .prekeyBundle) == nil)
 
@@ -533,7 +533,7 @@ struct PrekeyEndToEndTests {
         // not after the rebroadcast window.
         keychain.simulatedReadError = nil
         keychain.simulatedReadErrorKeys = nil
-        service.sendPrekeyBundle()
+        service.engine.sendPrekeyBundle()
         let sent = await TestHelpers.waitUntil(
             { tap.first(ofType: .prekeyBundle) != nil },
             timeout: TestConstants.settleTimeout
