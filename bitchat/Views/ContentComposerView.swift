@@ -141,6 +141,8 @@ struct ContentComposerView: View {
             }
 
             HStack(alignment: .center, spacing: 4) {
+                // Subscribe `body` to focus changes while keeping a live focus closure for the macOS monitor.
+                let _ = isComposerFocused
                 messageTextField
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
@@ -150,7 +152,7 @@ struct ContentComposerView: View {
                 #endif
                 .submitLabel(.send)
                 .modifier(AutocompleteKeyboardNavigationModifier(
-                    isFocused: isComposerFocused,
+                    isFocused: { isTextFieldFocused.wrappedValue },
                     isActive: {
                         mentionSuggestionsAreActive || commandSuggestionsAreActive
                     },
@@ -898,8 +900,8 @@ private extension ContentComposerView {
 /// reason command suggestions (#1504) use an `NSEvent` local monitor. Mentions
 /// and commands share this modifier on macOS and use `.onKeyPress` on iOS.
 struct AutocompleteKeyboardNavigationModifier: ViewModifier {
-    /// Subscribes `ContentComposerView.body` to `@FocusState` updates for the macOS monitor.
-    let isFocused: Bool
+    /// Live focus check so focus transitions update interception even across sheet boundaries.
+    let isFocused: () -> Bool
     /// Live activity check, not a captured Bool. The macOS monitor closure is
     /// registered once for the view's lifetime; a plain `Bool` would freeze
     /// the value captured at install time (this is a value type), so a panel
@@ -931,12 +933,9 @@ struct AutocompleteKeyboardNavigationModifier: ViewModifier {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             )
-            .onChange(of: isFocused, initial: true) { _, nowFocused in
-                coordinator.isFocused = nowFocused
-            }
             .onAppear {
-                coordinator.isFocused = isFocused
                 coordinator.updateCallbacks(
+                    isFocused: isFocused,
                     isActive: isActive,
                     onMove: onMove,
                     onAccept: onAccept,
@@ -950,21 +949,21 @@ struct AutocompleteKeyboardNavigationModifier: ViewModifier {
         #else
         content
             .onKeyPress(.upArrow) {
-                guard isFocused, isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 onMove(-1)
                 return .handled
             }
             .onKeyPress(.downArrow) {
-                guard isFocused, isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 onMove(1)
                 return .handled
             }
             .onKeyPress(.tab) {
-                guard isFocused, isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 return onAccept(.tab) ? .handled : .ignored
             }
             .onKeyPress(.escape) {
-                guard isFocused, isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 onDismiss()
                 return .handled
             }
@@ -975,7 +974,7 @@ struct AutocompleteKeyboardNavigationModifier: ViewModifier {
 #if os(macOS)
 private struct AutocompleteWindowAnchor: NSViewRepresentable {
     let coordinator: AutocompleteKeyMonitorCoordinator
-    let isFocused: Bool
+    let isFocused: () -> Bool
     let isActive: () -> Bool
     let onMove: (Int) -> Void
     let onAccept: (AutocompleteAcceptKey) -> Bool
@@ -984,8 +983,8 @@ private struct AutocompleteWindowAnchor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
         coordinator.anchorView = view
-        coordinator.isFocused = isFocused
         coordinator.updateCallbacks(
+            isFocused: isFocused,
             isActive: isActive,
             onMove: onMove,
             onAccept: onAccept,
@@ -996,8 +995,8 @@ private struct AutocompleteWindowAnchor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         coordinator.anchorView = nsView
-        coordinator.isFocused = isFocused
         coordinator.updateCallbacks(
+            isFocused: isFocused,
             isActive: isActive,
             onMove: onMove,
             onAccept: onAccept,
@@ -1009,8 +1008,8 @@ private struct AutocompleteWindowAnchor: NSViewRepresentable {
 @MainActor
 final class AutocompleteKeyMonitorCoordinator {
     weak var anchorView: NSView?
-    var isFocused = false
     nonisolated(unsafe) private var keyMonitor: Any?
+    private var isFocused: () -> Bool = { false }
     private var isActive: () -> Bool = { false }
     private var onMove: (Int) -> Void = { _ in }
     private var onAccept: (AutocompleteAcceptKey) -> Bool = { _ in false }
@@ -1023,22 +1022,33 @@ final class AutocompleteKeyMonitorCoordinator {
     }
 
     func updateCallbacks(
+        isFocused: @escaping () -> Bool = { true },
         isActive: @escaping () -> Bool,
         onMove: @escaping (Int) -> Void,
         onAccept: @escaping (AutocompleteAcceptKey) -> Bool,
         onDismiss: @escaping () -> Void
     ) {
+        self.isFocused = isFocused
         self.isActive = isActive
         self.onMove = onMove
         self.onAccept = onAccept
         self.onDismiss = onDismiss
     }
 
+    /// Builds the `NSEvent` local monitor closure without collapsing a consumed `nil` result.
+    func makeMonitorHandler() -> (NSEvent) -> NSEvent? {
+        { [weak self] event in
+            guard let self else { return event }
+            return self.handleKeyDown(event)
+        }
+    }
+
     func installMonitor() {
         guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyDown(event) ?? event
-        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown,
+            handler: makeMonitorHandler()
+        )
     }
 
     func removeMonitor() {
@@ -1069,7 +1079,7 @@ final class AutocompleteKeyMonitorCoordinator {
     /// consumes the event so return completes instead of sending while the
     /// list is up. Inactive monitors pass everything through.
     func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-        guard isFocused,
+        guard isFocused(),
               Self.isWindowEligibleForInterception(
                   hostWindow: anchorView?.window,
                   eventWindow: event.window

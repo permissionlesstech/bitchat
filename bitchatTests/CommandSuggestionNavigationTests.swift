@@ -258,11 +258,12 @@ struct CommandSuggestionNavigationTests {
 
         let draft = ComposerDraftModel()
         draft.messageText = "/h"
+        var isComposerFocused = true
 
         let coordinator = AutocompleteKeyMonitorCoordinator()
         coordinator.anchorView = anchorView
-        coordinator.isFocused = true
         coordinator.updateCallbacks(
+            isFocused: { isComposerFocused },
             isActive: {
                 draft.isCommandSuggestionsKeyboardActive()
             },
@@ -276,13 +277,18 @@ struct CommandSuggestionNavigationTests {
                 draft.dismissCommandSuggestions()
             }
         )
+        let handler = coordinator.makeMonitorHandler()
 
-        func makeKeyDown(keyCode: UInt16, in window: NSWindow) throws -> NSEvent {
+        func makeKeyDown(
+            keyCode: UInt16,
+            modifiers: NSEvent.ModifierFlags = [],
+            in window: NSWindow
+        ) throws -> NSEvent {
             try #require(
                 NSEvent.keyEvent(
                     with: .keyDown,
                     location: .zero,
-                    modifierFlags: [],
+                    modifierFlags: modifiers,
                     timestamp: 0,
                     windowNumber: window.windowNumber,
                     context: nil,
@@ -297,71 +303,168 @@ struct CommandSuggestionNavigationTests {
         // Before a text field becomes first responder, events pass through.
         hostWindow.makeFirstResponder(nil)
         let downUnfocusedWindow = try makeKeyDown(keyCode: 125, in: hostWindow)
-        #expect(coordinator.handleKeyDown(downUnfocusedWindow) === downUnfocusedWindow)
+        #expect(handler(downUnfocusedWindow) === downUnfocusedWindow)
         #expect(draft.selectedCommandSuggestionIndex == 0)
 
         // Make the text field first responder to activate the field editor.
         #expect(hostWindow.makeFirstResponder(textField))
 
-        // Down arrow in the focused composer moves the highlight.
+        // Down and Up arrows in the focused composer return nil to consume the event.
         let downInHost = try makeKeyDown(keyCode: 125, in: hostWindow)
-        #expect(coordinator.handleKeyDown(downInHost) == nil)
+        #expect(handler(downInHost) == nil)
         #expect(draft.selectedCommandSuggestionIndex == 1)
+
+        let upInHost = try makeKeyDown(keyCode: 126, in: hostWindow)
+        #expect(handler(upInHost) == nil)
+        #expect(draft.selectedCommandSuggestionIndex == 0)
+        draft.moveCommandSuggestionSelection(by: 1)
 
         // Events for another window pass through untouched.
         let returnInOther = try makeKeyDown(keyCode: 36, in: otherWindow)
-        #expect(coordinator.handleKeyDown(returnInOther) === returnInOther)
+        #expect(handler(returnInOther) === returnInOther)
         #expect(draft.messageText == "/h")
 
         // Events pass through when another field in the same window takes focus.
-        coordinator.isFocused = false
+        isComposerFocused = false
         let returnInSearchBar = try makeKeyDown(keyCode: 36, in: hostWindow)
-        #expect(coordinator.handleKeyDown(returnInSearchBar) === returnInSearchBar)
+        #expect(handler(returnInSearchBar) === returnInSearchBar)
         let escapeInSearchBar = try makeKeyDown(keyCode: 53, in: hostWindow)
-        #expect(coordinator.handleKeyDown(escapeInSearchBar) === escapeInSearchBar)
+        #expect(handler(escapeInSearchBar) === escapeInSearchBar)
         #expect(draft.messageText == "/h")
         #expect(!draft.isCommandSuggestionsDismissed)
 
         // Events pass through while a modal sheet is attached.
-        coordinator.isFocused = true
+        isComposerFocused = true
         hostWindow.simulatedAttachedSheet = sheetWindow
         #expect(hostWindow.attachedSheet === sheetWindow)
         let returnWhileSheetUp = try makeKeyDown(keyCode: 36, in: hostWindow)
-        #expect(coordinator.handleKeyDown(returnWhileSheetUp) === returnWhileSheetUp)
+        #expect(handler(returnWhileSheetUp) === returnWhileSheetUp)
         let returnInSheetWindow = try makeKeyDown(keyCode: 36, in: sheetWindow)
-        #expect(coordinator.handleKeyDown(returnInSheetWindow) === returnInSheetWindow)
+        #expect(handler(returnInSheetWindow) === returnInSheetWindow)
         #expect(draft.messageText == "/h")
 
-        // Closing the sheet restores keyboard navigation in the focused composer.
+        // Closing the sheet restores keyboard navigation and consumes Return completion.
         hostWindow.simulatedAttachedSheet = nil
         #expect(hostWindow.attachedSheet == nil)
         #expect(hostWindow.makeFirstResponder(textField))
         let returnAfterSheet = try makeKeyDown(keyCode: 36, in: hostWindow)
-        #expect(coordinator.handleKeyDown(returnAfterSheet) == nil)
+        #expect(handler(returnAfterSheet) == nil)
         #expect(draft.messageText == "/hug ")
 
-        // Exact matches pass Return and Keypad Enter through, while Tab appends a space.
+        // Inactive panels (usage-reminder mode or plain text) pass keys through.
+        let downInUsageReminder = try makeKeyDown(keyCode: 125, in: hostWindow)
+        #expect(handler(downInUsageReminder) === downInUsageReminder)
+        draft.messageText = "hello"
+        let returnInPlainText = try makeKeyDown(keyCode: 36, in: hostWindow)
+        #expect(handler(returnInPlainText) === returnInPlainText)
+
+        // Modified shortcuts pass through even while the panel is open.
+        draft.messageText = "/m"
+        let commandReturn = try makeKeyDown(keyCode: 36, modifiers: [.command], in: hostWindow)
+        #expect(handler(commandReturn) === commandReturn)
+        #expect(draft.messageText == "/m")
+
+        // Exact matches pass Return and Keypad Enter through, while Tab returns nil and appends a space.
         draft.messageText = "/clear"
         let exactReturn = try makeKeyDown(keyCode: 36, in: hostWindow)
-        #expect(coordinator.handleKeyDown(exactReturn) === exactReturn)
+        #expect(handler(exactReturn) === exactReturn)
         let exactKeypadEnter = try makeKeyDown(keyCode: 76, in: hostWindow)
-        #expect(coordinator.handleKeyDown(exactKeypadEnter) === exactKeypadEnter)
+        #expect(handler(exactKeypadEnter) === exactKeypadEnter)
         #expect(draft.messageText == "/clear")
 
         let exactTab = try makeKeyDown(keyCode: 48, in: hostWindow)
-        #expect(coordinator.handleKeyDown(exactTab) == nil)
+        #expect(handler(exactTab) == nil)
         #expect(draft.messageText == "/clear ")
 
-        // Escape hides the panel without clearing text, and the next Return passes through.
+        // Escape returns nil, hides the panel without clearing text, and lets the next Return pass through.
         draft.messageText = "/c"
         let escapeEvent = try makeKeyDown(keyCode: 53, in: hostWindow)
-        #expect(coordinator.handleKeyDown(escapeEvent) == nil)
+        #expect(handler(escapeEvent) == nil)
         #expect(draft.isCommandSuggestionsDismissed)
         #expect(draft.messageText == "/c")
 
         let returnAfterEscape = try makeKeyDown(keyCode: 36, in: hostWindow)
-        #expect(coordinator.handleKeyDown(returnAfterEscape) === returnAfterEscape)
+        #expect(handler(returnAfterEscape) === returnAfterEscape)
         #expect(draft.messageText == "/c")
+    }
+
+    @Test("macOS monitor handler passes events through after coordinator deallocation")
+    func macOSMonitorHandlerPassesThroughAfterDeallocation() throws {
+        _ = NSApplication.shared
+        let hostWindow = TestHostWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.isReleasedWhenClosed = false
+        defer {
+            hostWindow.contentView = nil
+            hostWindow.close()
+        }
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        let anchorView = NSView(frame: .zero)
+        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        container.addSubview(anchorView)
+        container.addSubview(textField)
+        hostWindow.contentView = container
+        #expect(hostWindow.makeFirstResponder(textField))
+
+        let draft = ComposerDraftModel()
+        draft.messageText = "/m"
+
+        var coordinator: AutocompleteKeyMonitorCoordinator? = AutocompleteKeyMonitorCoordinator()
+        weak let weakCoordinator = coordinator
+        coordinator?.anchorView = anchorView
+        coordinator?.updateCallbacks(
+            isFocused: { true },
+            isActive: { draft.isCommandSuggestionsKeyboardActive() },
+            onMove: { draft.moveCommandSuggestionSelection(by: $0) },
+            onAccept: { draft.acceptSelectedCommandSuggestion(key: $0) },
+            onDismiss: { draft.dismissCommandSuggestions() }
+        )
+        let handler = try #require(coordinator?.makeMonitorHandler())
+
+        let downWhileAlive = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: hostWindow.windowNumber,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 125
+            )
+        )
+        // Alive coordinator consumes handled Down arrow by returning nil.
+        #expect(handler(downWhileAlive) == nil)
+
+        // Release the coordinator and verify weak capture becomes nil.
+        coordinator = nil
+        #expect(weakCoordinator == nil)
+
+        for keyCode: UInt16 in [125, 126, 48, 36, 53] {
+            let event = try #require(
+                NSEvent.keyEvent(
+                    with: .keyDown,
+                    location: .zero,
+                    modifierFlags: [],
+                    timestamp: 0,
+                    windowNumber: hostWindow.windowNumber,
+                    context: nil,
+                    characters: "",
+                    charactersIgnoringModifiers: "",
+                    isARepeat: false,
+                    keyCode: keyCode
+                )
+            )
+            #expect(handler(event) === event)
+        }
+        #expect(draft.messageText == "/m")
     }
     #endif
 
