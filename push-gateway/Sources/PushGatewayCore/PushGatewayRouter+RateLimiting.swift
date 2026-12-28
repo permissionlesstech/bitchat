@@ -157,7 +157,7 @@ extension PushGatewayRouter {
     /// fan-out to the other machines and test pushes. A replay and a key over its own
     /// limit do not use it up. The key and the event ID take a place in their tables only
     /// after all limits passed. Otherwise refused requests could fill the table of keys,
-    /// or push event IDs that are still valid out of the replay cache.
+    /// or grow the replay cache without limit.
     internal func refusalOfSignedRequest(
         eventID: String,
         keyLimit: (bucketKey: String, perMinute: Int)?,
@@ -286,19 +286,16 @@ extension PushGatewayRouter {
         return seenAt >= now.addingTimeInterval(-Self.nip98ReplayTTLSeconds)
     }
 
+    /// An ID stays for as long as its event can pass the time check. None leaves earlier
+    /// to make room, however many arrive: the request it stands for could then be sent a
+    /// second time. What is let in bounds the cache instead. A metered request takes a
+    /// shared token first. The removal of a held registration takes none, and it uses up
+    /// a registration that was charged when it was made.
     private func recordNIP98EventLocked(_ eventID: String, now: Date) {
-        let cutoff = now.addingTimeInterval(-Self.nip98ReplayTTLSeconds)
-        if seenNIP98EventIDs.count > Self.maxSeenNIP98Events / 2 {
+        if seenNIP98EventIDs.count > Self.nip98PruneThreshold {
             let pruneDue = lastNIP98PruneAt.map { abs(now.timeIntervalSince($0)) >= Self.nip98PruneMinIntervalSeconds } ?? true
             if pruneDue {
-                pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
-            }
-        }
-        if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
-            pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
-            if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
-                let oldest = seenNIP98EventIDs.sorted { $0.value < $1.value }.prefix(Self.maxSeenNIP98Events / 4)
-                for (id, _) in oldest { seenNIP98EventIDs.removeValue(forKey: id) }
+                pruneExpiredNIP98Locked(cutoff: now.addingTimeInterval(-Self.nip98ReplayTTLSeconds), now: now)
             }
         }
         seenNIP98EventIDs[eventID] = now

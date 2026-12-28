@@ -84,7 +84,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private static let maxLegacySyncResponseBytes = 3_500_000
     internal static let nip98ReplayTTLSeconds: TimeInterval = TimeInterval(NIP98Verifier.maxClockSkewSeconds * 2 + 60)
     internal static let nip98PruneMinIntervalSeconds: TimeInterval = 30.0
-    internal static let maxSeenNIP98Events = 16_384
+    /// The replay cache looks for expired IDs only above this size. It has no upper limit.
+    internal static let nip98PruneThreshold = 8_192
     public static let defaultMaxRateBuckets = 8_192
     internal static let maxPreAuthIPBuckets = 16_384
 

@@ -334,6 +334,30 @@ struct SignedRequestAdmissionTests {
         #expect(store.pubkeyCount == 0)
     }
 
+    @Test("The replay cache lets an ID go only when its event is too old to be sent again")
+    func replayCacheLetsOnlyExpiredIDsGo() throws {
+        let router = try makeRouter(store: RegistrationStore(now: { Self.now }))
+        // The removal of a held registration passes no limit, so nothing but the number of
+        // such removals bounds how many IDs arrive at once.
+        let count = PushGatewayRouter.nip98PruneThreshold * 3
+        let refused = (0..<count).filter {
+            router.refusalOfSignedRequest(eventID: "removal-\($0)", keyLimit: nil, now: Self.now) != nil
+        }
+        #expect(refused.isEmpty)
+        #expect(router.seenNIP98EventIDs.count == count)
+
+        // Up to the end of the time the gateway keeps an ID, all of them stay.
+        let lastMoment = Self.now.addingTimeInterval(PushGatewayRouter.nip98ReplayTTLSeconds)
+        #expect(router.refusalOfSignedRequest(eventID: "at-the-last-moment", keyLimit: nil, now: lastMoment) == nil)
+        #expect(router.seenNIP98EventIDs.count == count + 1)
+        #expect(router.refusalOfSignedRequest(eventID: "removal-0", keyLimit: nil, now: lastMoment)?.statusCode == 401)
+
+        // After that the next accepted request gives their room back.
+        let afterwards = lastMoment.addingTimeInterval(PushGatewayRouter.nip98PruneMinIntervalSeconds)
+        #expect(router.refusalOfSignedRequest(eventID: "afterwards", keyLimit: nil, now: afterwards) == nil)
+        #expect(Set(router.seenNIP98EventIDs.keys) == ["at-the-last-moment", "afterwards"])
+    }
+
     @Test("Addresses of one IPv6 /64 share a rate-limit bucket")
     func addressesOfOneIPv6PrefixShareBucket() async throws {
         let router = try makeRouter(store: RegistrationStore(now: { Self.now }), perAddressPerMinute: 2)
