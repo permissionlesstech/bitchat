@@ -29,28 +29,28 @@ struct BLEServiceMaintenanceAndOutboundTests {
     @Test("performMaintenance runs periodic cleanup, advances cycle counter, and skips while panic-suspended")
     func performMaintenanceCadenceAndPanicGuard() async {
         let ble = makeService()
-        let (before, startCount) = ble.bleQueue.sync { (ble.lastMaintenanceAt, ble.maintenanceCounter) }
+        let (before, startCount) = ble.bleQueue.sync { (ble.linkLayer.lastMaintenanceAt, ble.linkLayer.maintenanceCounter) }
 
         // Run 3 maintenance cycles on bleQueue so `plan.shouldRunCleanup` triggers at least once.
         ble.bleQueue.sync {
             for _ in 0..<3 {
-                ble.performMaintenance()
+                ble.linkLayer.performMaintenance()
             }
         }
         await ble._test_drainAllPipelines()
 
-        let (after, afterCount) = ble.bleQueue.sync { (ble.lastMaintenanceAt, ble.maintenanceCounter) }
+        let (after, afterCount) = ble.bleQueue.sync { (ble.linkLayer.lastMaintenanceAt, ble.linkLayer.maintenanceCounter) }
         #expect(afterCount == startCount + 3)
         #expect(after >= before)
 
         // Panic suspension must short-circuit maintenance completely.
         let countBeforePanic = afterCount
-        ble.setPanicSuspended(true)
+        ble.engine.setPanicSuspended(true)
         ble.bleQueue.sync {
-            ble.performMaintenance()
+            ble.linkLayer.performMaintenance()
         }
         await ble._test_drainAllPipelines()
-        let countAfterPanic = ble.bleQueue.sync { ble.maintenanceCounter }
+        let countAfterPanic = ble.bleQueue.sync { ble.linkLayer.maintenanceCounter }
         #expect(countAfterPanic == countBeforePanic)
     }
 
@@ -95,7 +95,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
         // The cleanup runs in every third maintenance cycle.
         ble.bleQueue.sync {
             for _ in 0..<3 {
-                ble.performMaintenance()
+                ble.linkLayer.performMaintenance()
             }
         }
         await ble._test_drainAllPipelines()
@@ -146,7 +146,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
             ))
         }
 
-        ble.checkPeerConnectivity()
+        ble.engine.checkPeerConnectivity()
         await ble._test_drainAllPipelines()
 
         let remainingIDs = Set(ble._test_knownPeerIDs())
@@ -182,14 +182,14 @@ struct BLEServiceMaintenanceAndOutboundTests {
         // Seed an ingress record and a stale directed relay, then run performCleanup.
         _ = ble._test_recordIngressIfNew(packet: packet, linkID: "central-cleanup")
         ble.onEngine {
-            _ = ble.pendingDirectedRelays.enqueue(
+            _ = ble.engine.pendingDirectedRelays.enqueue(
                 packet: packet,
                 recipient: PeerID(str: "1100ffeeddccbbaa"),
                 messageID: "expired-directed-1",
                 enqueuedAt: Date().addingTimeInterval(-(TransportConfig.bleDirectedSpoolWindowSeconds + 30)),
                 ingressPeerID: nil
             )
-            ble.selfBroadcastTracker.record(
+            ble.engine.selfBroadcastTracker.record(
                 messageID: "self-old-1",
                 packet: packet,
                 sentAt: Date().addingTimeInterval(-(TransportConfig.messageDedupMaxAgeSeconds + 30))
@@ -197,12 +197,12 @@ struct BLEServiceMaintenanceAndOutboundTests {
         }
 
         ble.bleQueue.sync {
-            ble.performCleanup()
+            ble.engine.performCleanup()
         }
         await ble._test_drainAllPipelines()
 
         let remainingDirected = ble.onEngine {
-            ble.pendingDirectedRelays.drainUnexpired(now: Date(), window: TransportConfig.bleDirectedSpoolWindowSeconds).count
+            ble.engine.pendingDirectedRelays.drainUnexpired(now: Date(), window: TransportConfig.bleDirectedSpoolWindowSeconds).count
         }
         #expect(remainingDirected == 0)
     }
@@ -228,7 +228,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
         // Enqueue a fresh directed packet and flush — with no active physical link,
         // broadcastPacket invokes the outbound tap and re-spools without crashing.
         ble.onEngine {
-            _ = ble.pendingDirectedRelays.enqueue(
+            _ = ble.engine.pendingDirectedRelays.enqueue(
                 packet: packet,
                 recipient: recipient,
                 messageID: "spool-live-1",
@@ -237,7 +237,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
             )
         }
         ble.bleQueue.sync {
-            ble.flushDirectedSpool()
+            ble.engine.flushDirectedSpool()
         }
         await ble._test_drainAllPipelines()
 
@@ -245,9 +245,9 @@ struct BLEServiceMaintenanceAndOutboundTests {
 
         // When panic-suspended, flushDirectedSpool must do nothing.
         let countBeforePanic = captured.count
-        ble.setPanicSuspended(true)
+        ble.engine.setPanicSuspended(true)
         ble.onEngine {
-            _ = ble.pendingDirectedRelays.enqueue(
+            _ = ble.engine.pendingDirectedRelays.enqueue(
                 packet: packet,
                 recipient: recipient,
                 messageID: "spool-panic-1",
@@ -256,7 +256,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
             )
         }
         ble.bleQueue.sync {
-            ble.flushDirectedSpool()
+            ble.engine.flushDirectedSpool()
         }
         await ble._test_drainAllPipelines()
         #expect(captured.count == countBeforePanic)
