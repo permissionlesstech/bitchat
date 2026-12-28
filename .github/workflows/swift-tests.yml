@@ -94,12 +94,13 @@ jobs:
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-${{ hashFiles('Package.swift', 'localPackages/*/Package.swift') }}-
             ${{ runner.os }}-${{ steps.swift-version.outputs.version }}-app-perf-
 
-      - name: Run local package tests (BitLogger, BitFoundation, BitSecp256k1 & Arti)
+      - name: Run local package tests (BitLogger, BitFoundation, BitSecp256k1, BitNostrCore & Arti)
         run: |
           set -euo pipefail
           swift test --parallel --quiet --package-path localPackages/BitLogger
           swift test --parallel --quiet --package-path localPackages/BitFoundation
           swift test --parallel --quiet --package-path localPackages/BitSecp256k1
+          swift test --parallel --quiet --package-path localPackages/BitNostrCore
           swift test --parallel --quiet --package-path localPackages/Arti
 
       - name: Check three-phone worksheet validation with synthetic data
@@ -235,7 +236,8 @@ jobs:
 
       - name: Run Push Gateway test suite
         if: matrix.target == 'macos'
-        run: swift test --package-path push-gateway
+        # One test at a time, see the `push-gateway-linux` job.
+        run: swift test --package-path push-gateway --no-parallel
 
       - name: Build iOS (device, no signing)
         if: matrix.target == 'ios-device'
@@ -423,6 +425,7 @@ jobs:
             for suite in \
               AppArchitectureTests \
               AppRuntimeLifecycleAndDeepLinkTests \
+              ColdLaunchUpgradeSafetyTests \
               ComposerActionFrameTests \
               ContentSplitLayoutTests \
               ViewSmokeTests \
@@ -504,4 +507,6 @@ jobs:
       - name: Install SQLite development headers
         run: apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
       - name: Build and test push-gateway on Linux
-        run: swift test --package-path push-gateway
+        # One test at a time. If all tests start together on the few threads of a
+        # CI runner, they block each other until their time limits end.
+        run: swift test --package-path push-gateway --no-parallel

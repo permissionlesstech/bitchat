@@ -259,7 +259,7 @@ struct BLEPendingDeliveryTests {
         )
         func pending() -> [BLEPendingPrivateMessage] {
             sender.onEngine {
-                var snapshot = sender.pendingNoiseSessionQueues
+                var snapshot = sender.engine.pendingNoiseSessionQueues
                 return snapshot.takePrivateMessages(for: short)
             }
         }
@@ -306,7 +306,7 @@ struct BLEPendingDeliveryTests {
             try #require(removed)
         }
         let queued = sender.onEngine { () -> Int in
-            var snapshot = sender.pendingNoiseSessionQueues
+            var snapshot = sender.engine.pendingNoiseSessionQueues
             return snapshot.takePrivateMessages(for: peer).filter { $0.messageID == id }.count
         }
 

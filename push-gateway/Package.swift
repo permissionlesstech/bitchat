@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 
 import PackageDescription
 
@@ -41,24 +41,15 @@ testDependencies += [
 var packageTargets: [Target] = [
     .target(
         name: "PushGatewayCore",
-        dependencies: coreDependencies,
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: coreDependencies
     ),
     .executableTarget(
         name: "bitchat-push-gateway",
-        dependencies: ["PushGatewayCore"],
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: ["PushGatewayCore"]
     ),
     .testTarget(
         name: "PushGatewayTests",
-        dependencies: testDependencies,
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: testDependencies
     )
 ]
 
@@ -75,12 +66,13 @@ packageTargets.insert(
 let package = Package(
     name: "bitchat-push-gateway",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v15)
     ],
     products: [
         .library(name: "PushGatewayCore", targets: ["PushGatewayCore"]),
         .executable(name: "bitchat-push-gateway", targets: ["bitchat-push-gateway"])
     ],
     dependencies: packageDependencies,
-    targets: packageTargets
+    targets: packageTargets,
+    swiftLanguageModes: [.v6]
 )

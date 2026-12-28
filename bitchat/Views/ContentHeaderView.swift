@@ -17,11 +17,13 @@ struct ContentHeaderView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @ObservedObject private var bridgeService = BridgeService.shared
-    private let pttPreferences = PTTPreferences.shared
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.appTheme) private var theme
     @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ThemedPalette private var palette
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
 
     @Binding var showSidebar: Bool
 
@@ -37,8 +39,6 @@ struct ContentHeaderView: View {
     #if os(iOS)
     var shareRequestToken: Int = 0
     #endif
-
-    @State private var boardPosts: [BoardPostPacket] = []
 
     @State private var pendingShareGeohash: String?
     @State private var showSharePrecisionWarning = false
@@ -310,9 +310,6 @@ struct ContentHeaderView: View {
             }
         }
         #endif
-        .onReceive(BoardStore.shared.$postsSnapshot) { posts in
-            boardPosts = posts
-        }
         .sheet(isPresented: $chrome.isNoticesSheetPresented) {
             NoticesView(
                 senderNickname: appChromeModel.nickname,
@@ -407,7 +404,7 @@ struct ContentHeaderView: View {
 private extension ContentHeaderView {
     var meshHasNotices: Bool {
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
-        return boardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
+        return viewServices.boardStore.postsSnapshot.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
     var unseenMeshNoticesCount: Int {
