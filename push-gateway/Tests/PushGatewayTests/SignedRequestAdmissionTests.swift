@@ -280,6 +280,60 @@ struct SignedRequestAdmissionTests {
         #expect((await router.handle(removal, now: Self.now)).statusCode == 401)
     }
 
+    @Test("An accepted request is not accepted again however many removals follow it")
+    func acceptedRequestIsNotAcceptedAgainAfterManyRemovals() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        // The default limits: 60 a minute for one address, 1,200 a minute for all signed requests.
+        let router = try makeRouter(store: store)
+
+        // The owner registers a token and removes it again.
+        let owner = try makeClient(0)
+        let registration = try registerRequest(owner, from: "198.51.100.1")
+        let removal = try unregisterRequest(owner, from: "198.51.100.1")
+        #expect((await router.handle(registration, now: Self.now)).statusCode == 200)
+        #expect((await router.handle(removal, now: Self.now)).statusCode == 200)
+        #expect(store.pubkeyCount == 0)
+
+        // Someone holds 19,200 registrations, twice what the shared budget lets through
+        // in the seven minutes the gateway keeps the ID of an accepted request.
+        let holders = try (0..<2_400).map { _ in try BitSecp256k1.SchnorrPrivateKey() }
+        let held = holders.enumerated().flatMap { keyIndex, key in
+            (0..<8).map { tokenIndex in
+                Client(key: key, token: String(repeating: "b", count: 48) + String(format: "%016x", keyIndex * 8 + tokenIndex))
+            }
+        }
+        var devicesByPubkey: [String: [DeviceRegistration]] = [:]
+        for client in held {
+            devicesByPubkey[client.pubkeyHex, default: []].append(DeviceRegistration(
+                token: client.token,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: true,
+                silentOnly: false,
+                updatedAt: Self.now
+            ))
+        }
+        store.merge(snapshot: RegistrationSnapshot(devicesByPubkey: devicesByPubkey), now: Self.now)
+        #expect(store.pubkeyCount == holders.count)
+
+        // A minute later all of them are removed, 60 from each /64.
+        let minuteLater = Self.now.addingTimeInterval(60)
+        var statuses: [Int: Int] = [:]
+        for (index, client) in held.enumerated() {
+            let request = try unregisterRequest(client, from: "2001:db8:\(String(index / 60, radix: 16))::1")
+            statuses[(await router.handle(request, now: minuteLater)).statusCode, default: 0] += 1
+        }
+        #expect(statuses == [200: held.count])
+        #expect(store.pubkeyCount == 0)
+
+        // Both of the owner's requests could still pass the time check, so neither may
+        // work a second time: the registration would bring back the token the owner removed.
+        let twoMinutesLater = Self.now.addingTimeInterval(120)
+        #expect((await router.handle(removal, now: twoMinutesLater)).statusCode == 401)
+        #expect((await router.handle(registration, now: twoMinutesLater)).statusCode == 401)
+        #expect(store.pubkeyCount == 0)
+    }
+
     @Test("Addresses of one IPv6 /64 share a rate-limit bucket")
     func addressesOfOneIPv6PrefixShareBucket() async throws {
         let router = try makeRouter(store: RegistrationStore(now: { Self.now }), perAddressPerMinute: 2)
