@@ -135,7 +135,9 @@ struct ContentView: View {
         adaptiveRootContainer
             .environment(\.composerDraftModel, draftModel)
             .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
-                let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
+                let requiredModels = appEnvironmentModels.require("ContentView.onAppear")
+                let uiModel = requiredModels?.conversationUIModel
+                let viewServices = requiredModels?.viewServices
                 uiModel?.setCurrentColorScheme(colorScheme)
                 uiModel?.setCurrentTheme(appTheme)
                 voiceRecordingVM.targetSessionProvider = { [weak uiModel] target in
@@ -148,16 +150,24 @@ struct ContentView: View {
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil
                 }
-                SystemPTTChannelManager.shared.warmUpIfNeeded()
-                Self.bindSystemPTTCallbacks(
-                    voiceRecordingVM: voiceRecordingVM,
-                    uiModel: uiModel
-                )
+                if let systemPTT = viewServices?.systemPTTChannelManager {
+                    systemPTT.warmUpIfNeeded()
+                    Self.bindSystemPTTCallbacks(
+                        on: systemPTT,
+                        voiceRecordingVM: voiceRecordingVM,
+                        uiModel: uiModel
+                    )
+                }
                 #endif
-                appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
+                appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel, viewServices] in
                     Self.prepareForPanic(
                         voiceRecordingVM: voiceRecordingVM,
                         draftModel: draftModel,
+                        leaveSystemPTTChannel: {
+                            #if os(iOS)
+                            viewServices?.systemPTTChannelManager.leaveCurrentChannel(abortActiveCapture: true)
+                            #endif
+                        },
                         clearImagePreview: { sheets.isImagePreviewPresented = false },
                         // `ContentPresentationModifier` drops its pending
                         // contact-sheet conversation on `panicResetToken`.

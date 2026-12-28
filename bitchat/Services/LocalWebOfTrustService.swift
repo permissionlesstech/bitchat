@@ -12,6 +12,7 @@
 
 import BitFoundation
 import Foundation
+import Observation
 
 /// Physical Web-of-Trust status for a Nostr feed author, derived strictly from
 /// local in-person QR/Noise verification and signed VouchAttestations.
@@ -33,31 +34,59 @@ enum FeedAuthorTrust: Equatable, Sendable {
     }
 }
 
+@Observable
 @MainActor
 final class LocalWebOfTrustService {
     static let shared = LocalWebOfTrustService()
 
-    private var identityManager: SecureIdentityStateManagerProtocol?
-    private weak var nostrPeerRouteStore: NostrPeerRouteStore?
-    private let customNoiseKeyLookup: (@MainActor (_ nostrPubkeyHex: String) -> Data?)?
-    private let isVerifiedFingerprintOverride: ((_ fingerprint: String) -> Bool)?
-    private let validVoucherCountOverride: ((_ fingerprint: String) -> Int)?
+    /// Monotonic counter bumped whenever blocked Nostr pubkeys change so SwiftUI
+    /// feed views reading `blockedNostrPubkeys()` refresh automatically without
+    /// per-view `NotificationCenter` subscriptions.
+    private(set) var blockedNostrPubkeysRevision: UInt64 = 0
+
+    @ObservationIgnored private var identityManager: SecureIdentityStateManagerProtocol?
+    @ObservationIgnored private weak var nostrPeerRouteStore: NostrPeerRouteStore?
+    @ObservationIgnored private let favoritesService: FavoritesPersistenceService
+    @ObservationIgnored private let customNoiseKeyLookup: (@MainActor (_ nostrPubkeyHex: String) -> Data?)?
+    @ObservationIgnored private let isVerifiedFingerprintOverride: ((_ fingerprint: String) -> Bool)?
+    @ObservationIgnored private let validVoucherCountOverride: ((_ fingerprint: String) -> Int)?
+    @ObservationIgnored private nonisolated let notificationCenter: NotificationCenter
+    @ObservationIgnored private nonisolated(unsafe) var blockedUsersObserver: NSObjectProtocol?
     /// Memoized SHA-256 hex fingerprints for Noise keys so rendering feed cards
     /// does not re-hash the same 32-byte keys on every pass.
-    private var fingerprintByNoiseKey: [Data: String] = [:]
+    @ObservationIgnored private var fingerprintByNoiseKey: [Data: String] = [:]
 
     init(
         identityManager: SecureIdentityStateManagerProtocol? = nil,
         nostrPeerRouteStore: NostrPeerRouteStore? = nil,
+        favoritesService: FavoritesPersistenceService = .shared,
+        notificationCenter: NotificationCenter = .default,
         noiseKeyLookup: (@MainActor (_ nostrPubkeyHex: String) -> Data?)? = nil,
         isVerifiedFingerprint: ((_ fingerprint: String) -> Bool)? = nil,
         validVoucherCount: ((_ fingerprint: String) -> Int)? = nil
     ) {
         self.identityManager = identityManager
         self.nostrPeerRouteStore = nostrPeerRouteStore
+        self.favoritesService = favoritesService
+        self.notificationCenter = notificationCenter
         self.customNoiseKeyLookup = noiseKeyLookup
         self.isVerifiedFingerprintOverride = isVerifiedFingerprint
         self.validVoucherCountOverride = validVoucherCount
+        self.blockedUsersObserver = notificationCenter.addObserver(
+            forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.blockedNostrPubkeysRevision &+= 1
+            }
+        }
+    }
+
+    deinit {
+        if let blockedUsersObserver {
+            notificationCenter.removeObserver(blockedUsersObserver)
+        }
     }
 
     func configure(
@@ -68,17 +97,19 @@ final class LocalWebOfTrustService {
         if let nostrPeerRouteStore {
             self.nostrPeerRouteStore = nostrPeerRouteStore
         }
+        blockedNostrPubkeysRevision &+= 1
     }
 
     func resetForPanic() {
         fingerprintByNoiseKey.removeAll(keepingCapacity: false)
+        blockedNostrPubkeysRevision &+= 1
     }
 
     private func resolveNoiseKey(forNostrPubkey nostrPubkeyHex: String) -> Data? {
         if let customNoiseKeyLookup {
             return customNoiseKeyLookup(nostrPubkeyHex)
         }
-        return FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
+        return favoritesService.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
             ?? nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
     }
 
@@ -119,14 +150,17 @@ final class LocalWebOfTrustService {
     }
 
     func blockedNostrPubkeys() -> Set<String> {
-        identityManager?.getBlockedNostrPubkeys() ?? []
+        _ = blockedNostrPubkeysRevision
+        return identityManager?.getBlockedNostrPubkeys() ?? []
     }
 
     func blockNostrAuthor(_ nostrPubkeyHex: String) {
         identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: true)
+        blockedNostrPubkeysRevision &+= 1
     }
 
     func unblockNostrAuthor(_ nostrPubkeyHex: String) {
         identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: false)
+        blockedNostrPubkeysRevision &+= 1
     }
 }

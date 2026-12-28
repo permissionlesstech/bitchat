@@ -16,10 +16,11 @@
 
 import CoreFoundation
 import Foundation
+import Synchronization
 
 enum CashuTokenDecoder {
 
-    struct TokenInfo: Equatable {
+    struct TokenInfo: Equatable, Sendable {
         /// Token serialization version: "A" (JSON) or "B" (CBOR).
         let version: String
         /// Sum of all proof amounts; nil when no valid amounts were found.
@@ -94,39 +95,40 @@ enum CashuTokenDecoder {
         return token
     }
 
-    private final class DecodeCacheEntry: NSObject {
+    private final class DecodeCacheEntry: NSObject, @unchecked Sendable {
         let info: TokenInfo?
         init(_ info: TokenInfo?) { self.info = info }
     }
 
-    private final class PermissiveDecodeCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var generation: UInt64 = 0
-        private let cache: NSCache<NSString, DecodeCacheEntry> = {
-            let c = NSCache<NSString, DecodeCacheEntry>()
-            c.countLimit = 256
-            c.totalCostLimit = 1_024 * 1_024
-            return c
-        }()
+    private final class PermissiveDecodeCache: Sendable {
+        private struct State {
+            var generation: UInt64 = 0
+            let cache: NSCache<NSString, DecodeCacheEntry> = {
+                let c = NSCache<NSString, DecodeCacheEntry>()
+                c.countLimit = 256
+                c.totalCostLimit = 1_024 * 1_024
+                return c
+            }()
+        }
+
+        private let state = Mutex(State())
 
         func lookup(for key: String) -> (entry: DecodeCacheEntry?, generation: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (cache.object(forKey: key as NSString), generation)
+            state.withLock { ($0.cache.object(forKey: key as NSString), $0.generation) }
         }
 
         func store(_ info: TokenInfo?, for key: String, expectedGeneration: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard generation == expectedGeneration else { return }
-            cache.setObject(DecodeCacheEntry(info), forKey: key as NSString, cost: max(1, key.utf8.count))
+            state.withLock { state in
+                guard state.generation == expectedGeneration else { return }
+                state.cache.setObject(DecodeCacheEntry(info), forKey: key as NSString, cost: max(1, key.utf8.count))
+            }
         }
 
         func reset() {
-            lock.lock()
-            defer { lock.unlock() }
-            generation &+= 1
-            cache.removeAllObjects()
+            state.withLock { state in
+                state.generation &+= 1
+                state.cache.removeAllObjects()
+            }
         }
     }
 
