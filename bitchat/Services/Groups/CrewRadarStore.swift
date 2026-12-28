@@ -15,8 +15,8 @@
 //
 
 import BitFoundation
-import Combine
 import Foundation
+import Observation
 
 struct CrewMemberPin: Equatable, Identifiable, Sendable {
     var id: String { memberFingerprint }
@@ -80,8 +80,9 @@ struct CrewRelativeVector: Equatable, Sendable {
     }
 }
 
+@Observable
 @MainActor
-final class CrewRadarStore: ObservableObject {
+final class CrewRadarStore {
     static let shared = CrewRadarStore(
         onCoordinateCaptureChanged: { enabled in
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(enabled)
@@ -89,19 +90,19 @@ final class CrewRadarStore: ObservableObject {
     )
 
     /// Group ID -> (Member Fingerprint -> Latest Pin)
-    @Published private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
+    private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
     /// Groups for which THIS device is actively sharing opt-in encrypted location pins.
-    @Published private(set) var sharingGroupIDs: Set<Data> = []
+    private(set) var sharingGroupIDs: Set<Data> = []
     /// Live RAM-only Ultra Wideband centimeter fixes keyed by member Noise fingerprint.
     /// Auto-expires after `UWBProximityVerificationPolicy.sampleTTLSeconds` and clears
     /// on Stealth Mode or panic wipe.
-    @Published private(set) var uwbSamplesByFingerprint: [String: UWBRangingSample] = [:]
+    private(set) var uwbSamplesByFingerprint: [String: UWBRangingSample] = [:]
 
-    private let now: () -> Date
-    private let sleepForInterval: @Sendable (TimeInterval) async -> Void
-    private let onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)?
-    private nonisolated(unsafe) var expiryTask: Task<Void, Never>?
-    private var scheduledDeadline: Date?
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let sleepForInterval: @Sendable (TimeInterval) async -> Void
+    @ObservationIgnored private let onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored private nonisolated(unsafe) var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledDeadline: Date?
 
     init(
         now: @escaping () -> Date = Date.init,

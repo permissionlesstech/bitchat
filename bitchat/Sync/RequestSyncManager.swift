@@ -9,6 +9,7 @@
 import Foundation
 import BitLogger
 import BitFoundation
+import Synchronization
 
 /// Manages outgoing sync requests and validates incoming responses.
 ///
@@ -21,9 +22,12 @@ final class RequestSyncManager {
         var lastActivityAt: TimeInterval
     }
 
-    private let lock = NSLock()
-    private var pendingRequests: [PeerID: PendingRequest] = [:]
-    private var lastBroadcastRequest: TimeInterval?
+    private struct State {
+        var pendingRequests: [PeerID: PendingRequest] = [:]
+        var lastBroadcastRequest: TimeInterval?
+    }
+
+    private let state = Mutex(State())
     private let responseWindow: TimeInterval
     private let maxResponseLifetime: TimeInterval
     private let now: () -> TimeInterval
@@ -42,8 +46,8 @@ final class RequestSyncManager {
     /// - Parameter peerID: The peer we are requesting sync from
     func registerRequest(to peerID: PeerID) {
         let now = self.now()
-        lock.withLock {
-            pendingRequests[peerID] = PendingRequest(requestedAt: now, lastActivityAt: now)
+        state.withLock { state in
+            state.pendingRequests[peerID] = PendingRequest(requestedAt: now, lastActivityAt: now)
         }
         SecureLogger.debug("Registering sync request to \(peerID.id.prefix(8))…", category: .sync)
     }
@@ -51,8 +55,8 @@ final class RequestSyncManager {
     /// Register that we are broadcasting a link-local sync request during discovery.
     func registerBroadcastRequest() {
         let now = self.now()
-        lock.withLock {
-            lastBroadcastRequest = now
+        state.withLock { state in
+            state.lastBroadcastRequest = now
         }
         SecureLogger.debug("Registering broadcast sync request", category: .sync)
     }
@@ -66,27 +70,29 @@ final class RequestSyncManager {
         guard isRSR else { return false }
 
         let currentTime = self.now()
+        let responseWindow = self.responseWindow
+        let maxResponseLifetime = self.maxResponseLifetime
         enum Evaluation {
             case accepted
             case expired
             case unsolicited
         }
-        let outcome: Evaluation = lock.withLock {
-            if var entry = pendingRequests[peerID] {
+        let outcome: Evaluation = state.withLock { state in
+            if var entry = state.pendingRequests[peerID] {
                 if currentTime - entry.lastActivityAt <= responseWindow,
                    currentTime - entry.requestedAt <= maxResponseLifetime {
                     if currentTime > entry.lastActivityAt {
                         entry.lastActivityAt = currentTime
-                        pendingRequests[peerID] = entry
+                        state.pendingRequests[peerID] = entry
                     }
                     return .accepted
                 }
             }
-            if let broadcastRequestTime = lastBroadcastRequest,
+            if let broadcastRequestTime = state.lastBroadcastRequest,
                currentTime - broadcastRequestTime <= responseWindow {
                 return .accepted
             }
-            return (pendingRequests[peerID] != nil || lastBroadcastRequest != nil)
+            return (state.pendingRequests[peerID] != nil || state.lastBroadcastRequest != nil)
                 ? .expired
                 : .unsolicited
         }
@@ -105,16 +111,18 @@ final class RequestSyncManager {
     /// Periodic cleanup of expired requests
     func cleanup() {
         let now = self.now()
-        let removed: Int = lock.withLock {
-            let originalCount = pendingRequests.count
-            pendingRequests = pendingRequests.filter { _, entry in
+        let responseWindow = self.responseWindow
+        let maxResponseLifetime = self.maxResponseLifetime
+        let removed: Int = state.withLock { state in
+            let originalCount = state.pendingRequests.count
+            state.pendingRequests = state.pendingRequests.filter { _, entry in
                 now - entry.lastActivityAt <= responseWindow
                     && now - entry.requestedAt <= maxResponseLifetime
             }
-            if let broadcast = lastBroadcastRequest, now - broadcast > responseWindow {
-                lastBroadcastRequest = nil
+            if let broadcast = state.lastBroadcastRequest, now - broadcast > responseWindow {
+                state.lastBroadcastRequest = nil
             }
-            return originalCount - pendingRequests.count
+            return originalCount - state.pendingRequests.count
         }
         if removed > 0 {
             SecureLogger.debug("Cleaned up \(removed) expired sync requests", category: .sync)
@@ -123,7 +131,7 @@ final class RequestSyncManager {
 
     #if DEBUG
     var debugPendingRequestCount: Int {
-        lock.withLock { pendingRequests.count }
+        state.withLock { $0.pendingRequests.count }
     }
     #endif
 }
