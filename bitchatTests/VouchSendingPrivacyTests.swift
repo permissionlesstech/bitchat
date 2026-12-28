@@ -6,9 +6,9 @@
 // verified. These tests drive a real `ChatViewModel` over a mock transport
 // and assert what reaches the wire: nothing in Stealth Mode, nothing while
 // the user has vouching turned off, nothing to or about a blocked contact,
-// and nothing to or about a contact whose verification was removed. One test
-// uses real mesh services, where a vouch can wait for a handshake. The
-// exchange policy itself is covered against a mock context in
+// and nothing to or about a contact whose verification was removed. The last
+// tests use real mesh services, where a vouch can wait for a handshake or for
+// a link. The exchange policy itself is covered against a mock context in
 // `ChatVouchCoordinatorContextTests`.
 //
 // This is free and unencumbered software released into the public domain.
@@ -299,11 +299,12 @@ struct VouchSendingPrivacyTests {
         }
     }
 
-    // MARK: - Waiting for a handshake
+    // MARK: - Waiting in the mesh service
 
     enum ChangeWhileWaiting: CaseIterable {
         case nothing
         case vouchingTurnedOff
+        case stealthModeEntered
         case recipientBlocked
         case recipientUnverified
         case listedContactBlocked
@@ -323,6 +324,72 @@ struct VouchSendingPrivacyTests {
         }
     }
 
+    /// Two mesh services without a radio. The sender verified the recipient
+    /// and Carol, and holds a signed list that names Carol.
+    @MainActor
+    private struct MeshPair {
+        let sender: BLEService
+        let recipient: BLEService
+        let identityManager: SecureIdentityStateManager
+        let recipientFingerprint: String
+        let listedFingerprint: String
+        let list: Data
+        /// Every packet the sender gave to its links, in order.
+        let packets = OutboundPackets()
+
+        func sendVouch() async {
+            sender.sendVouchAttestations(list, to: recipient.myPeerID)
+            await sender._test_drainAllPipelines()
+        }
+
+        func completeHandshake() throws {
+            let first = try sender._test_noiseInitiateHandshake(with: recipient.myPeerID)
+            let second = try #require(try recipient._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: first))
+            let third = try #require(try sender._test_noiseProcessHandshakeMessage(from: recipient.myPeerID, message: second))
+            _ = try recipient._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: third)
+        }
+
+        func make(_ change: ChangeWhileWaiting) {
+            switch change {
+            case .nothing:
+                break
+            case .vouchingTurnedOff:
+                VouchSettings.setEnabled(false)
+            case .stealthModeEntered:
+                TestEnvironment.appUserDefaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            case .recipientBlocked:
+                identityManager.setBlocked(recipientFingerprint, isBlocked: true)
+            case .recipientUnverified:
+                identityManager.setVerified(fingerprint: recipientFingerprint, verified: false)
+            case .listedContactBlocked:
+                identityManager.setBlocked(listedFingerprint, isBlocked: true)
+            case .listedContactUnverified:
+                identityManager.setVerified(fingerprint: listedFingerprint, verified: false)
+            }
+        }
+
+        /// What the mesh service does when a link to a peer becomes usable.
+        func linkAppears() async {
+            sender.engine.linkLayerDidBecomeReadyForPostSubscribeAnnounce(sendAnnounce: false, afterDelay: nil)
+            await sender._test_drainAllPipelines()
+        }
+
+        /// The first byte of each payload in `packets`, as the recipient
+        /// decrypts it. The recipient refuses a packet it has already
+        /// decrypted, so a test reads each packet once.
+        func payloadTypes(of packets: [BitchatPacket]) throws -> [UInt8?] {
+            try packets.map { try recipient.engine.noiseService.decrypt($0.payload, from: sender.myPeerID).first }
+        }
+
+        /// The packets given to the links so far that carry a vouch.
+        func vouchPackets() throws -> [BitchatPacket] {
+            let encrypted = packets.encrypted
+            return try zip(encrypted, payloadTypes(of: encrypted))
+                .filter { $0.1 == NoisePayloadType.vouch.rawValue }
+                .map(\.0)
+        }
+    }
+
     private func makeMeshService(identityManager: SecureIdentityStateManager) -> BLEService {
         BLEService(
             keychain: MockKeychain(),
@@ -332,15 +399,20 @@ struct VouchSendingPrivacyTests {
         )
     }
 
-    /// The coordinator checks a vouch before it gives it to the mesh service.
-    /// Without a Noise session the vouch then waits there. This test makes a
-    /// change in that time and reads what the recipient can decrypt.
-    @Test("A vouch that waits for a handshake is checked again before it leaves", arguments: ChangeWhileWaiting.allCases)
-    func waitingVouchFollowsALaterChange(_ change: ChangeWhileWaiting) async throws {
+    /// The mesh service reads the vouching setting and the privacy mode from
+    /// the app's own defaults, so these tests run one at a time and put both
+    /// back.
+    private func withMeshPair(_ body: @MainActor (MeshPair) async throws -> Void) async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
+            let defaults = TestEnvironment.appUserDefaults
             let storedChoice = VouchSettings.storedEnabled()
-            defer { VouchSettings.setEnabled(storedChoice) }
+            let storedMode = defaults.object(forKey: PrivacyModeSettings.modeKey)
+            defer {
+                VouchSettings.setEnabled(storedChoice)
+                defaults.set(storedMode, forKey: PrivacyModeSettings.modeKey)
+            }
             VouchSettings.setEnabled(true)
+            defaults.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
 
             let identityManager = SecureIdentityStateManager(MockKeychain())
             let sender = makeMeshService(identityManager: identityManager)
@@ -354,41 +426,93 @@ struct VouchSendingPrivacyTests {
                 voucheeSigningKey: carol.signingKey,
                 sign: sender.noiseSignData
             ))
-            let list = try #require(VouchAttestation.encodeList([vouch]))
-            let packets = OutboundPackets()
-            sender._test_onOutboundPacket = { packets.append($0) }
+            let pair = MeshPair(
+                sender: sender,
+                recipient: recipient,
+                identityManager: identityManager,
+                recipientFingerprint: recipientFingerprint,
+                listedFingerprint: carol.fingerprint,
+                list: try #require(VouchAttestation.encodeList([vouch]))
+            )
+            sender._test_onOutboundPacket = { [packets = pair.packets] in packets.append($0) }
 
-            sender.sendVouchAttestations(list, to: recipient.myPeerID)
-            await sender._test_drainAllPipelines()
+            try await body(pair)
+        }
+    }
 
-            switch change {
-            case .nothing:
-                break
-            case .vouchingTurnedOff:
-                VouchSettings.setEnabled(false)
-            case .recipientBlocked:
-                identityManager.setBlocked(recipientFingerprint, isBlocked: true)
-            case .recipientUnverified:
-                identityManager.setVerified(fingerprint: recipientFingerprint, verified: false)
-            case .listedContactBlocked:
-                identityManager.setBlocked(carol.fingerprint, isBlocked: true)
-            case .listedContactUnverified:
-                identityManager.setVerified(fingerprint: carol.fingerprint, verified: false)
-            }
+    /// The coordinator checks a vouch before it gives it to the mesh service.
+    /// Without a Noise session the vouch then waits there. This test makes a
+    /// change in that time and reads what the recipient can decrypt.
+    @Test("A vouch that waits for a handshake is checked again before it leaves", arguments: ChangeWhileWaiting.allCases)
+    func waitingVouchFollowsALaterChange(_ change: ChangeWhileWaiting) async throws {
+        try await withMeshPair { pair in
+            await pair.sendVouch()
 
-            let first = try sender._test_noiseInitiateHandshake(with: recipient.myPeerID)
-            let second = try #require(try recipient._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: first))
-            let third = try #require(try sender._test_noiseProcessHandshakeMessage(from: recipient.myPeerID, message: second))
-            _ = try recipient._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: third)
-            sender._test_sendPendingNoisePayloadsAfterHandshake(for: recipient.myPeerID)
+            pair.make(change)
+
+            try pair.completeHandshake()
+            pair.sender._test_sendPendingNoisePayloadsAfterHandshake(for: pair.recipient.myPeerID)
             // The same check applies when the session is already up.
-            sender.sendVouchAttestations(list, to: recipient.myPeerID)
-            await sender._test_drainAllPipelines()
+            await pair.sendVouch()
 
-            let received = try packets.encrypted
-                .map { try recipient.engine.noiseService.decrypt($0.payload, from: sender.myPeerID) }
-                .filter { $0.first == NoisePayloadType.vouch.rawValue }
+            let received = try pair.vouchPackets()
             #expect(received.count == (change == .nothing ? 2 : 0))
+        }
+    }
+
+    /// With a session but no link the mesh service encrypts the vouch and
+    /// keeps the packet until a link appears. This test makes a change in
+    /// that time and reads what the link is then given. A packet goes back
+    /// to waiting when the link is lost before it is written, so the second
+    /// argument makes the change after that has happened once.
+    @Test(
+        "A vouch that waits for a link is checked again before it leaves",
+        arguments: ChangeWhileWaiting.allCases, [false, true]
+    )
+    func vouchWaitingForALinkFollowsALaterChange(_ change: ChangeWhileWaiting, afterALostLink: Bool) async throws {
+        try await withMeshPair { pair in
+            try pair.completeHandshake()
+            await pair.sendVouch()
+            let waiting = try pair.vouchPackets().map(\.payload)
+            #expect(waiting.count == 1)
+            if afterALostLink {
+                // These services have no radio, so no link carries the packet.
+                await pair.linkAppears()
+            }
+            let offeredBefore = pair.packets.encrypted.count
+
+            pair.make(change)
+            await pair.linkAppears()
+
+            let offeredAgain = pair.packets.encrypted.dropFirst(offeredBefore).filter { waiting.contains($0.payload) }
+            #expect(offeredAgain.count == (change == .nothing ? 1 : 0))
+            // A vouch that may not leave is dropped, not kept for a later link.
+            let stillHeld = pair.sender.onEngine {
+                pair.sender.engine.pendingDirectedRelays
+                    .drainUnexpired(now: Date(), window: TransportConfig.bleDirectedSpoolWindowSeconds)
+                    .contains { waiting.contains($0.packet.payload) }
+            }
+            #expect(stillHeld == (change == .nothing))
+        }
+    }
+
+    /// A long-range radio bridge keeps a packet in a queue of its own until
+    /// it has airtime, and nothing checks the packet again there.
+    @Test("A vouch is not given to the long-range radio bridge, where it would wait unchecked")
+    func vouchIsNotGivenToTheRadioBridge() async throws {
+        try await withMeshPair { pair in
+            try pair.completeHandshake()
+            let bridgedPackets = OutboundPackets()
+            pair.sender.onOutboundMeshPacketForBridge = { bridgedPackets.append($0) }
+
+            await pair.sendVouch()
+            // The bridge does carry other small encrypted payloads.
+            pair.sender.sendDeliveryAck(for: "message", to: pair.recipient.myPeerID)
+            await pair.sender._test_drainAllPipelines()
+
+            let bridged = try pair.payloadTypes(of: bridgedPackets.encrypted)
+            #expect(bridged.contains(NoisePayloadType.delivered.rawValue))
+            #expect(!bridged.contains(NoisePayloadType.vouch.rawValue))
         }
     }
 
