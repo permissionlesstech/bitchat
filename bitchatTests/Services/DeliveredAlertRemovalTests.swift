@@ -7,7 +7,6 @@
 //
 
 import BitFoundation
-import BitNostrCore
 import Combine
 import Foundation
 import Testing
