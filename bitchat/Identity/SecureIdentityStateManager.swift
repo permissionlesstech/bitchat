@@ -1430,6 +1430,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
 
     /// Requires `queue`.
     private func validVouchersLocked(for fingerprint: String, now: Date) -> [VouchRecord] {
+        Self.validVouchers(for: fingerprint, in: cache, now: now)
+    }
+
+    private static func validVouchers(for fingerprint: String, in cache: IdentityCache, now: Date) -> [VouchRecord] {
         guard let records = cache.vouchesByVouchee?[fingerprint] else { return [] }
         return records.filter { record in
             record.voucherFingerprint != fingerprint
@@ -1546,10 +1550,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         return fingerprints
     }
 
-    /// Whether `cache` itself records a relationship with the peer.
-    private static func recordsRelationship(with fingerprint: String, in cache: IdentityCache) -> Bool {
+    /// Whether `cache` itself records a relationship with the peer at `now`.
+    /// A vouch is one only while it is valid: the record of a vouch that has
+    /// expired, or whose voucher is no longer verified, is kept.
+    private static func recordsRelationship(with fingerprint: String, in cache: IdentityCache, now: Date) -> Bool {
         if cache.verifiedFingerprints.contains(fingerprint)
-            || cache.vouchesByVouchee?[fingerprint]?.isEmpty == false
+            || !validVouchers(for: fingerprint, in: cache, now: now).isEmpty
             || cache.blockedNostrPubkeysByFingerprint?[fingerprint] != nil
             || cache.additionalBlockedNostrPubkeysByFingerprint?[fingerprint] != nil {
             return true
@@ -1565,7 +1571,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
 
     /// Requires `queue`.
     private func isRemembered(_ fingerprint: String, in cache: IdentityCache) -> Bool {
-        Self.recordsRelationship(with: fingerprint, in: cache)
+        Self.recordsRelationship(with: fingerprint, in: cache, now: now())
             || rememberedPeerIDs.contains(String(fingerprint.prefix(16)))
     }
 

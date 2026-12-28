@@ -239,6 +239,46 @@ struct IdentityCacheStrangerBoundTests {
         #expect(!knows(peer, SecureIdentityStateManager(keychain)))
     }
 
+    @Test("A vouch keeps a peer in the Keychain only while it is valid", arguments: [false, true])
+    func onlyAValidVouchIsARelationship(expires: Bool) {
+        let clock = Clock()
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain, now: { clock.now })
+        let voucher = Peer()
+        let vouchee = Peer()
+        // Favorites, groups and private chats have loaded and do not name the peer.
+        manager.setPeerRelationships(remembered: [], sessionOnly: [], isComplete: true)
+        manager.setVerified(fingerprint: voucher.fingerprint, verified: true)
+        #expect(manager.recordVouch(
+            voucheeFingerprint: vouchee.fingerprint,
+            voucherFingerprint: voucher.fingerprint,
+            timestamp: clock.now,
+            now: clock.now
+        ))
+        hear(vouchee, on: manager)
+        authenticate(vouchee, on: manager)
+        #expect(holdsEverythingAbout(vouchee, nickname: "peer", SecureIdentityStateManager(keychain)))
+
+        if expires {
+            clock.advance(by: VouchAttestation.maxAge + 60)
+            // The next report from the other stores sorts the peers again.
+            manager.setPeerRelationships(remembered: [], sessionOnly: [], isComplete: true)
+        } else {
+            manager.setVerified(fingerprint: voucher.fingerprint, verified: false)
+        }
+
+        // The vouch no longer counts, so the peer is a stranger again: held in
+        // memory, within the bound.
+        #expect(manager.validVouchers(for: vouchee.fingerprint, now: clock.now).isEmpty)
+        #expect(knows(vouchee, manager))
+        #expect(!knows(vouchee, SecureIdentityStateManager(keychain)))
+        for _ in 0..<SecureIdentityStateManager.maxStrangerIdentities {
+            clock.advance(by: 1)
+            hear(Peer(), on: manager)
+        }
+        #expect(!knows(vouchee, manager))
+    }
+
     @Test("A favorite, group member or chat partner named by another store is written")
     func peersOfOtherStoresAreWritten() {
         let keychain = MockKeychain()
