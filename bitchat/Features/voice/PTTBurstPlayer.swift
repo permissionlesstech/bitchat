@@ -9,6 +9,7 @@
 @preconcurrency import AVFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// The engine operations behind live-burst playback, abstracted so the
 /// player's lifecycle (jitter start, category-escalation restart, stop) is
@@ -117,22 +118,21 @@ private final class SystemPTTPlaybackEngine: PTTPlaybackEngine {
 /// serialized on it. This small lock-backed latch lets a rebuild atomically
 /// claim only buffers whose completion has not already fired — even when the
 /// callback's hop back to the main actor is still queued.
-private final class PTTPlaybackCompletionState: @unchecked Sendable {
-    private enum State {
+private final class PTTPlaybackCompletionState: Sendable {
+    private enum State: Sendable {
         case scheduled
         case completed
         case retired
     }
 
-    private let lock = NSLock()
-    private var state: State = .scheduled
+    private let state = Mutex<State>(.scheduled)
 
     /// Returns true exactly once when playback completion wins the race with
     /// an engine rebuild or stop.
     func complete() -> Bool {
-        lock.withLock {
-            guard case .scheduled = state else { return false }
-            state = .completed
+        state.withLock { current in
+            guard case .scheduled = current else { return false }
+            current = .completed
             return true
         }
     }
@@ -140,9 +140,9 @@ private final class PTTPlaybackCompletionState: @unchecked Sendable {
     /// Returns true exactly once when a rebuild or stop claims this
     /// still-pending schedule. Later callbacks from that engine are stale.
     func retireIfPending() -> Bool {
-        lock.withLock {
-            guard case .scheduled = state else { return false }
-            state = .retired
+        state.withLock { current in
+            guard case .scheduled = current else { return false }
+            current = .retired
             return true
         }
     }
@@ -150,24 +150,27 @@ private final class PTTPlaybackCompletionState: @unchecked Sendable {
 
 /// Confines stateful AAC decoding to a private serial queue off `@MainActor`.
 final class PTTDecodeWorker: @unchecked Sendable {
+    private struct State: Sendable {
+        var isCancelled = false
+        #if DEBUG
+        var completedBatches = 0
+        #endif
+    }
+
     private let queue = DispatchQueue(label: "chat.bitchat.ptt.decode", qos: .userInitiated)
     private let decoder: PTTFrameDecoder
-    private let lock = NSLock()
-    private var isCancelled = false
-    #if DEBUG
-    private var completedBatches = 0
-    #endif
+    private let state = Mutex(State())
 
     init(decoder: PTTFrameDecoder) {
         self.decoder = decoder
     }
 
     func cancel() {
-        lock.withLock { isCancelled = true }
+        state.withLock { $0.isCancelled = true }
     }
 
     private var cancelled: Bool {
-        lock.withLock { isCancelled }
+        state.withLock { $0.isCancelled }
     }
 
     func decode(_ frames: [Data], completion: @escaping @Sendable ([AVAudioPCMBuffer]) -> Void) {
@@ -183,7 +186,7 @@ final class PTTDecodeWorker: @unchecked Sendable {
             }
             guard !self.cancelled else { return }
             #if DEBUG
-            self.lock.withLock { self.completedBatches += 1 }
+            self.state.withLock { $0.completedBatches += 1 }
             #endif
             completion(decoded)
         }
@@ -191,7 +194,7 @@ final class PTTDecodeWorker: @unchecked Sendable {
 
     #if DEBUG
     var _test_completedBatchCount: Int {
-        lock.withLock { completedBatches }
+        state.withLock { $0.completedBatches }
     }
 
     func _test_drain() async {
