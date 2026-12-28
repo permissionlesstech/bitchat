@@ -351,11 +351,16 @@ extension BLEMeshEngine {
         let centralSnapshot = allLinks.centralSnapshot
         let localCharacteristic = allLinks.characteristic
         let subscribedCentrals = localCharacteristic == nil ? [] : centralSnapshot.centrals
+        #if DEBUG
+        let simulatedCentralLimits = _test_simulatedCentralNotifyLimits
+        #else
+        let simulatedCentralLimits: [String: Int] = [:]
+        #endif
 
         // Fast path when no physical links are active: skip ingress SHA-256,
         // binding dictionaries, and fanout planning; delegate the spooling
         // decision to the planner so both paths share the exact same rule.
-        if connectedStates.isEmpty && subscribedCentrals.isEmpty {
+        if connectedStates.isEmpty && subscribedCentrals.isEmpty && simulatedCentralLimits.isEmpty {
             if !requireNoiseAuthenticatedPeerLink {
                 let directedPeerHint = BLEOutboundLinkPlanner.directedPeerHint(for: packet, explicitPeer: directedOnlyPeer)
                 let emptySelection = BLEFanoutSelection(peripheralIDs: [], centralIDs: [])
@@ -411,7 +416,15 @@ extension BLEMeshEngine {
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
 
         let connectedPeripheralIDs = connectedStates.map { $0.peripheral.identifier.uuidString }
-        let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
+        var centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
+        var centralNotifyLimits = subscribedCentrals.map { $0.maximumUpdateValueLength }
+        if !simulatedCentralLimits.isEmpty {
+            for (uuid, limit) in simulatedCentralLimits.sorted(by: { $0.key < $1.key })
+            where !centralIDs.contains(uuid) {
+                centralIDs.append(uuid)
+                centralNotifyLimits.append(limit)
+            }
+        }
         let peripheralPeerBindings = Dictionary(uniqueKeysWithValues: connectedStates.compactMap { state -> (String, PeerID)? in
             let uuid = state.peripheral.identifier.uuidString
             return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
@@ -422,7 +435,7 @@ extension BLEMeshEngine {
             peripheralIDs: connectedPeripheralIDs,
             peripheralWriteLimits: connectedStates.map { $0.peripheral.maximumWriteValueLength(for: .withoutResponse) },
             centralIDs: centralIDs,
-            centralNotifyLimits: subscribedCentrals.map { $0.maximumUpdateValueLength },
+            centralNotifyLimits: centralNotifyLimits,
             ingressRecord: ingressRecord,
             excludedLinks: excludedPeerLinks,
             peripheralPeerBindings: peripheralPeerBindings,
@@ -514,25 +527,35 @@ extension BLEMeshEngine {
         return !plan.selectedLinks.peripheralIDs.isEmpty || !plan.selectedLinks.centralIDs.isEmpty
     }
 
-    // Directed send helper (unicast to a specific peerID) without altering packet contents
+    // Directed send helper (unicast to a specific peerID)
     @discardableResult
     func sendPacketDirected(
         _ packet: BitchatPacket,
         to peerID: PeerID,
         requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false
+        requireNoiseAuthenticatedPeerLink: Bool = false,
+        isLocallyOriginated: Bool = true
     ) -> Bool {
+        var packetToSend = packet
+        if isLocallyOriginated,
+           packetToSend.type != MessageType.announce.rawValue,
+           packetToSend.type != MessageType.announceV2.rawValue,
+           packetToSend.type != MessageType.leave.rawValue,
+           packetToSend.type != MessageType.requestSync.rawValue {
+            packetToSend.ttl = min(packetToSend.ttl, effectiveMessageTTL)
+        }
         #if DEBUG
-        _test_onOutboundPacket?(packet)
+        _test_onOutboundPacket?(packetToSend)
         #endif
-        guard let data = packet.toBinaryData(padding: false) else { return false }
+        guard let data = packetToSend.toBinaryData(padding: false) else { return false }
         return sendOnAllLinks(
-            packet: packet,
+            packet: packetToSend,
             data: data,
             pad: false,
             directedOnlyPeer: peerID,
             requireDirectPeerLink: requireDirectPeerLink,
-            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+            isLocallyOriginated: isLocallyOriginated
         )
     }
 

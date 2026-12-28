@@ -215,7 +215,7 @@ extension BLEMeshEngine {
                 "🧭 Route forward type=\(Self.packetTypeLabel(packet.type)) src=\(PeerID(hexData: packet.senderID).id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) nextHop=\(nextHop.id.prefix(8))… ttl=\(packet.ttl)->\(forwardPacket.ttl)",
                 category: .ble
             )
-            sendPacketDirected(forwardPacket, to: nextHop)
+            sendPacketDirected(forwardPacket, to: nextHop, isLocallyOriginated: false)
         } else if plan.shouldSuppressFloodRelay, let route = packet.route, !route.isEmpty {
             SecureLogger.debug(
                 "🧭 Route suppress-flood type=\(Self.packetTypeLabel(packet.type)) src=\(PeerID(hexData: packet.senderID).id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) hops=\(route.count)",

@@ -175,11 +175,16 @@ extension BLEMeshEngine {
                     fragmentPacket,
                     to: directedPeer,
                     requireDirectPeerLink: true,
-                    requireNoiseAuthenticatedPeerLink: effectiveRequest.requireNoiseAuthenticatedPeerLink
+                    requireNoiseAuthenticatedPeerLink: effectiveRequest.requireNoiseAuthenticatedPeerLink,
+                    isLocallyOriginated: effectiveRequest.isLocallyOriginated
                 )
             }
             if let route = effectiveRequest.packet.route, !route.isEmpty, let nextHop = effectiveRequest.directedPeer {
-                return self.sendPacketDirected(fragmentPacket, to: nextHop)
+                return self.sendPacketDirected(
+                    fragmentPacket,
+                    to: nextHop,
+                    isLocallyOriginated: effectiveRequest.isLocallyOriginated
+                )
             }
             self.broadcastPacket(
                 fragmentPacket,
@@ -232,8 +237,11 @@ extension BLEMeshEngine {
                     let isActive = onEngine { self.outboundFragmentTransfers.isActive(transferId) }
                     guard isActive else { return }
                 }
-                let fragmentPacket = fragments[index]
-                if request.packet.type != MessageType.requestSync.rawValue,
+                var fragmentPacket = fragments[index]
+                if effectiveRequest.isLocallyOriginated {
+                    fragmentPacket.ttl = min(fragmentPacket.ttl, self.effectiveMessageTTL)
+                }
+                if effectiveRequest.packet.type != MessageType.requestSync.rawValue,
                    fragmentPacket.recipientID == nil || fragmentPacket.recipientID?.allSatisfy({ $0 == 0xFF }) == true {
                     self.gossipSyncManager?.onPublicPacketSeen(fragmentPacket)
                 }

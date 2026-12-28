@@ -210,20 +210,30 @@ struct ConfigurablePacketTTLTests {
             defaultPingResult.withLock { $0 = .some(result) }
         }
         mesh.pump()
+        var previousDeliveries = mesh.deliveredFrameCount
         for _ in 0..<10 {
-            mesh.advanceTime(by: 0.3)
+            mesh.advanceTime(by: 0.1)
+            let currentDeliveries = mesh.deliveredFrameCount
+            if currentDeliveries == previousDeliveries { break }
+            previousDeliveries = currentDeliveries
         }
         let farReceivedWithDefaultTTL = mesh.emittedPackets(from: 9).contains {
             $0.type == MessageType.pong.rawValue
         }
         #expect(!farReceivedWithDefaultTTL)
 
-        // Configure both endpoints to TTL = 12 and run discovery.
+        // Set both endpoints to TTL 12. Node 0's announce still originates at TTL 7.
+        // Node 3 never treats node 0 as a direct neighbor.
         firstEndpoint.engine.messageTTLProvider = { 12 }
         farEndpoint.engine.messageTTLProvider = { 12 }
-        mesh.announceAll()
+        firstEndpoint._test_resetAnnounceThrottle()
+        mesh.forceAnnounce(from: 0)
+        previousDeliveries = mesh.deliveredFrameCount
         for _ in 0..<8 {
             mesh.advanceTime(by: 0.2)
+            let currentDeliveries = mesh.deliveredFrameCount
+            if currentDeliveries == previousDeliveries { break }
+            previousDeliveries = currentDeliveries
         }
 
         // Node 0's announce still originated at TTL=7, so node 3 (3 hops away)
@@ -238,7 +248,7 @@ struct ConfigurablePacketTTLTests {
         mesh.pump()
         for _ in 0..<24 {
             if elevatedPingHops.withLock({ $0 != nil }) { break }
-            mesh.advanceTime(by: 0.2)
+            mesh.advanceTime(by: 0.1)
         }
         let farEmittedPong = mesh.emittedPackets(from: 9).contains {
             $0.type == MessageType.pong.rawValue && $0.ttl == 12
@@ -256,10 +266,11 @@ struct ConfigurablePacketTTLTests {
             messageID: "dm-9-hops"
         )
         mesh.pump()
-        for _ in 0..<40 {
+        for _ in 0..<32 {
+            await Task.yield()
             await MainActor.run {}
             if !dmCapture.contents().isEmpty { break }
-            mesh.advanceTime(by: 0.2)
+            mesh.advanceTime(by: 0.1)
         }
         await MainActor.run {}
         #expect(dmCapture.contents() == ["nine-hop secret"])
@@ -455,6 +466,147 @@ struct ConfigurablePacketTTLTests {
             await MainActor.run {}
         }
         #expect(bobCapture.contents() == ["queued before stealth"])
+    }
+
+    @Test("Intermediate source-route relay fragments for smaller next-hop MTU preserve transit TTL")
+    func intermediateSourceRouteRelayFragmentationPreservesTransitTTL() throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Relay runs in Stealth Mode (effectiveMessageTTL == 7).
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        let scheduler = BLEEngineManualScheduler()
+        let relay = makeHeadlessService(suiteName: suiteName, scheduler: scheduler)
+        let origin = makeHeadlessService(suiteName: suiteName)
+        let nextHop = makeHeadlessService(suiteName: suiteName)
+        let destination = makeHeadlessService(suiteName: suiteName)
+
+        // Bind a narrow-MTU central link to `nextHop` and mark `nextHop` connected.
+        let nextHopCentralUUID = "sim-nexthop-narrow-mtu"
+        relay._test_bindCentral(nextHopCentralUUID, to: nextHop.myPeerID)
+        relay.engine.peerRegistry.mutate { registry in
+            registry.upsert(BLEPeerInfo(
+                peerID: nextHop.myPeerID,
+                nickname: "nextHop",
+                isConnected: true,
+                noisePublicKey: nextHop.noiseStaticPublicKeyData(),
+                signingPublicKey: nextHop.noiseSigningPublicKeyData(),
+                isVerifiedNickname: true,
+                lastSeen: Date()
+            ))
+        }
+        relay.engine._test_simulatedCentralNotifyLimits = [nextHopCentralUUID: 140]
+
+        let captured = Mutex<[BitchatPacket]>([])
+        relay._test_onOutboundPacket = { packet in
+            captured.withLock { $0.append(packet) }
+        }
+
+        // Inbound v2 source-routed packet arrives at TTL 12 with a 320-byte payload.
+        // That payload exceeds the 140-byte next-hop MTU and forces fragmentation on the relay.
+        let routedPacket = BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: origin.myPeerIDData,
+            recipientID: destination.myPeerIDData,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: Data(repeating: 0x5A, count: 320),
+            signature: nil,
+            ttl: 12,
+            version: 2,
+            route: [relay.myPeerIDData, nextHop.myPeerIDData]
+        )
+
+        relay._test_ingestFrame(routedPacket, link: .central("sim-origin-ingress"))
+        relay._test_fenceEngine()
+        for _ in 0..<8 {
+            scheduler.advance(by: 0.05)
+            relay._test_fenceEngine()
+        }
+
+        let fragments = captured.withLock { packets in
+            packets.filter { $0.type == MessageType.fragment.rawValue }
+        }
+        #expect(fragments.count >= 2)
+        // BLERouteForwardingPolicy decrements TTL from 12 to 11. The relay does not clamp it to 7.
+        #expect(fragments.allSatisfy { $0.ttl == 11 })
+        #expect(fragments.allSatisfy { $0.route == [relay.myPeerIDData, nextHop.myPeerIDData] })
+    }
+
+    @Test("Intermediate source-route relay directed spool marks entry non-local and preserves transit TTL on flush")
+    func intermediateSourceRouteRelayDirectedSpoolPreservesTransitTTLOnFlush() throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Relay runs with Stealth Mode active (effectiveMessageTTL == 7).
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        let relay = makeHeadlessService(suiteName: suiteName)
+        let origin = makeHeadlessService(suiteName: suiteName)
+        let nextHop = makeHeadlessService(suiteName: suiteName)
+        let destination = makeHeadlessService(suiteName: suiteName)
+
+        // Registry still marks `nextHop` connected while no physical link is
+        // writable, so `forwardAlongRouteIfNeeded` enters `pendingDirectedRelays`.
+        relay.engine.peerRegistry.mutate { registry in
+            registry.upsert(BLEPeerInfo(
+                peerID: nextHop.myPeerID,
+                nickname: "nextHop",
+                isConnected: true,
+                noisePublicKey: nextHop.noiseStaticPublicKeyData(),
+                signingPublicKey: nextHop.noiseSigningPublicKeyData(),
+                isVerifiedNickname: true,
+                lastSeen: Date()
+            ))
+        }
+
+        let routedPacket = BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: origin.myPeerIDData,
+            recipientID: destination.myPeerIDData,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: Data([0x10, 0x20, 0x30, 0x40]),
+            signature: nil,
+            ttl: 12,
+            version: 2,
+            route: [relay.myPeerIDData, nextHop.myPeerIDData]
+        )
+
+        relay._test_ingestFrame(routedPacket, link: .central("sim-origin-ingress"))
+        relay._test_fenceEngine()
+
+        // Verify the spooled entry recorded `isLocallyOriginated == false` and transit TTL 11.
+        let spooledSnapshot = relay.engine.onEngine { () -> [BLEDirectedRelaySpoolEntry] in
+            let entries = relay.engine.pendingDirectedRelays.drainUnexpired(
+                now: Date(),
+                window: TransportConfig.bleDirectedSpoolWindowSeconds
+            )
+            for (idx, entry) in entries.enumerated() {
+                _ = relay.engine.pendingDirectedRelays.enqueue(
+                    packet: entry.packet,
+                    recipient: entry.recipient,
+                    messageID: "restore-\(idx)",
+                    enqueuedAt: entry.enqueuedAt,
+                    ingressPeerID: entry.ingressPeerID,
+                    isLocallyOriginated: entry.isLocallyOriginated
+                )
+            }
+            return entries
+        }
+        let spooledEntry = try #require(spooledSnapshot.first)
+        #expect(spooledEntry.isLocallyOriginated == false)
+        #expect(spooledEntry.packet.ttl == 11)
+
+        // Flush the directed spool while Stealth Mode remains active: transit TTL stays 11.
+        let flushed = Mutex<[BitchatPacket]>([])
+        relay._test_onOutboundPacket = { packet in
+            flushed.withLock { $0.append(packet) }
+        }
+        relay.engine.flushDirectedSpool()
+        relay._test_fenceEngine()
+
+        let flushedPacket = try #require(
+            flushed.withLock { $0.first(where: { $0.senderID == origin.myPeerIDData }) }
+        )
+        #expect(flushedPacket.ttl == 11)
     }
 }
 

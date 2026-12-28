@@ -165,6 +165,7 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     #if DEBUG
     var _test_onOutboundPacket: (@Sendable (BitchatPacket) -> Void)?
+    var _test_simulatedCentralNotifyLimits: [String: Int] = [:]
     var _test_beforeReceivePacketHandoff: (@Sendable () -> Void)?
     var _test_onReceivePacketHandoff: (@Sendable () -> Void)?
     var _test_onPrivateMediaSessionReconciled: (@Sendable (PeerID) -> Void)?

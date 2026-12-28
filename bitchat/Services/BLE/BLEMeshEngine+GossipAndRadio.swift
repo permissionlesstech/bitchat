@@ -19,7 +19,7 @@ extension BLEMeshEngine: GossipSyncManager.Delegate {
 
     func sendPacket(to peerID: PeerID, packet: BitchatPacket) {
         onEngine {
-            _ = sendPacketDirected(packet, to: peerID)
+            _ = sendPacketDirected(packet, to: peerID, isLocallyOriginated: false)
         }
     }
 
