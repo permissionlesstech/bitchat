@@ -3212,6 +3212,12 @@
             "value": "bitchat은 사용자가 이미지 저장을 선택할 때만 사진 보관함에 이미지를 저장합니다."
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat späichert Biller nëmmen an denger Fotobibliothéik, wann s du e Bild späichere wëlls."
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
