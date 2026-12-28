@@ -195,7 +195,8 @@ struct BLERouteForwardingPolicy {
 
     private static func relayed(_ packet: BitchatPacket) -> BitchatPacket {
         var relayPacket = packet
-        relayPacket.ttl = packet.ttl - 1
+        let cappedTTL = min(packet.ttl, TransportConfig.messageTTLMax)
+        relayPacket.ttl = cappedTTL - 1
         return relayPacket
     }
 }

@@ -6,6 +6,11 @@ enum TransportConfig {
     // BLE / Protocol
     static let bleDefaultFragmentSize: Int = 469            // ~512 MTU minus protocol overhead
     static let messageTTLDefault: UInt8 = 7                 // Default TTL for mesh flooding
+    static let messageTTLMax: UInt8 = 15                    // Hard ceiling for configured originate TTL and inbound relay clamp
+    static let messageTTLRange: ClosedRange<UInt8> = messageTTLDefault...messageTTLMax
+    // Fixed TTL for presence packets (announce, announceV2, leave) and 1-hop
+    // direct-neighbor announce detection; never varies with user message TTL.
+    static let announceTTL: UInt8 = messageTTLDefault
     static let bleMaxInFlightAssemblies: Int = 128          // Cap concurrent fragment assemblies
     static let bleHighDegreeThreshold: Int = 6              // For adaptive TTL/probabilistic relays
     static let bleMaxConcurrentTransfers: Int = 2           // Limit simultaneous large media sends

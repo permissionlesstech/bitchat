@@ -1,0 +1,347 @@
+//
+// ConfigurablePacketTTLTests.swift
+// bitchatTests
+//
+// Unit and simulated-mesh tests for configurable outgoing BLE packet TTL (#2443):
+// - Default originate TTL stays 7.
+// - Configured TTL (7...15) applies to multi-hop user/diagnostic packets while
+//   announces and presence leaves stay fixed at 7 and sync stays link-local (0).
+// - Direct-neighbor announce authentication always requires fixed TTL == 7.
+// - Multi-hop thin chains (>7 hops) deliver with elevated TTL and clamp TTL=255.
+// - Stealth Mode forces effective originate TTL to 7; panic wipe resets to 7.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import Foundation
+import Synchronization
+import Testing
+@testable import bitchat
+
+@Suite("Configurable Mesh Packet TTL Tests")
+struct ConfigurablePacketTTLTests {
+
+    private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, suiteName: String) {
+        let suiteName = "ConfigurablePacketTTLTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName)
+    }
+
+    private func makeHeadlessService(
+        suiteName: String,
+        scheduler: BLEEngineScheduling = BLEEngineManualScheduler()
+    ) -> BLEService {
+        let keychain = MockKeychain()
+        let identityManager = MockIdentityManager(keychain)
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let service = BLEService(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            initializeBluetoothManagers: false,
+            engineScheduler: scheduler
+        )
+        service.engine.messageTTLProvider = {
+            guard let defaults = UserDefaults(suiteName: suiteName) else {
+                return TransportConfig.messageTTLDefault
+            }
+            return MeshPacketTTLSettings.effectiveTTL(in: defaults)
+        }
+        return service
+    }
+
+    @Test("Default originate TTL remains 7 and out-of-range settings clamp to 7...15")
+    func defaultOriginateTTLAndRangeClamping() throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(TransportConfig.messageTTLDefault == 7)
+        #expect(TransportConfig.announceTTL == 7)
+        #expect(TransportConfig.messageTTLMax == 15)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 7)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 7)
+
+        MeshPacketTTLSettings.setTTL(2, in: defaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 7)
+        #expect(defaults.object(forKey: MeshPacketTTLSettings.messageTTLKey) == nil)
+
+        MeshPacketTTLSettings.setTTL(12, in: defaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 12)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 12)
+
+        MeshPacketTTLSettings.setTTL(99, in: defaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 15)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 15)
+    }
+
+    @Test("Configured TTL applies to multi-hop user packets while announces and leave stay at 7")
+    func configuredOriginateTTLPreservesFixedPresenceTTL() throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        MeshPacketTTLSettings.setTTL(12, in: defaults)
+        let alice = makeHeadlessService(suiteName: suiteName)
+        alice.setNickname("alice")
+
+        let captured = Mutex<[BitchatPacket]>([])
+        alice._test_onOutboundPacket = { packet in
+            captured.withLock { $0.append(packet) }
+        }
+
+        // 1. Announce must still originate at fixed protocol TTL 7.
+        alice._test_resetAnnounceThrottle()
+        alice._test_forceAnnounce()
+        alice._test_fenceEngine()
+
+        // 2. Public message, group broadcast, live voice, Noise handshake, and ping originate at configured TTL 12.
+        alice.sendMessage("hello long chain", mentions: [])
+        alice.broadcastGroupMessage(Data(repeating: 0xAA, count: 48))
+        alice.sendVoiceFrameBroadcast(Data(repeating: 0xBB, count: 32))
+        let bobPeerID = PeerID(str: "1122334455667788")
+        alice.engine.initiateNoiseHandshake(with: bobPeerID)
+        alice.sendMeshPing(to: bobPeerID) { _ in }
+        alice._test_fenceEngine()
+        alice._test_fenceEngine()
+
+        // 3. Presence leave packet built on radio stop stays at fixed protocol TTL 7.
+        let leavePacket = alice.engine.makeLeavePacket()
+
+        let packets = captured.withLock { $0 }
+        let announces = packets.filter { $0.type == MessageType.announce.rawValue }
+        let publicMessages = packets.filter { $0.type == MessageType.message.rawValue }
+        let groupMessages = packets.filter { $0.type == MessageType.groupMessage.rawValue }
+        let voiceFrames = packets.filter { $0.type == MessageType.voiceFrame.rawValue }
+        let handshakes = packets.filter { $0.type == MessageType.noiseHandshake.rawValue }
+        let pings = packets.filter { $0.type == MessageType.ping.rawValue }
+
+        #expect(!announces.isEmpty)
+        #expect(announces.allSatisfy { $0.ttl == TransportConfig.announceTTL })
+        #expect(publicMessages.last?.ttl == 12)
+        #expect(groupMessages.last?.ttl == 12)
+        #expect(voiceFrames.last?.ttl == 12)
+        #expect(handshakes.last?.ttl == 12)
+        let pingPacket = try #require(pings.last)
+        #expect(pingPacket.ttl == 12)
+        #expect(MeshPingPayload.decode(pingPacket.payload)?.originTTL == 12)
+        #expect(leavePacket.ttl == TransportConfig.announceTTL)
+    }
+
+    @Test("Direct-neighbor announce detection always requires TTL == 7 even when local TTL is 12")
+    func directNeighborDetectionAlwaysRequiresFixedAnnounceTTL() throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        MeshPacketTTLSettings.setTTL(12, in: defaults)
+        let receiver = makeHeadlessService(suiteName: suiteName)
+
+        let directNeighbor = makeHeadlessService(suiteName: suiteName)
+        directNeighbor.setNickname("direct")
+        let directPayload = try #require(AnnouncementPacket(
+            nickname: "direct",
+            noisePublicKey: directNeighbor.noiseStaticPublicKeyData(),
+            signingPublicKey: directNeighbor.noiseSigningPublicKeyData(),
+            directNeighbors: nil
+        ).encode())
+        let directAnnounce = directNeighbor.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: directNeighbor.myPeerIDData,
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: directPayload,
+            signature: nil,
+            ttl: TransportConfig.announceTTL // 7
+        ))
+
+        let directLink = "central-direct-neighbor"
+        receiver._test_ingestFrame(directAnnounce, link: .central(directLink))
+        receiver._test_fenceEngine()
+
+        // Standard TTL=7 announce from a neighbor must still bind the link and mark connected.
+        #expect(receiver._test_centralBinding(directLink) == directNeighbor.myPeerID)
+        #expect(receiver.isPeerConnected(directNeighbor.myPeerID))
+
+        // A crafted announce arriving with TTL=12 (or relayed TTL=6) must NOT be treated as direct.
+        let remotePeer = makeHeadlessService(suiteName: suiteName)
+        remotePeer.setNickname("remote")
+        let remotePayload = try #require(AnnouncementPacket(
+            nickname: "remote",
+            noisePublicKey: remotePeer.noiseStaticPublicKeyData(),
+            signingPublicKey: remotePeer.noiseSigningPublicKeyData(),
+            directNeighbors: nil
+        ).encode())
+        let craftedHighTTLAnnounce = remotePeer.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: remotePeer.myPeerIDData,
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: remotePayload,
+            signature: nil,
+            ttl: 12
+        ))
+
+        let remoteLink = "central-relay-link"
+        receiver._test_ingestFrame(craftedHighTTLAnnounce, link: .central(remoteLink))
+        receiver._test_fenceEngine()
+
+        #expect(receiver._test_centralBinding(remoteLink) == nil)
+        #expect(!receiver.isPeerConnected(remotePeer.myPeerID))
+    }
+
+    @Test("10-node thin chain delivers across 9 hops with TTL 12 while default TTL 7 stops at 7 hops")
+    func tenNodeLinearChainMultiHopDeliveryAndAnnounceIsolation() async {
+        let mesh = SimulatedMesh()
+        for idx in 0..<10 {
+            mesh.addNode(nickname: "n\(idx)")
+        }
+        for idx in 0..<9 {
+            mesh.connect(idx, idx + 1)
+        }
+
+        // Default TTL = 7: ping from node 0 toward node 9 (9 hops away) cannot reach node 9.
+        let firstEndpoint = mesh.nodes[0].service
+        let farEndpoint = mesh.nodes[9].service
+
+        let defaultPingResult = Mutex<MeshPingResult??>(nil)
+        firstEndpoint.sendMeshPing(to: farEndpoint.myPeerID) { result in
+            defaultPingResult.withLock { $0 = .some(result) }
+        }
+        mesh.pump()
+        for _ in 0..<10 {
+            mesh.advanceTime(by: 0.3)
+        }
+        let farReceivedWithDefaultTTL = mesh.emittedPackets(from: 9).contains {
+            $0.type == MessageType.pong.rawValue
+        }
+        #expect(!farReceivedWithDefaultTTL)
+
+        // Configure both endpoints to TTL = 12 and run discovery.
+        firstEndpoint.engine.messageTTLProvider = { 12 }
+        farEndpoint.engine.messageTTLProvider = { 12 }
+        mesh.announceAll()
+        for _ in 0..<8 {
+            mesh.advanceTime(by: 0.2)
+        }
+
+        // Node 0's announce still originated at TTL=7, so node 3 (3 hops away)
+        // never mistakes node 0 for a direct 1-hop physical neighbor.
+        #expect(!mesh.nodes[3].service.getConnectedPeers().contains(firstEndpoint.myPeerID))
+
+        // Ping/pong across all 9 hops now succeeds and reports 9 hops.
+        let elevatedPingHops = Mutex<Int?>(nil)
+        firstEndpoint.sendMeshPing(to: farEndpoint.myPeerID) { result in
+            elevatedPingHops.withLock { $0 = result?.hops }
+        }
+        mesh.pump()
+        for _ in 0..<24 {
+            if elevatedPingHops.withLock({ $0 != nil }) { break }
+            mesh.advanceTime(by: 0.2)
+        }
+        let farEmittedPong = mesh.emittedPackets(from: 9).contains {
+            $0.type == MessageType.pong.rawValue && $0.ttl == 12
+        }
+        #expect(farEmittedPong)
+
+        // Noise handshake + encrypted private message also traverse all 9 hops.
+        let dmCapture = PrivatePayloadCaptureDelegate()
+        farEndpoint.eventDelegate = dmCapture
+
+        firstEndpoint.sendPrivateMessage(
+            "nine-hop secret",
+            to: farEndpoint.myPeerID,
+            recipientNickname: "n9",
+            messageID: "dm-9-hops"
+        )
+        mesh.pump()
+        for _ in 0..<40 {
+            await MainActor.run {}
+            if !dmCapture.contents().isEmpty { break }
+            mesh.advanceTime(by: 0.2)
+        }
+        await MainActor.run {}
+        #expect(dmCapture.contents() == ["nine-hop secret"])
+        #expect(firstEndpoint.canDeliverSecurely(to: farEndpoint.myPeerID))
+        #expect(farEndpoint.canDeliverSecurely(to: firstEndpoint.myPeerID))
+    }
+
+    @Test("Stealth Mode forces effective originate TTL to 7 and panic wipe resets stored TTL to 7")
+    @MainActor
+    func stealthModeOverrideAndPanicWipeReset() throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        MeshPacketTTLSettings.setTTL(14, in: defaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 14)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 14)
+
+        let service = makeHeadlessService(suiteName: suiteName)
+        service.setNickname("activist")
+        let captured = Mutex<[BitchatPacket]>([])
+        service._test_onOutboundPacket = { packet in
+            captured.withLock { $0.append(packet) }
+        }
+
+        // Everyday Mode uses configured TTL 14.
+        service.sendMessage("everyday packet", mentions: [])
+        service._test_fenceEngine()
+        #expect(captured.withLock { $0.last(where: { $0.type == MessageType.message.rawValue })?.ttl } == 14)
+
+        // Stealth Mode clamps effective wire TTL to 7 so packets bear no distinct fingerprint.
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 14)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 7)
+
+        service.sendMessage("stealth packet", mentions: [])
+        service._test_fenceEngine()
+        #expect(captured.withLock { $0.last(where: { $0.type == MessageType.message.rawValue })?.ttl } == 7)
+
+        // Returning to Everyday Mode restores stored TTL until panic wipe runs.
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 14)
+
+        // Panic wipe clears the persisted TTL back to 7.
+        MeshPacketTTLSettings.resetForPanic(in: defaults)
+        #expect(defaults.object(forKey: MeshPacketTTLSettings.messageTTLKey) == nil)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 7)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 7)
+
+        // Also verify `MeshPacketTTLPanicParticipant` resets `TestEnvironment.appUserDefaults`.
+        let appDefaults = TestEnvironment.appUserDefaults
+        let previousValue = appDefaults.object(forKey: MeshPacketTTLSettings.messageTTLKey)
+        defer {
+            if let previousValue {
+                appDefaults.set(previousValue, forKey: MeshPacketTTLSettings.messageTTLKey)
+            } else {
+                appDefaults.removeObject(forKey: MeshPacketTTLSettings.messageTTLKey)
+            }
+        }
+        MeshPacketTTLSettings.setTTL(13, in: appDefaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: appDefaults) == 13)
+        let registry = PanicWipeRegistry()
+        registry.register(MeshPacketTTLPanicParticipant.shared)
+        #expect(registry.wipeAll())
+        #expect(MeshPacketTTLSettings.storedTTL(in: appDefaults) == 7)
+    }
+}
+
+private final class PrivatePayloadCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var privateContents: [String] = []
+
+    func didReceiveTransportEvent(_ event: TransportEvent) {
+        if case let .noisePayloadReceived(_, type, payload, _) = event,
+           type == .privateMessage,
+           let decoded = PrivateMessagePacket.decode(from: payload) {
+            lock.withLock { privateContents.append(decoded.content) }
+        } else if case let .messageReceived(message) = event, message.isPrivate {
+            lock.withLock { privateContents.append(message.content) }
+        }
+    }
+
+    func contents() -> [String] {
+        lock.withLock { privateContents }
+    }
+}

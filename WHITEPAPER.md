@@ -50,7 +50,7 @@ Only `noiseEncrypted` and `noiseHandshake` packets are padded, toward a 256-byte
 
 Relaying is a deterministic controlled flood tuned by local connection degree:
 
-* **TTL:** packets originate with TTL 7. Relays clamp: dense graphs (≥ 6 links) cap broadcast TTL at 5; thin chains (≤ 2 links) relay at full incoming depth.
+* **TTL:** packets originate with TTL 7 by default (configurable up to 15 in Everyday Mode; announcements stay fixed at 7 so 1-hop direct-neighbor detection remains unambiguous). Relays clamp inbound TTL at 15 (7 for announcements): dense graphs (≥ 6 links) cap broadcast TTL at 5; thin chains (≤ 2 links) relay at full incoming depth.
 * **Deduplication:** an LRU seen-set (1000 entries, 5-minute expiry) keyed by sender, timestamp, type, and a payload digest drops duplicates. On a node with three or more connected peers, a scheduled broadcast relay is cancelled when another neighbour relays the same packet first. Fragments and live voice frames are never cancelled.
 * **Jitter:** relays wait a random 10–220 ms (wider when dense) so duplicate suppression wins often.
 * **Fanout subsetting:** broadcast messages are re-sent to a deterministic, message-ID-seeded subset of links (~log₂ of degree) rather than all of them; announces, fragments, sync packets, and live voice frames use full fanout. Every link and peer that already delivered the packet is excluded (split horizon).

@@ -24,8 +24,8 @@ struct BLENoisePacketHandlerEnvironment {
     let localPeerID: () -> PeerID
     /// Local peer ID bytes used as the sender of handshake responses.
     let localPeerIDData: () -> Data
-    /// TTL value used for direct (non-relayed) packets.
-    let messageTTL: UInt8
+    /// Dynamic TTL value used for outgoing handshake response packets.
+    let messageTTLProvider: () -> UInt8
     /// Current time source.
     let now: () -> Date
     /// Processes an inbound handshake message, returning its optional response
@@ -61,6 +61,72 @@ struct BLENoisePacketHandlerEnvironment {
         _ payload: Data,
         _ timestamp: Date
     ) -> Void
+
+    init(
+        localPeerID: @escaping () -> PeerID,
+        localPeerIDData: @escaping () -> Data,
+        messageTTLProvider: @escaping () -> UInt8,
+        now: @escaping () -> Date,
+        processHandshakeMessage: @escaping (_ peerID: PeerID, _ message: Data) throws -> NoiseHandshakeProcessingResult,
+        hasNoiseSession: @escaping (PeerID) -> Bool,
+        isAwaitingResponderHandshakeCompletion: @escaping (PeerID) -> Bool,
+        initiateHandshake: @escaping (PeerID) -> Void,
+        broadcastPacket: @escaping (BitchatPacket) -> Void,
+        updatePeerLastSeen: @escaping (PeerID) -> Void,
+        decrypt: @escaping (_ payload: Data, _ peerID: PeerID) throws -> BLENoiseDecryptionResult,
+        clearSession: @escaping (PeerID) -> Void,
+        handleAuthenticatedPeerState: @escaping (_ peerID: PeerID, _ payload: Data, _ sessionGeneration: UUID) -> Void,
+        deliverNoisePayload: @escaping (_ peerID: PeerID, _ type: NoisePayloadType, _ payload: Data, _ timestamp: Date) -> Void
+    ) {
+        self.localPeerID = localPeerID
+        self.localPeerIDData = localPeerIDData
+        self.messageTTLProvider = messageTTLProvider
+        self.now = now
+        self.processHandshakeMessage = processHandshakeMessage
+        self.hasNoiseSession = hasNoiseSession
+        self.isAwaitingResponderHandshakeCompletion = isAwaitingResponderHandshakeCompletion
+        self.initiateHandshake = initiateHandshake
+        self.broadcastPacket = broadcastPacket
+        self.updatePeerLastSeen = updatePeerLastSeen
+        self.decrypt = decrypt
+        self.clearSession = clearSession
+        self.handleAuthenticatedPeerState = handleAuthenticatedPeerState
+        self.deliverNoisePayload = deliverNoisePayload
+    }
+
+    init(
+        localPeerID: @escaping () -> PeerID,
+        localPeerIDData: @escaping () -> Data,
+        messageTTL: UInt8,
+        now: @escaping () -> Date,
+        processHandshakeMessage: @escaping (_ peerID: PeerID, _ message: Data) throws -> NoiseHandshakeProcessingResult,
+        hasNoiseSession: @escaping (PeerID) -> Bool,
+        isAwaitingResponderHandshakeCompletion: @escaping (PeerID) -> Bool,
+        initiateHandshake: @escaping (PeerID) -> Void,
+        broadcastPacket: @escaping (BitchatPacket) -> Void,
+        updatePeerLastSeen: @escaping (PeerID) -> Void,
+        decrypt: @escaping (_ payload: Data, _ peerID: PeerID) throws -> BLENoiseDecryptionResult,
+        clearSession: @escaping (PeerID) -> Void,
+        handleAuthenticatedPeerState: @escaping (_ peerID: PeerID, _ payload: Data, _ sessionGeneration: UUID) -> Void,
+        deliverNoisePayload: @escaping (_ peerID: PeerID, _ type: NoisePayloadType, _ payload: Data, _ timestamp: Date) -> Void
+    ) {
+        self.init(
+            localPeerID: localPeerID,
+            localPeerIDData: localPeerIDData,
+            messageTTLProvider: { messageTTL },
+            now: now,
+            processHandshakeMessage: processHandshakeMessage,
+            hasNoiseSession: hasNoiseSession,
+            isAwaitingResponderHandshakeCompletion: isAwaitingResponderHandshakeCompletion,
+            initiateHandshake: initiateHandshake,
+            broadcastPacket: broadcastPacket,
+            updatePeerLastSeen: updatePeerLastSeen,
+            decrypt: decrypt,
+            clearSession: clearSession,
+            handleAuthenticatedPeerState: handleAuthenticatedPeerState,
+            deliverNoisePayload: deliverNoisePayload
+        )
+    }
 }
 
 /// Orchestrates the Noise session domain for inbound packets: handshake
@@ -149,7 +215,7 @@ final class BLENoisePacketHandler {
                         timestamp: UInt64(env.now().timeIntervalSince1970 * 1000),
                         payload: response,
                         signature: nil,
-                        ttl: env.messageTTL
+                        ttl: env.messageTTLProvider()
                     )
                     // We're on messageQueue from delegate callback
                     env.broadcastPacket(responsePacket)

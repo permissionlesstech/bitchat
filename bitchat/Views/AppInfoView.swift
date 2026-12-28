@@ -78,6 +78,7 @@ struct AppInfoView: View {
     let pttPreferences: PTTPreferences
     @State var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State var spamFilterEnabled = SpamFilterSettings.isEnabled
+    @State var meshMessageTTL = MeshPacketTTLSettings.storedTTL
     @State var customRelays = NostrRelaySettings.customRelays()
     @State var relayInput = ""
     @State var relayError: String?
@@ -279,6 +280,7 @@ struct AppInfoView: View {
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
             sendReadReceipts = PrivacyModeSettings.sendReadReceipts
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+            meshMessageTTL = MeshPacketTTLSettings.storedTTL
             #if os(iOS)
             hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
             pushWakeupEnabled = PushWakeupSettings.isEnabled()
@@ -386,6 +388,7 @@ struct AppInfoView: View {
             pushWakeupEnabled = PushWakeupSettings.isEnabled()
             #endif
             hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
+            meshMessageTTL = MeshPacketTTLSettings.storedTTL
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())

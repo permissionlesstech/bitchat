@@ -13,12 +13,13 @@ extension BLEMeshEngine {
             return
         }
         messageQueue.async { [weak self] in
+            let originTTL = self?.effectiveMessageTTL ?? TransportConfig.messageTTLDefault
             guard let self,
                   self.isCurrentPanicLifecycleGeneration(generation),
                   let recipientData = peerID.toShort().routingData,
                   let payload = MeshPingPayload(
                     nonce: Data((0..<MeshPingPayload.nonceLength).map { _ in UInt8.random(in: .min ... .max) }),
-                    originTTL: self.messageTTL
+                    originTTL: originTTL
                   ) else {
                 self?.notifyUI { [weak self] in
                     guard let self,
@@ -37,7 +38,7 @@ extension BLEMeshEngine {
                 timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
                 payload: payload.encode(),
                 signature: nil,
-                ttl: self.messageTTL
+                ttl: originTTL
             )
             let timeout = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -106,7 +107,8 @@ extension BLEMeshEngine {
             }
             return
         }
-        guard let pong = MeshPingPayload(nonce: ping.nonce, originTTL: messageTTL) else { return }
+        let replyTTL = effectiveMessageTTL
+        guard let pong = MeshPingPayload(nonce: ping.nonce, originTTL: replyTTL) else { return }
         let reply = BitchatPacket(
             type: MessageType.pong.rawValue,
             senderID: myPeerIDData,
@@ -114,7 +116,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: pong.encode(),
             signature: nil,
-            ttl: messageTTL
+            ttl: replyTTL
         )
         broadcastPacket(reply)
     }

@@ -370,7 +370,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,
-            ttl: messageTTL,
+            ttl: effectiveMessageTTL,
             version: 2
         )
         guard let signed = noiseService.signPacket(unsigned) else {
@@ -423,7 +423,7 @@ extension BLEMeshEngine {
             claimedSenderID: claimedSenderID,
             boundPeerID: boundPeerID,
             localPeerID: myPeerID,
-            directAnnounceTTL: messageTTL,
+            directAnnounceTTL: announceTTL,
             isValidSyncResponse: { [requestSyncManager] peerID in
                 requestSyncManager.isValidResponse(from: peerID, isRSR: true)
             }
@@ -871,7 +871,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil, // Will be set by signPacket below
-            ttl: messageTTL
+            ttl: announceTTL
         )
         
         // Sign the packet using the noise private key
@@ -927,7 +927,7 @@ extension BLEMeshEngine {
                 timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
                 payload: envelope,
                 signature: nil,
-                ttl: self.messageTTL
+                ttl: self.effectiveMessageTTL
             )
             self.markSelfBroadcastProcessed(packet)
             self.broadcastPacket(packet)

@@ -630,7 +630,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: encrypted,
             signature: nil,
-            ttl: messageTTL,
+            ttl: effectiveMessageTTL,
             // v1 has a 16-bit payload length; finalized media can exceed it.
             version: isPrivateFile ? 2 : 1
         )

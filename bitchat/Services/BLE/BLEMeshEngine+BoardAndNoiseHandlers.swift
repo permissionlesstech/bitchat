@@ -243,7 +243,9 @@ extension BLEMeshEngine {
             localPeerIDData: { [weak self] in
                 self?.myPeerIDData ?? Data()
             },
-            messageTTL: messageTTL,
+            messageTTLProvider: { [weak self] in
+                self?.effectiveMessageTTL ?? TransportConfig.messageTTLDefault
+            },
             now: { Date() },
             processHandshakeMessage: { [weak self] peerID, message in
                 guard let self else {

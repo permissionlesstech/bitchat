@@ -35,7 +35,9 @@ final class BLEMeshEngine: @unchecked Sendable {
     let defaultFragmentSize = TransportConfig.bleDefaultFragmentSize
     let bleMaxMTU = 512
     let maxMessageLength = TransportConfig.maxMessageLength
-    let messageTTL: UInt8 = TransportConfig.messageTTLDefault
+    /// Fixed protocol TTL (`7`) for presence packets (`announce`, `leave`) and
+    /// 1-hop direct-neighbor announce checks.
+    let announceTTL: UInt8 = TransportConfig.announceTTL
     // Flood/battery controls
     let maxInFlightAssemblies = TransportConfig.bleMaxInFlightAssemblies
     let highDegreeThreshold = TransportConfig.bleHighDegreeThreshold
@@ -96,6 +98,23 @@ final class BLEMeshEngine: @unchecked Sendable {
             return old
         }
         withExtendedLifetime(previous) {}
+    }
+
+    // Outbound multi-hop packet TTL provider (defaults to persisted setting,
+    // clamped to 7...15 and forced to 7 in Stealth Mode).
+    private var _messageTTLProvider: @Sendable () -> UInt8 = {
+        MeshPacketTTLSettings.effectiveTTL()
+    }
+    var messageTTLProvider: @Sendable () -> UInt8 {
+        get { serviceRefsLock.withLock { _messageTTLProvider } }
+        set { setServiceRef(\._messageTTLProvider, to: newValue) }
+    }
+    var effectiveMessageTTL: UInt8 {
+        let candidate = messageTTLProvider()
+        return min(
+            max(candidate, TransportConfig.messageTTLRange.lowerBound),
+            TransportConfig.messageTTLRange.upperBound
+        )
     }
 
     // Courier store-and-forward
@@ -677,7 +696,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             timestamp: UInt64(timestamp.timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,
-            ttl: messageTTL,
+            ttl: effectiveMessageTTL,
             version: version
         )
         guard let signedPacket = noiseService.signPacket(basePacket) else {

@@ -395,7 +395,7 @@ extension BLEMeshEngine {
             peripheralPeerBindings: peripheralPeerBindings,
             centralPeerBindings: centralSnapshot.peerIDsByCentralUUID,
             preferredPeripheralPerPeer: linkBindings.preferredPeripheralBindings,
-            directAnnounceTTL: messageTTL,
+            directAnnounceTTL: announceTTL,
             directedOnlyPeer: directedOnlyPeer,
             requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
             precomputedMessageID: resolvedMessageID

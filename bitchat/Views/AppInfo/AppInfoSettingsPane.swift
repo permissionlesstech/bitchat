@@ -544,6 +544,60 @@ extension AppInfoView {
                         }
                     }
 
+                    settingsCard {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: Strings.Settings.meshTTLTitle)
+                                    .bitchatFont(size: 12, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(verbatim: Strings.Settings.meshTTLSubtitle)
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Menu {
+                                ForEach(Array(TransportConfig.messageTTLRange), id: \.self) { ttl in
+                                    Button {
+                                        meshMessageTTL = ttl
+                                        MeshPacketTTLSettings.setTTL(ttl)
+                                    } label: {
+                                        menuItemLabel("\(ttl)", isSelected: meshMessageTTL == ttl)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(verbatim: "\(privacyMode == .stealth ? TransportConfig.messageTTLDefault : meshMessageTTL)")
+                                        .bitchatFont(size: 12, weight: .semibold)
+                                        .foregroundColor(privacyMode == .stealth ? secondaryTextColor : palette.accent)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.bitchatSystem(size: 10))
+                                        .foregroundColor(secondaryTextColor)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(palette.accent.opacity(privacyMode == .stealth ? 0.06 : 0.14))
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .buttonStyle(.plain)
+                            .disabled(privacyMode == .stealth)
+                            .accessibilityIdentifier("bitchat.settings.mesh_ttl")
+                        }
+                        if privacyMode == .stealth {
+                            Text(String(localized: "crew.radar.stealth_disabled", defaultValue: "Disabled in Stealth Mode", comment: "Caption shown under settings disabled in Stealth Mode"))
+                                .bitchatFont(size: 11)
+                                .foregroundColor(secondaryTextColor)
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: MeshPacketTTLSettings.didChangeNotification)) { _ in
+                        meshMessageTTL = MeshPacketTTLSettings.storedTTL
+                    }
+
                     relaySettingsCard
 
                     #if DEBUG && os(iOS)

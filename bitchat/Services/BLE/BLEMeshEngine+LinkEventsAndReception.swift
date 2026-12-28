@@ -388,7 +388,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: handshakeData,
             signature: nil,
-            ttl: messageTTL
+            ttl: effectiveMessageTTL
         )
         broadcastPacket(packet)
     }
@@ -655,7 +655,7 @@ extension BLEMeshEngine {
         // still deduplicates the packet). Promote that direct link so a
         // follow-up announce does not tear down the fresh session.
         if packet.type == MessageType.noiseHandshake.rawValue,
-           packet.ttl == messageTTL,
+           packet.ttl >= TransportConfig.messageTTLDefault,
            linkBindings.boundPeer(for: link) == claimedSenderID,
            noiseService.hasEstablishedSession(with: claimedSenderID),
            authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
@@ -668,7 +668,7 @@ extension BLEMeshEngine {
             // may bind that unbound link safely; unverified announces never
             // enter `verifiedDirectAnnounceOwners` and never bind any link.
             if packet.type == MessageType.announce.rawValue,
-               packet.ttl == messageTTL,
+               packet.ttl == announceTTL,
                linkBindings.boundPeer(for: link) == nil,
                verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)

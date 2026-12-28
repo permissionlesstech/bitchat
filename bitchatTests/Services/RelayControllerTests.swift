@@ -211,4 +211,136 @@ struct RelayControllerTests {
         #expect(decision.shouldRelay)
         #expect(decision.newTTL == 4)
     }
+
+    @Test
+    func thinChain_relaysConfiguredHighTTLUpToProtocolCeiling() async {
+        let broadcast = RelayController.decide(
+            ttl: 12,
+            senderIsSelf: false,
+            isEncrypted: false,
+            isDirectedEncrypted: false,
+            isFragment: false,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: 2,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(broadcast.shouldRelay)
+        #expect(broadcast.newTTL == 11)
+
+        let thinFragment = RelayController.decide(
+            ttl: 12,
+            senderIsSelf: false,
+            isEncrypted: false,
+            isDirectedEncrypted: false,
+            isFragment: true,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: 2,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(thinFragment.shouldRelay)
+        #expect(thinFragment.newTTL == 11)
+
+        let directed = RelayController.decide(
+            ttl: 12,
+            senderIsSelf: false,
+            isEncrypted: true,
+            isDirectedEncrypted: true,
+            isFragment: false,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: 4,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(directed.shouldRelay)
+        #expect(directed.newTTL == 11)
+    }
+
+    @Test
+    func inflatedWireTTL_clampsToHardProtocolMaxAndTopologyCaps() async {
+        let thinBroadcast = RelayController.decide(
+            ttl: 255,
+            senderIsSelf: false,
+            isEncrypted: false,
+            isDirectedEncrypted: false,
+            isFragment: false,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: 1,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(thinBroadcast.shouldRelay)
+        #expect(thinBroadcast.newTTL == TransportConfig.messageTTLMax - 1)
+
+        let directed = RelayController.decide(
+            ttl: 255,
+            senderIsSelf: false,
+            isEncrypted: true,
+            isDirectedEncrypted: true,
+            isFragment: false,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: 8,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(directed.shouldRelay)
+        #expect(directed.newTTL == TransportConfig.messageTTLMax - 1)
+
+        let mediumBroadcast = RelayController.decide(
+            ttl: 255,
+            senderIsSelf: false,
+            isEncrypted: false,
+            isDirectedEncrypted: false,
+            isFragment: false,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: 3,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(mediumBroadcast.shouldRelay)
+        #expect(mediumBroadcast.newTTL == 5)
+
+        let denseBroadcast = RelayController.decide(
+            ttl: 255,
+            senderIsSelf: false,
+            isEncrypted: false,
+            isDirectedEncrypted: false,
+            isFragment: false,
+            isDirectedFragment: false,
+            isHandshake: false,
+            isAnnounce: false,
+            degree: TransportConfig.bleHighDegreeThreshold,
+            highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+        )
+        #expect(denseBroadcast.shouldRelay)
+        #expect(denseBroadcast.newTTL == 4)
+    }
+
+    @Test
+    func announceWithInflatedTTL_neverRelaysAtOrAboveDirectNeighborThreshold() async {
+        for incomingTTL: UInt8 in [10, 15, 255] {
+            let thinAnnounce = RelayController.decide(
+                ttl: incomingTTL,
+                senderIsSelf: false,
+                isEncrypted: false,
+                isDirectedEncrypted: false,
+                isFragment: false,
+                isDirectedFragment: false,
+                isHandshake: false,
+                isAnnounce: true,
+                degree: 1,
+                highDegreeThreshold: TransportConfig.bleHighDegreeThreshold
+            )
+            #expect(thinAnnounce.shouldRelay)
+            #expect(thinAnnounce.newTTL == TransportConfig.announceTTL - 1)
+            #expect(thinAnnounce.newTTL < TransportConfig.announceTTL)
+        }
+    }
 }
