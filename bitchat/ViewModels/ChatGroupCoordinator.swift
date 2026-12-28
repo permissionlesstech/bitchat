@@ -433,6 +433,7 @@ final class ChatGroupCoordinator {
     private func teardownLocalGroupState(
         _ group: BitchatGroup,
         throughRemovalEpoch removalEpoch: UInt32? = nil,
+        namingAdmins removalAdmins: [String]? = nil,
         closeChatAlways: Bool = false
     ) {
         guard let context else { return }
@@ -445,7 +446,7 @@ final class ChatGroupCoordinator {
         context.removePrivateChat(group.peerID)
         context.groupOutboxStore?.removeGroup(withID: group.groupID)
         if let removalEpoch {
-            context.groupStore.removeGroup(withID: group.groupID, throughEpoch: removalEpoch)
+            context.groupStore.removeGroup(withID: group.groupID, throughEpoch: removalEpoch, namingAdmins: removalAdmins)
         } else {
             context.groupStore.removeGroup(withID: group.groupID)
         }
@@ -629,6 +630,21 @@ private extension ChatGroupCoordinator {
             SecureLogger.warning("Dropping group state from blocked sender \(senderFingerprint.prefix(8))…", category: .security)
             return
         }
+        // A state that removed this device leaves its admins on record, and
+        // only one of them brings the group back, as only one of them could
+        // change the group while it was stored. Without that, a state that
+        // names its own signer as an admin would pass as a new group: an
+        // admin removed by the same state could undo the removal by sending
+        // its old state again, or a new one.
+        if existing == nil,
+           let adminsAtRemoval = context.groupStore.adminsNamedAtRemoval(fromGroupID: state.groupID),
+           !adminsAtRemoval.contains(senderFingerprint) {
+            SecureLogger.warning(
+                "Dropping group state from \(senderFingerprint.prefix(8))…: the state that removed this device from the group does not name it as an admin",
+                category: .security
+            )
+            return
+        }
         let trimmedName = state.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty,
               trimmedName.count <= BitchatGroup.maxNameLength,
@@ -736,7 +752,7 @@ private extension ChatGroupCoordinator {
         // A creator-signed roster that no longer includes us is a removal.
         guard state.members.contains(where: { $0.fingerprint == myFingerprint }) else {
             if let existing {
-                teardownLocalGroupState(existing, throughRemovalEpoch: state.epoch)
+                teardownLocalGroupState(existing, throughRemovalEpoch: state.epoch, namingAdmins: state.adminFingerprints)
                 context.addSystemMessage(String(
                     format: String(localized: "system.group.removed_from", comment: "System message when removed from a group; placeholder is the group name"),
                     locale: .current,

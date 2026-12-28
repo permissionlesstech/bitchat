@@ -3,9 +3,10 @@
 // bitchat
 //
 // Persistence for private groups: symmetric keys in the keychain, metadata
-// (roster, name, epoch, verified Nostr bindings, and who signed the recent
-// states) sealed at rest with ChaCha20-Poly1305 in Application Support
-// (RAM-only in Stealth Mode).
+// (roster, name, epoch, verified Nostr bindings, who signed the recent
+// states, and the epoch and admins of a state that removed this device)
+// sealed at rest with ChaCha20-Poly1305 in Application Support (RAM-only in
+// Stealth Mode).
 // Both are dropped by the panic wipe.
 //
 // This is free and unencumbered software released into the public domain.
@@ -145,6 +146,10 @@ final class GroupStore {
     private struct RemovedMembership: Codable, Sendable {
         let groupID: Data
         let epoch: UInt32
+        /// The admins named by the group state that removed this device, or
+        /// nil when the user left the group or an earlier version stored
+        /// the removal.
+        let admins: [String]?
     }
 
     private struct PersistedEnvelope: Codable, Sendable {
@@ -396,6 +401,13 @@ final class GroupStore {
 
     func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {
         removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch }
+    }
+
+    /// The admins named by the group state that removed this device from a
+    /// group. Only they bring the group back, as only they could change it
+    /// while it was stored. Nil when no such state is on record.
+    func adminsNamedAtRemoval(fromGroupID groupID: Data) -> [String]? {
+        removedMemberships.first { $0.groupID == groupID }?.admins
     }
 
     func group(withID groupID: Data) -> BitchatGroup? {
@@ -891,7 +903,10 @@ final class GroupStore {
         return (rotated, newKey)
     }
 
-    func removeGroup(withID groupID: Data, throughEpoch removalEpoch: UInt32? = nil) {
+    /// Drops a group and keeps the epoch through which no state brings it
+    /// back. `admins` are the admins named by the group state that removed
+    /// this device, when one did.
+    func removeGroup(withID groupID: Data, throughEpoch removalEpoch: UInt32? = nil, namingAdmins admins: [String]? = nil) {
         if loadUnavailable && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             loadFromDisk()
         }
@@ -899,7 +914,7 @@ final class GroupStore {
             removedGroupIDsWhileUnavailable.insert(groupID)
         }
         if let epoch = removalEpoch ?? group(withID: groupID)?.epoch {
-            rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch))
+            rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch, admins: admins))
         }
         groups.removeAll { $0.groupID == groupID }
         stateLineagesByGroupID.removeValue(forKey: groupID)

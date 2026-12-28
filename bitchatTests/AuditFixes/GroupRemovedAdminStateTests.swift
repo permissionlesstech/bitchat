@@ -12,6 +12,7 @@
 //
 
 import BitFoundation
+import BitNostrCore
 import CryptoKit
 import Foundation
 import Testing
@@ -159,17 +160,19 @@ struct GroupRemovedAdminStateTests {
     }
 
     /// A device that joined through the creator's invite, unless its store
-    /// already holds the group, and that has Noise sessions with everyone.
+    /// already holds the group or `sendsInvite` is false, and that has Noise
+    /// sessions with everyone.
     private func makeJoinedDevice(
         as identity: Identity? = nil,
-        groupStore: GroupStore? = nil
+        groupStore: GroupStore? = nil,
+        sendsInvite: Bool = true
     ) throws -> (Device, ChatGroupCoordinator) {
         let device = groupStore.map { Device(identity: identity ?? me, groupStore: $0) } ?? Device(identity: identity ?? me)
         for peer in [creator, formerAdmin, coAdmin, newcomer] {
             device.authenticatedPeers[peer.peerID] = peer.fingerprint
         }
         let coordinator = ChatGroupCoordinator(context: device)
-        if device.groupStore.group(withID: groupID) == nil {
+        if sendsInvite, device.groupStore.group(withID: groupID) == nil {
             let invite = try state(
                 epoch: joinedEpoch,
                 key: joinedKey,
@@ -840,6 +843,191 @@ struct GroupRemovedAdminStateTests {
 
         coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
         expectCreatorsState(on: device, epoch: joinedEpoch + 2)
+    }
+
+    // MARK: - After a state left me out
+
+    /// Where a store keeps its data, so that a test can open it again as the
+    /// app does after a restart.
+    @MainActor
+    private final class StoreOnDisk {
+        let keychain = MockKeychain()
+        let fileURL: URL
+        private let suiteName = "group-removed-admin-tests-\(UUID().uuidString)"
+        private let defaults: UserDefaults
+
+        init() throws {
+            defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent(suiteName, isDirectory: true)
+                .appendingPathComponent("groups.json")
+        }
+
+        func open() -> GroupStore {
+            GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        }
+
+        func remove() {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+    }
+
+    /// The creator's state that takes `formerAdmin` and this device out.
+    private func removalThatLeavesMeOut(epoch: UInt32) throws -> Data {
+        try state(epoch: epoch, key: creatorKey, members: [creator, coAdmin], admins: [creator, coAdmin], signedBy: creator)
+    }
+
+    /// What the former admin can send after that: its old state, a newer one,
+    /// and a state from an admin that only it names.
+    private func statesFromTheFormerAdminsSide(oldState: Data) throws -> [Delivery] {
+        [
+            Delivery(sender: formerAdmin, payload: oldState),
+            Delivery(sender: formerAdmin, payload: try formerAdminState(epoch: joinedEpoch + 501, key: smallestKey)),
+            Delivery(sender: newcomer, payload: try state(
+                epoch: joinedEpoch + 502,
+                key: smallestKey,
+                members: everyone + [newcomer],
+                admins: [creator, formerAdmin, coAdmin, newcomer],
+                signedBy: newcomer
+            ))
+        ]
+    }
+
+    private func expectNoGroup(
+        on device: Device,
+        after deliveries: [Delivery],
+        to coordinator: ChatGroupCoordinator,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        for delivery in deliveries {
+            coordinator.handleGroupKeyUpdatePayload(from: delivery.sender.peerID, payload: delivery.payload)
+            coordinator.handleGroupInvitePayload(from: delivery.sender.peerID, payload: delivery.payload)
+            #expect(device.groupStore.group(withID: groupID) == nil, "\(delivery.sender.nickname)", sourceLocation: sourceLocation)
+            #expect(device.groupStore.key(forGroupID: groupID) == nil, "\(delivery.sender.nickname)", sourceLocation: sourceLocation)
+        }
+    }
+
+    @Test(
+        "After the creator's state left me out, no state from the admin it removed brings the group back",
+        arguments: [true, false]
+    )
+    func removedAdminCannotBringBackAGroupTheCreatorTookMeOutOf(itsStateArrivedFirst: Bool) throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        let oldState = try formerAdminState(epoch: joinedEpoch + 500, key: formerAdminKey)
+        if itsStateArrivedFirst {
+            coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: oldState)
+        }
+        coordinator.handleGroupKeyUpdatePayload(
+            from: creator.peerID,
+            payload: try removalThatLeavesMeOut(epoch: joinedEpoch + 1)
+        )
+        #expect(device.groupStore.group(withID: groupID) == nil)
+
+        expectNoGroup(on: device, after: try statesFromTheFormerAdminsSide(oldState: oldState), to: coordinator)
+    }
+
+    @Test(
+        "A newer invite from the creator, or from an admin the creator's state names, brings the group back",
+        arguments: [true, false]
+    )
+    func newerInviteFromAnAdminTheCreatorNamesBringsTheGroupBack(fromTheCreator: Bool) throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        let oldState = try formerAdminState(epoch: joinedEpoch + 500, key: formerAdminKey)
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: oldState)
+        coordinator.handleGroupKeyUpdatePayload(
+            from: creator.peerID,
+            payload: try removalThatLeavesMeOut(epoch: joinedEpoch + 1)
+        )
+        #expect(device.groupStore.group(withID: groupID) == nil)
+
+        // The epoch of the removal itself is still not enough.
+        let inviter = fromTheCreator ? creator : coAdmin
+        for epoch in [joinedEpoch + 1, joinedEpoch + 2] {
+            coordinator.handleGroupInvitePayload(from: inviter.peerID, payload: try state(
+                epoch: epoch,
+                key: creatorKey,
+                members: [creator, coAdmin, me],
+                admins: [creator, coAdmin],
+                signedBy: inviter
+            ))
+            #expect((device.groupStore.group(withID: groupID) != nil) == (epoch == joinedEpoch + 2))
+        }
+        expectCreatorsState(on: device, epoch: joinedEpoch + 2)
+
+        // Back in the group, the former admin's states are refused as before.
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: oldState)
+        expectCreatorsState(on: device, epoch: joinedEpoch + 2)
+    }
+
+    @Test("The removed admin's states stay out after the app restarts, and a panic wipe leaves nothing of the removal")
+    func removedAdminCannotBringTheGroupBackAfterARestart() throws {
+        let disk = try StoreOnDisk()
+        defer { disk.remove() }
+        let oldState = try formerAdminState(epoch: joinedEpoch + 500, key: formerAdminKey)
+
+        do {
+            let (device, coordinator) = try makeJoinedDevice(groupStore: disk.open())
+            coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: oldState)
+            coordinator.handleGroupKeyUpdatePayload(
+                from: creator.peerID,
+                payload: try removalThatLeavesMeOut(epoch: joinedEpoch + 1)
+            )
+            #expect(device.groupStore.group(withID: groupID) == nil)
+        }
+
+        // A new store reads what the first one saved.
+        let (device, coordinator) = try makeJoinedDevice(groupStore: disk.open(), sendsInvite: false)
+        #expect(device.groupStore.isRemoved(groupID: groupID, throughEpoch: joinedEpoch + 1))
+        expectNoGroup(on: device, after: try statesFromTheFormerAdminsSide(oldState: oldState), to: coordinator)
+
+        device.groupStore.wipe()
+        #expect(!FileManager.default.fileExists(atPath: disk.fileURL.path))
+        #expect(!disk.open().isRemoved(groupID: groupID, throughEpoch: joinedEpoch + 1))
+    }
+
+    @Test("A removal that an earlier version stored still loads and still holds for its epoch")
+    func removalStoredByAnEarlierVersionStillLoads() throws {
+        let disk = try StoreOnDisk()
+        defer { disk.remove() }
+        // The stored form before removals kept the admins of the removing state.
+        struct StoredRemoval: Encodable {
+            let groupID: Data
+            let epoch: UInt32
+        }
+        struct StoredGroups: Encodable {
+            let version = 1
+            let removedMemberships: [StoredRemoval]
+            let groups: [BitchatGroup] = []
+        }
+        let storeKey = SymmetricKey(size: .bits256)
+        #expect(disk.keychain.saveIdentityKey(storeKey.withUnsafeBytes { Data($0) }, forKey: "groupStoreEncryptionKey"))
+        let magic = Data("BCGS1\0".utf8)
+        try FileManager.default.createDirectory(at: disk.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try SealedEnvelopeCodec.sealJSON(
+            StoredGroups(removedMemberships: [StoredRemoval(groupID: groupID, epoch: joinedEpoch + 1)]),
+            using: storeKey,
+            magic: magic,
+            aad: magic
+        ).write(to: disk.fileURL)
+
+        let (device, coordinator) = try makeJoinedDevice(groupStore: disk.open(), sendsInvite: false)
+        #expect(device.groupStore.hasCompleteRosterState)
+        #expect(device.groupStore.isRemoved(groupID: groupID, throughEpoch: joinedEpoch + 1))
+
+        // That version kept no admins with the removal, so above its epoch
+        // any admin's state brings the group back, as it did then.
+        coordinator.handleGroupInvitePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 1, key: formerAdminKey)
+        )
+        #expect(device.groupStore.group(withID: groupID) == nil)
+        coordinator.handleGroupInvitePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 2, key: formerAdminKey)
+        )
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 2)
     }
 
     // MARK: - Admins in good standing
