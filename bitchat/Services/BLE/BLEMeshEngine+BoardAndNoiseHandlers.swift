@@ -224,7 +224,9 @@ extension BLEMeshEngine {
         if result.didEstablishAuthenticatedSession {
             markNoiseAuthenticatedIngressLink(for: packet, peerID: peerID)
             // The peer answered our handshake message, so a route that
-            // carried it works.
+            // carried it works. If this side started the handshake, it has
+            // just written the last message: that one stays unanswered until
+            // the peer sends something under the new session.
             sourceRouteFailures.stopAwaiting(.handshake, from: peerID.toShort())
         }
         return result.didEstablishAuthenticatedSession
@@ -271,8 +273,8 @@ extension BLEMeshEngine {
             initiateHandshake: { [weak self] peerID in
                 self?.initiateNoiseHandshake(with: peerID)
             },
-            broadcastPacket: { [weak self] packet in
-                self?.broadcastPacket(packet)
+            broadcastPacket: { [weak self] packet, completesHandshake in
+                self?.broadcastPacket(packet, completesNoiseHandshake: completesHandshake)
             },
             updatePeerLastSeen: { [weak self] peerID in
                 self?.updatePeerLastSeen(peerID)
@@ -291,6 +293,10 @@ extension BLEMeshEngine {
                         ) == generation
                     }
                 )
+                // The peer holds the session keys only once it has read the
+                // last handshake message, so a route that carried that
+                // message works.
+                self.sourceRouteFailures.stopAwaiting(.sessionTraffic, from: peerID.toShort())
                 return BLENoiseDecryptionResult(
                     plaintext: result.plaintext,
                     sessionGeneration: result.sessionGeneration

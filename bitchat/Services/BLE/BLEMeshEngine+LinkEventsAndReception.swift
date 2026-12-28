@@ -134,10 +134,13 @@ extension BLEMeshEngine {
 
     /// `receiptMessageID` names the private message inside `packet`, when it
     /// carries one: the recipient answers it with a receipt for that ID.
+    /// `completesHandshake` marks the last message of a Noise handshake this
+    /// side started: no handshake message answers it.
     func applyRouteIfAvailable(
         _ packet: BitchatPacket,
         to recipient: PeerID,
-        receiptMessageID: String? = nil
+        receiptMessageID: String? = nil,
+        completesHandshake: Bool = false
     ) -> BitchatPacket {
         let route = BLESourceRouteOriginationPolicy.route(
             for: packet,
@@ -184,7 +187,7 @@ extension BLEMeshEngine {
         if let receiptMessageID {
             confirmation = .receipt(messageID: receiptMessageID)
         } else if packet.type == MessageType.noiseHandshake.rawValue {
-            confirmation = .handshake
+            confirmation = completesHandshake ? .sessionTraffic : .handshake
         } else {
             confirmation = nil
         }

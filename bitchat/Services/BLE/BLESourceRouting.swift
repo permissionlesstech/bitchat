@@ -29,14 +29,20 @@ enum BLESourceRouteOriginationPolicy {
 
 // MARK: - Source-Route Failure Suppression
 
-/// What shows that a routed packet reached its recipient. Both arrive inside
-/// the Noise session, so only the recipient can produce them; a packet that
-/// merely carries the recipient's ID in its sender field shows nothing.
+/// What shows that a routed packet reached its recipient. Each needs the
+/// recipient's Noise keys, so only the recipient can produce it; a packet
+/// that merely carries the recipient's ID in its sender field shows nothing.
 enum BLESourceRouteConfirmation: Hashable {
     /// A delivery or read receipt that names this private message.
     case receipt(messageID: String)
-    /// The authenticated completion of the Noise handshake.
+    /// The recipient's handshake message that completes the Noise handshake
+    /// on this side.
     case handshake
+    /// A packet from the recipient that decrypts under the Noise session.
+    /// The side that starts a handshake also writes its last message, and
+    /// holds a session before the recipient has read it. Only what the
+    /// recipient then sends under that session shows that it did.
+    case sessionTraffic
 }
 
 /// Tracks whether source-routed sends to a recipient appear to be working,

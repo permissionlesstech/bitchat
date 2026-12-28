@@ -185,20 +185,31 @@ path — v1 peers observe no change.
 A routed unicast rides one path; a broken hop loses the packet where a flood
 would heal around it, and a hop that drops what it should forward does the
 same on purpose. iOS keeps a small per-recipient health cache
-(`BLESourceRouteFailureCache`) that waits for the recipient to answer two
+(`BLESourceRouteFailureCache`) that waits for the recipient to answer three
 kinds of routed send:
 
 *   A private message waits for the recipient's delivery or read receipt
     that names its message ID.
-*   A Noise handshake message waits for the handshake to complete.
+*   A Noise handshake message that the recipient answers with one of its own
+    waits for the answer that completes the handshake on this side.
+*   The last message of a Noise handshake has no answer in the handshake:
+    the side that started the handshake holds a session as soon as it has
+    written that message. It waits for the first packet from the recipient
+    that decrypts under the new session.
 
-Both answers arrive inside the Noise session, so only the recipient can
-produce them. A packet that carries the recipient's ID in its sender field
+Each answer needs the recipient's Noise keys, so only the recipient can
+produce it. A packet that carries the recipient's ID in its sender field
 proves nothing, because any relay can write that field. The recipient's
 signed announce shows that the recipient is nearby, which says nothing about
 the routed packet. Other routed sends use the route without starting a wait:
 receipts and voice frames get no answer, and the receipt for a file arrives
 only after the whole transfer.
+
+Current clients send their authenticated peer state (`0x21`) as soon as they
+have read the last handshake message, so a working route is confirmed within
+one round trip. A recipient that sends nothing under the new session inside
+the window, such as a client that predates `0x21` and has no reply of its
+own, costs one fallback period of flooding after that handshake.
 
 The recipient may send the receipt over another transport: current clients
 use a live Nostr relay when they have one. The message outbox then retires

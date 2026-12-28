@@ -12,6 +12,7 @@ extension BLEMeshEngine {
         requiresPrivateMediaAdmission: Bool = false,
         precomputedMessageID: String? = nil,
         routeReceiptMessageID: String? = nil,
+        completesNoiseHandshake: Bool = false,
         extraExcludedPeerID: PeerID? = nil,
         spoolEnqueuedAt: Date? = nil
     ) {
@@ -36,7 +37,8 @@ extension BLEMeshEngine {
             packetToSend = applyRouteIfAvailable(
                 packet,
                 to: recipientPeerID,
-                receiptMessageID: routeReceiptMessageID
+                receiptMessageID: routeReceiptMessageID,
+                completesHandshake: completesNoiseHandshake
             )
         } else {
             packetToSend = packet

@@ -92,6 +92,35 @@ struct BLESourceRouteWaitTests {
         #expect(isRouted(ble.applyRouteIfAvailable(packet(.noiseHandshake, from: ble, timestamp: 2), to: destination)))
     }
 
+    /// The side that starts a handshake completes it by writing the last
+    /// message. That ends the wait for the message before it and leaves the
+    /// last one unanswered.
+    @Test func lastHandshakeMessageFallsBackWithoutSessionTraffic() throws {
+        let ble = try makeService()
+
+        let last = ble.applyRouteIfAvailable(
+            packet(.noiseHandshake, from: ble, timestamp: 1),
+            to: destination,
+            completesHandshake: true
+        )
+        #expect(isRouted(last))
+        ble.onEngine { ble.engine.sourceRouteFailures.stopAwaiting(.handshake, from: destination) }
+        #expect(!isRouted(ble.applyRouteIfAvailable(packet(.noiseEncrypted, from: ble, timestamp: 2), to: destination)))
+    }
+
+    @Test func sessionTrafficKeepsTheRouteAfterTheLastHandshakeMessage() throws {
+        let ble = try makeService()
+
+        let last = ble.applyRouteIfAvailable(
+            packet(.noiseHandshake, from: ble, timestamp: 1),
+            to: destination,
+            completesHandshake: true
+        )
+        #expect(isRouted(last))
+        ble.onEngine { ble.engine.sourceRouteFailures.stopAwaiting(.sessionTraffic, from: destination) }
+        #expect(isRouted(ble.applyRouteIfAvailable(packet(.noiseEncrypted, from: ble, timestamp: 2), to: destination)))
+    }
+
     /// Receipts and voice frames get no answer, and a file's receipt comes
     /// only after the whole transfer. If they started a wait, every one of
     /// them would end in a flood.
