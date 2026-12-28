@@ -57,13 +57,18 @@ struct BLESourceRouteFailureCache {
     }
 
     private let config: Config
+    /// Monotonic clock seam for calls that name no instant. Injected so the
+    /// engine's waits can be tested deterministically.
+    private let clock: () -> ContinuousClock.Instant
     private var states: [PeerID: State] = [:]
 
-    init(config: Config = Config()) {
+    init(config: Config = Config(), clock: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.config = config
+        self.clock = clock
     }
 
-    mutating func shouldAttemptRoute(to recipient: PeerID, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
+    mutating func shouldAttemptRoute(to recipient: PeerID, now: ContinuousClock.Instant? = nil) -> Bool {
+        let now = now ?? clock()
         guard var state = states[recipient] else { return true }
 
         if let until = state.suppressedUntil {
@@ -89,12 +94,12 @@ struct BLESourceRouteFailureCache {
     mutating func noteRoutedSend(
         to recipient: PeerID,
         awaiting confirmation: BLESourceRouteConfirmation,
-        now: ContinuousClock.Instant = ContinuousClock.now
+        now: ContinuousClock.Instant? = nil
     ) {
         var state = states[recipient] ?? State()
         guard state.awaiting[confirmation] == nil,
               state.awaiting.count < Self.maxAwaitedPerRecipient else { return }
-        state.awaiting[confirmation] = now
+        state.awaiting[confirmation] = now ?? clock()
         states[recipient] = state
     }
 
@@ -111,7 +116,8 @@ struct BLESourceRouteFailureCache {
         }
     }
 
-    mutating func prune(now: ContinuousClock.Instant = ContinuousClock.now) {
+    mutating func prune(now: ContinuousClock.Instant? = nil) {
+        let now = now ?? clock()
         let awaitingRetention = Duration.seconds(config.confirmationWindowSeconds + config.suppressionSeconds)
         states = states.compactMapValues { state in
             var state = state

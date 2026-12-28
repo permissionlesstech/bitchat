@@ -61,20 +61,78 @@ struct SourceRouteFallbackTests {
         #expect(second.allSatisfy { $0.route == [line.hopRoutingData] })
         #expect(await line.recipientReceived("second"))
     }
+
+    /// What the sender has for the recipient before the two hold a session.
+    /// Nothing answers either by name, so neither starts a wait of its own.
+    enum ControlPayload: CaseIterable, Sendable {
+        case readReceipt
+        case deliveryReceipt
+    }
+
+    /// The side that starts a handshake writes its last message and holds a
+    /// session from then on. That the message left says nothing about
+    /// whether the recipient read it.
+    @Test(arguments: ControlPayload.allCases)
+    func hopThatSwallowsTheLastHandshakeMessageLosesTheRoute(behind payload: ControlPayload) async throws {
+        let line = try await RoutedLine(withSession: false)
+        line.hopSwallowsWhatTheSenderRoutesAfterAHandshakeOpening()
+
+        let queued = line.send(payload, id: "queued")
+        let handshake = line.senderHandshakeMessages
+        try #require(handshake.count == 2)
+        try #require(handshake.allSatisfy { $0.route == [line.hopRoutingData] })
+        try #require(line.senderHoldsSession)
+        try #require(!line.recipientHoldsSession)
+        #expect(!queued.isEmpty)
+        #expect(queued.allSatisfy { $0.route == [line.hopRoutingData] })
+
+        line.confirmationWindowPasses()
+
+        // The recipient sent nothing under the new session, so the next
+        // send floods.
+        let next = line.send(payload, id: "next")
+        #expect(!next.isEmpty)
+        #expect(next.allSatisfy { $0.route == nil })
+    }
+
+    /// A recipient with nothing to say still sends its authenticated peer
+    /// state as soon as it has read the last handshake message.
+    @Test
+    func recipientTrafficUnderTheNewSessionKeepsTheRoute() async throws {
+        let line = try await RoutedLine(withSession: false)
+
+        let queued = line.send(.readReceipt, id: "queued")
+        let handshake = line.senderHandshakeMessages
+        try #require(handshake.count == 2)
+        try #require(handshake.allSatisfy { $0.route == [line.hopRoutingData] })
+        try #require(line.senderHoldsSession)
+        try #require(line.recipientStateReachesSender())
+        #expect(!queued.isEmpty)
+
+        line.confirmationWindowPasses()
+
+        let next = line.send(.readReceipt, id: "next")
+        #expect(!next.isEmpty)
+        #expect(next.allSatisfy { $0.route == [line.hopRoutingData] })
+    }
 }
 
-/// sender — hop — recipient, with a Noise session between the two ends and
-/// a confirmed source route through the hop.
+/// sender — hop — recipient, with a confirmed source route through the hop
+/// and, unless a test asks to bring it up itself, a Noise session between
+/// the two ends.
 private final class RoutedLine {
     private let mesh: SimulatedMesh
     private let hopDrop: RoutedPacketDrop
     private let sender: BLEService
     private let recipient: BLEService
     private let received: PrivateMessageCapture
+    private let routeClock = RouteClock()
     private var seenPayloads = Set<Data>()
     let hopRoutingData: Data
 
-    init() async throws {
+    /// Without a session the handshake between the two ends is left to the
+    /// test, and so is the time the sender's route health cache reads.
+    init(withSession: Bool = true) async throws {
         let hopDrop = RoutedPacketDrop()
         let mesh = SimulatedMesh(packetTransform: { hopDrop.filter($0) })
         let sender = mesh.addNode(nickname: "sender").service
@@ -99,6 +157,15 @@ private final class RoutedLine {
         mesh.advanceTime(by: 2)
         try #require(sender.computeRoute(to: recipient.myPeerID) == [hopRoutingData])
         try #require(!sender.isPeerConnected(recipient.myPeerID))
+
+        guard withSession else {
+            // The production window, on a clock that moves only when the
+            // test says so: no wait runs out while a handshake is stepped.
+            sender.onEngine { [routeClock] in
+                sender.engine.sourceRouteFailures = BLESourceRouteFailureCache(clock: { routeClock.now })
+            }
+            return
+        }
 
         // A first message brings up the Noise session across the hop.
         _ = sendPrivateMessage(id: "warm-up")
@@ -138,12 +205,82 @@ private final class RoutedLine {
         return Array(packets)
     }
 
+    /// Hands the sender one control payload and returns the encrypted
+    /// packets it put on the wire for the recipient as a result. The first
+    /// one starts the handshake and is sent once the sender holds a session.
+    func send(_ payload: SourceRouteFallbackTests.ControlPayload, id: String) -> [BitchatPacket] {
+        let alreadyEmitted = mesh.emittedPackets(from: 0).count
+        switch payload {
+        case .readReceipt:
+            sender.sendReadReceipt(
+                ReadReceipt(originalMessageID: id, readerID: sender.myPeerID, readerNickname: "sender"),
+                to: recipient.myPeerID
+            )
+        case .deliveryReceipt:
+            sender.sendDeliveryAck(for: id, to: recipient.myPeerID)
+        }
+        mesh.pump()
+        mesh.settleUntil { senderHoldsSession }
+        // Relay jitter at the hop, then the same again for anything it causes.
+        mesh.advanceTime(by: 2)
+        mesh.advanceTime(by: 2)
+        let packets = mesh.emittedPackets(from: 0).dropFirst(alreadyEmitted).filter {
+            $0.type == MessageType.noiseEncrypted.rawValue
+                && $0.senderID == sender.myPeerIDData
+                && $0.recipientID == recipient.myPeerIDData
+                && !seenPayloads.contains($0.payload)
+        }
+        seenPayloads.formUnion(packets.map(\.payload))
+        return Array(packets)
+    }
+
+    /// The handshake messages the sender wrote for the recipient.
+    var senderHandshakeMessages: [BitchatPacket] {
+        var seen = Set<Data>()
+        return mesh.emittedPackets(from: 0).filter {
+            $0.type == MessageType.noiseHandshake.rawValue
+                && $0.senderID == sender.myPeerIDData
+                && $0.recipientID == recipient.myPeerIDData
+                && seen.insert($0.payload).inserted
+        }
+    }
+
+    var senderHoldsSession: Bool {
+        sender.canDeliverSecurely(to: recipient.myPeerID)
+    }
+
+    var recipientHoldsSession: Bool {
+        recipient.canDeliverSecurely(to: sender.myPeerID)
+    }
+
+    /// Runs the mesh until the sender holds the peer state that the
+    /// recipient encrypts under the new session. The send policy for private
+    /// media is what shows it from outside the transport.
+    func recipientStateReachesSender() -> Bool {
+        let arrived = { self.sender.privateMediaSendPolicy(to: self.recipient.myPeerID) == .encrypted }
+        mesh.settleUntil(arrived)
+        return arrived()
+    }
+
+    /// Moves the sender's route health clock past the time a routed send
+    /// may stay unanswered.
+    func confirmationWindowPasses() {
+        routeClock.advance(by: 2 * TransportConfig.bleSourceRouteConfirmationWindowSeconds)
+    }
+
     func recipientReceived(_ messageID: String) async -> Bool {
         await received.contains(messageID)
     }
 
     func hopStartsSwallowingRoutedPackets() {
         hopDrop.start()
+    }
+
+    /// The hop still forwards the message that opens a handshake, and all
+    /// that the recipient routes back, so the sender gets as far as writing
+    /// the last handshake message before the hop swallows what it routes.
+    func hopSwallowsWhatTheSenderRoutesAfterAHandshakeOpening() {
+        hopDrop.start(afterHandshakeOpeningsFrom: sender.myPeerIDData)
     }
 
     func hopInjectsPacketNamingRecipientAsSender() {
@@ -181,19 +318,51 @@ private final class RoutedLine {
 private final class RoutedPacketDrop: @unchecked Sendable {
     private let lock = NSLock()
     private var isDropping = false
+    private var sparedOriginator: Data?
 
     func start() {
         lock.withLock { isDropping = true }
     }
 
+    /// Swallows only what `originator` routes, and of that not the message
+    /// that opens a Noise handshake.
+    func start(afterHandshakeOpeningsFrom originator: Data) {
+        lock.withLock {
+            isDropping = true
+            sparedOriginator = originator
+        }
+    }
+
     func filter(_ packet: BitchatPacket) -> BitchatPacket? {
-        let dropping = lock.withLock { isDropping }
+        let (dropping, originator) = lock.withLock { (isDropping, sparedOriginator) }
         guard dropping,
               packet.route?.isEmpty == false,
               packet.ttl < TransportConfig.messageTTLDefault else {
             return packet
         }
+        if let originator {
+            let opensHandshake = packet.type == MessageType.noiseHandshake.rawValue
+                && packet.payload.count == NoiseSecurityConstants.xxInitialMessageSize
+            if packet.senderID != originator || opensHandshake {
+                return packet
+            }
+        }
         return nil
+    }
+}
+
+/// The instant the sender's route health cache reads. It moves only when a
+/// test advances it.
+private final class RouteClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var instant = ContinuousClock.now
+
+    var now: ContinuousClock.Instant {
+        lock.withLock { instant }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { instant = instant.advanced(by: .seconds(seconds)) }
     }
 }
 
