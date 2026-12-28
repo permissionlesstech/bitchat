@@ -16,7 +16,8 @@ extension BLEMeshEngine {
         transferId: String? = nil,
         requireDirectPeerLink: Bool = false,
         requireNoiseAuthenticatedPeerLink: Bool = false,
-        requiresPrivateMediaAdmission: Bool = false
+        requiresPrivateMediaAdmission: Bool = false,
+        isLocallyOriginated: Bool = true
     ) -> Bool {
         let request = BLEOutboundFragmentTransferRequest(
             packet: packet,
@@ -25,7 +26,8 @@ extension BLEMeshEngine {
             directedPeer: directedOnlyPeer,
             transferId: transferId,
             requireDirectPeerLink: requireDirectPeerLink,
-            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+            isLocallyOriginated: isLocallyOriginated
         )
 
         let result: BLEOutboundFragmentTransferScheduler.SubmitResult? = onEngine {
@@ -111,8 +113,12 @@ extension BLEMeshEngine {
             }
         }
 
+        let effectiveRequest = request.isLocallyOriginated
+            ? request.clampingTTL(to: effectiveMessageTTL)
+            : request
+
         guard let plan = BLEOutboundFragmentPlanner.makePlan(
-            for: request,
+            for: effectiveRequest,
             defaultChunkSize: defaultFragmentSize,
             bleMaxMTU: bleMaxMTU
         ) else {
@@ -158,20 +164,27 @@ extension BLEMeshEngine {
             transferIdentifier = nil
         }
 
-        let sendFragment: (BitchatPacket) -> Bool = { [weak self] fragmentPacket in
+        let sendFragment: (BitchatPacket) -> Bool = { [weak self] rawFragment in
             guard let self else { return false }
-            if request.requireDirectPeerLink, let directedPeer = request.directedPeer {
+            var fragmentPacket = rawFragment
+            if effectiveRequest.isLocallyOriginated {
+                fragmentPacket.ttl = min(fragmentPacket.ttl, self.effectiveMessageTTL)
+            }
+            if effectiveRequest.requireDirectPeerLink, let directedPeer = effectiveRequest.directedPeer {
                 return self.sendPacketDirected(
                     fragmentPacket,
                     to: directedPeer,
                     requireDirectPeerLink: true,
-                    requireNoiseAuthenticatedPeerLink: request.requireNoiseAuthenticatedPeerLink
+                    requireNoiseAuthenticatedPeerLink: effectiveRequest.requireNoiseAuthenticatedPeerLink
                 )
             }
-            if let route = request.packet.route, !route.isEmpty, let nextHop = request.directedPeer {
+            if let route = effectiveRequest.packet.route, !route.isEmpty, let nextHop = effectiveRequest.directedPeer {
                 return self.sendPacketDirected(fragmentPacket, to: nextHop)
             }
-            self.broadcastPacket(fragmentPacket)
+            self.broadcastPacket(
+                fragmentPacket,
+                isLocallyOriginated: effectiveRequest.isLocallyOriginated
+            )
             return true
         }
 

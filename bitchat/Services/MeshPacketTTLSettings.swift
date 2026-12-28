@@ -46,12 +46,7 @@ enum MeshPacketTTLSettings {
     }
 
     static var storedTTL: UInt8 {
-        get { storedTTL(in: TestEnvironment.appUserDefaults) }
-        set { setTTL(newValue, in: TestEnvironment.appUserDefaults) }
-    }
-
-    static var effectiveTTL: UInt8 {
-        effectiveTTL(in: TestEnvironment.appUserDefaults)
+        storedTTL(in: TestEnvironment.appUserDefaults)
     }
 
     static func setTTL(
@@ -85,16 +80,20 @@ enum MeshPacketTTLSettings {
     }
 }
 
-final class MeshPacketTTLPanicParticipant: PanicWipeable, Sendable {
+final class MeshPacketTTLPanicParticipant: PanicWipeable, @unchecked Sendable {
     static let shared = MeshPacketTTLPanicParticipant()
 
-    private init() {}
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = TestEnvironment.appUserDefaults) {
+        self.defaults = defaults
+    }
 
     nonisolated var panicWipeID: String { "MeshPacketTTLSettings" }
     nonisolated var panicWipePhase: PanicWipePhase { .persistentStores }
 
     @MainActor
     func wipeForPanic() {
-        MeshPacketTTLSettings.resetForPanic()
+        MeshPacketTTLSettings.resetForPanic(in: defaults)
     }
 }

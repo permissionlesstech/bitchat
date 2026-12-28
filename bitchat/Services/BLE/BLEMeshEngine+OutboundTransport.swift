@@ -12,7 +12,8 @@ extension BLEMeshEngine {
         requiresPrivateMediaAdmission: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        isLocallyOriginated: Bool = true
     ) {
         guard !isPanicSuspended else {
             if requiresPrivateMediaAdmission, let transferId {
@@ -29,14 +30,26 @@ extension BLEMeshEngine {
                 return
             }
         }
+        // Re-clamp locally originated multi-hop packets to the current
+        // effective TTL (e.g. if Stealth Mode was activated after queueing or
+        // spooling). Relayed packets from other peers preserve their incoming
+        // decremented TTL untouched, and presence/sync keep fixed protocol TTLs.
+        var clampedPacket = packet
+        if isLocallyOriginated,
+           clampedPacket.type != MessageType.announce.rawValue,
+           clampedPacket.type != MessageType.announceV2.rawValue,
+           clampedPacket.type != MessageType.leave.rawValue,
+           clampedPacket.type != MessageType.requestSync.rawValue {
+            clampedPacket.ttl = min(clampedPacket.ttl, effectiveMessageTTL)
+        }
         // Apply route if recipient exists (centralized route application)
         let packetToSend: BitchatPacket
-        if let recipientPeerID = PeerID(hexData: packet.recipientID) {
-            packetToSend = applyRouteIfAvailable(packet, to: recipientPeerID)
+        if let recipientPeerID = PeerID(hexData: clampedPacket.recipientID) {
+            packetToSend = applyRouteIfAvailable(clampedPacket, to: recipientPeerID)
         } else {
-            packetToSend = packet
+            packetToSend = clampedPacket
         }
-        let originatedFirstHop: PeerID? = (packetToSend.senderID == myPeerIDData)
+        let originatedFirstHop: PeerID? = (isLocallyOriginated && packetToSend.senderID == myPeerIDData)
             ? packetToSend.route?.first.flatMap(routingPeer(from:))
             : nil
 
@@ -118,7 +131,8 @@ extension BLEMeshEngine {
                 maxChunk: nil,
                 directedOnlyPeer: originatedFirstHop,
                 transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
+                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission,
+                isLocallyOriginated: isLocallyOriginated
             )
             return
         }
@@ -134,7 +148,8 @@ extension BLEMeshEngine {
                 maxChunk: nil,
                 directedOnlyPeer: originatedFirstHop ?? recipientPeerID,
                 transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
+                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission,
+                isLocallyOriginated: isLocallyOriginated
             )
             return
         }
@@ -160,7 +175,8 @@ extension BLEMeshEngine {
                 originatedFirstHop: originatedFirstHop,
                 precomputedMessageID: precomputedMessageID,
                 extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
+                spoolEnqueuedAt: spoolEnqueuedAt,
+                isLocallyOriginated: isLocallyOriginated
             )
             return
         }
@@ -171,7 +187,8 @@ extension BLEMeshEngine {
             directedOnlyPeer: originatedFirstHop,
             precomputedMessageID: precomputedMessageID,
             extraExcludedPeerID: extraExcludedPeerID,
-            spoolEnqueuedAt: spoolEnqueuedAt
+            spoolEnqueuedAt: spoolEnqueuedAt,
+            isLocallyOriginated: isLocallyOriginated
         )
     }
 
@@ -182,7 +199,8 @@ extension BLEMeshEngine {
         originatedFirstHop: PeerID? = nil,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        isLocallyOriginated: Bool = true
     ) {
         guard let recipientPeerID = PeerID(hexData: packet.recipientID) else { return }
         let linkTargetPeerID = originatedFirstHop ?? recipientPeerID
@@ -205,14 +223,26 @@ extension BLEMeshEngine {
             let peripheralMaxLen = state.peripheral.maximumWriteValueLength(for: .withoutResponse)
             if data.count > peripheralMaxLen {
                 let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-                sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+                sendFragmentedPacket(
+                    packet,
+                    pad: pad,
+                    maxChunk: chunk,
+                    directedOnlyPeer: linkTargetPeerID,
+                    isLocallyOriginated: isLocallyOriginated
+                )
                 return
             }
         }
         if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
            data.count > centralMaxLen {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+            sendFragmentedPacket(
+                packet,
+                pad: pad,
+                maxChunk: chunk,
+                directedOnlyPeer: linkTargetPeerID,
+                isLocallyOriginated: isLocallyOriginated
+            )
             return
         }
 
@@ -254,7 +284,8 @@ extension BLEMeshEngine {
                 directedOnlyPeer: linkTargetPeerID,
                 precomputedMessageID: precomputedMessageID,
                 extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
+                spoolEnqueuedAt: spoolEnqueuedAt,
+                isLocallyOriginated: isLocallyOriginated
             )
         }
     }
@@ -305,7 +336,8 @@ extension BLEMeshEngine {
         requireNoiseAuthenticatedPeerLink: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        isLocallyOriginated: Bool = true
     ) -> Bool {
         guard !isPanicSuspended else { return false }
 
@@ -338,7 +370,8 @@ extension BLEMeshEngine {
                         recipientPeerID: only,
                         precomputedMessageID: precomputedMessageID,
                         enqueuedAt: spoolEnqueuedAt ?? Date(),
-                        ingressPeerID: extraExcludedPeerID
+                        ingressPeerID: extraExcludedPeerID,
+                        isLocallyOriginated: isLocallyOriginated
                     )
                 }
             }
@@ -411,7 +444,8 @@ extension BLEMeshEngine {
                 maxChunk: chunk,
                 directedOnlyPeer: directedOnlyPeer,
                 requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
-                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+                isLocallyOriginated: isLocallyOriginated
             )
         }
 
@@ -423,7 +457,8 @@ extension BLEMeshEngine {
                 recipientPeerID: only,
                 precomputedMessageID: resolvedMessageID,
                 enqueuedAt: spoolEnqueuedAt ?? Date(),
-                ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID
+                ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID,
+                isLocallyOriginated: isLocallyOriginated
             )
         }
 
@@ -507,7 +542,8 @@ extension BLEMeshEngine {
         recipientPeerID: PeerID,
         precomputedMessageID: String? = nil,
         enqueuedAt: Date = Date(),
-        ingressPeerID: PeerID? = nil
+        ingressPeerID: PeerID? = nil,
+        isLocallyOriginated: Bool = false
     ) {
         let msgID = precomputedMessageID ?? BLEOutboundPacketPolicy.messageID(for: packet)
         onEngine {
@@ -516,7 +552,8 @@ extension BLEMeshEngine {
                 recipient: recipientPeerID,
                 messageID: msgID,
                 enqueuedAt: enqueuedAt,
-                ingressPeerID: ingressPeerID
+                ingressPeerID: ingressPeerID,
+                isLocallyOriginated: isLocallyOriginated
             ) {
                 SecureLogger.debug("🧳 Spooling directed packet for \(recipientPeerID) mid=\(msgID.prefix(8))…", category: .ble)
             }
@@ -535,11 +572,17 @@ extension BLEMeshEngine {
                 now: Date(),
                 window: TransportConfig.bleDirectedSpoolWindowSeconds
             )
+            let currentOriginateCap = self.effectiveMessageTTL
             for entry in toSend {
+                var packet = entry.packet
+                if entry.isLocallyOriginated {
+                    packet.ttl = min(packet.ttl, currentOriginateCap)
+                }
                 self.broadcastPacket(
-                    entry.packet,
+                    packet,
                     extraExcludedPeerID: entry.ingressPeerID,
-                    spoolEnqueuedAt: entry.enqueuedAt
+                    spoolEnqueuedAt: entry.enqueuedAt,
+                    isLocallyOriginated: entry.isLocallyOriginated
                 )
             }
         }

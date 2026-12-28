@@ -1014,7 +1014,11 @@ extension BLEMeshEngine {
             }
             var relayPacket = packet
             relayPacket.ttl = decision.newTTL
-            self.broadcastPacket(relayPacket, precomputedMessageID: messageID)
+            self.broadcastPacket(
+                relayPacket,
+                precomputedMessageID: messageID,
+                isLocallyOriginated: false
+            )
         }
 
         guard scheduledRelays.schedule(work, messageID: messageID, priority: priority) else {

@@ -194,7 +194,8 @@ struct ConfigurablePacketTTLTests {
     func tenNodeLinearChainMultiHopDeliveryAndAnnounceIsolation() async {
         let mesh = SimulatedMesh()
         for idx in 0..<10 {
-            mesh.addNode(nickname: "n\(idx)")
+            let node = mesh.addNode(nickname: "n\(idx)")
+            node.service.engine.messageTTLProvider = { TransportConfig.messageTTLDefault }
         }
         for idx in 0..<9 {
             mesh.connect(idx, idx + 1)
@@ -308,22 +309,152 @@ struct ConfigurablePacketTTLTests {
         #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 7)
         #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 7)
 
-        // Also verify `MeshPacketTTLPanicParticipant` resets `TestEnvironment.appUserDefaults`.
-        let appDefaults = TestEnvironment.appUserDefaults
-        let previousValue = appDefaults.object(forKey: MeshPacketTTLSettings.messageTTLKey)
-        defer {
-            if let previousValue {
-                appDefaults.set(previousValue, forKey: MeshPacketTTLSettings.messageTTLKey)
-            } else {
-                appDefaults.removeObject(forKey: MeshPacketTTLSettings.messageTTLKey)
-            }
-        }
-        MeshPacketTTLSettings.setTTL(13, in: appDefaults)
-        #expect(MeshPacketTTLSettings.storedTTL(in: appDefaults) == 13)
+        // Also verify `MeshPacketTTLPanicParticipant` resets an isolated defaults store
+        // without mutating shared `TestEnvironment.appUserDefaults`.
+        MeshPacketTTLSettings.setTTL(13, in: defaults)
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 13)
+        let participant = MeshPacketTTLPanicParticipant(defaults: defaults)
         let registry = PanicWipeRegistry()
-        registry.register(MeshPacketTTLPanicParticipant.shared)
-        #expect(registry.wipeAll())
-        #expect(MeshPacketTTLSettings.storedTTL(in: appDefaults) == 7)
+        registry.register(participant)
+        #expect(withExtendedLifetime(participant) { registry.wipeAll() })
+        #expect(MeshPacketTTLSettings.storedTTL(in: defaults) == 7)
+    }
+
+    @Test("Entering Stealth Mode clamps spooled locally-originated DMs to 7 without altering relayed packets")
+    func stealthModeClampsSpooledLocallyOriginatedPacketsAndPreservesRelayedTTLs() async throws {
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        MeshPacketTTLSettings.setTTL(14, in: defaults)
+
+        let alice = makeHeadlessService(suiteName: suiteName)
+        let bob = makeHeadlessService(suiteName: suiteName)
+        let carol = makeHeadlessService(suiteName: suiteName)
+        alice.setNickname("alice")
+        bob.setNickname("bob")
+        carol.setNickname("carol")
+
+        // Complete a Noise XX session between Alice and Bob in memory while no
+        // physical CoreBluetooth links are connected, so directed sends spool.
+        let m1 = try alice._test_noiseInitiateHandshake(with: bob.myPeerID)
+        let m2 = try #require(try bob._test_noiseProcessHandshakeMessage(from: alice.myPeerID, message: m1))
+        let m3 = try #require(try alice._test_noiseProcessHandshakeMessage(from: bob.myPeerID, message: m2))
+        _ = try bob._test_noiseProcessHandshakeMessage(from: alice.myPeerID, message: m3)
+        bob._test_reconcileCurrentNoiseSession(for: alice.myPeerID)
+        bob._test_fenceEngine()
+        #expect(alice.canDeliverSecurely(to: bob.myPeerID))
+
+        let captured = Mutex<[BitchatPacket]>([])
+        alice._test_onOutboundPacket = { packet in
+            captured.withLock { $0.append(packet) }
+        }
+
+        // 1. Send a DM at TTL=14 with no active physical links -> enters `pendingDirectedRelays`.
+        alice.sendPrivateMessage(
+            "queued before stealth",
+            to: bob.myPeerID,
+            recipientNickname: "bob",
+            messageID: "spooled-dm-1"
+        )
+        alice._test_fenceEngine()
+
+        let initialEncrypted = try #require(
+            captured.withLock { $0.last(where: { $0.type == MessageType.noiseEncrypted.rawValue }) }
+        )
+        #expect(initialEncrypted.ttl == 14)
+
+        // 2. Also enqueue a signed locally-originated packet (TTL=14) and a
+        //    relayed transit packet authored by Carol (TTL=11, `isLocallyOriginated == false`).
+        let signedLocalHandshake = alice.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: alice.myPeerIDData,
+            recipientID: bob.myPeerIDData,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: Data([0xAA, 0xBB, 0xCC]),
+            signature: nil,
+            ttl: 14
+        ))
+        let relayedFromCarol = BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: carol.myPeerIDData,
+            recipientID: bob.myPeerIDData,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000) + 1,
+            payload: Data([0x01, 0x02, 0x03, 0x04]),
+            signature: nil,
+            ttl: 11
+        )
+        let preFlushLocalCount = alice.engine.onEngine {
+            let existing = alice.engine.pendingDirectedRelays.count
+            #expect(existing >= 1)
+            _ = alice.engine.pendingDirectedRelays.enqueue(
+                packet: signedLocalHandshake,
+                recipient: bob.myPeerID,
+                messageID: "signed-local-1",
+                enqueuedAt: Date(),
+                isLocallyOriginated: true
+            )
+            _ = alice.engine.pendingDirectedRelays.enqueue(
+                packet: relayedFromCarol,
+                recipient: bob.myPeerID,
+                messageID: "relayed-carol-1",
+                enqueuedAt: Date(),
+                ingressPeerID: carol.myPeerID,
+                isLocallyOriginated: false
+            )
+            #expect(alice.engine.pendingDirectedRelays.count == existing + 2)
+            return existing
+        }
+
+        // 3. Activate Stealth Mode BEFORE flushing the directed spool.
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        #expect(MeshPacketTTLSettings.effectiveTTL(in: defaults) == 7)
+        captured.withLock { $0.removeAll() }
+
+        alice.engine.flushDirectedSpool()
+        alice._test_fenceEngine()
+
+        let flushed = captured.withLock { $0 }
+        let flushedAliceEncrypted = flushed.filter {
+            $0.type == MessageType.noiseEncrypted.rawValue && $0.senderID == alice.myPeerIDData
+        }
+        let flushedSignedLocal = try #require(
+            flushed.first(where: {
+                $0.type == MessageType.noiseHandshake.rawValue && $0.senderID == alice.myPeerIDData
+            })
+        )
+        let flushedRelayedCarol = try #require(
+            flushed.first(where: {
+                $0.type == MessageType.noiseEncrypted.rawValue && $0.senderID == carol.myPeerIDData
+            })
+        )
+
+        // Locally originated spooled packets clamp to Stealth TTL 7; signature still verifies.
+        #expect(flushedAliceEncrypted.count == preFlushLocalCount)
+        #expect(flushedAliceEncrypted.allSatisfy { $0.ttl == 7 })
+        #expect(flushedSignedLocal.ttl == 7)
+        #expect(
+            alice.engine.noiseService.verifyPacketSignature(
+                flushedSignedLocal,
+                publicKey: alice.noiseSigningPublicKeyData()
+            )
+        )
+        // Relayed packet from Carol keeps its transit TTL (11) untouched.
+        #expect(flushedRelayedCarol.ttl == 11)
+
+        // Bob decrypts the clamped Noise packets in nonce order and delivers the DM.
+        let bobCapture = PrivatePayloadCaptureDelegate()
+        bob.eventDelegate = bobCapture
+        for packet in flushedAliceEncrypted {
+            bob._test_ingestFrame(packet, link: .central("bob-reconnect-link"))
+        }
+        bob._test_fenceEngine()
+        for _ in 0..<50 {
+            if !bobCapture.contents().isEmpty { break }
+            await Task.yield()
+            await MainActor.run {}
+        }
+        #expect(bobCapture.contents() == ["queued before stealth"])
     }
 }
 

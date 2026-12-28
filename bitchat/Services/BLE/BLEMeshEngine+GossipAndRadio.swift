@@ -13,7 +13,7 @@ extension BLEMeshEngine: GossipSyncManager.Delegate {
     // test threads), so no reverse edge exists.
     func sendPacket(_ packet: BitchatPacket) {
         onEngine {
-            broadcastPacket(packet)
+            broadcastPacket(packet, isLocallyOriginated: false)
         }
     }
 
