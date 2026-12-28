@@ -16,7 +16,7 @@ import SwiftUI
 struct IdentitySyncSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var linkingService: DeviceLinkingService
+    private let linkingService: DeviceLinkingService
 
     let currentNickname: String
     let groupStore: GroupStore
@@ -47,7 +47,7 @@ struct IdentitySyncSheetView: View {
     ) {
         self.currentNickname = currentNickname
         self.groupStore = groupStore
-        self._linkingService = ObservedObject(wrappedValue: linkingService)
+        self.linkingService = linkingService
         self.onNicknameRestored = onNicknameRestored
         self.onIdentityReloaded = onIdentityReloaded
         self.onLinkedDevicesChanged = onLinkedDevicesChanged

@@ -59,6 +59,25 @@ gh attestation verify /tmp/SOURCE-MANIFEST.txt --repo permissionlesstech/bitchat
 
 That last step is what makes this resistant to a hostile mirror. Without it, whoever gives you the source can give you a matching manifest.
 
+### Verifying signed release tags
+
+Starting with releases after `v2.2.3`, official release tags are signed with the maintainer OpenPGP release-signing key checked in at [docs/keys/bitchat-release-signing.asc](keys/bitchat-release-signing.asc):
+
+- **UID:** `jack (BitChat Release Signing) <212554440+jackjackbits@users.noreply.github.com>`
+- **Key type:** Ed25519 (`[SC]`, expires `2028-12-21`)
+- **Key ID:** `DA12248D2C1D5C1A`
+- **Fingerprint:** `6B9D FE27 FC3F 03A9 F0A5 3345 DA12 248D 2C1D 5C1A`
+
+Import the public key, confirm the fingerprint matches an independent source, and verify the tag before building:
+
+```sh
+gpg --import docs/keys/bitchat-release-signing.asc
+gpg --fingerprint DA12248D2C1D5C1A
+git verify-tag vX.Y.Z
+```
+
+Confirm that `git verify-tag` reports a good signature from `6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A` and that `git rev-parse 'refs/tags/vX.Y.Z^{commit}'` matches `git rev-parse HEAD`. Historical tags through `v2.2.3` predate this key and remain unsigned lightweight tags (verify those with `SOURCE-MANIFEST.txt` and `gh attestation verify` above).
+
 ### If the manifest is unavailable
 
 Obtain the expected commit ID from a trusted independent source. In a clean checkout, substitute the actual tag for `v1.2.3` below. The `^{commit}` suffix resolves both annotated and lightweight tags to their commits.
@@ -88,6 +107,6 @@ Do not rely on the app looking right. A modified build has no reason to look dif
 
 ## Known gaps
 
-- **No published signing key.** Tags are not currently verifiable against a known key. Publishing a fingerprint through channels independent of GitHub, and signing tags with it from then on, is the missing piece.
+- **Historical tags through `v2.2.3` are unsigned.** The maintainer signing key (`6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`) was introduced after `v2.2.3`. Against a compromised mirror, cross-check the fingerprint through an independent channel outside GitHub rather than trusting the copy inside the mirror alone.
 - **No verifiable compiled builds outside the App Store.** Closing this needs either a signed-and-notarized release pipeline or a reproducible build, and until one exists the guidance above stands.
 - **No non-GitHub source mirror.** Every remote for this project is on the platform the takedown demands were served to. A mirror on independent infrastructure, published before it is needed, would mean a takedown does not remove the ability to verify.
