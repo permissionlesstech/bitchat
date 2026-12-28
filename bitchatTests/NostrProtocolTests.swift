@@ -185,7 +185,7 @@ struct NostrProtocolTests {
         let generatorPatch = try String(contentsOf: fixtureURL(
             name: "AndroidLegacyPrivateEnvelopeB7f0b33dGenerator.patch",
             extension: "txt"
-        ))
+        ), encoding: .utf8)
         #expect(metadata.generatorPatchSHA256 == Data(generatorPatch.utf8).sha256Fingerprint())
         #expect(generatorPatch.contains("fun emitCrossPlatformFixtures()"))
         #expect(generatorPatch.contains(metadata.recipientPrivateKey))
