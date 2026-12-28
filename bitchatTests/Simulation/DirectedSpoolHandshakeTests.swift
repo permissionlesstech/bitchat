@@ -38,18 +38,18 @@ struct DirectedSpoolHandshakeTests {
         await drain()
         await onSpoolMeshQueue { mesh.pump() }
         let staleMessageOne = try #require(mesh.emittedPackets(from: 0).first(where: isMessageOne))
-        #expect(sender.service.onEngine { sender.service.pendingDirectedRelays.count } == 1)
+        #expect(sender.service.onEngine { sender.service.engine.pendingDirectedRelays.count } == 1)
 
         // The initiator times out, and the peers stay apart for 12 s.
         #expect(sender.service.noiseService._test_fireOrdinaryInitiatorTimeout(for: receiverID))
         await drain()
         sender.service.onEngine {
-            let entries = sender.service.pendingDirectedRelays.drainUnexpired(
+            let entries = sender.service.engine.pendingDirectedRelays.drainUnexpired(
                 now: ContinuousClock.now,
                 window: TransportConfig.bleDirectedSpoolWindowSeconds
             )
             for entry in entries {
-                sender.service.pendingDirectedRelays.enqueue(
+                sender.service.engine.pendingDirectedRelays.enqueue(
                     packet: entry.packet,
                     recipient: entry.recipient,
                     messageID: BLEOutboundPacketPolicy.messageID(for: entry.packet),
@@ -74,7 +74,7 @@ struct DirectedSpoolHandshakeTests {
         await drain()
         sender.service._test_resetAnnounceThrottle()
         sender.service._test_forceAnnounce()
-        sender.service.bleQueue.sync { sender.service.flushDirectedSpool() }
+        sender.service.bleQueue.sync { sender.service.engine.flushDirectedSpool() }
         await drain()
         sender.service._test_fenceEngine()
 
