@@ -171,6 +171,12 @@ extension ChatViewModel {
                 schedulePersistPrivateHistory()
             }
         }
+        // The saved timers are known now. An outbox file from an earlier
+        // session must hold nothing of a chat that is set to RAM-only.
+        if snapshot.timersByPeerID.values.contains(.ephemeral) {
+            messageRouter.refreshOutboxPersistence()
+            groupOutboxStore?.refreshPersistence()
+        }
         // Restore wire modes and geohash tags BEFORE key mappings so external
         // standard NIP-17 account conversations immediately register direct Nostr routes.
         for (pubkey, rawMode) in snapshot.nostrWireModesByPubkey {
