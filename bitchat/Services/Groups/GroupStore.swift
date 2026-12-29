@@ -118,9 +118,17 @@ final class GroupStore {
         return names
     }
 
+    /// Changes with `groups`, the verified Nostr bindings and the local
+    /// participation. Observers outside SwiftUI track this one value, so a new
+    /// kind of roster state needs no edit in each of them.
+    private(set) var rosterRevision: UInt64 = 0
+
     /// All groups this device is a member of, in creation/join order.
     private(set) var groups: [BitchatGroup] = [] {
-        didSet { verifiedMemberIndexDirty = true }
+        didSet {
+            verifiedMemberIndexDirty = true
+            rosterRevision &+= 1
+        }
     }
 
     @ObservationIgnored private let keychain: KeychainManagerProtocol
@@ -138,8 +146,11 @@ final class GroupStore {
     @ObservationIgnored private var lastPersistenceEnabled: Bool
     @ObservationIgnored private var cachedEncryptionKey: SymmetricKey?
     @ObservationIgnored private var keyCache: [Data: Data] = [:]
-    private(set) var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
-        didSet { verifiedMemberIndexDirty = true }
+    private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
+        didSet {
+            verifiedMemberIndexDirty = true
+            rosterRevision &+= 1
+        }
     }
     /// Reverse index (`lowercasedNostrPubkeyHex -> [(group, member)]`) rebuilt
     /// lazily on read whenever `groups` or `verifiedMemberBindingsByGroupID` mutates.
@@ -148,7 +159,9 @@ final class GroupStore {
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
     @ObservationIgnored private let writeGate = GenerationFence()
-    private(set) var locallyParticipatedGroupIDs: Set<Data> = []
+    private var locallyParticipatedGroupIDs: Set<Data> = [] {
+        didSet { rosterRevision &+= 1 }
+    }
     @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
@@ -359,7 +372,10 @@ final class GroupStore {
 
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
-        guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
+        // Runs on each group send. `insert` notifies observers even when the ID
+        // is already in the set, so check first.
+        guard !locallyParticipatedGroupIDs.contains(groupID) else { return }
+        locallyParticipatedGroupIDs.insert(groupID)
         persist()
     }
 
