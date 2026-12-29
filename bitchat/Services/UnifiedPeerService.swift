@@ -77,7 +77,14 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
             }
             .store(in: &cancellables)
 
+        let expectedManagerID = ObjectIdentifier(identityManager as AnyObject)
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .filter { notification in
+                guard let senderID = notification.userInfo?[SecureIdentityStateManager.managerIDUserInfoKey] as? ObjectIdentifier else {
+                    return true
+                }
+                return senderID == expectedManagerID
+            }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updatePeers()
@@ -590,7 +597,10 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
         if didClearAssociatedNostrOnSetBlocked {
             NotificationCenter.default.post(
                 name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil
+                object: nil,
+                userInfo: [
+                    SecureIdentityStateManager.managerIDUserInfoKey: ObjectIdentifier(identityManager as AnyObject)
+                ]
             )
         }
 
@@ -628,7 +638,10 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
             if identityManager.getBlockedNostrPubkeys() != blockedNostrBefore {
                 NotificationCenter.default.post(
                     name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                    object: nil
+                    object: nil,
+                    userInfo: [
+                        SecureIdentityStateManager.managerIDUserInfoKey: ObjectIdentifier(identityManager as AnyObject)
+                    ]
                 )
             }
         }

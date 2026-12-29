@@ -23,6 +23,7 @@ final class ChatGroupCoordinator {
     private let keyDelivery: GroupKeyDelivery
     private let crewRadarStore: CrewRadarStore
     private var wipeGeneration: UInt64 = 0
+    private var isDeferredBlockedGroupPruneScheduled = false
 
     private lazy var messages = GroupMessageDelivery(
         context: context,
@@ -62,6 +63,7 @@ final class ChatGroupCoordinator {
 
     func resetForPanic() {
         wipeGeneration &+= 1
+        isDeferredBlockedGroupPruneScheduled = false
         keyDelivery.didDisconnectNostrRelay()
         inbox.resetForPanic()
         messages.resetForPanic()
@@ -329,6 +331,38 @@ final class ChatGroupCoordinator {
         return performLeaveGroup(group, closeChatAlways: false)
     }
 
+    /// Leaves every unparticipated group whose creator or unsolicited inviter
+    /// is blocked. Preserves groups the user created or participated in.
+    @discardableResult
+    func leaveUnsolicitedGroupsFromBlockedPeers() -> [BitchatGroup] {
+        guard let context else { return [] }
+        let store = context.groupStore
+        if !store.isInitialLoadSettled {
+            scheduleDeferredBlockedGroupPruneIfNeeded(store: store)
+            return []
+        }
+        guard !store.groups.isEmpty,
+              context.isPrivateHistoryReadyForGroupPruning else {
+            return []
+        }
+        var removed: [BitchatGroup] = []
+        for group in store.groups {
+            guard !store.isLocallyParticipated(groupID: group.groupID) else {
+                continue
+            }
+            if hasLocalOutgoingMessage(in: group.peerID, context: context) {
+                store.markLocallyParticipated(groupID: group.groupID)
+                continue
+            }
+            guard isUnsolicitedGroupOriginatorBlocked(group, in: store, context: context) else {
+                continue
+            }
+            teardownLocalGroupState(group, closeChatAlways: false)
+            removed.append(group)
+        }
+        return removed
+    }
+
     private func inviteResolvedPeer(
         _ peerID: PeerID,
         into group: BitchatGroup,
@@ -577,6 +611,72 @@ private extension ChatGroupCoordinator {
         return context.groupStore.group(for: selected)
     }
 
+    func scheduleDeferredBlockedGroupPruneIfNeeded(store: GroupStore) {
+        guard !isDeferredBlockedGroupPruneScheduled else { return }
+        isDeferredBlockedGroupPruneScheduled = true
+        let generation = wipeGeneration
+        Task { @MainActor [weak self] in
+            let ready = await store.waitForInboundState()
+            guard let self, self.wipeGeneration == generation else { return }
+            self.isDeferredBlockedGroupPruneScheduled = false
+            guard ready, self.context != nil else { return }
+            _ = self.leaveUnsolicitedGroupsFromBlockedPeers()
+        }
+    }
+
+    func hasLocalOutgoingMessage(
+        in groupPeerID: PeerID,
+        context: any ChatGroupContext
+    ) -> Bool {
+        let myShortID = context.myPeerID.toShort()
+        guard !myShortID.isEmpty else { return false }
+        return context.privateMessages(for: groupPeerID).contains { message in
+            guard message.sender != "system",
+                  let senderID = message.senderPeerID,
+                  senderID.toShort() == myShortID else {
+                return false
+            }
+            switch message.deliveryStatus {
+            case .sent, .carried, .delivered, .read, .failed, .partiallyDelivered:
+                return true
+            case .sending:
+                return context.hasPendingLocalGroupSend(messageID: message.id, in: groupPeerID)
+            case .notSentYet:
+                return false
+            }
+        }
+    }
+
+    func isUnsolicitedGroupOriginatorBlocked(
+        _ group: BitchatGroup,
+        in store: GroupStore,
+        context: any ChatGroupContext
+    ) -> Bool {
+        let myFingerprint = context.myNoiseFingerprint()
+        var originators = [group.creatorFingerprint]
+        if let inviterFP = store.unsolicitedInviterFingerprint(forGroupID: group.groupID),
+           !inviterFP.isEmpty,
+           inviterFP != group.creatorFingerprint {
+            originators.append(inviterFP)
+        }
+        for fp in originators where !fp.isEmpty && fp != myFingerprint {
+            if context.isFingerprintBlocked(fp) {
+                return true
+            }
+            if let member = group.members.first(where: { $0.fingerprint == fp }) {
+                if let verifiedHex = store.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
+                   context.isNostrPubkeyBlocked(verifiedHex) {
+                    return true
+                }
+                if let claimedHex = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex),
+                   context.isNostrPubkeyBlocked(claimedHex) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     func applyGroupState(from peerID: PeerID, payload: Data, isInvite: Bool) {
         guard let context else { return }
         guard let state = GroupStatePayload.decode(payload) else {
@@ -616,6 +716,11 @@ private extension ChatGroupCoordinator {
             SecureLogger.warning("Dropping group state from blocked sender \(senderFingerprint.prefix(8))…", category: .security)
             return
         }
+        if let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased(),
+           context.isNostrPubkeyBlocked(senderNostrHex) {
+            SecureLogger.warning("Dropping group state from Nostr-blocked sender \(peerID.id.prefix(8))…", category: .security)
+            return
+        }
         let trimmedName = state.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty,
               trimmedName.count <= BitchatGroup.maxNameLength,
@@ -629,8 +734,23 @@ private extension ChatGroupCoordinator {
                 SecureLogger.warning("Dropping group state whose signer \(state.signerFingerprint.prefix(8))… is not in the stored roster", category: .security)
                 return
             }
+            if let verifiedHex = context.groupStore.verifiedMemberNostrPubkeyHex(
+                inGroup: existing.groupID,
+                member: storedSigner
+            ), context.isNostrPubkeyBlocked(verifiedHex) {
+                SecureLogger.warning("Dropping group state from Nostr-blocked signer \(senderFingerprint.prefix(8))…", category: .security)
+                return
+            }
             pinnedSignerSigningKey = storedSigner.signingKey
         } else {
+            for fp in Set([state.signerFingerprint, state.creatorFingerprint]) {
+                if let member = state.members.first(where: { $0.fingerprint == fp }),
+                   let claimedHex = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex),
+                   context.isNostrPubkeyBlocked(claimedHex) {
+                    SecureLogger.warning("Dropping group invite claiming blocked Nostr pubkey from \(senderFingerprint.prefix(8))…", category: .security)
+                    return
+                }
+            }
             pinnedSignerSigningKey = nil
         }
         guard state.verifyAuthorizedSignature(
@@ -710,10 +830,14 @@ private extension ChatGroupCoordinator {
         guard context.groupStore.upsert(
             sanitizedGroup,
             key: state.key,
-            isUnsolicitedInvite: isUnsolicitedInvite
+            isUnsolicitedInvite: isUnsolicitedInvite,
+            inviterFingerprint: isUnsolicitedInvite ? senderFingerprint : nil
         ) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
+        }
+        if senderFingerprint == myFingerprint {
+            context.groupStore.markLocallyParticipated(groupID: state.groupID)
         }
 
         if replacedConcurrentKey {

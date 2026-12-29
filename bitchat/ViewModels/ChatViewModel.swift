@@ -892,10 +892,18 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             }
             .store(in: &cancellables)
 
+        let expectedManagerID = ObjectIdentifier(self.identityManager as AnyObject)
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .filter { notification in
+                guard let senderID = notification.userInfo?[SecureIdentityStateManager.managerIDUserInfoKey] as? ObjectIdentifier else {
+                    return true
+                }
+                return senderID == expectedManagerID
+            }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+                self?.pruneUnsolicitedGroupsFromBlockedPeers()
             }
             .store(in: &cancellables)
 

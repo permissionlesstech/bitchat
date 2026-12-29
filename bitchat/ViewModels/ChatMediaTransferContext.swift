@@ -103,6 +103,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
 
     // MARK: Encrypted remote media (Blossom over Nostr for remote DMs & groups)
     func isActiveGroup(_ peerID: PeerID) -> Bool
+    func markGroupLocallyParticipated(_ peerID: PeerID)
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity?
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
@@ -113,6 +114,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
 }
 
 extension ChatMediaTransferContext {
+    func markGroupLocallyParticipated(_ peerID: PeerID) {}
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool { !peerID.isGroup }
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? { nil }
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {}
@@ -227,6 +229,11 @@ extension ChatViewModel: ChatMediaTransferContext {
     func isActiveGroup(_ peerID: PeerID) -> Bool {
         guard let group = groupStore.group(for: peerID) else { return false }
         return groupStore.key(forGroupID: group.groupID) != nil
+    }
+
+    func markGroupLocallyParticipated(_ peerID: PeerID) {
+        guard let groupID = peerID.groupIDData else { return }
+        groupStore.markLocallyParticipated(groupID: groupID)
     }
 
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? {

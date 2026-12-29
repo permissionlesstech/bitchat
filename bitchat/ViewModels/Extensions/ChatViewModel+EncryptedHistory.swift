@@ -52,6 +52,7 @@ extension ChatViewModel {
     func clearPersistedPrivateHistory() {
         historyPersistTask?.cancel()
         historyPersistTask = nil
+        isInitialPrivateHistoryRestorePending = false
         encryptedHistoryStore.clearPersistedHistory()
         if isStealthMode {
             (meshService as? MeshGroupMessaging)?.discardPendingNostrRouteExchanges()
@@ -76,10 +77,21 @@ extension ChatViewModel {
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
             readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")
         }
+        if !isPanicResetting, isPrivateHistoryReadyForGroupPruning {
+            pruneUnsolicitedGroupsFromBlockedPeers()
+        }
     }
 
 
     func restorePersistedPrivateHistoryIfEnabled() {
+        encryptedHistoryStore.onProtectedDataLoadSettled = { [weak self] in
+            guard let self,
+                  !self.isPanicResetting,
+                  self.isPrivateHistoryReadyForGroupPruning else {
+                return
+            }
+            self.pruneUnsolicitedGroupsFromBlockedPeers()
+        }
         encryptedHistoryStore.onProtectedDataRecovery = { [weak self] snapshot, hadDeferredSave in
             guard let self, !self.isPanicResetting else { return }
             let hadLiveDirectMessages = self.conversations.conversationsByID.contains { id, conv in
@@ -112,6 +124,9 @@ extension ChatViewModel {
             if hadDeferredSave {
                 self.persistPrivateHistoryImmediately()
             }
+            if self.isPrivateHistoryReadyForGroupPruning {
+                self.pruneUnsolicitedGroupsFromBlockedPeers()
+            }
         }
     }
 
@@ -123,6 +138,9 @@ extension ChatViewModel {
         _ = encryptedHistoryStore.consumeDeferredSaveDuringLoad()
         if let snapshot {
             applyRestoredPrivateHistory(snapshot, scheduleFollowUpSave: false)
+        }
+        if isPrivateHistoryReadyForGroupPruning {
+            pruneUnsolicitedGroupsFromBlockedPeers()
         }
     }
 

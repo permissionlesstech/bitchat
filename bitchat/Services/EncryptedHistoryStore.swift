@@ -91,6 +91,9 @@ final class EncryptedHistoryStore {
     private(set) var isLoadInFlight = false {
         didSet { syncPendingTimerLoad() }
     }
+    /// True while a transient protected-data or Keychain lock prevented reading
+    /// durable history, cleared once unlock recovery or a permanent outcome settles.
+    @ObservationIgnored var hasPendingProtectedDataLoad = false
     /// True while durable disappearing timers have not finished loading (cold-launch
     /// async read in flight or transient protected-data lock failure) so privacy
     /// checks can fail closed until persisted timers are known.
@@ -119,6 +122,9 @@ final class EncryptedHistoryStore {
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
     @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
+    /// Invoked on `@MainActor` once a deferred protected-data load settles
+    /// (whether loaded, empty, disabled, or permanently unreadable).
+    @ObservationIgnored var onProtectedDataLoadSettled: (@MainActor () -> Void)?
     /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     @ObservationIgnored let generationGate = GenerationGate()
     /// Load-only gate bumped when a synchronous flush supersedes an in-flight `loadAsync`.
@@ -358,13 +364,16 @@ final class EncryptedHistoryStore {
         } catch {
             if AppSupportFileStore.isMissingFileError(error) {
                 loadUnavailable = false
+                hasPendingProtectedDataLoad = false
                 return nil
             }
             loadUnavailable = true
+            hasPendingProtectedDataLoad = true
             SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
             return nil
         }
 
+        hasPendingProtectedDataLoad = false
         guard let key = resolveExistingKey() else {
             loadUnavailable = true
             return nil
@@ -389,6 +398,7 @@ final class EncryptedHistoryStore {
         completion: @escaping @MainActor @Sendable (Snapshot?, _ shouldPruneOrphans: Bool) -> Void
     ) {
         guard persistenceEnabledProvider(), let fileURL = fileStore.fileURL else {
+            hasPendingProtectedDataLoad = false
             completion(nil, false)
             return
         }
@@ -463,6 +473,7 @@ final class EncryptedHistoryStore {
                     return
                 }
                 guard self.persistenceEnabledProvider() else {
+                    self.hasPendingProtectedDataLoad = false
                     self.isLoadInFlight = false
                     completion(nil, false)
                     return
@@ -481,6 +492,7 @@ final class EncryptedHistoryStore {
                 switch outcome {
                 case .empty:
                     self.loadUnavailable = false
+                    self.hasPendingProtectedDataLoad = false
                     self.isLoadInFlight = false
                     runWithTestCacheScope {
                         completion(nil, true)
@@ -488,6 +500,7 @@ final class EncryptedHistoryStore {
                 case .loaded(let pruned, let orphanedMedia, let dropped, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
+                    self.hasPendingProtectedDataLoad = false
                     self.applyLoadedTimers(pruned.timersByPeerID)
                     self.applyLoadedTombstones(
                         messageIDs: pruned.deletedMessageIDs,
@@ -505,16 +518,19 @@ final class EncryptedHistoryStore {
                     }
                 case .unavailable(let error):
                     self.loadUnavailable = true
+                    self.hasPendingProtectedDataLoad = true
                     self.isLoadInFlight = false
                     SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
                     completion(nil, false)
                 case .keyUnavailable:
                     self.loadUnavailable = true
+                    self.hasPendingProtectedDataLoad = true
                     self.isLoadInFlight = false
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
                 case .failed:
                     self.loadUnavailable = true
+                    self.hasPendingProtectedDataLoad = false
                     self.isLoadInFlight = false
                     completion(nil, false)
                 }
@@ -546,22 +562,32 @@ final class EncryptedHistoryStore {
         }
         guard persistenceEnabledProvider() else {
             loadUnavailable = false
+            hasPendingProtectedDataLoad = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
             clearDiskFileOnly()
+            onProtectedDataLoadSettled?()
             onFinished?()
             return
         }
         guard fileStore.fileURL != nil else {
             loadUnavailable = false
+            hasPendingProtectedDataLoad = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            onProtectedDataLoadSettled?()
             onFinished?()
             return
         }
         loadAsyncWithOutcome(now: now) { [weak self] snapshot, shouldPruneOrphans in
             defer { onFinished?() }
-            guard let self, shouldPruneOrphans, !self.loadUnavailable else { return }
+            guard let self else { return }
+            guard shouldPruneOrphans, !self.loadUnavailable else {
+                if !self.hasPendingProtectedDataLoad {
+                    self.onProtectedDataLoadSettled?()
+                }
+                return
+            }
             let hadDeferredSave = self.consumeDeferredSaveWhileUnavailable() || self.consumeDeferredSaveDuringLoad()
             let pendingSnapshot = self.pendingUnavailableSnapshot
             self.pendingUnavailableSnapshot = nil
@@ -571,6 +597,7 @@ final class EncryptedHistoryStore {
                 let merged = Self.mergeSnapshots(disk: snapshot, live: pendingSnapshot, timers: self.timers, now: now)
                 self.persistSnapshot(merged, synchronous: false)
             }
+            self.onProtectedDataLoadSettled?()
         }
     }
 
@@ -583,6 +610,7 @@ final class EncryptedHistoryStore {
                 BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
             }
             loadUnavailable = false
+            hasPendingProtectedDataLoad = false
             applyLoadedTimers(pruned.timersByPeerID)
             applyLoadedTombstones(
                 messageIDs: pruned.deletedMessageIDs,
@@ -593,6 +621,7 @@ final class EncryptedHistoryStore {
             return pruned
         } catch {
             loadUnavailable = true
+            hasPendingProtectedDataLoad = false
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
             return nil
         }
@@ -756,6 +785,7 @@ final class EncryptedHistoryStore {
         generationGate.bump()
         loadGate.bump()
         isLoadInFlight = false
+        hasPendingProtectedDataLoad = false
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
@@ -776,6 +806,7 @@ final class EncryptedHistoryStore {
         generationGate.bump()
         loadGate.bump()
         isLoadInFlight = false
+        hasPendingProtectedDataLoad = false
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil

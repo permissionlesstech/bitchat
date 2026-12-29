@@ -25,14 +25,16 @@ private final class MockChatGroupContext: ChatGroupContext {
     let myPeerID: PeerID
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
-    let groupStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+    var isPrivateHistoryReadyForGroupPruning = true
+    let groupStore: GroupStore
     var groupOutboxStore: GroupOutboxStore?
 
     private let identity: TestIdentity
 
-    init(identity: TestIdentity) {
+    init(identity: TestIdentity, groupStore: GroupStore? = nil) {
         self.identity = identity
         self.myPeerID = identity.peerID
+        self.groupStore = groupStore ?? GroupStore(keychain: MockKeychain(), persistsToDisk: false)
     }
 
     func myNoiseFingerprint() -> String { identity.fingerprint }
@@ -49,6 +51,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     var connectedPeers: Set<PeerID> = []
     var ownNostrIdentity: NostrIdentity?
     var blockedFingerprints: Set<String> = []
+    var blockedNostrPubkeys: Set<String> = []
     var dmRelayConnected = true
     /// Members with a direct mesh link (what `connectedPeerID(forFingerprint:)` reports).
     var connectedFingerprints: Set<String> = []
@@ -66,6 +69,9 @@ private final class MockChatGroupContext: ChatGroupContext {
     func currentNostrIdentity() -> NostrIdentity? { ownNostrIdentity }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nostrPubkeyHexByFingerprint[fingerprint] }
     func isFingerprintBlocked(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool {
+        blockedNostrPubkeys.contains(pubkeyHexLowercased.lowercased())
+    }
     func isNostrDMRelayConnected() -> Bool { dmRelayConnected }
 
     // Transport
@@ -1648,5 +1654,545 @@ struct ChatGroupCoordinatorContextTests {
         #expect(ctx.groupStore.group(withID: groupID) == nil)
         #expect(radarStore.sharingGroupIDs.isEmpty)
         #expect(!locationManager.isCrewCoordinateCaptureEnabled)
+    }
+
+    // MARK: Blocking creators frees unsolicited group slots (#1954)
+
+    @Test
+    func blockingSpammerFreesPerCreatorTotalUnsolicitedAndMaxGroupQuotas() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+
+        // Seed 56 locally participated groups so the store sits at 56/64.
+        for idx in 0..<(BitchatGroup.maxGroups - BitchatGroup.maxTotalUnsolicitedGroups) {
+            var gid = Data(repeating: 0x00, count: BitchatGroup.groupIDLength)
+            gid[0] = 0x50
+            gid[1] = UInt8(idx)
+            let ownGroup = BitchatGroup(
+                groupID: gid,
+                name: "my-crew-\(idx)",
+                epoch: 1,
+                members: [me.member],
+                creatorFingerprint: me.fingerprint
+            )
+            #expect(ctx.groupStore.upsert(ownGroup, key: groupKey))
+            ctx.groupStore.markLocallyParticipated(groupID: gid)
+        }
+        #expect(ctx.groupStore.groups.count == 56)
+
+        // Four spammers each send 3 unsolicited invites: 2 accepted per spammer,
+        // filling all 8 unsolicited slots AND hitting the 64-group store cap.
+        let spammers = (0..<4).map { TestIdentity(seed: UInt8(0x80 + $0), nickname: "spammer\($0)") }
+        var spamGroupIDsByCreator: [String: [Data]] = [:]
+        for (sIdx, spammer) in spammers.enumerated() {
+            ctx.fingerprintsByPeerID[spammer.peerID] = spammer.fingerprint
+            for gIdx in 0..<3 {
+                var gid = Data(repeating: 0x00, count: BitchatGroup.groupIDLength)
+                gid[0] = 0x90
+                gid[1] = UInt8(sIdx * 10 + gIdx)
+                let group = BitchatGroup(
+                    groupID: gid,
+                    name: "spam-\(sIdx)-\(gIdx)",
+                    epoch: 1,
+                    members: [spammer.member, me.member],
+                    creatorFingerprint: spammer.fingerprint
+                )
+                let encoded = try #require(GroupStatePayload.makeSigned(group: group, key: groupKey, sign: spammer.sign)?.encode())
+                coord.handleGroupInvitePayload(from: spammer.peerID, payload: encoded)
+                if gIdx < BitchatGroup.maxUnsolicitedGroupsPerCreator {
+                    spamGroupIDsByCreator[spammer.fingerprint, default: []].append(gid)
+                }
+            }
+        }
+        #expect(ctx.groupStore.groups.count == BitchatGroup.maxGroups)
+
+        // While all 8 unsolicited slots and all 64 store slots are full,
+        // a legitimate friend's invite is dropped.
+        let friend = TestIdentity(seed: 0xF1, nickname: "friend")
+        ctx.fingerprintsByPeerID[friend.peerID] = friend.fingerprint
+        let friendGroupID = Data(repeating: 0xF2, count: BitchatGroup.groupIDLength)
+        let friendGroup = BitchatGroup(
+            groupID: friendGroupID,
+            name: "real-friends",
+            epoch: 1,
+            members: [friend.member, me.member],
+            creatorFingerprint: friend.fingerprint
+        )
+        let friendInvite = try #require(GroupStatePayload.makeSigned(group: friendGroup, key: groupKey, sign: friend.sign)?.encode())
+        coord.handleGroupInvitePayload(from: friend.peerID, payload: friendInvite)
+        #expect(ctx.groupStore.group(withID: friendGroupID) == nil)
+
+        // Open one spam group chat to verify teardown closes an open spam thread
+        // and clears private chat + media state without sending any network packet.
+        let firstSpammer = spammers[0]
+        let firstSpamIDs = try #require(spamGroupIDsByCreator[firstSpammer.fingerprint])
+        let openSpamPeerID = PeerID(groupID: firstSpamIDs[0])
+        ctx.selectedPrivateChatPeer = openSpamPeerID
+        ctx.clearRecordedEffects()
+
+        ctx.blockedFingerprints.insert(firstSpammer.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(Set(removed.map(\.groupID)) == Set(firstSpamIDs))
+        #expect(ctx.groupStore.groups.count == BitchatGroup.maxGroups - 2)
+        #expect(ctx.endPrivateChatCount == 1)
+        #expect(Set(ctx.removedPrivateChats) == Set(firstSpamIDs.map(PeerID.init(groupID:))))
+        #expect(Set(ctx.cancelledOutgoingMediaPeers) == Set(firstSpamIDs.map(PeerID.init(groupID:))))
+        #expect(ctx.meshKeyUpdates.isEmpty)
+        #expect(ctx.confirmedNostrSends.isEmpty)
+        #expect(ctx.systemMessages.isEmpty)
+
+        // Tombstones block delayed epoch-1 replays even if the spammer is later unblocked.
+        for gid in firstSpamIDs {
+            #expect(ctx.groupStore.isRemoved(groupID: gid, throughEpoch: 1))
+        }
+
+        // Now the friend's invite succeeds because both unsolicited and total slots were freed.
+        coord.handleGroupInvitePayload(from: friend.peerID, payload: friendInvite)
+        #expect(ctx.groupStore.group(withID: friendGroupID)?.name == "real-friends")
+    }
+
+    @Test
+    func blockingCoAdminInviterFreesUnsolicitedGroupsCreatedUnderOtherFounders() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        let coAdminSpammer = TestIdentity(seed: 0xC9, nickname: "coadmin")
+        ctx.fingerprintsByPeerID[coAdminSpammer.peerID] = coAdminSpammer.fingerprint
+
+        for idx in 0..<3 {
+            let fakeFounder = TestIdentity(seed: UInt8(0xD0 + idx), nickname: "founder\(idx)")
+            let gid = Data(repeating: UInt8(0xE0 + idx), count: BitchatGroup.groupIDLength)
+            let group = BitchatGroup(
+                groupID: gid,
+                name: "coadmin-spam-\(idx)",
+                epoch: 1,
+                members: [fakeFounder.member, coAdminSpammer.member, me.member],
+                creatorFingerprint: fakeFounder.fingerprint,
+                adminFingerprints: [fakeFounder.fingerprint, coAdminSpammer.fingerprint]
+            )
+            let encoded = try #require(GroupStatePayload.makeSigned(
+                group: group,
+                key: groupKey,
+                signerFingerprint: coAdminSpammer.fingerprint,
+                sign: coAdminSpammer.sign
+            )?.encode())
+            coord.handleGroupInvitePayload(from: coAdminSpammer.peerID, payload: encoded)
+        }
+
+        // Quota caps the co-admin inviter at 2 unsolicited groups despite distinct founders.
+        #expect(ctx.groupStore.groups.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+
+        // Blocking the co-admin inviter leaves both unsolicited groups cleanly.
+        ctx.blockedFingerprints.insert(coAdminSpammer.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        #expect(ctx.groupStore.groups.isEmpty)
+    }
+
+    @Test
+    func blockingCreatorPreservesParticipatedGroupAndDropsBlockedCreatorTraffic() throws {
+        let coAdmin = TestIdentity(seed: 0xB5, nickname: "coadmin")
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        ctx.fingerprintsByPeerID[coAdmin.peerID] = coAdmin.fingerprint
+
+        // Creator invites us to two groups: one we participate in, one we never touch.
+        let activeGroup = BitchatGroup(
+            groupID: groupID,
+            name: "active-crew",
+            epoch: 1,
+            members: [creator.member, coAdmin.member, member.member, me.member],
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: [creator.fingerprint, coAdmin.fingerprint]
+        )
+        let activeInvite = try #require(GroupStatePayload.makeSigned(group: activeGroup, key: groupKey, sign: creator.sign)?.encode())
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: activeInvite)
+
+        let unsolicitedID = Data(repeating: 0x7B, count: BitchatGroup.groupIDLength)
+        let unsolicitedGroup = BitchatGroup(
+            groupID: unsolicitedID,
+            name: "unsolicited-spam",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        let unsolicitedInvite = try #require(GroupStatePayload.makeSigned(group: unsolicitedGroup, key: groupKey, sign: creator.sign)?.encode())
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: unsolicitedInvite)
+
+        // Participate in `active-crew` by sending a message.
+        coord.sendGroupMessage("count me in", to: activeGroup.peerID)
+        #expect(ctx.groupStore.isLocallyParticipated(groupID: activeGroup.groupID))
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: unsolicitedID))
+
+        // Block creator: unsolicited group is removed, participated group stays intact!
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.map(\.groupID) == [unsolicitedID])
+        #expect(ctx.groupStore.group(withID: unsolicitedID) == nil)
+        #expect(ctx.groupStore.group(withID: activeGroup.groupID) != nil)
+
+        // Inside the kept active group, messages and state updates from the blocked creator
+        // are dropped, while unblocked members and co-admins continue normally.
+        let blockedMsg = try GroupCrypto.sealMessage(
+            content: "from blocked creator",
+            messageID: "blocked-creator-msg",
+            senderNickname: creator.nickname,
+            senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: activeGroup.groupID,
+            epoch: 1,
+            key: groupKey,
+            sign: creator.sign
+        )
+        coord.handleGroupMessagePayload(blockedMsg, timestamp: Date())
+        #expect(!ctx.privateMessages(for: activeGroup.peerID).contains { $0.id == "blocked-creator-msg" })
+
+        let allowedMsg = try GroupCrypto.sealMessage(
+            content: "from unblocked member",
+            messageID: "allowed-member-msg",
+            senderNickname: member.nickname,
+            senderSigningKey: member.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: activeGroup.groupID,
+            epoch: 1,
+            key: groupKey,
+            sign: member.sign
+        )
+        coord.handleGroupMessagePayload(allowedMsg, timestamp: Date())
+        #expect(ctx.privateMessages(for: activeGroup.peerID).contains { $0.id == "allowed-member-msg" })
+
+        // Blocked creator's eviction attempt is dropped; co-admin rotation still applies.
+        let blockedEviction = try #require(GroupStatePayload.makeSigned(
+            group: BitchatGroup(
+                groupID: activeGroup.groupID,
+                name: "active-crew",
+                epoch: 2,
+                members: [creator.member, coAdmin.member, member.member],
+                creatorFingerprint: creator.fingerprint,
+                adminFingerprints: [creator.fingerprint, coAdmin.fingerprint]
+            ),
+            key: Data(count: BitchatGroup.keyLength),
+            sign: creator.sign
+        )?.encode())
+        coord.handleGroupKeyUpdatePayload(from: creator.peerID, payload: blockedEviction)
+        #expect(ctx.groupStore.group(withID: activeGroup.groupID)?.epoch == 1)
+
+        let rotatedKey = Data(repeating: 0x6D, count: BitchatGroup.keyLength)
+        let coAdminRotation = try #require(GroupStatePayload.makeSigned(
+            group: BitchatGroup(
+                groupID: activeGroup.groupID,
+                name: "active-crew",
+                epoch: 2,
+                members: [creator.member, coAdmin.member, member.member, me.member],
+                creatorFingerprint: creator.fingerprint,
+                adminFingerprints: [creator.fingerprint, coAdmin.fingerprint]
+            ),
+            key: rotatedKey,
+            signerFingerprint: coAdmin.fingerprint,
+            sign: coAdmin.sign
+        )?.encode())
+        coord.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: coAdminRotation)
+        #expect(ctx.groupStore.group(withID: activeGroup.groupID)?.epoch == 2)
+        #expect(ctx.groupStore.key(forGroupID: activeGroup.groupID) == rotatedKey)
+    }
+
+    @Test
+    func coAdminInviteSpoofingLocalUserAsCreatorIsRemovedAndFreesQuotaOnBlock() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        let coAdminSpammer = TestIdentity(seed: 0xCA, nickname: "spoofadmin")
+        ctx.fingerprintsByPeerID[coAdminSpammer.peerID] = coAdminSpammer.fingerprint
+
+        // Spammer lists `me` as `creatorFingerprint` and themselves as co-admin signer.
+        for idx in 0..<3 {
+            let gid = Data(repeating: UInt8(0xB0 + idx), count: BitchatGroup.groupIDLength)
+            let spoofed = BitchatGroup(
+                groupID: gid,
+                name: "spoof-me-\(idx)",
+                epoch: 1,
+                members: [me.member, coAdminSpammer.member],
+                creatorFingerprint: me.fingerprint,
+                adminFingerprints: [me.fingerprint, coAdminSpammer.fingerprint]
+            )
+            let encoded = try #require(GroupStatePayload.makeSigned(
+                group: spoofed,
+                key: groupKey,
+                signerFingerprint: coAdminSpammer.fingerprint,
+                sign: coAdminSpammer.sign
+            )?.encode())
+            coord.handleGroupInvitePayload(from: coAdminSpammer.peerID, payload: encoded)
+        }
+
+        // Still capped at 2 unsolicited groups, with the real inviter pinned.
+        #expect(ctx.groupStore.groups.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        for group in ctx.groupStore.groups {
+            #expect(group.creatorFingerprint == me.fingerprint)
+            #expect(!ctx.groupStore.isLocallyParticipated(groupID: group.groupID))
+            #expect(ctx.groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID) == coAdminSpammer.fingerprint)
+        }
+
+        // Blocking the co-admin inviter must remove the spoofed groups and free their slots.
+        ctx.blockedFingerprints.insert(coAdminSpammer.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        #expect(ctx.groupStore.groups.isEmpty)
+    }
+
+    @Test
+    func unflaggedGroupWithPriorLocalMessagePromotesToParticipatedAndSurvivesFounderBlock() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+
+        // Simulate a pre-upgrade group missing `locallyParticipatedGroupIDs`
+        // where chat history already holds an outgoing message from `me`.
+        let legacyActive = BitchatGroup(
+            groupID: groupID,
+            name: "upgraded-crew",
+            epoch: 2,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(ctx.groupStore.upsert(legacyActive, key: groupKey))
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: groupID))
+
+        let priorOutgoing = BitchatMessage(
+            id: "legacy-local-1",
+            sender: ctx.nickname,
+            content: "[voice] voice_0102030405060708.m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: legacyActive.name,
+            senderPeerID: ctx.myPeerID,
+            deliveryStatus: .sent
+        )
+        #expect(ctx.appendPrivateMessage(priorOutgoing, to: legacyActive.peerID))
+
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.isEmpty)
+        #expect(ctx.groupStore.isLocallyParticipated(groupID: groupID))
+        #expect(ctx.groupStore.group(withID: groupID) == legacyActive)
+        #expect(ctx.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
+    @Test
+    func spoofedRosterSelfImpersonationAndPrefixCollisionDoNotInferParticipation() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        // Second attacker key whose roster fingerprint shares our 16-hex short peer ID.
+        let prefixColliderKey = Curve25519.Signing.PrivateKey()
+        let collidingFingerprint = String(me.fingerprint.prefix(16)) + String(repeating: "f", count: 48)
+        let prefixCollideMember = GroupMember(
+            fingerprint: collidingFingerprint,
+            signingKey: prefixColliderKey.publicKey.rawRepresentation,
+            nickname: me.nickname
+        )
+
+        let forgedGroup = BitchatGroup(
+            groupID: groupID,
+            name: "forged-roster",
+            epoch: 1,
+            members: [
+                creator.member,
+                me.impersonated(by: attacker),
+                prefixCollideMember
+            ],
+            creatorFingerprint: creator.fingerprint
+        )
+        let invite = try #require(GroupStatePayload.makeSigned(group: forgedGroup, key: groupKey, sign: creator.sign)?.encode())
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        #expect(ctx.groupStore.group(withID: groupID) != nil)
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: groupID))
+
+        // 1. Exact self-fingerprint impersonation under a foreign signing key is dropped on ingest.
+        let exactFingerprintForgery = try GroupCrypto.sealMessage(
+            content: "spoofed exact fingerprint",
+            messageID: "forged-exact-1",
+            senderNickname: me.nickname,
+            senderSigningKey: attacker.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: groupID,
+            epoch: 1,
+            key: groupKey,
+            sign: attacker.sign
+        )
+        coord.handleGroupMessagePayload(exactFingerprintForgery, timestamp: Date())
+        #expect(ctx.privateMessages(for: forgedGroup.peerID).isEmpty)
+
+        // 2. Prefix-colliding roster entry produces `senderPeerID == me.peerID` on an inbound
+        //    message, yet lacks local send provenance so it must never promote participation.
+        let prefixCollisionForgery = try GroupCrypto.sealMessage(
+            content: "spoofed short peer ID",
+            messageID: "forged-prefix-1",
+            senderNickname: me.nickname,
+            senderSigningKey: prefixColliderKey.publicKey.rawRepresentation,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            groupID: groupID,
+            epoch: 1,
+            key: groupKey,
+            sign: { try? prefixColliderKey.signature(for: $0) }
+        )
+        coord.handleGroupMessagePayload(prefixCollisionForgery, timestamp: Date())
+        let storedInbound = try #require(ctx.privateMessages(for: forgedGroup.peerID).first)
+        #expect(storedInbound.senderPeerID == ctx.myPeerID)
+        #expect(storedInbound.deliveryStatus == .sending)
+
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.map(\.groupID) == [groupID])
+        #expect(!ctx.groupStore.isLocallyParticipated(groupID: groupID))
+        #expect(ctx.groupStore.groups.isEmpty)
+    }
+
+    @Test
+    func deferredPrivateHistoryRestorePreservesLegacyParticipatedGroupAndPrunesUnsolicited() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        ctx.isPrivateHistoryReadyForGroupPruning = false
+        let coord = ChatGroupCoordinator(context: ctx)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        let legacyVoiceID = Data(repeating: 0x61, count: BitchatGroup.groupIDLength)
+        let legacyVoiceKey = Data(repeating: 0x62, count: BitchatGroup.keyLength)
+        let legacyVoiceGroup = BitchatGroup(
+            groupID: legacyVoiceID,
+            name: "legacy-ptt",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(ctx.groupStore.upsert(legacyVoiceGroup, key: legacyVoiceKey))
+
+        let spamID = Data(repeating: 0x63, count: BitchatGroup.groupIDLength)
+        let spamKey = Data(repeating: 0x64, count: BitchatGroup.keyLength)
+        let spamGroup = BitchatGroup(
+            groupID: spamID,
+            name: "unsolicited-spam",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        let spamInvite = try #require(GroupStatePayload.makeSigned(group: spamGroup, key: spamKey, sign: creator.sign)?.encode())
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: spamInvite)
+
+        // Blocking while private history is still restoring must defer destructive pruning.
+        ctx.blockedFingerprints.insert(creator.fingerprint)
+        #expect(coord.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        #expect(ctx.groupStore.group(withID: legacyVoiceID) != nil)
+        #expect(ctx.groupStore.key(forGroupID: legacyVoiceID) == legacyVoiceKey)
+        #expect(ctx.groupStore.group(withID: spamID) != nil)
+
+        // History restore finishes and merges a pre-upgrade outgoing BLE PTT voice message.
+        let restoredVoice = BitchatMessage(
+            id: "restored-ptt-1",
+            sender: ctx.nickname,
+            content: "[voice] voice_fedcba9876543210.m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: legacyVoiceGroup.name,
+            senderPeerID: ctx.myPeerID,
+            deliveryStatus: .sent
+        )
+        #expect(ctx.appendPrivateMessage(restoredVoice, to: legacyVoiceGroup.peerID))
+        ctx.isPrivateHistoryReadyForGroupPruning = true
+
+        let removed = coord.leaveUnsolicitedGroupsFromBlockedPeers()
+        #expect(removed.map(\.groupID) == [spamID])
+        #expect(ctx.groupStore.isLocallyParticipated(groupID: legacyVoiceID))
+        #expect(ctx.groupStore.group(withID: legacyVoiceID) == legacyVoiceGroup)
+        #expect(ctx.groupStore.key(forGroupID: legacyVoiceID) == legacyVoiceKey)
+        #expect(ctx.groupStore.group(withID: spamID) == nil)
+        #expect(ctx.groupStore.key(forGroupID: spamID) == nil)
+    }
+
+    @Test
+    func lockedGroupStorePruneDoesNotTriggerAsyncDiskReadsAndPendingLoadCoalesces() async throws {
+        let keychain = MockKeychain()
+        let suiteName = "locked-prune-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true)
+            .appendingPathComponent("groups.json")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        // Write a persisted group on disk, then simulate a locked-Keychain launch.
+        let writer = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        let spamGroup = BitchatGroup(
+            groupID: groupID,
+            name: "locked-spam",
+            epoch: 1,
+            members: [creator.member, me.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(writer.upsert(spamGroup, key: groupKey, isUnsolicitedInvite: true))
+        AppSupportFileStore.drainPendingWrites()
+
+        var asyncReadCount = 0
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = ["groupStoreEncryptionKey"]
+        let lockedStore = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: true,
+            readRosterAsync: { completion in
+                asyncReadCount += 1
+                completion(.success(nil))
+            }
+        )
+        #expect(lockedStore.isInitialLoadSettled)
+        #expect(!lockedStore.hasCompleteRosterState)
+
+        let lockedCtx = MockChatGroupContext(identity: me, groupStore: lockedStore)
+        lockedCtx.blockedFingerprints.insert(creator.fingerprint)
+        let lockedCoord = ChatGroupCoordinator(context: lockedCtx)
+        for _ in 0..<5 {
+            #expect(lockedCoord.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        }
+        // Must NEVER spawn background roster reads while Keychain is locked.
+        #expect(asyncReadCount == 0)
+
+        // While initial async load IS pending, repeated prune requests coalesce
+        // onto the single in-flight read and prune once it settles.
+        keychain.simulatedReadError = nil
+        keychain.simulatedReadErrorKeys = nil
+        var pendingCompletion: GroupStore.RosterReadCompletion?
+        var pendingReadCalls = 0
+        let pendingStore = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: false,
+            readRosterAsync: { completion in
+                pendingReadCalls += 1
+                pendingCompletion = completion
+            }
+        )
+        #expect(!pendingStore.isInitialLoadSettled)
+        #expect(pendingReadCalls == 1)
+
+        let pendingCtx = MockChatGroupContext(identity: me, groupStore: pendingStore)
+        pendingCtx.blockedFingerprints.insert(creator.fingerprint)
+        let pendingCoord = ChatGroupCoordinator(context: pendingCtx)
+        for _ in 0..<5 {
+            #expect(pendingCoord.leaveUnsolicitedGroupsFromBlockedPeers().isEmpty)
+        }
+        #expect(pendingReadCalls == 1)
+
+        let rawOnDisk = try Data(contentsOf: fileURL)
+        pendingCompletion?(.success(rawOnDisk))
+        let prunedAfterSettle = await TestHelpers.waitUntil {
+            pendingStore.isInitialLoadSettled && pendingStore.groups.isEmpty
+        }
+        #expect(prunedAfterSettle)
+        #expect(pendingReadCalls == 1)
     }
 }

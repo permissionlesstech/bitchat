@@ -378,6 +378,16 @@ extension ChatViewModel {
         let removedMessages = privateMessages(for: peerID)
         conversations.removeConversation(.directPeer(peerID))
         cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
+        if peerID.isGroup {
+            cleanupLocalBLEMedia(in: removedMessages)
+            encryptedHistoryStore.setTimer(.off, for: peerID)
+            InboxPinnedChats.unpin(peerID.id)
+            InboxMutedChats.unmute(peerID.id)
+            if userDefaults !== UserDefaults.standard {
+                InboxPinnedChats.unpin(peerID.id, in: userDefaults)
+                InboxMutedChats.unmute(peerID.id, in: userDefaults)
+            }
+        }
     }
 
     /// Deletes cached decrypted remote-media files for `removedMessages` whose

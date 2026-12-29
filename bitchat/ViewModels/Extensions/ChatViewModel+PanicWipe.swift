@@ -191,6 +191,7 @@ extension ChatViewModel {
         historyPersistTask = nil
         expirationSweepTask?.cancel()
         expirationSweepTask = nil
+        isInitialPrivateHistoryRestorePending = false
         encryptedHistoryStore.wipe()
         PrivacyModeSettings.resetForPanic(in: userDefaults)
         messageRouter.wipeOutbox()

@@ -219,6 +219,7 @@ extension ChatViewModel {
         }
         updateEncryptionStatusForPeers()
         vouchCoordinator.vouchToConnectedVerifiedPeers()
+        _ = groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers()
         syncDirectNostrRoutes()
         notifyPeerTrustChanged()
     }

@@ -20,6 +20,9 @@ protocol ChatGroupContext: AnyObject {
     var isStealthMode: Bool { get }
     var groupStore: GroupStore { get }
     var groupOutboxStore: GroupOutboxStore? { get }
+    /// True once persisted private-chat history restoration has settled so
+    /// legacy group participation checks see any saved local sends.
+    var isPrivateHistoryReadyForGroupPruning: Bool { get }
 
     /// Fingerprint of our own Noise static identity key.
     func myNoiseFingerprint() -> String
@@ -54,6 +57,8 @@ protocol ChatGroupContext: AnyObject {
     func knownSigningKey(forFingerprint fingerprint: String) -> Data?
     /// Whether the user has blocked the identity with this Noise fingerprint.
     func isFingerprintBlocked(_ fingerprint: String) -> Bool
+    /// Whether the user has blocked this 64-hex Nostr public key.
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool
 
     // MARK: Transport
     func isNostrDMRelayConnected() -> Bool
@@ -80,6 +85,9 @@ protocol ChatGroupContext: AnyObject {
 
     // MARK: Conversation intents (group chats are direct-keyed)
     func privateMessages(for peerID: PeerID) -> [BitchatMessage]
+    /// True when `messageID` is tracked locally as an active outgoing send for
+    /// `groupPeerID` (durable group outbox or outgoing media transfer).
+    func hasPendingLocalGroupSend(messageID: String, in groupPeerID: PeerID) -> Bool
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
@@ -132,6 +140,13 @@ extension ChatGroupContext {
         markPrivateChatUnread(peerID)
     }
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
+    func hasPendingLocalGroupSend(messageID: String, in groupPeerID: PeerID) -> Bool {
+        guard let groupID = groupPeerID.groupIDData else { return false }
+        return groupOutboxStore?.entries.contains {
+            $0.groupID == groupID && $0.messageID == messageID
+        } ?? false
+    }
+    var isPrivateHistoryReadyForGroupPruning: Bool { true }
     func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
     }
@@ -146,6 +161,7 @@ extension ChatGroupContext {
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
     func knownSigningKey(forFingerprint fingerprint: String) -> Data? { nil }
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool { false }
     func isNostrDMRelayConnected() -> Bool { true }
     func sendGroupStateViaNostrConfirmed(
         _ payload: Data,
@@ -316,7 +332,39 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func isFingerprintBlocked(_ fingerprint: String) -> Bool {
-        identityManager.isBlocked(fingerprint: fingerprint)
+        guard !fingerprint.isEmpty else { return false }
+        if identityManager.isBlocked(fingerprint: fingerprint)
+            || identityManager.getSocialIdentity(for: fingerprint)?.isBlocked == true {
+            return true
+        }
+        let blockedNostr = identityManager.getBlockedNostrPubkeys()
+        guard !blockedNostr.isEmpty else { return false }
+        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey),
+           blockedNostr.contains(hex) {
+            return true
+        }
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex),
+           blockedNostr.contains(hex) {
+            return true
+        }
+        let shortID = PeerID(str: String(fingerprint.prefix(16)))
+        if let authenticatedSigningKey = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+            .first(where: { $0.fingerprint == fingerprint })?.signingPublicKey {
+            for bindings in groupStore.verifiedMemberBindingsByGroupID.values {
+                if let binding = bindings[fingerprint],
+                   binding.signingKey == authenticatedSigningKey,
+                   blockedNostr.contains(binding.nostrPubkeyHex) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool {
+        identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
     }
 
     /// Group state rides both the mesh's Noise sessions and Nostr gift-wraps.
@@ -386,6 +434,23 @@ extension ChatViewModel: ChatGroupContext {
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
         _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
+    }
+
+    var isPrivateHistoryReadyForGroupPruning: Bool {
+        !isInitialPrivateHistoryRestorePending
+            && !isRestoringPersistedHistory
+            && !encryptedHistoryStore.isLoadInFlight
+            && !encryptedHistoryStore.hasPendingProtectedDataLoad
+    }
+
+    func hasPendingLocalGroupSend(messageID: String, in groupPeerID: PeerID) -> Bool {
+        if let groupID = groupPeerID.groupIDData,
+           groupOutboxStore?.entries.contains(where: {
+               $0.groupID == groupID && $0.messageID == messageID
+           }) == true {
+            return true
+        }
+        return mediaTransferCoordinator.messageIDToTransferId[messageID] != nil
     }
 
     func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {

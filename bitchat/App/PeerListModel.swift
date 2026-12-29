@@ -549,7 +549,14 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        let expectedManagerID = ObjectIdentifier(chatViewModel.identityManager as AnyObject)
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .filter { notification in
+                guard let senderID = notification.userInfo?[SecureIdentityStateManager.managerIDUserInfoKey] as? ObjectIdentifier else {
+                    return true
+                }
+                return senderID == expectedManagerID
+            }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.groupInviteCandidateRevision &+= 1

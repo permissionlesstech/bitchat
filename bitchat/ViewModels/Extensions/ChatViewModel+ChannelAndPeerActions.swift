@@ -198,8 +198,50 @@ extension ChatViewModel {
     }
 
     @MainActor
+    func pruneUnsolicitedGroupsFromBlockedPeers() {
+        guard !groupStore.isInitialLoadSettled || !groupStore.groups.isEmpty else { return }
+        let removed = groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers()
+        if !removed.isEmpty {
+            syncDirectNostrRoutes()
+        }
+    }
+
+    @MainActor
     private func setMeshPeerBlocked(_ peerID: PeerID, blocked: Bool, displayName: String) {
-        guard let fingerprint = unifiedPeerService.setBlocked(peerID, blocked: blocked) else {
+        let resolvedFingerprint: String?
+        if let direct = unifiedPeerService.setBlocked(peerID, blocked: blocked) {
+            resolvedFingerprint = direct
+        } else if let fallbackFP = resolvePeerFingerprint(for: peerID) {
+            if blocked {
+                let fallbackNoiseKey = CommandProcessor.fallbackNoiseKey(
+                    for: peerID,
+                    fingerprint: fallbackFP,
+                    identityManager: identityManager
+                )
+                CommandProcessor.markIdentityBlockedAndClearFavorites(
+                    fingerprint: fallbackFP,
+                    nickname: displayName,
+                    fallbackNoiseKey: fallbackNoiseKey,
+                    identityManager: identityManager
+                ) { [messageRouter] noiseKey in
+                    messageRouter.cancelPendingFavoriteNotification(for: PeerID(hexData: noiseKey))
+                    messageRouter.cancelPendingFavoriteNotification(for: PeerID(publicKey: noiseKey))
+                }
+                (meshService as? MeshPublicArchiving)?.purgeArchivedPublicMessages(from: peerID)
+            } else {
+                CommandProcessor.unblockIdentityAndAssociatedNostr(
+                    fingerprint: fallbackFP,
+                    identityManager: identityManager
+                ) {
+                    identityManager.setBlocked(fallbackFP, isBlocked: false)
+                }
+            }
+            unifiedPeerService.refreshPeers()
+            resolvedFingerprint = fallbackFP
+        } else {
+            resolvedFingerprint = nil
+        }
+        guard let fingerprint = resolvedFingerprint else {
             addCommandOutput(
                 String(
                     format: String(
@@ -215,6 +257,7 @@ extension ChatViewModel {
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
             handleTriBandPeerBlocked(peerID)
+            _ = groupCoordinator.leaveUnsolicitedGroupsFromBlockedPeers()
         }
         syncDirectNostrRoutes()
         addCommandOutput(
@@ -422,7 +465,8 @@ extension ChatViewModel {
         let myFingerprint = myNoiseFingerprint()
         return groupStore.groups.contains { group in
             guard group.members.count > 1 else { return false }
-            if group.creatorFingerprint == myFingerprint
+            if (group.creatorFingerprint == myFingerprint
+                && groupStore.unsolicitedInviterFingerprint(forGroupID: group.groupID) == nil)
                 || groupStore.isLocallyParticipated(groupID: group.groupID) {
                 return true
             }

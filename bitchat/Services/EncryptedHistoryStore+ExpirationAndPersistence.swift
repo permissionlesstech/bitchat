@@ -500,6 +500,7 @@ extension EncryptedHistoryStore {
             return nil
         case .unavailable:
             loadUnavailable = true
+            hasPendingProtectedDataLoad = true
             SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
             return nil
         }
