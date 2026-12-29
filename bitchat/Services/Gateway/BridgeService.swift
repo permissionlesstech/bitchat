@@ -294,16 +294,26 @@ final class BridgeService {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
-        self.privacyModeCancellable = notificationCenter
+        self.privacyModeCancellable = Self.subscribePrivacyModeChanges(
+            center: notificationCenter,
+            service: self
+        )
+    }
+
+    private nonisolated static func subscribePrivacyModeChanges(
+        center: NotificationCenter,
+        service: BridgeService
+    ) -> AnyCancellable {
+        center
             .publisher(for: PrivacyModeSettings.didChangeNotification)
-            .sink { [weak self] _ in
+            .sink { [weak service] _ in
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.syncWithPrivacyMode()
+                        service?.syncWithPrivacyMode()
                     }
                 } else {
-                    Task { @MainActor [weak self] in
-                        self?.syncWithPrivacyMode()
+                    Task { @MainActor [weak service] in
+                        service?.syncWithPrivacyMode()
                     }
                 }
             }
