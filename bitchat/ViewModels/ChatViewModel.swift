@@ -524,7 +524,9 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
     @ObservationIgnored var isRestoringPersistedHistory = false
-    @ObservationIgnored var isInitialPrivateHistoryRestorePending = false
+    /// Observed, because the identity store waits for the first restore to
+    /// end, and a read that was cancelled ends it without any other change.
+    var isInitialPrivateHistoryRestorePending = false
     /// Generation counter bumped whenever private history or its companion state
     /// (read receipts, timers, push-handoff ACKs) mutates, so silent background
     /// wakes with zero changes skip re-sealing the history archive.
@@ -855,9 +857,15 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             guard let self else { return false }
             return self.networkActivationAllowed && self.isNostrActivationAllowed()
         }
+        // Both outboxes follow a chat's RAM-only setting, also when the chat
+        // is known under another routing ID than the one its queue is keyed by.
         self.messageRouter.shouldPersistOutboxForPeer = { [weak self] peerID in
             guard let self else { return false }
-            return self.encryptedHistoryStore.timer(for: peerID) != .ephemeral
+            return !self.isRAMOnlyConversation(for: peerID)
+        }
+        self.groupOutboxStore?.isRAMOnlyGroup = { [weak self] groupID in
+            guard let self else { return true }
+            return self.isRAMOnlyConversation(for: PeerID(groupID: groupID))
         }
 
         // Changes touching the ACTIVE public conversation invalidate the

@@ -52,6 +52,9 @@ protocol ChatGroupContext: AnyObject {
     func currentNostrIdentity() -> NostrIdentity?
     /// Known 64-hex x-only Nostr public key for a peer fingerprint, if any.
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String?
+    /// The Ed25519 signing key this device holds itself for the identity with
+    /// this Noise fingerprint, from that peer's own announce, if any.
+    func knownSigningKey(forFingerprint fingerprint: String) -> Data?
     /// Whether the user has blocked the identity with this Noise fingerprint.
     func isFingerprintBlocked(_ fingerprint: String) -> Bool
     /// Whether the user has blocked this 64-hex Nostr public key.
@@ -62,6 +65,8 @@ protocol ChatGroupContext: AnyObject {
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID)
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID)
     func broadcastGroupMessagePayload(_ payload: Data)
+    /// Sends group state, which carries the group key, to `member.nostrPubkeyHex`.
+    /// The caller sets that to `keyDeliveryNostrPubkeyHex(for:inGroup:)`.
     func sendGroupStateViaNostrConfirmed(
         _ payload: Data,
         kind: GroupStore.PendingKeyDelivery.Kind,
@@ -106,12 +111,29 @@ extension ChatGroupContext {
     /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
     /// local favorites first, then creator-distributed or message-learned
     /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
-    /// both always agree on whether a member is Nostr-routable.
+    /// both always agree on whether a member is Nostr-routable. It routes
+    /// sealed group messages only: the group key goes to
+    /// `keyDeliveryNostrPubkeyHex(for:inGroup:)`.
     func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
         if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
             return known
         }
         return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
+    /// The Nostr key that may be sent the group key for `member`. Any admin
+    /// writes the roster, so the Nostr key in a roster entry is not enough:
+    /// an admin could put its own key there and keep receiving the group key
+    /// after it is removed. A key counts when this device maps it to the
+    /// member itself, or when the member proved it with its signing key. An
+    /// admin writes the roster's signing keys too, so a proof counts only
+    /// when this device holds the same signing key for the member's identity.
+    func keyDeliveryNostrPubkeyHex(for member: GroupMember, inGroup groupID: Data) -> String? {
+        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
+            return known
+        }
+        guard knownSigningKey(forFingerprint: member.fingerprint) == member.signingKey else { return nil }
+        return groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: member)
     }
 
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
@@ -138,6 +160,7 @@ extension ChatGroupContext {
     func myNostrPubkeyHex() -> String? { nil }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
+    func knownSigningKey(forFingerprint fingerprint: String) -> Data? { nil }
     func isNostrPubkeyBlocked(_ pubkeyHexLowercased: String) -> Bool { false }
     func isNostrDMRelayConnected() -> Bool { true }
     func sendGroupStateViaNostrConfirmed(
@@ -291,6 +314,13 @@ extension ChatViewModel: ChatGroupContext {
         return fallbackHex
     }
 
+    func knownSigningKey(forFingerprint fingerprint: String) -> Data? {
+        let shortID = PeerID(str: String(fingerprint.prefix(16)))
+        return identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+            .first { $0.fingerprint == fingerprint }?
+            .signingPublicKey
+    }
+
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? {
         fullNostrHex(forSenderPeerID: peerID)
     }
@@ -361,7 +391,7 @@ extension ChatViewModel: ChatGroupContext {
         guard networkActivationAllowed,
               isNostrActivationAllowed(),
               let transport = messageRouter.nostrTransport,
-              let recipientHex = resolvedNostrPubkeyHex(for: member) else {
+              let recipientHex = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex) else {
             completion(false)
             return
         }
