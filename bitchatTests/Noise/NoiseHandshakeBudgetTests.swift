@@ -248,7 +248,7 @@ struct NoiseHandshakeBudgetTests {
                 link: relayLink
             )
         }
-        mesh.pump()
+        settleIngestedFrames(at: victim, in: mesh)
 
         // The work is bounded: one link gets only so many answers a minute,
         // and a refused packet starts nothing.
@@ -460,13 +460,6 @@ struct NoiseHandshakeBudgetTests {
                 ttl: 3
             )
         }
-        // A handshake frame takes two turns of the engine: one that
-        // attributes it to its link and one that processes it.
-        func settleIngestedFrames() {
-            victim.service._test_fenceEngine()
-            victim.service._test_fenceEngine()
-            mesh.pump()
-        }
 
         // Invented senders use up what the relay link may start in a minute.
         for index in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
@@ -475,7 +468,7 @@ struct NoiseHandshakeBudgetTests {
                 link: relayLink
             )
         }
-        settleIngestedFrames()
+        settleIngestedFrames(at: victim, in: mesh)
 
         // The victim starts a handshake with the far peer while the far peer
         // is out of range, so the handshake stays in flight. The victim also
@@ -511,7 +504,7 @@ struct NoiseHandshakeBudgetTests {
                 link: relayLink
             )
         }
-        settleIngestedFrames()
+        settleIngestedFrames(at: victim, in: mesh)
         #expect(victimNoise.hasSession(with: farID))
         #expect(!victimNoise.hasEstablishedSession(with: farID))
         // A retry is on record from the moment it is asked for, before
@@ -538,6 +531,16 @@ struct NoiseHandshakeBudgetTests {
     // MARK: - Helpers
 
     private static let inventedSenderPrefix = Data(repeating: 0xA0, count: 6)
+
+    /// Waits until `node` has processed the handshake frames that a test gave
+    /// it directly. Such a frame takes two turns of the engine: one that
+    /// attributes it to its link and one that processes it. `pump` alone waits
+    /// for only one turn when no packet is on its way.
+    private func settleIngestedFrames(at node: SimulatedMesh.Node, in mesh: SimulatedMesh) {
+        node.service._test_fenceEngine()
+        node.service._test_fenceEngine()
+        mesh.pump()
+    }
 
     /// Spends everything `ingress` may start in a minute at `service`, with
     /// initiations from invented senders.
