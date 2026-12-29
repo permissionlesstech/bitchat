@@ -659,9 +659,22 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// session may already be established while a replacement is only on
     /// message one, so callers must not infer candidate completion from the
     /// peer-level session table.
+    ///
+    /// `authorizeResponder` runs once, before any session state changes, and
+    /// only when the message makes this manager answer as a responder or plan
+    /// a handshake of its own. A message that is ignored or that continues a
+    /// handshake in flight never reaches it.
+    ///
+    /// `authorizeEndingHandshakeInFlight` runs when a message for a handshake
+    /// in flight did not authenticate, before that ends the handshake or
+    /// starts a recovery. If it throws, the handshake is put back exactly as
+    /// the message found it and keeps waiting, and the error is rethrown. A
+    /// message that completes the handshake never reaches it.
     func handleIncomingHandshakeWithResult(
         from peerID: PeerID,
-        message: Data
+        message: Data,
+        authorizeResponder: () throws -> Void = {},
+        authorizeEndingHandshakeInFlight: () throws -> Void = {}
     ) throws -> NoiseHandshakeProcessingResult {
         let claimedPeerID = peerID
         let peerID = slotKey(for: claimedPeerID)
@@ -715,6 +728,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                        localPeerID < peerID.toShort(),
                        let established = slots[peerID]?.session,
                        established.isEstablished() {
+                        // The deferred initiation plans a handshake of this
+                        // device, so it is admitted like an answered one.
+                        try authorizeResponder()
                         mutateSlot(for: peerID) { $0.recentOrdinaryInitiatorCompletion = nil }
                         scheduleSuppressedInitiationRecoveryLocked(
                             established,
@@ -740,6 +756,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                         )
                         return (nil, nil)
                     }
+                    // Yielding gives up a local attempt, so admit the
+                    // responder that replaces it first.
+                    try authorizeResponder()
                     yieldedInitiatorShouldRetry =
                         slots[peerID]?.ordinaryInitiatorRetryNotification ?? false
                     didYieldLocalInitiator = true
@@ -751,6 +770,8 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.cancelOrdinaryResponderTimeout()
                     }
                     ordinaryInitiator.reset()
+                } else {
+                    try authorizeResponder()
                 }
             }
 
@@ -825,6 +846,13 @@ final class NoiseSessionManager: @unchecked Sendable {
                 session = newSession
             }
 
+            // Nothing authenticates a message for a handshake in flight
+            // until it completes that handshake. The handshake is recorded
+            // first, so it can be put back if ending it is refused below.
+            var handshakeInFlight = isFreshInitiation
+                ? nil
+                : session.handshakeCheckpoint()
+
             do {
                 if isFreshInitiation,
                    session.role == .responder {
@@ -881,6 +909,8 @@ final class NoiseSessionManager: @unchecked Sendable {
                           authenticatedRemoteKey(remoteKey, matches: claimedPeerID) else {
                         throw NoiseSessionError.peerIdentityMismatch
                     }
+                    // Authenticated: nothing is left to undo.
+                    handshakeInFlight = nil
 
                     let (quarantined, generation) = mutateSlot(for: peerID) { slot -> (QuarantinedTransport?, UUID?) in
                         let quarantined = slot.quarantinedTransport
@@ -906,6 +936,19 @@ final class NoiseSessionManager: @unchecked Sendable {
 
                 return (response, establishedSession)
             } catch {
+                // The message did not authenticate, so its sender is
+                // unknown. Ending the handshake it was aimed at, and the
+                // recovery that may follow, is charged to where the message
+                // arrived. When that is refused, the message has no effect.
+                if let handshakeInFlight {
+                    do {
+                        try authorizeEndingHandshakeInFlight()
+                    } catch let refusal {
+                        session.restoreHandshake(from: handshakeInFlight)
+                        throw refusal
+                    }
+                }
+
                 let isIdentityMismatch =
                     (error as? NoiseSessionError) == .peerIdentityMismatch
 

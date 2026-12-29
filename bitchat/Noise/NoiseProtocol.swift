@@ -625,6 +625,31 @@ final class NoiseHandshakeState {
         // Mix pre-message keys according to pattern
         mixPreMessageKeys()
     }
+
+    private init(copying other: NoiseHandshakeState) {
+        self.role = other.role
+        self.pattern = other.pattern
+        self.keychain = other.keychain
+        self.symmetricState = other.symmetricState.copy()
+        self.localStaticPrivate = other.localStaticPrivate
+        self.localStaticPublic = other.localStaticPublic
+        self.localEphemeralPrivate = other.localEphemeralPrivate
+        self.localEphemeralPublic = other.localEphemeralPublic
+        self.remoteStaticPublic = other.remoteStaticPublic
+        self.remoteEphemeralPublic = other.remoteEphemeralPublic
+        self.messagePatterns = other.messagePatterns
+        self.currentPattern = other.currentPattern
+        self.predeterminedEphemeralKey = other.predeterminedEphemeralKey
+        self.prologueData = other.prologueData
+    }
+
+    /// An independent copy of the handshake as it stands: the transcript,
+    /// both ephemeral keys and the position in the pattern. Processing a
+    /// message on one of the two leaves the other untouched, so a message
+    /// that turns out not to authenticate can be undone.
+    func copy() -> NoiseHandshakeState {
+        NoiseHandshakeState(copying: self)
+    }
     
     private func mixPreMessageKeys() {
         // Mix prologue
