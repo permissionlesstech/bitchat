@@ -6,17 +6,20 @@ struct BLEDirectedRelaySpoolEntry {
     let packet: BitchatPacket
     let enqueuedAt: Date
     let ingressPeerID: PeerID?
+    let isLocallyOriginated: Bool
 
     init(
         recipient: PeerID,
         packet: BitchatPacket,
         enqueuedAt: Date = Date(),
-        ingressPeerID: PeerID? = nil
+        ingressPeerID: PeerID? = nil,
+        isLocallyOriginated: Bool = false
     ) {
         self.recipient = recipient
         self.packet = packet
         self.enqueuedAt = enqueuedAt
         self.ingressPeerID = ingressPeerID
+        self.isLocallyOriginated = isLocallyOriginated
     }
 }
 
@@ -39,6 +42,7 @@ struct BLEDirectedRelaySpool {
         let packet: BitchatPacket
         let enqueuedAt: Date
         let ingressPeerID: PeerID?
+        let isLocallyOriginated: Bool
     }
 
     private let capacity: Int
@@ -77,7 +81,8 @@ struct BLEDirectedRelaySpool {
         recipient: PeerID,
         messageID: String,
         enqueuedAt: Date,
-        ingressPeerID: PeerID? = nil
+        ingressPeerID: PeerID? = nil,
+        isLocallyOriginated: Bool = false
     ) -> Bool {
         let key = Key(recipient: recipient, messageID: messageID)
         let packetBytes = packet.retainedPayloadBytes
@@ -85,7 +90,12 @@ struct BLEDirectedRelaySpool {
             return false
         }
 
-        packets[key] = StoredPacket(packet: packet, enqueuedAt: enqueuedAt, ingressPeerID: ingressPeerID)
+        packets[key] = StoredPacket(
+            packet: packet,
+            enqueuedAt: enqueuedAt,
+            ingressPeerID: ingressPeerID,
+            isLocallyOriginated: isLocallyOriginated
+        )
         order.append(key)
         payloadBytes += packetBytes
         while activeOrderCount > capacity || payloadBytes > byteBudget {
@@ -116,7 +126,8 @@ struct BLEDirectedRelaySpool {
                 recipient: key.recipient,
                 packet: stored.packet,
                 enqueuedAt: stored.enqueuedAt,
-                ingressPeerID: stored.ingressPeerID
+                ingressPeerID: stored.ingressPeerID,
+                isLocallyOriginated: stored.isLocallyOriginated
             ))
         }
 

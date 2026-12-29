@@ -206,6 +206,7 @@ extension ChatViewModel {
         userDefaults.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
         ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: userDefaults)
         MeshEchoSettings.reset(in: userDefaults)
+        MeshPacketTTLSettings.resetForPanic(in: userDefaults)
         NotificationPrivacySettings.reset(in: userDefaults)
         // The spam filter keeps recent message text and sender keys for its repeat checks
         SpamFilterSettings.reset(in: userDefaults, filter: spamFilter)

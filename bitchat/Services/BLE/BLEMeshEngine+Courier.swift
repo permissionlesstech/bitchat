@@ -159,7 +159,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,
-            ttl: messageTTL
+            ttl: effectiveMessageTTL
         )
         // Signed so a courier can authenticate the depositor before carrying
         // mail under their quota. Handover to the recipient doesn't need the
@@ -578,7 +578,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,
-            ttl: messageTTL
+            ttl: effectiveMessageTTL
         )
         guard let signed = noiseService.signPacket(packet) else { return false }
         messageQueue.async { [weak self] in
@@ -601,7 +601,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,
-            ttl: messageTTL
+            ttl: effectiveMessageTTL
         )
         messageQueue.async { [weak self] in
             self?.broadcastPacket(packet)

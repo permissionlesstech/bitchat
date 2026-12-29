@@ -21447,6 +21447,750 @@
         }
       }
     },
+    "app_info.settings.mesh_ttl.subtitle": {
+      "comment": "Subtitle explaining the outgoing mesh packet TTL setting",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ለሚወጡ የሜሽ መልዕክቶች ከፍተኛው የዝላይ ብዛት (7–15)። ጥቅጥቅ ያሉ ሜሾች ቅብብሎችን ይገድባሉ፤ ነባሪው 7 ነው።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أقصى عدد قفزات لرسائل mesh الصادرة (7–15). الشبكات الكثيفة تقيّد الترحيل؛ الافتراضي هو 7."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gedən mesh mesajları üçün maksimum keçid sayı (7–15). Sıx şəbəkələr ötürməni məhdudlaşdırır; standart 7-dir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Максімум пераходаў для выходных паведамленняў мэш (7–15). Шчыльныя сеткі абмяжоўваюць рэтрансляцыю; прадвызначана 7."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Максимален брой скокове за изходящи меш съобщения (7–15). Гъстите мрежи ограничават препредаването; по подразбиране е 7."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "বহির্গামী মেশ বার্তার সর্বোচ্চ হপ সংখ্যা (7–15)। ঘন মেশ রিলে সীমিত রাখে; ডিফল্ট 7।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "زۆرترین هەنگاو بۆ نامە دەرچووەکانی مێش (7–15). تۆڕە چڕەکان هێشتا گواستنەوە سنووردار دەکەن؛ بنەڕەتی 7ـە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maximální počet skoků pro odchozí mesh zprávy (7–15). Husté sítě přeposílání nadále omezují; výchozí je 7."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maks. antal hop for udgående mesh-beskeder (7–15). Tætte netværk begrænser fortsat videresendelse; standard er 7."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maximale Hops für ausgehende Mesh-Nachrichten (7–15). Dichte Netze begrenzen Relays weiterhin; Standard ist 7."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Μέγιστος αριθμός αλμάτων για εξερχόμενα μηνύματα mesh (7–15). Τα πυκνά δίκτυα εξακολουθούν να περιορίζουν την αναμετάδοση· προεπιλογή 7."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max hops for outgoing mesh messages (7–15). Dense meshes still clamp relays; default is 7."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máximo de saltos para mensajes mesh salientes (7–15). Las mallas densas siguen limitando los reenvíos; el valor predeterminado es 7."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máximo de saltos para mensajes mesh salientes (7–15). Las mallas densas siguen limitando los reenvíos; el valor predeterminado es 7."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "حداکثر تعداد هاپ برای پیام‌های خروجی مش (7–15). شبکه‌های متراکم همچنان بازپخش را محدود می‌کنند؛ پیش‌فرض 7 است."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lähtevien mesh-viestien enimmäishypyt (7–15). Tiheät verkot rajoittavat edelleen välitystä; oletus on 7."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinakamataas na hop para sa papalabas na mesh message (7–15). Nililimitahan pa rin ng makakapal na mesh ang relay; default ay 7."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nombre maximal de sauts pour les messages mesh sortants (7–15). Les maillages denses limitent toujours les relais ; valeur par défaut : 7."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "આઉટગોઇંગ મેશ સંદેશાઓ માટે મહત્તમ હૉપ્સ (7–15). ગીચ મેશ હજી પણ રિલે મર્યાદિત રાખે છે; ડિફૉલ્ટ 7 છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mafi yawan matakai don saƙonnin mesh masu fita (7–15). Cunkoson mesh yana ci gaba da takaita isarwa; na asali shine 7."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מספר הופים מרבי להודעות mesh יוצאות (7–15). רשתות צפופות עדיין מגבילות ממסרים; ברירת המחדל היא 7."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आउटगोइंग मेश संदेशों के लिए अधिकतम हॉप (7–15)। घने मेश अब भी रिले सीमित रखते हैं; डिफ़ॉल्ट 7 है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maksimalan broj skokova za odlazne mesh poruke (7–15). Guste mreže i dalje ograničavaju prosljeđivanje; zadano je 7."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kimenő mesh-üzenetek maximális ugrásszáma (7–15). A sűrű hálózatok továbbra is korlátozzák a továbbítást; az alapértelmezett 7."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hop maksimum untuk pesan mesh keluar (7–15). Mesh padat tetap membatasi relai; bawaan adalah 7."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Numero massimo di hop per i messaggi mesh in uscita (7–15). Le reti dense limitano comunque l'inoltro; predefinito: 7."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するmeshメッセージの最大ホップ数（7–15）。高密度のメッシュでは中継が制限されます。デフォルトは7です。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "გამავალი მეშ-შეტყობინებების გადასვლების მაქსიმუმი (7–15). მჭიდრო ქსელები კვლავ ზღუდავს გადაცემას; ნაგულისხმევია 7."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Шығыс меш хабарламалары үшін ең көп секіріс саны (7–15). Тығыз желілер ретрансляцияны шектейді; әдепкі мәні — 7."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ចំនួនតំណអតិបរមាសម្រាប់សារបណ្ដាញសំណាញ់ចេញ (7–15)។ បណ្ដាញក្រាស់នៅតែដាក់កម្រិតការបញ្ជូនបន្ត លំនាំដើមគឺ 7។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಹೊರಹೋಗುವ ಮೆಶ್ ಸಂದೇಶಗಳಿಗೆ ಗರಿಷ್ಠ ಹಾಪ್‌ಗಳು (7–15). ದಟ್ಟವಾದ ಮೆಶ್‌ಗಳು ಇನ್ನೂ ರಿಲೇಗಳನ್ನು ಮಿತಿಗೊಳಿಸುತ್ತವೆ; ಡೀಫಾಲ್ಟ್ 7."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "발신 mesh 메시지의 최대 홉 수(7–15). 밀집된 메시에서는 릴레이가 계속 제한되며 기본값은 7입니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പുറത്തേക്കുള്ള മെഷ് സന്ദേശങ്ങൾക്കുള്ള പരമാവധി ഹോപ്പുകൾ (7–15). സാന്ദ്രമായ മെഷുകൾ ഇപ്പോഴും റിലേ പരിമിതപ്പെടുത്തുന്നു; ഡിഫോൾട്ട് 7 ആണ്."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जाणाऱ्या मेश संदेशांसाठी कमाल हॉप्स (7–15). दाट मेश अजूनही रिले मर्यादित ठेवतात; डीफॉल्ट 7 आहे."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hop maksimum untuk mesej mesh keluar (7–15). Rangkaian padat masih mengehadkan geganti; lalai ialah 7."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အထွက် မက်ရှ် မက်ဆေ့ချ်များအတွက် အများဆုံး အဆင့်အရေအတွက် (7–15)။ သိပ်သည်းသောကွန်ရက်များတွင် ထပ်ဆင့်ပို့ခြင်းကို ကန့်သတ်ထားဆဲဖြစ်ပြီး မူရင်းမှာ 7 ဖြစ်သည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maks antall hopp for utgående mesh-meldinger (7–15). Tette nettverk begrenser fortsatt videresending; standard er 7."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "बाहिर जाने mesh सन्देशहरूको अधिकतम हप (7–15)। बाक्लो नेटवर्कले रिले सीमित राख्छ; पूर्वनिर्धारित 7 हो।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maximaal aantal hops voor uitgaande mesh-berichten (7–15). Dichte netwerken beperken relays nog steeds; standaard is 7."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਬਾਹਰ ਜਾਣ ਵਾਲੇ ਮੈਸ਼ ਸੁਨੇਹਿਆਂ ਲਈ ਵੱਧ ਤੋਂ ਵੱਧ ਹੌਪ (7–15)। ਸੰਘਣੇ ਮੈਸ਼ ਅਜੇ ਵੀ ਰੀਲੇਅ ਨੂੰ ਸੀਮਤ ਰੱਖਦੇ ਹਨ; ਡਿਫੌਲਟ 7 ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maksymalna liczba przeskoków dla wychodzących wiadomości mesh (7–15). Gęste sieci nadal ograniczają przekazywanie; domyślnie 7."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د وتونکو مېش پیغامونو لپاره تر ټولو ډېر پړاوونه (7–15). ګڼې شبکې لا هم لېږد محدودوي؛ تلواله 7 ده."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máximo de saltos para mensagens mesh de saída (7–15). Malhas densas continuam limitando retransmissões; o padrão é 7."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máximo de saltos para mensagens mesh de saída (7–15). Redes densas continuam a limitar retransmissões; a predefinição é 7."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Numărul maxim de salturi pentru mesajele mesh trimise (7–15). Rețelele dense limitează în continuare retransmiterea; valoarea implicită este 7."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Максимум хопов для исходящих сообщений mesh (7–15). Плотные сети по-прежнему ограничивают ретрансляцию; по умолчанию — 7."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "පිටතට යන මෙෂ් පණිවිඩ සඳහා උපරිම පියවර ගණන (7–15). ඝන ජාල තවමත් ප්‍රතිචාර සීමා කරයි; පෙරනිමිය 7 වේ."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Максималан број скокова за одлазне меш поруке (7–15). Густе мреже и даље ограничавају пренос; подразумевано је 7."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max antal hopp för utgående mesh-meddelanden (7–15). Täta nätverk begränsar fortfarande vidarebefordran; standard är 7."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upeo wa miruko kwa jumbe za mesh zinazotoka (7–15). Mitandao minene bado inapunguza usambazaji; chaguomsingi ni 7."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "வெளிச்செல்லும் mesh செய்திகளுக்கான அதிகபட்ச தாவல்கள் (7–15). அடர்த்தியான வலைப்பின்னல்கள் அஞ்சலைக் கட்டுப்படுத்தும்; இயல்புநிலை 7."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "అవుట్‌గోయింగ్ మెష్ సందేశాలకు గరిష్ట హాప్‌లు (7–15). సాంద్ర నెట్‌వర్క్‌లు రిలేలను పరిమితం చేస్తాయి; డిఫాల్ట్ 7."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จำนวนฮอปสูงสุดสำหรับข้อความ mesh ขาออก (7–15) เครือข่ายที่หนาแน่นยังคงจำกัดการส่งต่อ ค่าเริ่มต้นคือ 7"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Giden mesh mesajları için maksimum atlama sayısı (7–15). Yoğun ağlar aktarımları sınırlamaya devam eder; varsayılan 7'dir."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Максимум хопів для вихідних повідомлень mesh (7–15). Щільні мережі й надалі обмежують ретрансляцію; типово — 7."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "باہر جانے والے mesh پیغامات کے لیے زیادہ سے زیادہ ہاپس (7–15)۔ گھنے نیٹ ورکس اب بھی ریلے محدود رکھتے ہیں؛ طے شدہ 7 ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiquvchi mesh xabarlari uchun maksimal bosqichlar soni (7–15). Zich tarmoqlar uzatishni cheklashda davom etadi; standart qiymat — 7."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Số chặng tối đa cho tin nhắn mesh gửi đi (7–15). Mạng dày đặc vẫn giới hạn chuyển tiếp; mặc định là 7."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外發 Mesh 訊息的最大跳數（7–15）。密集網絡仍會限制轉發；預設為 7。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发出的 mesh 消息最大跳数（7–15）。密集网络仍会限制转发；默认值为 7。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "發出的 mesh 訊息最大跳數（7–15）。密集網路仍會限制轉發；預設值為 7。"
+          }
+        }
+      }
+    },
+    "app_info.settings.mesh_ttl.title": {
+      "comment": "Title of the outgoing mesh packet hop limit setting",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የሜሽ ዝላይ ገደብ (TTL)"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "حد قفزات mesh (TTL)"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh Keçid Limiti (TTL)"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ліміт пераходаў мэш (TTL)"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Лимит на скокове в меш (TTL)"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "মেশ হপ সীমা (TTL)"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سنووری هەنگاوی مێش (TTL)"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limit skoků v síti mesh (TTL)"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh-hopgrænse (TTL)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh-Hop-Limit (TTL)"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Όριο αλμάτων mesh (TTL)"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh Hop Limit (TTL)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Límite de saltos mesh (TTL)"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Límite de saltos mesh (TTL)"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "محدودیت هاپ مش (TTL)"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh-hyppyraja (TTL)"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limitasyon ng Mesh Hop (TTL)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite de sauts mesh (TTL)"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "મેશ હૉપ મર્યાદા (TTL)"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Iyakar Matakan Mesh (TTL)"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מגבלת הופים ב-mesh (TTL)"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "मेश हॉप सीमा (TTL)"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ograničenje mesh skokova (TTL)"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh ugráskorlát (TTL)"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Batas Hop Mesh (TTL)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite hop mesh (TTL)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "meshホップ上限 (TTL)"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "მეშ-გადასვლების ლიმიტი (TTL)"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Меш секіріс шегі (TTL)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ដែនកំណត់តំណបណ្ដាញសំណាញ់ (TTL)"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಮೆಶ್ ಹಾಪ್ ಮಿತಿ (TTL)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mesh 홉 제한 (TTL)"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "മെഷ് ഹോപ്പ് പരിധി (TTL)"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "मेश हॉप मर्यादा (TTL)"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Had Hop Mesh (TTL)"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မက်ရှ် အဆင့်ကန့်သတ်ချက် (TTL)"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh-hoppgrense (TTL)"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mesh हप सीमा (TTL)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh-hoplimiet (TTL)"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਮੈਸ਼ ਹੌਪ ਸੀਮਾ (TTL)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limit przeskoków mesh (TTL)"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د مېش پړاوونو حد (TTL)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite de saltos mesh (TTL)"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite de saltos mesh (TTL)"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limită de salturi Mesh (TTL)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Лимит хопов mesh (TTL)"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "මෙෂ් පියවර සීමාව (TTL)"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ограничење меш скокова (TTL)"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh-hoppgräns (TTL)"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kikomo cha Miruko ya Mesh (TTL)"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mesh தாவல் வரம்பு (TTL)"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మెష్ హాప్ పరిమితి (TTL)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ขีดจำกัดฮอปของ mesh (TTL)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh Atlama Sınırı (TTL)"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ліміт хопів mesh (TTL)"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mesh ہاپ کی حد (TTL)"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh bosqichlar chegarasi (TTL)"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Giới hạn chặng mesh (TTL)"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesh 跳數上限 (TTL)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mesh 跳数上限 (TTL)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mesh 跳數上限 (TTL)"
+          }
+        }
+      }
+    },
     "app_info.settings.notifications.title": {
       "comment": "Section header for background push notifications",
       "localizations": {

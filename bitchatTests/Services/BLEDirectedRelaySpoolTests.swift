@@ -177,7 +177,8 @@ struct BLEDirectedRelaySpoolTests {
             recipient: recipient,
             messageID: "spooled-1",
             enqueuedAt: t0,
-            ingressPeerID: ingressPeer
+            ingressPeerID: ingressPeer,
+            isLocallyOriginated: true
         )
 
         // Drain mid-window and re-enqueue with the preserved metadata (as
@@ -186,13 +187,15 @@ struct BLEDirectedRelaySpoolTests {
         #expect(firstDrain.count == 1)
         #expect(firstDrain[0].enqueuedAt == t0)
         #expect(firstDrain[0].ingressPeerID == ingressPeer)
+        #expect(firstDrain[0].isLocallyOriginated == true)
 
         spool.enqueue(
             packet: firstDrain[0].packet,
             recipient: firstDrain[0].recipient,
             messageID: "spooled-1",
             enqueuedAt: firstDrain[0].enqueuedAt,
-            ingressPeerID: firstDrain[0].ingressPeerID
+            ingressPeerID: firstDrain[0].ingressPeerID,
+            isLocallyOriginated: firstDrain[0].isLocallyOriginated
         )
 
         // Past the original 60s window, the entry expires instead of resetting.

@@ -398,7 +398,7 @@ extension BLEMeshEngine {
             localPeerID: { [weak self] in
                 self?.myPeerID ?? PeerID(str: "")
             },
-            messageTTL: messageTTL,
+            messageTTL: announceTTL,
             now: { Date() },
             existingPeerKeys: { [weak self] peerID in
                 guard let self = self else { return (nil, nil) }

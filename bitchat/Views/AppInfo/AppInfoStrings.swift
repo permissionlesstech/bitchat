@@ -19,6 +19,8 @@ extension AppInfoView {
 
             static let bridgeTitle = String(localized: "app_info.settings.bridge.title", defaultValue: "Mesh Bridge", comment: "Title of the mesh bridge toggle in settings")
             static let bridgeSubtitle = String(localized: "app_info.settings.bridge.subtitle", defaultValue: "Joins nearby mesh islands over the internet: what you say in Nearby also reaches people in your area beyond radio range, marked with the network glyph. While you have internet, your device also carries bridge and place traffic for nearby phones without it.", comment: "Subtitle explaining what the mesh bridge toggle does")
+            static let meshTTLTitle = String(localized: "app_info.settings.mesh_ttl.title", defaultValue: "Mesh Hop Limit (TTL)", comment: "Title of the outgoing mesh packet hop limit setting")
+            static let meshTTLSubtitle = String(localized: "app_info.settings.mesh_ttl.subtitle", defaultValue: "Max hops for outgoing mesh messages (7–15). Dense meshes still clamp relays; default is 7.", comment: "Subtitle explaining the outgoing mesh packet TTL setting")
             static func bridgeCell(_ cell: String) -> String {
                 String(
                     format: String(localized: "app_info.settings.bridge.cell", defaultValue: "Rendezvous cell: %@", comment: "Caption under the mesh bridge toggle showing the geohash cell the bridge is meeting on"),

@@ -13,12 +13,13 @@ extension BLEMeshEngine {
             return
         }
         messageQueue.async { [weak self] in
+            let originTTL = self?.effectiveMessageTTL ?? TransportConfig.messageTTLDefault
             guard let self,
                   self.isCurrentPanicLifecycleGeneration(generation),
                   let recipientData = peerID.toShort().routingData,
                   let payload = MeshPingPayload(
                     nonce: Data((0..<MeshPingPayload.nonceLength).map { _ in UInt8.random(in: .min ... .max) }),
-                    originTTL: self.messageTTL
+                    originTTL: originTTL
                   ) else {
                 self?.notifyUI { [weak self] in
                     guard let self,
@@ -37,7 +38,7 @@ extension BLEMeshEngine {
                 timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
                 payload: payload.encode(),
                 signature: nil,
-                ttl: self.messageTTL
+                ttl: originTTL
             )
             let timeout = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -106,7 +107,8 @@ extension BLEMeshEngine {
             }
             return
         }
-        guard let pong = MeshPingPayload(nonce: ping.nonce, originTTL: messageTTL) else { return }
+        let replyTTL = effectiveMessageTTL
+        guard let pong = MeshPingPayload(nonce: ping.nonce, originTTL: replyTTL) else { return }
         let reply = BitchatPacket(
             type: MessageType.pong.rawValue,
             senderID: myPeerIDData,
@@ -114,7 +116,7 @@ extension BLEMeshEngine {
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: pong.encode(),
             signature: nil,
-            ttl: messageTTL
+            ttl: replyTTL
         )
         broadcastPacket(reply)
     }
@@ -213,7 +215,7 @@ extension BLEMeshEngine {
                 "🧭 Route forward type=\(Self.packetTypeLabel(packet.type)) src=\(PeerID(hexData: packet.senderID).id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) nextHop=\(nextHop.id.prefix(8))… ttl=\(packet.ttl)->\(forwardPacket.ttl)",
                 category: .ble
             )
-            sendPacketDirected(forwardPacket, to: nextHop)
+            sendPacketDirected(forwardPacket, to: nextHop, isLocallyOriginated: false)
         } else if plan.shouldSuppressFloodRelay, let route = packet.route, !route.isEmpty {
             SecureLogger.debug(
                 "🧭 Route suppress-flood type=\(Self.packetTypeLabel(packet.type)) src=\(PeerID(hexData: packet.senderID).id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) hops=\(route.count)",

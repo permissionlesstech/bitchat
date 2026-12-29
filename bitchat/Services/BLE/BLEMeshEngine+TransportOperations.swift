@@ -47,21 +47,22 @@ extension BLEMeshEngine {
         }
     }
 
-    func stopServices() {
+    func makeLeavePacket() -> BitchatPacket {
         let localIdentity = localIdentityState.snapshot()
-        var leavePacket = BitchatPacket(
+        let leavePacket = BitchatPacket(
             type: MessageType.leave.rawValue,
             senderID: localIdentity.peerIDData,
             recipientID: nil,
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: Data(),
             signature: nil,
-            ttl: messageTTL
+            ttl: announceTTL
         )
+        return noiseService.signPacket(leavePacket) ?? leavePacket
+    }
 
-        if let signed = noiseService.signPacket(leavePacket) {
-            leavePacket = signed
-        }
+    func stopServices() {
+        let leavePacket = makeLeavePacket()
 
         if let data = leavePacket.toBinaryData(padding: false) {
             let leavePriority = BLEOutboundPacketPolicy.priority(for: leavePacket, data: data)

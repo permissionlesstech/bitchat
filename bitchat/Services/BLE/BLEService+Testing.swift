@@ -201,7 +201,7 @@ extension BLEService {
             claimedSenderID: claimedSenderID,
             boundPeerID: boundPeerID,
             localPeerID: engine.myPeerID,
-            directAnnounceTTL: engine.messageTTL
+            directAnnounceTTL: engine.announceTTL
         ) else {
             return false
         }

@@ -23,7 +23,13 @@ struct RelayController {
                        isVoiceFrame: Bool = false,
                        degree: Int,
                        highDegreeThreshold: Int) -> RelayDecision {
-        let ttlCap = min(ttl, TransportConfig.messageTTLDefault)
+        // Bound inbound TTL to prevent flood-storm DoS (e.g. TTL = 255).
+        // Announces stay capped at `announceTTL` (7) so no relayed announce can
+        // leave a relay with `ttl >= 7` and impersonate a direct 1-hop neighbor.
+        let maxInboundTTL = isAnnounce
+            ? TransportConfig.announceTTL
+            : TransportConfig.messageTTLMax
+        let ttlCap = min(ttl, maxInboundTTL)
 
         // REQUEST_SYNC is link-local: never relay it, even when a peer crafts
         // one with TTL headroom to turn every reachable node into a responder.
@@ -53,10 +59,17 @@ struct RelayController {
         // jitter buffer across multi-hop paths.
         if isFragment || isVoiceFrame {
             // Dense graphs clamp harder to contain full-fanout fragment floods;
-            // sparse graphs get full depth so media reaches as far as text.
-            let fragmentCap = degree >= highDegreeThreshold
-                ? TransportConfig.bleFragmentRelayTtlCapDense
-                : TransportConfig.bleFragmentRelayTtlCap
+            // thin chains (degree <= 2) relay at full incoming depth so
+            // fragmented messages/media reach as far as unfragmented text.
+            let fragmentCap: UInt8 = {
+                if degree >= highDegreeThreshold {
+                    return TransportConfig.bleFragmentRelayTtlCapDense
+                }
+                if degree <= 2 {
+                    return ttlCap
+                }
+                return TransportConfig.bleFragmentRelayTtlCap
+            }()
             let ttlLimit = min(ttlCap, fragmentCap)
             guard ttlLimit > 1 else {
                 return RelayDecision(shouldRelay: false, newTTL: ttlLimit, delayMs: 0)

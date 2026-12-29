@@ -21,7 +21,7 @@ enum BLEOutboundLinkPlanner {
         peripheralPeerBindings: [String: PeerID] = [:],
         centralPeerBindings: [String: PeerID] = [:],
         preferredPeripheralPerPeer: [PeerID: String] = [:],
-        directAnnounceTTL: UInt8 = TransportConfig.messageTTLDefault,
+        directAnnounceTTL: UInt8 = TransportConfig.announceTTL,
         directedOnlyPeer: PeerID?,
         requireDirectPeerLink: Bool = false,
         precomputedMessageID: String? = nil

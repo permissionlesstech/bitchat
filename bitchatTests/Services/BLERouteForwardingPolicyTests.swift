@@ -142,6 +142,32 @@ struct BLERouteForwardingPolicyTests {
         #expect(plan.nextHop == nil)
     }
 
+    @Test("routed packets support configured high TTL and clamp inflated wire TTL")
+    func routedPacketClampsInflatedWireTTLWhilePreservingConfiguredHighTTL() {
+        let previous = peer("1111111111111111")
+        let local = peer("2222222222222222")
+        let nextHop = peer("3333333333333333")
+        let destination = peer("4444444444444444")
+
+        let highTTL = makePacket(
+            sender: previous,
+            recipient: destination,
+            ttl: 12,
+            route: [routeData(local), routeData(nextHop)]
+        )
+        let highPlan = forwardingPlan(highTTL, local: local, connected: [nextHop])
+        #expect(highPlan.forwardPacket?.ttl == 11)
+
+        let inflated = makePacket(
+            sender: previous,
+            recipient: destination,
+            ttl: 255,
+            route: [routeData(local), routeData(nextHop)]
+        )
+        let clampedPlan = forwardingPlan(inflated, local: local, connected: [nextHop])
+        #expect(clampedPlan.forwardPacket?.ttl == TransportConfig.messageTTLMax - 1)
+    }
+
     private func forwardingPlan(
         _ packet: BitchatPacket,
         local: PeerID,

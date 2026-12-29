@@ -9,6 +9,7 @@ struct BLEOutboundFragmentTransferRequest {
     let transferId: String?
     let requireDirectPeerLink: Bool
     let requireNoiseAuthenticatedPeerLink: Bool
+    let isLocallyOriginated: Bool
     let resolvedTransferId: String?
     /// Content identity independent of the caller-chosen transfer ID: the
     /// same file resent through another path (gossip-sync replay, retry)
@@ -22,7 +23,8 @@ struct BLEOutboundFragmentTransferRequest {
         directedPeer: PeerID?,
         transferId: String?,
         requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false
+        requireNoiseAuthenticatedPeerLink: Bool = false,
+        isLocallyOriginated: Bool = true
     ) {
         self.packet = packet
         self.pad = pad
@@ -31,11 +33,28 @@ struct BLEOutboundFragmentTransferRequest {
         self.transferId = transferId
         self.requireDirectPeerLink = requireDirectPeerLink
         self.requireNoiseAuthenticatedPeerLink = requireNoiseAuthenticatedPeerLink
+        self.isLocallyOriginated = isLocallyOriginated
         let payloadHash: String? = packet.type == MessageType.fileTransfer.rawValue
             ? packet.payload.sha256Hex()
             : nil
         self.contentKey = payloadHash
         self.resolvedTransferId = transferId ?? payloadHash
+    }
+
+    func clampingTTL(to maxTTL: UInt8) -> BLEOutboundFragmentTransferRequest {
+        guard packet.ttl > maxTTL else { return self }
+        var clamped = packet
+        clamped.ttl = maxTTL
+        return BLEOutboundFragmentTransferRequest(
+            packet: clamped,
+            pad: pad,
+            maxChunk: maxChunk,
+            directedPeer: directedPeer,
+            transferId: transferId,
+            requireDirectPeerLink: requireDirectPeerLink,
+            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+            isLocallyOriginated: isLocallyOriginated
+        )
     }
 }
 

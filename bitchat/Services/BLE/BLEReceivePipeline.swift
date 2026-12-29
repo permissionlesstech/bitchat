@@ -69,7 +69,8 @@ struct BLEReceivePipeline {
             isFragment: packet.type == MessageType.fragment.rawValue,
             isDirectedFragment: packet.type == MessageType.fragment.rawValue && hasDirectedRecipient,
             isHandshake: packet.type == MessageType.noiseHandshake.rawValue,
-            isAnnounce: packet.type == MessageType.announce.rawValue,
+            isAnnounce: packet.type == MessageType.announce.rawValue
+                || packet.type == MessageType.announceV2.rawValue,
             isRequestSync: packet.type == MessageType.requestSync.rawValue,
             // Board posts relay like broadcast messages; urgent ones get the
             // announce-class TTL headroom so alerts travel the extra hop.

@@ -173,6 +173,7 @@ final class PanicWipeRegistry: @unchecked Sendable {
             CrewRadarStore.shared,
             PrekeyBundleStore.shared,
             BoardStore.shared,
+            MeshPacketTTLPanicParticipant.shared,
 
             // Phase 2: Runtime state & services
             TransferProgressManager.shared,
