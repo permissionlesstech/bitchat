@@ -20,7 +20,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     // MARK: - Queue & Ownership
 
     let bleQueue = DispatchQueue(label: "mesh.bluetooth", qos: .userInitiated)
-    let bleQueueKey = DispatchSpecificKey<Void>()
+    private let bleQueueKey = DispatchSpecificKey<Void>()
 
     var isOnBLEQueue: Bool {
         DispatchQueue.getSpecific(key: bleQueueKey) != nil
@@ -33,20 +33,30 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     // MARK: - Collaborators
 
     weak var delegate: BLELinkLayerDelegate?
-    let recentTrafficTracker: BLERecentTrafficMonitor
+    private let recentTrafficTracker: BLERecentTrafficMonitor
     let logRateLimiter: BLELogRateLimiter
-    let shouldInitializeBluetoothManagers: Bool
-    let meshBackgroundEnabled: Bool
+    private let shouldInitializeBluetoothManagers: Bool
+    /// Whether real CoreBluetooth managers were initialized. When false (unit
+    /// tests), the maintenance timer is not started: it only drains BLE
+    /// writes/notifications and re-announces, which is meaningless without
+    /// Bluetooth. Leaving it running in the test process is pure background
+    /// churn that aggravates flaky exit hangs.
+    private let meshBackgroundEnabled: Bool
 
     // MARK: - bleQueue-Confined Physical State
 
-    var linkStateStore = BLELinkStateStore()
-    var centralManager: CBCentralManager?
-    var peripheralManager: CBPeripheralManager?
-    var characteristic: CBMutableCharacteristic?
+    let linkStateStore = BLELinkStateStore()
+    private(set) var centralManager: CBCentralManager?
+    private(set) var peripheralManager: CBPeripheralManager?
+    var characteristic: CBMutableCharacteristic? {
+        get { linkStateStore.publishedCharacteristic }
+        set { linkStateStore.setPublishedCharacteristic(newValue) }
+    }
 
     // Queue for notifications that failed due to full queue (bleQueue-owned).
     var pendingNotifications = BLEOutboundNotificationBuffer<CBCentral>()
+    // Backpressure logging fires per fragment during media transfers (hundreds
+    // of lines per image); sampled via this counter (bleQueue-owned).
     var notificationBackpressureLogCount = 0
 
     // Accumulate long write chunks per central until a full frame decodes (bleQueue-owned).
@@ -74,16 +84,16 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
     // Bounded iOS background task assertion keeping multi-hop background BLE
     // handshakes and local notifications alive until completion.
-    let backgroundWakeCoordinator = BLEBackgroundWakeCoordinator()
+    private let backgroundWakeCoordinator = BLEBackgroundWakeCoordinator()
 
     // Maintenance timer (bleQueue-confined).
-    var maintenanceTimer: DispatchSourceTimer?
-    var maintenanceCounter = 0
-    var maintenanceIntervalSeconds: TimeInterval = TransportConfig.bleMaintenanceInterval
-    var lastMaintenanceAt = Date.distantPast
+    private var maintenanceTimer: DispatchSourceTimer?
+    private(set) var maintenanceCounter = 0
+    private var maintenanceIntervalSeconds: TimeInterval = TransportConfig.bleMaintenanceInterval
+    private(set) var lastMaintenanceAt = Date.distantPast
 
     // Radio controller (central-role discovery, connection budget, scan duty).
-    lazy var radio = BLERadioController(
+    private(set) lazy var radio = BLERadioController(
         queue: bleQueue,
         linkStateStore: linkStateStore,
         recentTraffic: recentTrafficTracker
@@ -103,6 +113,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         super.init()
 
         bleQueue.setSpecific(key: bleQueueKey, value: ())
+        // Link state is owned exclusively by bleQueue; debug builds trap direct
+        // access from another queue (cross-queue reads use readLinkState).
         linkStateStore.assumeOwnership(of: bleQueue)
         radio.delegate = self
         radio.peripheralDelegate = self
@@ -124,8 +136,10 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
     // MARK: - Host Convenience Bridges
 
+    /// Fails closed: without a delegate nobody can confirm that the panic wipe
+    /// is over, so the radio must not scan, connect, advertise or send.
     var isPanicSuspended: Bool {
-        delegate?.linkLayerIsPanicSuspended() ?? false
+        delegate?.linkLayerIsPanicSuspended() ?? true
     }
 
     #if os(iOS)
@@ -167,6 +181,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
               peripheralManager == nil,
               !isPanicSuspended else { return }
 
+        // On iOS, retain the restoration identifiers even when construction
+        // was deferred by a pending panic-recovery latch.
         #if os(iOS)
         let centralOptions: [String: Any] = [
             CBCentralManagerOptionRestoreIdentifierKey:
@@ -213,6 +229,17 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(bleQueue))
         guard let central = centralManager else { return }
         _ = radio.cancelPeripheralConnection(peripheral, using: central, expected: expected)
+    }
+
+    /// Defers `cancelPeripheralConnection` onto the next `bleQueue` turn so
+    /// CoreBluetooth delegate callbacks (`_handleMsg:`) finish unwinding before
+    /// issuing a synchronous XPC barrier (`-[CBXpcConnection _sendBarrier]`).
+    /// The barrier can still block `bleQueue` in that turn, and then each caller
+    /// that waits for the queue waits too. `readLinkState` does not wait.
+    func scheduleCancelPeripheralConnectionIfPoweredOn(_ peripheral: CBPeripheral, expected: Bool = false) {
+        bleQueue.async { [weak self] in
+            self?.cancelPeripheralConnectionIfPoweredOn(peripheral, expected: expected)
+        }
     }
 
     /// Ensures the BitChat GATT service is published and peripheral advertising
@@ -291,43 +318,39 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         }
     }
 
-    // MARK: - Synchronous Physical Snapshots (engine ──sync──▶ bleQueue)
+    // MARK: - Lock-Backed Physical Snapshots (never blocks on bleQueue)
 
-    func readLinkState<T>(_ body: (BLELinkStateStore) -> T) -> T {
-        if isOnBLEQueue {
-            return body(linkStateStore)
-        } else {
-            return bleQueue.sync { body(linkStateStore) }
-        }
+    func readLinkState<T>(_ body: (BLELinkStateSnapshot) -> T) -> T {
+        linkStateStore.readSnapshot(body)
     }
 
     func snapshotAllLinks() -> (
-        peripheralStates: [BLEPeripheralLinkState],
+        peripheralStates: [BLEPeripheralLinkSnapshot],
         subscribedCentrals: [CBCentral],
         characteristic: CBMutableCharacteristic?
     ) {
-        readLinkState { store in
-            (store.peripheralStates, store.subscribedCentrals, self.characteristic)
+        readLinkState { snapshot in
+            (snapshot.peripheralStates, snapshot.subscribedCentrals, snapshot.publishedCharacteristic)
         }
     }
 
     func snapshotDirectLinks(preferredPeripheralUUID: String?) -> (
-        peripheralState: BLEPeripheralLinkState?,
+        peripheralState: BLEPeripheralLinkSnapshot?,
         subscribedCentrals: [CBCentral],
         characteristic: CBMutableCharacteristic?
     ) {
-        readLinkState { store in
+        readLinkState { snapshot in
             (
-                preferredPeripheralUUID.flatMap { store.state(forPeripheralID: $0) },
-                store.subscribedCentrals,
-                self.characteristic
+                preferredPeripheralUUID.flatMap { snapshot.state(forPeripheralID: $0) },
+                snapshot.subscribedCentrals,
+                snapshot.publishedCharacteristic
             )
         }
     }
 
     // MARK: - Outbound Physical Writes & Notifications
 
-    func writeOrEnqueue(
+    private func writeOrEnqueue(
         _ data: Data,
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
@@ -400,6 +423,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         if isOnBLEQueue {
             return accept()
         }
+        // queue-contract-ok: courier mail keeps its stored copy until a link
+        // accepts the packet, so the engine needs the answer now.
         return bleQueue.sync(execute: accept)
     }
 
@@ -426,7 +451,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         if isOnBLEQueue {
             return accept()
         }
-        // queue-contract-ok: engine → bleQueue is the sanctioned sync direction.
+        // queue-contract-ok: when no link accepts the packet, the engine floods
+        // it or keeps the courier copy, so it needs the answer now.
         return bleQueue.sync(execute: accept)
     }
 
@@ -445,6 +471,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
                 onSubscribedCentrals: centrals
             ) ?? false
             if !success {
+                // Notification queue full - queue for retry to prevent silent
+                // packet loss. This is critical for fragment delivery.
                 self.enqueuePendingNotification(data: data, centrals: centrals, context: context)
             }
         }
@@ -466,6 +494,10 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
                 return
             }
 
+            // Primary ring is full: stage into the bounded readiness-driven
+            // FIFO overflow backlog (drained by `peripheralManagerIsReady`)
+            // instead of spawning an independent 80-attempt polling timer per
+            // packet.
             let maxAttempts = max(1, TransportConfig.bleNotificationRetryMaxAttempts)
             let retryWindowSeconds = Double(
                 TransportConfig.bleNotificationRetryDelayMs * maxAttempts * (maxAttempts + 1) / 2
@@ -491,6 +523,9 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Synchronously admits a notification to the link-specific retry queue.
+    /// Destructive courier handoff uses this result as its commit point, so a
+    /// full process-local queue must be reported as rejection, not success.
     private func enqueuePendingNotificationIfAccepted(
         data: Data,
         centrals: [CBCentral],
@@ -532,7 +567,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         drainPendingNotifications(logPrefix: "🔄 Periodic drain: sent")
     }
 
-    func drainAllPendingWrites() {
+    private func drainAllPendingWrites() {
         guard !pendingPeripheralWrites.isEmpty else { return }
         let uuids = pendingPeripheralWrites.peripheralIDs
         for uuid in uuids {
@@ -543,8 +578,12 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
     // MARK: - Maintenance & Cadence (bleQueue-confined)
 
+    /// Creates and starts the periodic maintenance timer if it is not already
+    /// running. Serialized onto `bleQueue` so `maintenanceTimer` and
+    /// `maintenanceIntervalSeconds` stay strictly bleQueue-confined across
+    /// start, cadence updates, and shutdown.
     func startMaintenanceTimer() {
-        let start = { [weak self] in
+        let start: @Sendable () -> Void = { [weak self] in
             guard let self,
                   !self.isPanicSuspended,
                   self.meshBackgroundEnabled,
@@ -565,11 +604,18 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         if isOnBLEQueue {
             start()
         } else {
-            bleQueue.sync(execute: start)
+            // Async preserves FIFO ordering ahead of `startRadio`'s scan/advert
+            // block without ever stalling the main thread behind CoreBluetooth XPC.
+            bleQueue.async(execute: start)
         }
     }
 
-    func updateMaintenanceCadence(isIdle: Bool) {
+    /// Stretches the maintenance timer when completely idle (no active links,
+    /// no known peers, no queued candidates, no pending buffers) and snaps
+    /// back to the standard active cadence as soon as peers, candidates, or
+    /// traffic return so fragment stall recovery and retries stay unchanged.
+    /// Must run on `bleQueue`.
+    private func updateMaintenanceCadence(isIdle: Bool) {
         guard let timer = maintenanceTimer else { return }
         let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let targetInterval: TimeInterval
@@ -586,7 +632,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         timer.schedule(deadline: .now() + targetInterval, repeating: targetInterval, leeway: targetLeeway)
     }
 
-    func isCompletelyIdle(hasActiveLinks: Bool, hasNoPeers: Bool) -> Bool {
+    private func isCompletelyIdle(hasActiveLinks: Bool, hasNoPeers: Bool) -> Bool {
         !hasActiveLinks
             && hasNoPeers
             && radio.candidateCount == 0
@@ -636,6 +682,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             now: now
         )
 
+        // Backup drain in case CoreBluetooth's ready callbacks are missed or
+        // delayed.
         drainPendingNotificationsIfPossible()
         drainAllPendingWrites()
 
@@ -652,7 +700,10 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     #if os(iOS)
-    func performBackgroundWakeMaintenanceIfStale() {
+    /// Catch-up maintenance for background wake windows (bleQueue-confined).
+    /// Rate-limited to the normal maintenance cadence so a burst of inbound
+    /// packets during one wake still runs at most one extra pass.
+    private func performBackgroundWakeMaintenanceIfStale() {
         guard meshBackgroundEnabled,
               !isAppActive,
               Date().timeIntervalSince(lastMaintenanceAt) >= TransportConfig.bleMaintenanceInterval else { return }
@@ -664,35 +715,43 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
     func startRadio(lifecycleGeneration: UInt64) {
         initializeBluetoothManagersIfNeeded()
+        // Restart the maintenance timer if a prior stopServices() cancelled it
+        // (e.g. the panic flow), otherwise periodic announces, peer
+        // reconciliation and cache cleanup would never resume until app restart.
         startMaintenanceTimer()
         bleQueue.async { [weak self] in
             guard let self,
                   self.delegate?.linkLayerIsCurrentPanicLifecycleGeneration(lifecycleGeneration) == true else { return }
             self.radio.startScanning()
+            // Restart peripheral advertising if Bluetooth is already powered on
+            // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
+            // without tearing down the CBPeripheralManager).
             self.ensurePeripheralAdvertisingIfPoweredOn()
         }
     }
 
     func sendLeaveFrameToActiveLinks(_ data: Data, priority: BLEOutboundWritePriority) {
-        let (peripheralStates, centralsCount, char) = bleQueue.sync {
-            (linkStateStore.peripheralStates, linkStateStore.subscribedCentralCount, characteristic)
-        }
+        let snapshot = snapshotAllLinks()
 
-        for state in peripheralStates where state.isConnected {
+        for state in snapshot.peripheralStates where state.isConnected {
             if let characteristic = state.characteristic {
                 writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: priority)
             }
         }
 
-        if centralsCount > 0, let ch = char {
-            bleQueue.sync {
-                _ = self.peripheralManager?.updateValue(data, for: ch, onSubscribedCentrals: nil)
+        if !snapshot.subscribedCentrals.isEmpty, let ch = snapshot.characteristic {
+            bleQueue.async { [weak self] in
+                _ = self?.peripheralManager?.updateValue(data, for: ch, onSubscribedCentrals: nil)
             }
         }
     }
 
     func shutdownRadioAndDisconnectPeripherals() {
         backgroundWakeCoordinator.endWakeWindow()
+        // Tear the radio down on bleQueue so shutdown cannot race delegate
+        // callbacks or in-flight scan-resume work.
+        // queue-contract-ok: the panic wipe and the app exit go on only when the
+        // radio is off and the earlier callbacks are done.
         bleQueue.sync {
             postSubscribeAnnouncePendingPeripherals.removeAll()
             pendingNotifications.removeAll()
@@ -714,20 +773,32 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         }
     }
 
+    private func resetTransientBuffersAndRadioLocked() {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        pendingPeripheralWrites.removeAll()
+        pendingNotifications.removeAll()
+        pendingWriteBuffers.removeAll()
+        postSubscribeAnnouncePendingPeripherals.removeAll()
+        serviceDiscoveryRetryCounts.removeAll()
+        subscriptionAnnounceLimiter.removeAll()
+        notificationBackpressureLogCount = 0
+        radio.reset()
+    }
+
     func clearPendingBuffersAndRadioForPanic() {
+        // queue-contract-ok: the panic wipe must not go on while packets of
+        // the old identity are still in these buffers.
         bleQueue.sync {
-            pendingPeripheralWrites.removeAll()
-            pendingNotifications.removeAll()
-            pendingWriteBuffers.removeAll()
-            radio.reset()
+            resetTransientBuffersAndRadioLocked()
         }
     }
 
     func clearEmergencyPhysicalState() {
+        // queue-contract-ok: the panic wipe goes on only when no old link is
+        // left in the store.
         bleQueue.sync {
             linkStateStore.clearAll()
-            radio.reset()
-            subscriptionAnnounceLimiter.removeAll()
+            resetTransientBuffersAndRadioLocked()
         }
     }
 
@@ -745,8 +816,13 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     #if os(iOS)
+    /// Prepares for OS background termination on iOS WITHOUT cancelling
+    /// CoreBluetooth scans, advertising, or pending connections so iOS
+    /// preserves state restoration and relaunches the app when peers appear.
     func prepareForSystemTerminationPreservingRestoration() {
         backgroundWakeCoordinator.endWakeWindow()
+        // queue-contract-ok: iOS can end the process soon after this returns,
+        // so an async block might never run.
         bleQueue.sync {
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
@@ -805,6 +881,9 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             if let central = self.centralManager, central.state == .poweredOn {
                 self.radio.reconcileRestoredPendingConnects()
                 self.adoptOSConnectedPeripherals(using: central)
+                // Synchronously restart scanning to clear CoreBluetooth's
+                // background duplicate-suppression filter (`AllowDuplicates:
+                // false`) so stationary nearby peers are rediscovered.
                 self.radio.restartScanning()
                 #if os(iOS)
                 if !self.isAppActive {

@@ -36,7 +36,7 @@ The presence event mimics the structure of a geohash chat message (Kind 20000) b
 
 ### 1. Broadcasting Presence
 
-Clients MUST broadcast a Kind 20001 presence event globally when the app is open, regardless of which screen the user is viewing.
+Outside Stealth Mode, clients MUST broadcast Kind 20001 presence events when the app is open and location access is authorized, regardless of which screen the user is viewing. Clients in Stealth Mode MUST NOT broadcast presence.
 
 *   **Global Heartbeat:**
     *   **Trigger:** Application start / initialization, or whenever location (available geohashes) changes.
@@ -86,7 +86,7 @@ One rule covers every channel in the channel list, at every geohash precision le
 
 ## Benefits
 
-*   **Accuracy:** Counts reflect both active listeners (via heartbeats) and active speakers (via messages).
+*   **Accuracy:** Counts reflect both active listeners (via heartbeats) and active speakers (via messages). Clients in Stealth Mode send no heartbeats, so counts can leave out listeners.
 *   **Privacy:** High-precision location presence is NOT broadcast. Temporal correlation between different levels is obfuscated via random delays.
-*   **Consistency:** "Online" status is maintained globally while the app is open.
+*   **Consistency:** "Online" status is maintained globally while the app is open. This does not apply in Stealth Mode.
 *   **Transparency:** The channel list never shows `0`, because a client cannot know that a channel is empty.
