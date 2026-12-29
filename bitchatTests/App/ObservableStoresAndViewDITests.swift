@@ -68,7 +68,7 @@ struct ObservableStoresAndViewDITests {
         let defaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaults)
         let bridge = BridgeService(defaults: defaults)
-        let wallet = CashuWalletStore(
+        let wallet = CashuWalletStore.makeForTesting(
             keychain: MockKeychain(),
             fileStore: AppSupportFileStore(
                 fileURL: tempDir.appendingPathComponent("wallet.sealed"),
