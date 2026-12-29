@@ -1916,6 +1916,110 @@ struct UWBRangingServiceTests {
         bob.handleInboundHandshakePayload(legacyAfterClockRollback.encode(), from: aliceID)
         #expect(backendB.ranPeers.last?.1 == Data("legacy-crew-2".utf8))
         #expect(bobOutbound.count == 2)
+
+        // 3. Reordered double-open across local session replacement:
+        //    Bob opens B1 then B2; B2 reaches Alice first, then Alice opens A2 before
+        //    delayed B1 arrives (slipping into Subcase A). Bob's later-delivered live-nonce
+        //    reply carrying B2 must repair Alice to B2 without echoing.
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aliceOutbound.removeAll()
+        bobOutbound.removeAll()
+
+        backendB.tokenToReturn = Data("bob-reopen-1".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobInit1 = bobOutbound.removeFirst()
+
+        backendB.tokenToReturn = Data("bob-reopen-2".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobInit2 = bobOutbound.removeFirst()
+
+        // Deliver B2 to Alice first; Alice replies with A1 (dropped/ignored once Alice reopens).
+        backendA.tokenToReturn = Data("alice-reopen-1".utf8)
+        alice.handleInboundHandshakePayload(bobInit2, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-reopen-2".utf8))
+        aliceOutbound.removeAll()
+
+        // Alice opens A2 locally; Bob handles A2 and emits live-nonce reply carrying B2.
+        backendA.tokenToReturn = Data("alice-reopen-2".utf8)
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        let aliceInit2 = aliceOutbound.removeFirst()
+        bob.handleInboundHandshakePayload(aliceInit2, from: aliceID)
+        #expect(backendB.ranPeers.last?.1 == Data("alice-reopen-2".utf8))
+        #expect(bobOutbound.count == 1)
+        let bobReply2 = bobOutbound.removeFirst()
+
+        // Delayed obsolete B1 arrives at Alice before Bob's reply, installing B1 in Subcase A.
+        alice.handleInboundHandshakePayload(bobInit1, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-reopen-1".utf8))
+        // Alice's reply to obsolete B1 is dropped by Bob (mismatched inReplyToNonce).
+        while !aliceOutbound.isEmpty {
+            bob.handleInboundHandshakePayload(aliceOutbound.removeFirst(), from: aliceID)
+        }
+        #expect(bobOutbound.isEmpty)
+
+        // Now Bob's fresher live-nonce reply (B2) arrives: Alice repairs to B2 with zero echo.
+        alice.handleInboundHandshakePayload(bobReply2, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-reopen-2".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-reopen-2".utf8))
+        #expect(aliceOutbound.isEmpty)
+
+        // 4. Reverse order (R_B2 arrives before delayed B1): Subcase B fences B1 by monotonic timestamp.
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aliceOutbound.removeAll()
+        bobOutbound.removeAll()
+
+        backendB.tokenToReturn = Data("bob-rev-1".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobRev1 = bobOutbound.removeFirst()
+
+        backendB.tokenToReturn = Data("bob-rev-2".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        _ = bobOutbound.removeFirst()
+
+        backendA.tokenToReturn = Data("alice-rev-2".utf8)
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        let aliceRev2 = aliceOutbound.removeFirst()
+        bob.handleInboundHandshakePayload(aliceRev2, from: aliceID)
+        let bobRevReply2 = bobOutbound.removeFirst()
+
+        alice.handleInboundHandshakePayload(bobRevReply2, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-rev-2".utf8))
+        alice.handleInboundHandshakePayload(bobRev1, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-rev-2".utf8))
+        #expect(aliceOutbound.isEmpty)
+
+        // 5. Dual order (B2 arrives in Subcase A before stale R_B1): stale R_B1 is fenced by timestamp.
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aliceOutbound.removeAll()
+        bobOutbound.removeAll()
+
+        backendB.tokenToReturn = Data("bob-dual-1".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        _ = bobOutbound.removeFirst()
+
+        backendA.tokenToReturn = Data("alice-dual-2".utf8)
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        let aliceDual2 = aliceOutbound.removeFirst()
+        bob.handleInboundHandshakePayload(aliceDual2, from: aliceID)
+        let bobDualReply1 = bobOutbound.removeFirst()
+
+        backendB.tokenToReturn = Data("bob-dual-2".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobDualInit2 = bobOutbound.removeFirst()
+
+        // Deliver newer B2 to Alice first, then deliver Alice's reply to Bob, then stale R_B1 to Alice.
+        alice.handleInboundHandshakePayload(bobDualInit2, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-dual-2".utf8))
+        while !aliceOutbound.isEmpty {
+            bob.handleInboundHandshakePayload(aliceOutbound.removeFirst(), from: aliceID)
+        }
+        alice.handleInboundHandshakePayload(bobDualReply1, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-dual-2".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-dual-2".utf8))
+        #expect(aliceOutbound.isEmpty)
     }
 
     @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {

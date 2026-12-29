@@ -876,6 +876,9 @@ final class UWBRangingService {
                 existing.remoteTokenData = payload.discoveryTokenData
                 existing.remoteTimestampMs = payload.timestampMs
                 existing.remoteHasMonotonicTimestamp = (payload.challengeNonce != nil)
+                if payload.inReplyToNonce != nil {
+                    existing.localNonce = nil
+                }
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
                 if payload.inReplyToNonce == nil,
@@ -893,19 +896,44 @@ final class UWBRangingService {
             }
 
             // Subcase B: Session already had a peer token (e.g. the peer replaced
-            // its NISession, or left Point-to-Verify for Crew Radar). Only
-            // reciprocate when the peer's discovery token or purpose actually
-            // changed, never on a reciprocal reply, out-of-order obsolete
-            // initiation, or duplicate token.
-            guard payload.inReplyToNonce == nil else { return }
-            // Only fence same-purpose `.crewRadar` initiations when both the active remote
-            // token and the incoming initiation carry `challengeNonce` (updated senders
-            // guaranteeing monotonic `nextOutboundTimestampMs()`). Legacy peers omit
-            // `challengeNonce` on `.crewRadar` and send raw wall-clock timestamps that
-            // can step backwards on NTP correction, so their replacements are not fenced.
+            // its NISession, or left Point-to-Verify for Crew Radar).
+            if payload.inReplyToNonce != nil {
+                // Live-nonce-correlated `.crewRadar` reply (already verified against
+                // `existing.localNonce` above). Normally it matches the token already
+                // installed in Subcase A and is a no-op, but if a delayed obsolete
+                // initiation slipped into Subcase A first, repair to this fresher
+                // correlated reply without echoing back.
+                guard existing.purpose == .crewRadar,
+                      existing.remoteTokenData != payload.discoveryTokenData else {
+                    return
+                }
+                if existing.remoteHasMonotonicTimestamp,
+                   payload.timestampMs < existing.remoteTimestampMs {
+                    return
+                }
+                guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
+                    SecureLogger.warning("UWB: failed to run replacement NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
+                    stopSession(for: shortPeer, notifyPeer: false)
+                    return
+                }
+                existing.localNonce = nil
+                existing.remoteTokenData = payload.discoveryTokenData
+                existing.remoteTimestampMs = payload.timestampMs
+                existing.remoteHasMonotonicTimestamp = false
+                sessions[shortPeer] = existing
+                activeSessionPeers.insert(shortPeer)
+                return
+            }
+
+            // Fresh `.crewRadar` initiation (`inReplyToNonce == nil`):
+            // Only fence same-purpose `.crewRadar` initiations when the incoming
+            // initiation carries `challengeNonce` (updated senders guaranteeing
+            // monotonic `nextOutboundTimestampMs()` across all outbound handshakes).
+            // Legacy peers omit `challengeNonce` on `.crewRadar` and send raw
+            // wall-clock timestamps that can step backwards on NTP correction, so
+            // their replacements are not fenced.
             if existing.purpose == .crewRadar,
                payload.purpose == .crewRadar,
-               existing.remoteHasMonotonicTimestamp,
                payload.challengeNonce != nil,
                payload.timestampMs < existing.remoteTimestampMs {
                 return
