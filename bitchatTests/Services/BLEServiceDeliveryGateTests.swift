@@ -91,7 +91,7 @@ struct BLEServiceDeliveryGateTests {
         ble.eventDelegate = sink
         let result = OSAllocatedUnfairLock(initialState: Attempt())
 
-        ble.emitTransportEvent(
+        ble.engine.emitTransportEvent(
             .messageReceived(makeMessage()),
             shouldDeliver: {
                 result.withLock { state in

@@ -188,35 +188,16 @@ extension ChatViewModelBootstrapper {
                 && viewModel.networkActivationAllowed
                 && viewModel.isNostrActivationAllowed()
         }
+        // Which relay connection carries which tags and drops is decided in
+        // one place: `bindRelayManager`. Bridge dedup is committed only after
+        // NIP-20 OK.
+        courier.bindRelayManager(NostrRelayManager.shared, subscriptionID: Self.courierDropSubscriptionID)
         // A geo/custom relay does not make a global courier drop durable.
         // Require an actually connected default (DM) relay and allowed Nostr
         // activation so `sendEvent` writes to at least one intended relay
         // instead of leaking traffic while Nostr or panic recovery is gated.
         courier.relaysConnected = { [weak viewModel] in
             viewModel?.isNostrDMRelayConnected() ?? false
-        }
-        courier.publishEvent = { event, completion in
-            // Default (DM) relays: drops need the standing global relay set,
-            // not geo relays — sender and recipient share no cell.
-            // This confirmed path never falls back to the volatile relay
-            // queue; bridge dedup is committed only after NIP-20 OK.
-            NostrRelayManager.shared.sendEventImmediately(event, completion: completion)
-        }
-        courier.openSubscription = { tagsHex in
-            NostrRelayManager.shared.unsubscribe(id: Self.courierDropSubscriptionID)
-            NostrRelayManager.shared.subscribe(
-                filter: .courierDrops(
-                    recipientTagsHex: tagsHex,
-                    since: Date().addingTimeInterval(-CourierEnvelope.maxLifetimeSeconds)
-                ),
-                id: Self.courierDropSubscriptionID,
-                handler: { event in
-                    BridgeCourierService.shared.handleDropEvent(event)
-                }
-            )
-        }
-        courier.closeSubscription = {
-            NostrRelayManager.shared.unsubscribe(id: Self.courierDropSubscriptionID)
         }
         let transport = viewModel.meshService
         courier.myNoiseKey = { [weak transport] in
@@ -422,19 +403,44 @@ extension ChatViewModelBootstrapper {
 
     func registerObservers() {
         guard let viewModel else { return }
-        NotificationCenter.default.addObserver(
-            viewModel,
-            selector: #selector(ChatViewModel.handleFavoriteStatusChanged(_:)),
-            name: .favoriteStatusChanged,
-            object: nil
-        )
+        Self.subscribeFavoriteStatusChanges(for: viewModel)
+            .store(in: &viewModel.cancellables)
+        Self.subscribePeerStatusUpdates(for: viewModel)
+            .store(in: &viewModel.cancellables)
+    }
 
-        NotificationCenter.default.addObserver(
-            viewModel,
-            selector: #selector(ChatViewModel.handlePeerStatusUpdate(_:)),
-            name: .peerStatusUpdated,
-            object: nil
-        )
+    private nonisolated static func subscribeFavoriteStatusChanges(
+        for viewModel: ChatViewModel
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: .favoriteStatusChanged)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        viewModel?.handleFavoriteStatusChanged()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        viewModel?.handleFavoriteStatusChanged()
+                    }
+                }
+            }
+    }
+
+    private nonisolated static func subscribePeerStatusUpdates(
+        for viewModel: ChatViewModel
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: .peerStatusUpdated)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        viewModel?.handlePeerStatusUpdate()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        viewModel?.handlePeerStatusUpdate()
+                    }
+                }
+            }
     }
 }
 

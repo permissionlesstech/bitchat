@@ -3,7 +3,7 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: - Board (geohash bulletin board)
 
     /// Validates and stores an incoming board post or tombstone. Returns
@@ -229,7 +229,17 @@ extension BLEService {
 
     @discardableResult
     func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        noisePacketHandler.handleEncrypted(packet, from: peerID)
+        let link = activePacketIngressLink
+        let didDecrypt = noisePacketHandler.handleEncrypted(packet, from: peerID, ingressLink: link)
+        if didDecrypt, let link {
+            noteFreshMessage(on: link, from: peerID)
+        }
+        return didDecrypt
+    }
+
+    private func noteFreshMessage(on link: BLEIngressLinkID, from peerID: PeerID) {
+        guard linkBindings.boundPeer(for: link) == peerID else { return }
+        linkAuth.noteFreshMessage(on: link, from: peerID)
     }
 
     /// Builds the Noise packet handler environment. All queue hops and
@@ -254,7 +264,8 @@ extension BLEService {
                 }
                 return try self.noiseService.processHandshakeMessageWithResult(
                     from: peerID,
-                    message: message
+                    message: message,
+                    ingress: self.noiseHandshakeIngress(claimedSender: peerID)
                 )
             },
             hasNoiseSession: { [weak self] peerID in
@@ -266,7 +277,13 @@ extension BLEService {
                 ) ?? false
             },
             initiateHandshake: { [weak self] peerID in
-                self?.initiateNoiseHandshake(with: peerID)
+                // The handler only asks for this in reaction to a packet it
+                // could not authenticate.
+                guard let self else { return }
+                self.initiateNoiseHandshake(
+                    with: peerID,
+                    inReactionTo: self.noiseHandshakeIngress(claimedSender: peerID)
+                )
             },
             broadcastPacket: { [weak self] packet in
                 self?.broadcastPacket(packet)
@@ -321,8 +338,30 @@ extension BLEService {
                         timestamp: timestamp
                     ))
                 }
+            },
+            didDecryptDeferredPacket: { [weak self] link, peerID in
+                self?.noteFreshMessage(on: link, from: peerID)
             }
         )
+    }
+
+    /// Where the packet now being handled arrived, for charging the Noise
+    /// handshake it starts. The link is the one the radio delivered the
+    /// frame on; `claimedSender` only decides whether that link's own budget
+    /// for its bound peer applies, or the one for everything else the link
+    /// carries. Engine-confined.
+    func noiseHandshakeIngress(claimedSender: PeerID) -> NoiseHandshakeIngress {
+        guard let link = activePacketIngressLink else { return .unattributed }
+        let linkKey: String
+        switch link {
+        case .central(let uuid):
+            linkKey = "c:\(uuid)"
+        case .peripheral(let uuid):
+            linkKey = "p:\(uuid)"
+        }
+        return linkBindings.boundPeer(for: link) == claimedSender.toShort()
+            ? .linkPeer(link: linkKey)
+            : .relayed(link: linkKey)
     }
 
 }

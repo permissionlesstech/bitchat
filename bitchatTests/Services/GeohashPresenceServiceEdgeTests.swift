@@ -52,6 +52,7 @@ struct GeohashPresenceServiceEdgeTests {
         let service = GeohashPresenceService(
             availableChannelsProvider: { allChannels },
             isLocationAuthorized: { authorized },
+            isStealthMode: { false },
             locationChanges: channelsSubject.eraseToAnyPublisher(),
             torReadyPublisher: torReadySubject.eraseToAnyPublisher(),
             torIsReady: { torReady },

@@ -128,9 +128,10 @@ extension NostrRelayManager {
         storeConnection(task, for: poolKey)
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
+        closeGiftWrapSendPoolWhenQuiet(poolKey, connection: task)
 
         let connectionID = ObjectIdentifier(task)
-        ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
+        inboundRouter.registerActiveConnection(connectionID, for: poolKey.pipelineKey)
         receiveMessage(from: task, poolKey: poolKey, connectionID: connectionID)
 
         let connectGeneration = connectionGeneration
@@ -154,6 +155,7 @@ extension NostrRelayManager {
                 )
             case .pong(nil):
                 SecureLogger.debug("✅ Connected to Nostr relay: \(poolKey.pipelineKey)", category: .nostr)
+                self.ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
                 self.updateRelayStatus(poolKey, isConnected: true)
                 self.flushPendingSubscriptions(for: poolKey)
                 self.scheduleKeepalivePing(for: poolKey, connection: task, generation: connectGeneration)
@@ -465,8 +467,12 @@ extension NostrRelayManager {
                 lastStalledTorRestartAt = nil
                 consecutiveStalledTorRestarts = 0
             }
-            flushConfirmedSendsAwaitingConnect(for: poolKey)
-            flushMessageQueue(for: poolKey)
+            if poolKey.context.isGiftWrapSend {
+                sendWaitingGiftWraps(to: poolKey)
+            } else {
+                flushConfirmedSendsAwaitingConnect(for: poolKey)
+                flushMessageQueue(for: poolKey)
+            }
         }
     }
 
@@ -496,6 +502,7 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol? = nil
     ) {
         if let connection, connections[poolKey] !== connection { return }
+        let wasConnected = connectedConnection(for: poolKey) != nil
         let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
         if let removedConnection {
@@ -521,6 +528,12 @@ extension NostrRelayManager {
         settleEOSETrackers(droppingPoolKey: poolKey)
         if !dependencies.activationAllowed() {
             return
+        }
+        // A wrap pool that never opened keeps its backoff: the wrap that wanted
+        // it can be sent again. One that was open has nothing to come back for.
+        if wasConnected {
+            forgetUnusedGiftWrapSendPools(among: [poolKey])
+            guard relayIndexByKey[poolKey] != nil else { return }
         }
 
         if shouldUseTor && handleTorCircuitRotationAndStallRecovery(afterFailureOf: poolKey) {
