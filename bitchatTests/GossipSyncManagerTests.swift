@@ -1559,20 +1559,27 @@ struct GossipSyncManagerTests {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    private func makePublicMessagePacket(
-        sender: Data,
-        timestamp: UInt64,
-        byte: UInt8,
-        recipientID: Data? = nil
-    ) -> BitchatPacket {
-        BitchatPacket(
-            type: MessageType.message.rawValue,
-            senderID: sender,
-            recipientID: recipientID,
-            timestamp: timestamp,
-            payload: Data([byte]),
-            signature: nil,
-            ttl: 1
+    private func makePublicMessagePacket(sender: Data, timestamp: UInt64, byte: UInt8) -> BitchatPacket {
+        BitchatPacket(type: MessageType.message.rawValue, senderID: sender, recipientID: nil, timestamp: timestamp, payload: Data([byte]), signature: nil, ttl: 1)
+    }
+
+    private static func archivedSenders(in archive: GossipMessageArchive) -> [Data] {
+        archive.load().compactMap { BitchatPacket.from($0)?.senderID }
+    }
+
+    private func makeArchivedManager(
+        archive: GossipMessageArchive,
+        notificationCenter: NotificationCenter = NotificationCenter(),
+        seenCapacity: Int? = nil
+    ) -> GossipSyncManager {
+        var config = GossipSyncManager.Config()
+        if let seenCapacity { config.seenCapacity = seenCapacity }
+        return GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: archive,
+            notificationCenter: notificationCenter
         )
     }
 
@@ -1591,16 +1598,8 @@ struct GossipSyncManagerTests {
         ])
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
 
-        var config = GossipSyncManager.Config()
-        config.seenCapacity = 2
         let notificationCenter = NotificationCenter()
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            config: config,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive,
-            notificationCenter: notificationCenter
-        )
+        let manager = makeArchivedManager(archive: archive, notificationCenter: notificationCenter, seenCapacity: 2)
         manager.onPublicPacketSeen(makePublicMessagePacket(sender: liveSender, timestamp: nowMs - 1_000, byte: 0x03))
         manager._performMaintenanceSynchronously(now: Date())
 
@@ -1608,15 +1607,12 @@ struct GossipSyncManagerTests {
         notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
 
         let merged = await TestHelpers.waitUntil(
-            {
-                manager._messageCount(for: PeerID(hexData: archivedSender)) == 1
-                    && manager._messageCount(for: PeerID(hexData: liveSender)) == 1
-            },
+            { manager._messageCount(for: PeerID(hexData: archivedSender)) == 1 && manager._messageCount(for: PeerID(hexData: liveSender)) == 1 },
             timeout: TestConstants.settleTimeout
         )
         #expect(merged)
         #expect(manager._messageCount(for: PeerID(hexData: oldestSender)) == 0)
-        #expect(archive.load().compactMap { BitchatPacket.from($0)?.senderID } == [archivedSender, liveSender])
+        #expect(Self.archivedSenders(in: archive) == [archivedSender, liveSender])
     }
 
     @Test func deferredArchiveRespectsBlockedPeerPurgeWithoutEvictingHonestHistory() async throws {
@@ -1624,41 +1620,50 @@ struct GossipSyncManagerTests {
         defer { cleanupArchiveDir(dir, fileURL) }
 
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let blockedNoiseKey = Data(repeating: 0xAB, count: 32)
-        let blockedShortPeer = PeerID(publicKey: blockedNoiseKey)
-        let blockedSender = try #require(blockedShortPeer.routingData)
         let honestSender = try #require(Data(hexString: "2222222222222222"))
+        let passiveSender = try #require(Data(hexString: "2323232323232323"))
+        let shortBlocked = try #require(Data(hexString: "2424242424242424"))
+        let bareNoiseKey = Data(repeating: 0xAB, count: 32)
+        let bareNoiseShort = PeerID(publicKey: bareNoiseKey)
+        let bareNoiseSender = try #require(bareNoiseShort.routingData)
+        let prefixedNoiseKey = Data(repeating: 0xCD, count: 32)
+        let prefixedNoiseShort = PeerID(publicKey: prefixedNoiseKey)
+        let prefixedNoiseSender = try #require(prefixedNoiseShort.routingData)
+        let leaverSender = try #require(Data(hexString: "2525252525252525"))
 
-        // Archive holds older honest packet + newer blocked packet under seenCapacity == 1.
+        // Older honest + passive senders precede 4 newer purged/blocked senders under seenCapacity == 2.
         let archive = GossipMessageArchive(fileURL: fileURL)
-        archive.save([
-            try #require(makePublicMessagePacket(sender: honestSender, timestamp: nowMs - 2_000, byte: 0x22).toBinaryData(padding: false)),
-            try #require(makePublicMessagePacket(sender: blockedSender, timestamp: nowMs - 1_000, byte: 0x11).toBinaryData(padding: false))
-        ])
+        let seeded: [(Data, UInt64, UInt8)] = [
+            (honestSender, 6_000, 0x22), (passiveSender, 5_000, 0x23), (shortBlocked, 4_000, 0x24),
+            (bareNoiseSender, 3_000, 0xAB), (prefixedNoiseSender, 2_000, 0xCD), (leaverSender, 1_000, 0x25)
+        ]
+        archive.save(try seeded.map { try #require(makePublicMessagePacket(sender: $0.0, timestamp: nowMs - $0.1, byte: $0.2).toBinaryData(padding: false)) })
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
 
-        var config = GossipSyncManager.Config()
-        config.seenCapacity = 1
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            config: config,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive,
-            notificationCenter: NotificationCenter()
-        )
+        let manager = makeArchivedManager(archive: archive, seenCapacity: 2)
         manager._performMaintenanceSynchronously(now: Date())
 
-        // File becomes readable right before blocking the 64-hex offline contact.
+        // While locked: short + bare 64-hex blocks and explicit leave defer purges; passive timeout does not.
+        manager.removePublicMessages(from: PeerID(hexData: shortBlocked))
+        manager.removePublicMessages(from: PeerID(hexData: bareNoiseKey))
+        manager.removeAnnouncementForPeer(PeerID(hexData: leaverSender))
+        manager.expireStaleAnnouncementForPeer(PeerID(hexData: passiveSender))
+        manager._performMaintenanceSynchronously(now: Date())
+
+        // Unlock right before blocking the `noise:`-prefixed offline contact.
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-        manager.removePublicMessages(from: PeerID(hexData: blockedNoiseKey))
+        manager.removePublicMessages(from: PeerID(str: "noise:\(prefixedNoiseKey.hexEncodedString())"))
 
         let restored = await TestHelpers.waitUntil(
-            { manager._messageCount(for: PeerID(hexData: honestSender)) == 1 },
+            { manager._messageCount(for: PeerID(hexData: honestSender)) == 1 && manager._messageCount(for: PeerID(hexData: passiveSender)) == 1 },
             timeout: TestConstants.settleTimeout
         )
         #expect(restored)
-        #expect(manager._messageCount(for: blockedShortPeer) == 0)
-        #expect(archive.load().compactMap { BitchatPacket.from($0)?.senderID } == [honestSender])
+        #expect(manager._messageCount(for: PeerID(hexData: shortBlocked)) == 0)
+        #expect(manager._messageCount(for: bareNoiseShort) == 0)
+        #expect(manager._messageCount(for: prefixedNoiseShort) == 0)
+        #expect(manager._messageCount(for: PeerID(hexData: leaverSender)) == 0)
+        #expect(Self.archivedSenders(in: archive) == [honestSender, passiveSender])
     }
 
     @Test func deferredArchiveRespectsClearTimelineWhileLocked() async throws {
@@ -1671,24 +1676,22 @@ struct GossipSyncManagerTests {
             try #require(makePublicMessagePacket(sender: sender, timestamp: UInt64(Date().timeIntervalSince1970 * 1000), byte: 0x33).toBinaryData(padding: false))
         ])
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
 
         let notificationCenter = NotificationCenter()
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive,
-            notificationCenter: notificationCenter
-        )
+        let manager = makeArchivedManager(archive: archive, notificationCenter: notificationCenter)
         manager._performMaintenanceSynchronously(now: Date())
         manager.removeAllPublicMessages()
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(manager._messageCount(for: PeerID(hexData: sender)) == 0)
 
-        let erased = await TestHelpers.waitUntil(
-            { !FileManager.default.fileExists(atPath: fileURL.path) },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(erased)
-
+        // Once writable and readable again, unlock retries the failed wipe without resurrecting old history.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let erased = await TestHelpers.waitUntil({ !FileManager.default.fileExists(atPath: fileURL.path) }, timeout: TestConstants.settleTimeout)
+        #expect(erased)
         manager._performMaintenanceSynchronously(now: Date())
         #expect(manager._messageCount(for: PeerID(hexData: sender)) == 0)
     }
@@ -1699,17 +1702,11 @@ struct GossipSyncManagerTests {
 
         let notificationCenter = NotificationCenter()
         let archive = GossipMessageArchive(fileURL: fileURL)
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive,
-            notificationCenter: notificationCenter
-        )
+        let manager = makeArchivedManager(archive: archive, notificationCenter: notificationCenter)
         manager._performMaintenanceSynchronously(now: Date())
 
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let firstSender = try #require(Data(hexString: "4444444444444444"))
-        let secondSender = try #require(Data(hexString: "5555555555555555"))
 
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
         manager.onPublicPacketSeen(makePublicMessagePacket(sender: firstSender, timestamp: nowMs - 1_000, byte: 0x44))
@@ -1720,301 +1717,20 @@ struct GossipSyncManagerTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
         notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
         let flushedOnUnlock = await TestHelpers.waitUntil(
-            { GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0)?.senderID } == [firstSender] },
+            { Self.archivedSenders(in: GossipMessageArchive(fileURL: fileURL)) == [firstSender] },
             timeout: TestConstants.settleTimeout
         )
         #expect(flushedOnUnlock)
 
-        // Subsequent write failure also retries cleanly on the next maintenance pass.
+        // An empty save retries file deletion on maintenance when an earlier unlink fails.
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
-        manager.onPublicPacketSeen(makePublicMessagePacket(sender: secondSender, timestamp: nowMs, byte: 0x55))
+        manager.removeAnnouncementForPeer(PeerID(hexData: firstSender))
         manager._performMaintenanceSynchronously(now: Date())
-        #expect(archive.load().compactMap { BitchatPacket.from($0)?.senderID } == [firstSender])
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
         manager._performMaintenanceSynchronously(now: Date())
-        #expect(archive.load().compactMap { BitchatPacket.from($0)?.senderID } == [firstSender, secondSender])
-
-        // If a peer leaves first (removing RAM state and arming archiveDirty) and is
-        // then blocked before maintenance runs, block-time purge still flushes disk.
-        manager.removeAnnouncementForPeer(PeerID(hexData: secondSender))
-        manager.removePublicMessages(from: PeerID(hexData: secondSender))
-        let flushedAfterLeave = await TestHelpers.waitUntil(
-            { GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0)?.senderID } == [firstSender] },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(flushedAfterLeave)
-    }
-
-    @Test func archiveRestoreUpgradesLegacyJSONDropsNonBroadcastAndRemovesCorruptFiles() throws {
-        let (dir, legacyURL) = try makeArchiveDir()
-        let corruptURL = dir.appendingPathComponent("corrupt.json")
-        defer { cleanupArchiveDir(dir, legacyURL) }
-
-        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let honestSender = try #require(Data(hexString: "6666666666666666"))
-        let directedSender = try #require(Data(hexString: "7777777777777777"))
-        let legacyJSON = try JSONEncoder().encode([
-            try #require(makePublicMessagePacket(sender: honestSender, timestamp: nowMs - 1_000, byte: 0x66).toBinaryData(padding: false)),
-            try #require(makePublicMessagePacket(sender: directedSender, timestamp: nowMs, byte: 0x77, recipientID: honestSender).toBinaryData(padding: false))
-        ])
-        try legacyJSON.write(to: legacyURL, options: .atomic)
-
-        let upgraded = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: GossipMessageArchive(fileURL: legacyURL)
-        )
-        upgraded._performMaintenanceSynchronously(now: Date())
-        #expect(upgraded._messageCount(for: PeerID(hexData: honestSender)) == 1)
-        #expect(upgraded._messageCount(for: PeerID(hexData: directedSender)) == 0)
-        #expect(Array(try Data(contentsOf: legacyURL).prefix(4)) == Array("BGMA".utf8))
-        #expect(GossipMessageArchive(fileURL: legacyURL).load().compactMap { BitchatPacket.from($0)?.senderID } == [honestSender])
-
-        try Data([0xFF, 0x00, 0xAA]).write(to: corruptURL, options: .atomic)
-        let cleaned = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: GossipMessageArchive(fileURL: corruptURL)
-        )
-        cleaned._performMaintenanceSynchronously(now: Date())
-        #expect(!FileManager.default.fileExists(atPath: corruptURL.path))
-    }
-
-    @Test func deferredArchiveOverflowedLeavePurgesNeverResurrectDepartedSender() async throws {
-        let (dir, fileURL) = try makeArchiveDir()
-        defer { cleanupArchiveDir(dir, fileURL) }
-
-        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let lateLeaver = try #require(Data(hexString: "8888888888888888"))
-        let liveSender = try #require(Data(hexString: "9999999999999999"))
-        let archive = GossipMessageArchive(fileURL: fileURL)
-        archive.save([
-            try #require(makePublicMessagePacket(sender: lateLeaver, timestamp: nowMs - 2_000, byte: 0x88).toBinaryData(padding: false))
-        ])
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-
-        var config = GossipSyncManager.Config()
-        config.seenCapacity = 4
-        let notificationCenter = NotificationCenter()
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            config: config,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive,
-            notificationCenter: notificationCenter
-        )
-        manager.onPublicPacketSeen(makePublicMessagePacket(sender: liveSender, timestamp: nowMs - 1_000, byte: 0x99))
-        manager._performMaintenanceSynchronously(now: Date())
-
-        // Saturate the deferred leave-purge cap with unrelated senders, then leave as lateLeaver.
-        for index in 0..<64 {
-            let peerHex = String(format: "%016x", index + 1)
-            manager.removeAnnouncementForPeer(PeerID(str: peerHex))
-        }
-        manager.removeAnnouncementForPeer(PeerID(hexData: lateLeaver))
-        manager._performMaintenanceSynchronously(now: Date())
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
-        let settled = await TestHelpers.waitUntil(
-            { GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0)?.senderID } == [liveSender] },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(settled)
-        #expect(manager._messageCount(for: PeerID(hexData: lateLeaver)) == 0)
-        #expect(manager._messageCount(for: PeerID(hexData: liveSender)) == 1)
-
-        // Also verify persistNow() flushes a deferred overflow purge when no live
-        // messages arrived (archiveDirty == false) without waiting for maintenance.
-        let (dir2, fileURL2) = try makeArchiveDir()
-        defer { cleanupArchiveDir(dir2, fileURL2) }
-        let archive2 = GossipMessageArchive(fileURL: fileURL2)
-        archive2.save([
-            try #require(makePublicMessagePacket(sender: lateLeaver, timestamp: nowMs - 2_000, byte: 0x88).toBinaryData(padding: false))
-        ])
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL2.path)
-        let quietManager = GossipSyncManager(
-            myPeerID: myPeerID,
-            config: config,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive2,
-            notificationCenter: NotificationCenter()
-        )
-        quietManager._performMaintenanceSynchronously(now: Date())
-        for index in 0..<64 {
-            quietManager.removeAnnouncementForPeer(PeerID(str: String(format: "%016x", index + 1)))
-        }
-        quietManager.removeAnnouncementForPeer(PeerID(hexData: lateLeaver))
-        quietManager._performMaintenanceSynchronously(now: Date())
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL2.path)
-        quietManager.persistNow()
-        let wipedByPersistNow = await TestHelpers.waitUntil(
-            { !FileManager.default.fileExists(atPath: fileURL2.path) },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(wipedByPersistNow)
-        #expect(quietManager._messageCount(for: PeerID(hexData: lateLeaver)) == 0)
-    }
-
-    @Test func collectPublicMessagePacketsWaitsForDeferredUnlockAndResolvesEmptyOnStopOrClear() async throws {
-        final class CollectorBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var captured: [BitchatPacket]?
-            var packets: [BitchatPacket]? { lock.withLock { captured } }
-            func set(_ value: [BitchatPacket]) { lock.withLock { captured = value } }
-        }
-
-        let (dir, fileURL) = try makeArchiveDir()
-        defer { cleanupArchiveDir(dir, fileURL) }
-
-        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let archivedSender = try #require(Data(hexString: "5656565656565656"))
-        let liveSender = try #require(Data(hexString: "7878787878787878"))
-        let archive = GossipMessageArchive(fileURL: fileURL)
-        archive.save([
-            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
-        ])
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-
-        let notificationCenter = NotificationCenter()
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive,
-            notificationCenter: notificationCenter
-        )
-        manager.onPublicPacketSeen(makePublicMessagePacket(sender: liveSender, timestamp: nowMs - 1_000, byte: 0x78))
-
-        let unlockBox = CollectorBox()
-        manager.collectPublicMessagePackets { unlockBox.set($0) }
-        // Draining the serial sync queue proves completion was deferred while locked.
-        _ = manager._messageCount(for: PeerID(hexData: liveSender))
-        #expect(unlockBox.packets == nil)
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
-        let deliveredOnUnlock = await TestHelpers.waitUntil(
-            { unlockBox.packets != nil },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(deliveredOnUnlock)
-        #expect(unlockBox.packets?.map(\.senderID) == [archivedSender, liveSender])
-
-        // If stopped while still locked, the waiting collector resolves empty instead of hanging.
-        let (dir2, fileURL2) = try makeArchiveDir()
-        defer { cleanupArchiveDir(dir2, fileURL2) }
-        let archive2 = GossipMessageArchive(fileURL: fileURL2)
-        archive2.save([
-            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
-        ])
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL2.path)
-        let stopLocked = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive2,
-            notificationCenter: NotificationCenter()
-        )
-        let stopLockedBox = CollectorBox()
-        stopLocked.collectPublicMessagePackets { stopLockedBox.set($0) }
-        _ = stopLocked._messageCount(for: PeerID(hexData: archivedSender))
-        #expect(stopLockedBox.packets == nil)
-        stopLocked.stop()
-        let resolvedOnStop = await TestHelpers.waitUntil(
-            { stopLockedBox.packets != nil },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(resolvedOnStop)
-        #expect(stopLockedBox.packets?.isEmpty == true)
-
-        // Clearing public history while locked also resolves waiting collectors empty.
-        let (dir3, fileURL3) = try makeArchiveDir()
-        defer { cleanupArchiveDir(dir3, fileURL3) }
-        let archive3 = GossipMessageArchive(fileURL: fileURL3)
-        archive3.save([
-            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
-        ])
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL3.path)
-        let clearLocked = GossipSyncManager(
-            myPeerID: myPeerID,
-            requestSyncManager: RequestSyncManager(),
-            archive: archive3,
-            notificationCenter: NotificationCenter()
-        )
-        let clearLockedBox = CollectorBox()
-        clearLocked.collectPublicMessagePackets { clearLockedBox.set($0) }
-        _ = clearLocked._messageCount(for: PeerID(hexData: archivedSender))
-        #expect(clearLockedBox.packets == nil)
-        clearLocked.removeAllPublicMessages()
-        let resolvedOnClear = await TestHelpers.waitUntil(
-            { clearLockedBox.packets != nil },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(resolvedOnClear)
-        #expect(clearLockedBox.packets?.isEmpty == true)
-
-        // Releasing a locked manager off the sync queue delivers [] once on
-        // the sync queue instead of inline on the releasing thread.
-        let (dir4, fileURL4) = try makeArchiveDir()
-        defer { cleanupArchiveDir(dir4, fileURL4) }
-        let archive4 = GossipMessageArchive(fileURL: fileURL4)
-        archive4.save([
-            try #require(makePublicMessagePacket(sender: archivedSender, timestamp: nowMs - 2_000, byte: 0x56).toBinaryData(padding: false))
-        ])
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL4.path)
-        let releaseQueue = DispatchQueue(label: "test.gossip.deinit-release")
-        let releaseKey = DispatchSpecificKey<Bool>()
-        releaseQueue.setSpecific(key: releaseKey, value: true)
-        final class DeinitCollectorBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var state: (calls: Int, packets: [BitchatPacket]?, onReleaseQueue: Bool, queueLabel: String?) = (0, nil, false, nil)
-            var snapshot: (calls: Int, packets: [BitchatPacket]?, onReleaseQueue: Bool, queueLabel: String?) {
-                lock.withLock { state }
-            }
-            func record(_ packets: [BitchatPacket], onReleaseQueue: Bool, queueLabel: String) {
-                lock.withLock {
-                    state.calls += 1
-                    state.packets = packets
-                    state.onReleaseQueue = onReleaseQueue
-                    state.queueLabel = queueLabel
-                }
-            }
-        }
-        let deinitBox = DeinitCollectorBox()
-        let peerID = myPeerID
-        let pendingBeforeRelease = await withCheckedContinuation { continuation in
-            releaseQueue.async {
-                var expiring: GossipSyncManager? = GossipSyncManager(
-                    myPeerID: peerID,
-                    requestSyncManager: RequestSyncManager(),
-                    archive: GossipMessageArchive(fileURL: fileURL4),
-                    notificationCenter: NotificationCenter()
-                )
-                expiring?.collectPublicMessagePackets { packets in
-                    let label = String(cString: __dispatch_queue_get_label(nil))
-                    deinitBox.record(
-                        packets,
-                        onReleaseQueue: DispatchQueue.getSpecific(key: releaseKey) == true,
-                        queueLabel: label
-                    )
-                }
-                _ = expiring?._messageCount(for: PeerID(hexData: archivedSender))
-                let stillPending = deinitBox.snapshot.calls == 0
-                expiring = nil
-                continuation.resume(returning: stillPending)
-            }
-        }
-        #expect(pendingBeforeRelease)
-        let resolvedOnDeinit = await TestHelpers.waitUntil(
-            { deinitBox.snapshot.calls == 1 },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(resolvedOnDeinit)
-        let deinitSnapshot = deinitBox.snapshot
-        #expect(deinitSnapshot.calls == 1)
-        #expect(deinitSnapshot.packets?.isEmpty == true)
-        #expect(!deinitSnapshot.onReleaseQueue)
-        #expect(deinitSnapshot.queueLabel == "mesh.sync")
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 
     @Test func handleRequestSyncSkipsRequestersOwnAnnounceAndPackets() async throws {

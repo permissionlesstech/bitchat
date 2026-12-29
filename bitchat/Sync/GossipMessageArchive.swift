@@ -19,7 +19,7 @@ import Foundation
 /// posture. Wiped on panic.
 final class GossipMessageArchive {
     enum LoadResult {
-        case loaded([Data], needsRewrite: Bool)
+        case loaded([Data])
         case missing
         case unavailable
     }
@@ -42,7 +42,7 @@ final class GossipMessageArchive {
     /// falls back to legacy JSON+Base64 archives.
     func load() -> [Data] {
         switch loadWithStatus() {
-        case .loaded(let packets, _):
+        case .loaded(let packets):
             return packets
         case .missing, .unavailable:
             return []
@@ -72,12 +72,15 @@ final class GossipMessageArchive {
         }
         fileStore.migrateProtectionIfNeeded(logContext: "gossip archive")
         if let decoded = Self.decodeBinary(data) {
-            return .loaded(decoded, needsRewrite: decoded.isEmpty)
+            return .loaded(decoded)
         }
         if let packets = try? JSONDecoder().decode([Data].self, from: data) {
-            return .loaded(packets, needsRewrite: true)
+            return .loaded(packets)
         }
-        return .loaded([], needsRewrite: true)
+        if !data.isEmpty {
+            SecureLogger.warning("Failed to decode gossip archive (\(data.count) bytes)", category: .sync)
+        }
+        return .loaded([])
     }
 
     @discardableResult
