@@ -767,7 +767,7 @@ struct PrivateConversationModelTests {
                 completion(true)
             }
             bridgeCourier.openSubscription = { _ in }
-            bridgeCourier.closeSubscription = {}
+            bridgeCourier.closeSubscription = { _ in }
             bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
             bridgeCourier.sealEnvelope = { _, _, recipientKey in
                 CourierEnvelope(
