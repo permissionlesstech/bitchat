@@ -110,7 +110,7 @@ final class MessageOutboxStore: @unchecked Sendable {
 
     private let fileStore: AppSupportFileStore
     private var pages: MessageOutboxPages
-    private var fileURL: URL? { fileStore.fileURL }
+    var fileURL: URL? { fileStore.fileURL }
     private let keychain: KeychainManagerProtocol
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
@@ -168,6 +168,7 @@ final class MessageOutboxStore: @unchecked Sendable {
 
     init(
         keychain: KeychainManagerProtocol,
+        persistsToDisk: Bool = true,
         fileURL: URL? = nil,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
@@ -183,6 +184,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
         self.lastPersistenceEnabled = persistenceEnabled
         self.fileStore = AppSupportFileStore(
+            persistsToDisk: persistsToDisk,
             fileURL: fileURL,
             subdirectory: "courier",
             fileName: "outbox.sealed",

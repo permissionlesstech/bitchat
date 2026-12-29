@@ -189,4 +189,24 @@ struct NostrProcessedEventStoreTests {
         faults.setFailRead(false)
         #expect(store.load().isEmpty)
     }
+
+    @Test func persistsToDiskFalseKeepsAppendsInMemoryAndLeavesExistingFileUntouched() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nostr-memory-only-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let persistedBytes = try JSONEncoder().encode(["host-event-1"])
+        try persistedBytes.write(to: fileURL, options: [.atomic])
+
+        let memoryOnly = NostrProcessedEventStore(persistsToDisk: false, fileURL: fileURL)
+        #expect(memoryOnly.load().isEmpty)
+
+        memoryOnly.append(["test-event-1", "test-event-2"], cap: 10)
+        #expect(memoryOnly.load() == ["test-event-1", "test-event-2"])
+
+        memoryOnly.wipe()
+        #expect(memoryOnly.load().isEmpty)
+        #expect((try? Data(contentsOf: fileURL)) == persistedBytes)
+        #expect(NostrProcessedEventStore(fileURL: fileURL).load() == ["host-event-1"])
+    }
 }

@@ -170,7 +170,7 @@ final class MessageDeduplicationService {
     /// relays redeliver the same events on every launch; without this record
     /// each relaunch reprocesses old PMs and acks. Nil (tests, macOS callers
     /// that don't opt in) keeps the cache purely in-memory.
-    private let nostrEventStore: NostrProcessedEventStore?
+    let nostrEventStore: NostrProcessedEventStore?
     private let nostrEventCapacity: Int
     private let persistDebounceNanoseconds: UInt64
     private var persistScheduled = false

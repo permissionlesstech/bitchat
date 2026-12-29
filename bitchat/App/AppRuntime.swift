@@ -64,6 +64,7 @@ final class AppRuntime {
         dependencies: AppRuntimeDependencies? = nil,
         transport: Transport? = nil,
         nostrTransport: NostrTransport? = nil,
+        geohashNostrTransport: NostrTransport? = nil,
         userDefaults: UserDefaults = .standard,
         viewServices: AppViewServices? = nil
     ) {
@@ -101,6 +102,7 @@ final class AppRuntime {
                 locationManager: locationManager,
                 userDefaults: userDefaults,
                 readReceiptsDefaults: userDefaults,
+                geohashNostrTransport: geohashNostrTransport,
                 nostrTransport: nostrTransport,
                 nostrActivationAllowed: dependencies.activationAllowed,
                 panicRecoveryOperations: .ephemeral(),
@@ -118,6 +120,7 @@ final class AppRuntime {
                 userDefaults: userDefaults,
                 readReceiptsDefaults: userDefaults,
                 nostrTransport: nostrTransport,
+                geohashNostrTransport: geohashNostrTransport,
                 nostrActivationAllowed: dependencies.activationAllowed
             )
         }

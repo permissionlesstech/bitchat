@@ -72,7 +72,9 @@ struct ChatViewModelServiceBundle {
         // timestamps, so the 24h-lookback DM subscriptions redeliver the same
         // events on every launch and only a cross-launch record stops the
         // reprocessing (re-sent DELIVERED bursts, phantom-ack noise).
-        self.deduplicationService = MessageDeduplicationService(nostrEventStore: NostrProcessedEventStore())
+        self.deduplicationService = MessageDeduplicationService(
+            nostrEventStore: NostrProcessedEventStore(persistsToDisk: !TestEnvironment.isRunningTests)
+        )
         self.publicMessagePipeline = PublicMessagePipeline()
     }
 }

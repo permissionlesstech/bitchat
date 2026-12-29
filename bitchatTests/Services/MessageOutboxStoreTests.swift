@@ -329,4 +329,34 @@ struct MessageOutboxStoreTests {
         let recovered = restored.retryDeferredLoad()
         #expect(recovered?[peerID]?.map(\.messageID) == ["durable"])
     }
+
+    @Test func persistsToDiskFalseLeavesExistingSealedFileUntouchedOnMissingKey() throws {
+        let fileURL = makeTempURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let peerID = PeerID(str: "0000000000000001")
+
+        let seedKeychain = MockKeychain()
+        let seedStore = MessageOutboxStore(keychain: seedKeychain, fileURL: fileURL)
+        seedStore.save([peerID: [makeMessage("host-durable")]])
+        let originalBytes = try Data(contentsOf: fileURL)
+        #expect(!originalBytes.isEmpty)
+
+        // Fresh MockKeychain has no outbox encryption key (.missing); with
+        // persistsToDisk == false, load/save/wipe must never read or unlink fileURL.
+        let memoryOnly = MessageOutboxStore(
+            keychain: MockKeychain(),
+            persistsToDisk: false,
+            fileURL: fileURL
+        )
+        #expect(memoryOnly.load().isEmpty)
+        memoryOnly.save([peerID: [makeMessage("ephemeral-test")]])
+        #expect(memoryOnly.load()[peerID]?.map(\.messageID) == ["ephemeral-test"])
+        memoryOnly.wipe()
+        #expect(memoryOnly.load().isEmpty)
+
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect((try? Data(contentsOf: fileURL)) == originalBytes)
+        let reloadedHost = MessageOutboxStore(keychain: seedKeychain, fileURL: fileURL).load()
+        #expect(reloadedHost[peerID]?.map(\.messageID) == ["host-durable"])
+    }
 }
