@@ -43,9 +43,11 @@
       const path = location.pathname.replace(/\/+$/, '').toLowerCase();
       const isCrew = path === '/crew';
       const scheme = isCrew ? 'bitchat://crew' : 'bitchat://invite';
+      // Every key that `buildURL` writes in CrewInvite.swift and
+      // FriendInvite.swift. InvitePageTests checks this.
       const allowedKeys = isCrew
-        ? new Set(['v', 'g', 'gn', 'c', 'n', 'k', 's', 'p', 't', 'b'])
-        : new Set(['v', 'n', 'k', 's', 'p', 'b']);
+        ? new Set(['v', 'g', 'gn', 'c', 'n', 'k', 's', 'p', 't', 'b', 'e'])
+        : new Set(['v', 'n', 'k', 's', 'p', 'b', 'e']);
 
       function extractAllowedParams(raw) {
         if (!raw) return [];
