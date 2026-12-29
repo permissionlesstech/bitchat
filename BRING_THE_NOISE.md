@@ -113,6 +113,10 @@ func removeSession(for peerID: PeerID)
 func getSessionsNeedingRekey() -> [(peerID: PeerID, needsRekey: Bool)]
 ```
 
+Handshake packets are unauthenticated until message 3 proves the sender's static key, so a packet that a waiting handshake cannot read is dropped and the handshake keeps waiting for the genuine message until its existing deadline (`NoiseHandshakeState.readMessage` leaves the transcript untouched when a read fails). The one exception is a responder that already owns a bounded retry, which fails over to that retry at once. An XX initiator already holds new keys once it has read message 2, and a responder that rolls back to its quarantined session turns the peer's next initiation away for the rollback cooldown. Every rollback therefore starts one convergence handshake itself. There are two exceptions, and both need that no earlier initiation was answered in the same rollback window. In the first, an attempt completed without proving the claimed static key: only its sender saw the answer. In the second, message 1 was rejected and got no answer. The restored keys are still shared then. A rejected message 1 also starts no rollback cooldown, so a peer that lost its session still gets an answer at once.
+
+Nothing authenticated tells a device that starts such a handshake which keys its peer holds, and a peer that is in its own rollback cooldown answers no message 1. The handshake therefore does not delete the established session it is meant to replace. The session stays behind as receive-only state, like the quarantined session of a responder, and is deleted only when the new handshake has proved the peer's static key. If the handshake reaches its deadline without an answer, the session goes back into use and the handshake is tried again after one rollback cooldown (`NoiseSecurityConstants.ordinaryReconnectRollbackCooldown`), for as long as the peer stays reachable. The same holds for the handshake that follows an initiation deferred by the completion grace period.
+
 ## Integration with BitChat
 
 ### Peer Identity & Static Peer IDs

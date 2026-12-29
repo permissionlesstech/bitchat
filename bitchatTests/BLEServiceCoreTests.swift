@@ -1179,6 +1179,163 @@ struct BLEServiceCoreTests {
         )
     }
 
+    /// The convergence retry sets the restored session aside instead of
+    /// deleting it: nothing authenticated says that the peer gave those keys
+    /// up, and a peer in its own rollback cooldown answers no message 1. The
+    /// engine must keep reading the peer while the retry waits, and put the
+    /// session back into service in both directions when the retry runs into
+    /// its deadline without an answer.
+    @Test
+    func unansweredConvergenceRetryPutsTheKeptSessionBackIntoService() async throws {
+        // Unlosable deadlines and an injected engine clock, for the reasons
+        // given in `timeoutRestoredSessionDefersQueueDrainUntilConvergence`.
+        let ble = makeService(
+            engineScheduler: BLEEngineManualScheduler()
+        )
+        let alice = makeNoiseService()
+        let mallory = makeNoiseService()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+
+        // Establish BLE as responder so the inbound reconnect below is not
+        // coalesced by the initiator-completion grace path.
+        let message1 = try alice.initiateHandshake(with: ble.myPeerID)
+        let message2 = try #require(
+            try ble._test_noiseProcessHandshakeMessage(
+                from: alicePeerID,
+                message: message1
+            )
+        )
+        let message3 = try #require(
+            try alice.processHandshakeMessage(
+                from: ble.myPeerID,
+                message: message2
+            )
+        )
+        _ = try ble._test_noiseProcessHandshakeMessage(
+            from: alicePeerID,
+            message: message3
+        )
+        await ble._test_drainNoiseMessagePipeline()
+        #expect(ble.canDeliverSecurely(to: alicePeerID))
+
+        // The convergence retry only prepares for reachable peers.
+        ble._test_seedConnectedPeer(alicePeerID, nickname: "Alice")
+
+        let received = NoisePayloadCaptureDelegate()
+        ble.eventDelegate = received
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+        // An unanswered retry is repeated after the rollback cooldown. Park
+        // that repeat before it reaches the engine, so that no stall of this
+        // test lets it set the session aside again under the checks below.
+        let recoveries = SessionReconcileCounter()
+        let repeatGate = HandshakeRecoveryEnqueueGate()
+        defer { repeatGate.release() }
+        ble._test_beforeHandshakeRecoveryEnqueued = { peerID in
+            recoveries.record(peerID)
+            if recoveries.count(for: peerID) > 1 { repeatGate.pause() }
+        }
+
+        func packet(
+            _ type: MessageType,
+            _ payload: Data,
+            offset: UInt64
+        ) -> BitchatPacket {
+            BitchatPacket(
+                type: type.rawValue,
+                senderID: Data(hexString: alicePeerID.id) ?? Data(),
+                recipientID: Data(hexString: ble.myPeerID.id),
+                timestamp: UInt64(Date().timeIntervalSince1970 * 1_000) + offset,
+                payload: payload,
+                signature: nil,
+                ttl: 7
+            )
+        }
+        func ciphertextFromAlice(_ marker: Data, offset: UInt64) throws -> BitchatPacket {
+            packet(
+                .noiseEncrypted,
+                try alice.encrypt(
+                    NoisePayload(type: .groupInvite, data: marker).encode(),
+                    for: ble.myPeerID
+                ),
+                offset: offset
+            )
+        }
+
+        // An unauthenticated message 1 quarantines the established
+        // transport, and nobody completes the handshake it starts.
+        let forgedMessage1 = try mallory.initiateHandshake(with: ble.myPeerID)
+        ble._test_handlePacket(
+            packet(.noiseHandshake, forgedMessage1, offset: 0),
+            fromPeerID: alicePeerID
+        )
+        let responderReady = await TestHelpers.waitUntil(
+            { outbound.count(ofType: .noiseHandshake) >= 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(responderReady)
+
+        // The responder timeout restores the session and starts the
+        // convergence retry. Its message 1 is the only one this service
+        // sends here, and Alice never answers it.
+        #expect(ble._test_fireNoiseResponderTimeout(for: alicePeerID))
+        let retryStarted = await TestHelpers.waitUntil(
+            {
+                outbound.snapshot().contains {
+                    $0.type == MessageType.noiseHandshake.rawValue
+                        && $0.payload.count
+                            == NoiseSecurityConstants.xxInitialMessageSize
+                }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(retryStarted)
+        #expect(!ble.canDeliverSecurely(to: alicePeerID))
+
+        // Alice still holds the keys, and the engine reads what she sends
+        // on them while the retry waits for her.
+        let duringRetry = Data("sent while the retry waits".utf8)
+        let duringRetryPacket = try ciphertextFromAlice(duringRetry, offset: 1)
+        ble._test_handlePacket(duringRetryPacket, fromPeerID: alicePeerID)
+        let readDuringRetry = await TestHelpers.waitUntil(
+            { received.contains(duringRetry) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(readDuringRetry)
+
+        // The retry runs into its deadline. The session it kept is the
+        // established one again, and the retry stays on record for the time
+        // after the cooldown.
+        #expect(ble.noiseService._test_fireOrdinaryInitiatorTimeout(for: alicePeerID))
+        #expect(ble.canDeliverSecurely(to: alicePeerID))
+        #expect(ble.noiseService._test_hasPendingHandshakeRecovery(for: alicePeerID))
+
+        let afterRetry = Data("sent after the retry expired".utf8)
+        let afterRetryPacket = try ciphertextFromAlice(afterRetry, offset: 2)
+        ble._test_handlePacket(afterRetryPacket, fromPeerID: alicePeerID)
+        let readAfterRetry = await TestHelpers.waitUntil(
+            { received.contains(afterRetry) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(readAfterRetry)
+
+        // Outbound traffic leaves under the keys Alice still holds.
+        ble.sendDeliveryAck(for: "kept-session-ack", to: alicePeerID)
+        let ackSent = await TestHelpers.waitUntil(
+            { outbound.count(ofType: .noiseEncrypted) >= 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(ackSent)
+        let plaintexts = outbound.snapshot()
+            .filter { $0.type == MessageType.noiseEncrypted.rawValue }
+            .compactMap { try? alice.decrypt($0.payload, from: ble.myPeerID) }
+        #expect(
+            plaintexts.contains(
+                BLENoisePayloadFactory.delivered(messageID: "kept-session-ack")
+            )
+        )
+    }
+
     /// A legitimate rotation announce necessarily arrives on a link still
     /// bound to the OLD ID, so its registry upsert stores the new peer
     /// disconnected. The successful rebind must promote it: a healed
@@ -2198,6 +2355,22 @@ private final class TransportEventCaptureDelegate: TransportEventDelegate {
     func didReceiveTransportEvent(_ event: TransportEvent) {
         guard case .messageReceived(let message) = event else { return }
         messageIDs.append(message.id)
+    }
+}
+
+/// Collects the decrypted Noise payloads the service hands to its delegate.
+private final class NoisePayloadCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var payloads: [Data] = []
+
+    @MainActor
+    func didReceiveTransportEvent(_ event: TransportEvent) {
+        guard case let .noisePayloadReceived(_, _, payload, _) = event else { return }
+        lock.withLock { payloads.append(payload) }
+    }
+
+    func contains(_ payload: Data) -> Bool {
+        lock.withLock { payloads.contains(payload) }
     }
 }
 
