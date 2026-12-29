@@ -8,8 +8,8 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -30,6 +30,7 @@ enum CourierDepositTier: String, Codable {
 /// public mailbag: bounded count, bounded per-depositor count by trust tier,
 /// bounded size, and a 24-hour lifetime aligned with the outbox retention
 /// policy. Carried mail is included in the panic wipe.
+@Observable
 final class CourierStore: @unchecked Sendable {
     struct StoredEnvelope: Codable, Equatable {
         let recipientTag: Data
@@ -122,27 +123,27 @@ final class CourierStore: @unchecked Sendable {
 
     static let shared = CourierStore()
 
-    /// Number of envelopes currently carried, published on the main thread
+    /// Number of envelopes currently carried, updated on the main thread
     /// so the UI can show a "carrying mail" indicator.
-    @Published private(set) var carriedCount: Int = 0
+    private(set) var carriedCount: Int = 0
 
     /// Fast path so hot code (announce handling) can skip tag computation.
     var isEmpty: Bool {
         queue.sync { envelopes.isEmpty }
     }
 
-    private var envelopes: [StoredEnvelope] = []
-    private let queue = DispatchQueue(label: "chat.bitchat.courier.store")
-    private let fileStore: AppSupportFileStore
-    private let now: () -> Date
-    private let readData: (URL) throws -> Data
+    @ObservationIgnored private var envelopes: [StoredEnvelope] = []
+    @ObservationIgnored private let queue = DispatchQueue(label: "chat.bitchat.courier.store")
+    @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let readData: (URL) throws -> Data
     /// A protected file can be present but unreadable during an iOS
     /// background restoration before first unlock. Keep that distinct from
     /// an absent file: mutations may proceed in memory, but must not replace
     /// the unreadable durable snapshot until it can be merged.
-    private var diskLoadDeferred = false
+    @ObservationIgnored private var diskLoadDeferred = false
     #if os(iOS)
-    private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
     #endif
 
     /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored

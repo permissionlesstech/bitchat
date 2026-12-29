@@ -187,24 +187,29 @@ struct PublicMessagePipelineTests {
         final class ThreadProbe: @unchecked Sendable {
             let lock = NSLock()
             var ranOnMainThread: Bool?
+            var callbackThreadID: UInt64 = 0
             var runCount = 0
         }
 
         let probe = ThreadProbe()
-        let deferredOffMain = await withCheckedContinuation { continuation in
+        let (calledOffMain, callerThreadID) = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let offMain = !Thread.isMainThread
+                var tid: UInt64 = 0
+                pthread_threadid_np(nil, &tid)
                 MainThreadDeinit.perform(with: probe) { target in
+                    var callbackTID: UInt64 = 0
+                    pthread_threadid_np(nil, &callbackTID)
                     target.lock.withLock {
                         target.ranOnMainThread = Thread.isMainThread
+                        target.callbackThreadID = callbackTID
                         target.runCount += 1
                     }
                 }
-                let ranSynchronouslyOffMain = probe.lock.withLock { probe.runCount > 0 }
-                continuation.resume(returning: offMain && !ranSynchronouslyOffMain)
+                continuation.resume(returning: (offMain, tid))
             }
         }
-        #expect(deferredOffMain)
+        #expect(calledOffMain)
 
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async {
@@ -212,8 +217,12 @@ struct PublicMessagePipelineTests {
             }
         }
 
-        let (ranOnMain, count) = probe.lock.withLock { (probe.ranOnMainThread, probe.runCount) }
+        let (ranOnMain, callbackTID, count) = probe.lock.withLock {
+            (probe.ranOnMainThread, probe.callbackThreadID, probe.runCount)
+        }
         #expect(ranOnMain == true)
+        #expect(callbackTID != 0)
+        #expect(callbackTID != callerThreadID)
         #expect(count == 1)
     }
 

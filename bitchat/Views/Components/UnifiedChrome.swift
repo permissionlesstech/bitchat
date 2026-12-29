@@ -44,17 +44,10 @@ struct SectionNavItem<Tab: Hashable>: Identifiable {
     var id: Tab { tab }
 }
 
-private struct UsesWideNavStripEnvironmentKey: EnvironmentKey {
-    static let defaultValue: Bool = false
-}
-
 extension EnvironmentValues {
     /// True on wide book-mode layouts (e.g. iPhone Duo inner display) where
     /// root tabs switch in one tap via a compact pill instead of a dropdown.
-    var usesWideNavStrip: Bool {
-        get { self[UsesWideNavStripEnvironmentKey.self] }
-        set { self[UsesWideNavStripEnvironmentKey.self] = newValue }
-    }
+    @Entry var usesWideNavStrip = false
 }
 
 /// Top-left section switcher inside `AppTopBar`, maximizing vertical space with
