@@ -530,14 +530,28 @@ final class AppRuntime {
             dependencies.startNetworkActivation()
         }
 
-        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
+        return await dependencies.performPushBackgroundWakeFetch(dependencies.pushWakeupBudgetSeconds) { [weak self] in
             guard let self, !Task.isCancelled else { return nil }
             didEnterRelaySync = true
             return await self.performBackgroundWakeRelaySync()
         }
     }
 
+    /// Keeps a wake open while an ack for one of its messages has no answer
+    /// from a relay. An ack opens its own relay connection after the message
+    /// arrives, so it can need longer than the sync, and the disconnect at the
+    /// end of the wake would fail it. Stops 2 seconds before the wake's limit.
+    private func waitForGiftWrapAcks(wakeStartedAt: Date) async {
+        let step = 0.5
+        var remaining = dependencies.pushWakeupBudgetSeconds - 2 - Date().timeIntervalSince(wakeStartedAt)
+        while remaining >= step, !Task.isCancelled, dependencies.hasUnconfirmedGiftWraps() {
+            await dependencies.sleepForPushWakeup(step)
+            remaining -= step
+        }
+    }
+
     private func performBackgroundWakeRelaySync() async -> Int? {
+        let startedAt = Date()
         backgroundWakeLeaseCount += 1
         defer {
             backgroundWakeLeaseCount = max(0, backgroundWakeLeaseCount - 1)
@@ -611,6 +625,7 @@ final class AppRuntime {
         }
         chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
         await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
+        await waitForGiftWrapAcks(wakeStartedAt: startedAt)
         guard !Task.isCancelled else { return nil }
         let afterMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
         if chatViewModel.hasUnsavedPrivateHistoryChanges || afterMessageCount != beforeMessageCount {
