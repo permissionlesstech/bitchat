@@ -649,6 +649,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     @ObservationIgnored var geoDMGeohashByPeerID: [PeerID: String] = [:]
 
 
+    @MainActor
     func setPanicRecoveryBlocked(_ blocked: Bool) {
         panicRecoveryBlocked = blocked
     }
@@ -876,6 +877,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
+                self.updateNostrModeRetention(for: change)
                 switch change {
                 case .cleared(.direct(let handle)), .removed(.direct(let handle)):
                     self.privateConversationCoordinator.discardPendingGeohashDMs(for: handle.routingPeerID)

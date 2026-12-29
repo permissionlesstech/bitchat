@@ -28,10 +28,12 @@ extension ChatViewModel {
                 if nostrPeerIDsByLowercasedPubkey[previousLower]?.isEmpty == true {
                     nostrPeerIDsByLowercasedPubkey.removeValue(forKey: previousLower)
                 }
+                NostrPeerInteropStore.shared.setModeRetained(false, forPubkeyHex: previous, by: peerID)
             }
         }
         nostrKeyMapping[peerID] = pubkey
         nostrPeerIDsByLowercasedPubkey[lowercased, default: []].insert(peerID)
+        updateNostrModeRetention(for: peerID)
         if syncRoutes,
            NostrPeerInteropStore.shared.accountDMMode(
                for: peerID, mappedPubkey: pubkey, geohash: geoDMGeohashByPeerID[peerID]
@@ -52,6 +54,7 @@ extension ChatViewModel {
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID, syncRoutes: Bool) {
         guard peerID.isGeoDM, !geohash.isEmpty, geoDMGeohashByPeerID[peerID] == nil else { return }
         geoDMGeohashByPeerID[peerID] = geohash
+        updateNostrModeRetention(for: peerID)
         if syncRoutes,
            let pubkey = nostrKeyMapping[peerID],
            NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkey, geohash: nil) != nil {
@@ -77,6 +80,7 @@ extension ChatViewModel {
             if nostrPeerIDsByLowercasedPubkey[lower]?.isEmpty == true {
                 nostrPeerIDsByLowercasedPubkey.removeValue(forKey: lower)
             }
+            NostrPeerInteropStore.shared.setModeRetained(false, forPubkeyHex: previous, by: peerID)
         }
     }
 
