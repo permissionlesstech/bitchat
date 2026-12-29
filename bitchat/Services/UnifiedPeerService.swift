@@ -119,7 +119,7 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
         noiseKeyFingerprintCache.removeAll(keepingCapacity: false)
     }
 
-    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+    func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
         if let cached = noiseKeyFingerprintCache[noiseKey] {
             return cached
         }
@@ -548,11 +548,9 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
             return trimmed
         }.first
 
-        let blockedNostrBefore = blocked ? nil : identityManager.getBlockedNostrPubkeys()
+        let wasBlockedBefore = isFingerprintBlocked(fingerprint)
+        let blockedNostrBefore = identityManager.getBlockedNostrPubkeys()
         identityManager.setBlocked(fingerprint, isBlocked: blocked)
-        let didClearAssociatedNostrOnSetBlocked = !blocked
-            && blockedNostrBefore != nil
-            && identityManager.getBlockedNostrPubkeys() != blockedNostrBefore
 
         // Keep favorites and Nostr blocks aligned with Noise identity blocks.
         // Never send a network [UNFAVORITED] signal on block (no liveness leak).
@@ -587,7 +585,8 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
                 identityManager.setNostrBlocked(nostrHex, isBlocked: false)
             }
         }
-        if didClearAssociatedNostrOnSetBlocked {
+        if !(identityManager is SecureIdentityStateManager),
+           wasBlockedBefore != blocked || identityManager.getBlockedNostrPubkeys() != blockedNostrBefore {
             NotificationCenter.default.post(
                 name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
                 object: nil
@@ -666,7 +665,9 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
         fingerprint: String,
         verifiedPeer: BitchatPeer?
     ) -> Data? {
-        if let noiseKey = peerID.noiseKey,
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let noiseKey = peerID.noiseKey,
            noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
            cachedFingerprint(forNoiseKey: noiseKey) == fingerprint {
             return noiseKey
@@ -791,18 +792,38 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
         return nil
     }
 
+    func canModifyBlockState(for peerID: PeerID) -> Bool {
+        resolveFingerprintForBlockAction(for: peerID) != nil
+    }
+
+    func resolveBlockTargetFingerprint(for peerID: PeerID) -> String? {
+        resolveFingerprintForBlockAction(for: peerID)
+    }
+
     private func resolveFingerprintForBlockAction(for peerID: PeerID) -> String? {
         if let fingerprint = getFingerprint(for: peerID) {
             return fingerprint
         }
-        if let noiseKey = peerID.noiseKey,
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let noiseKey = peerID.noiseKey,
            noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             return cachedFingerprint(forNoiseKey: noiseKey)
         }
-        if peerID.isShort {
-            let matches = identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
-            if matches.count == 1 {
-                return matches.first?.fingerprint
+        if peerID.prefix == .empty, peerID.isShort {
+            var candidates = Set(
+                identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).map(\.fingerprint)
+            )
+            if let route = nostrPeerRouteStore?.route(forPeerID: peerID),
+               route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                candidates.insert(cachedFingerprint(forNoiseKey: route.peerNoisePublicKey))
+            }
+            if let favorite = favoritesService.getFavoriteStatus(forPeerID: peerID),
+               favorite.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                candidates.insert(cachedFingerprint(forNoiseKey: favorite.peerNoisePublicKey))
+            }
+            if candidates.count == 1 {
+                return candidates.first
             }
         }
         return nil

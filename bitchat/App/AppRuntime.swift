@@ -158,7 +158,24 @@ final class AppRuntime {
             locationStateManager: locationManager,
             nostrIdentityBridge: idBridge
         )
-        self.privateInboxModel = PrivateInboxModel(conversations: conversations)
+        let chatVMForInbox = self.chatViewModel
+        self.privateInboxModel = PrivateInboxModel(
+            conversations: conversations,
+            filterVisiblePeers: { [weak chatVMForInbox] peerIDs in
+                chatVMForInbox?.filterVisibleDirectPeerIDs(peerIDs) ?? peerIDs
+            },
+            invalidationPublishers: [
+                ObservationToken.publisher { [weak chatVMForInbox] in
+                    _ = chatVMForInbox?.nostrPeerRouteStore.routes
+                }.dropFirst().eraseToAnyPublisher(),
+                ObservationToken.publisher { [weak chatVMForInbox] in
+                    _ = chatVMForInbox?.groupStore.groups
+                    _ = chatVMForInbox?.groupStore.locallyParticipatedGroupIDs
+                    _ = chatVMForInbox?.groupStore.verifiedMemberBindingsByGroupID
+                }.dropFirst().eraseToAnyPublisher(),
+                NotificationCenter.default.publisher(for: .peerStatusUpdated).map { _ in () }.eraseToAnyPublisher()
+            ]
+        )
         self.locationChannelsModel = LocationChannelsModel(
             manager: locationManager,
             network: resolvedViewServices.networkActivationService

@@ -894,6 +894,92 @@ struct UnifiedPeerServiceTests {
     }
 
     @Test @MainActor
+    func setBlocked_enforcesPrefixGuardsAndResolvesUncachedShortRoutesAndFavorites() throws {
+        let keychain = MockKeychain()
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+        let identity = SecureIdentityStateManager(keychain)
+        let service = UnifiedPeerService(
+            meshService: MockTransport(),
+            identityManager: identity,
+            favoritesService: favorites
+        )
+        service.configureNostrPeerRouteStore(routeStore)
+
+        // 1. Non-Noise 64-hex prefixed PeerIDs must never be hashed as Noise static keys.
+        let fakeKey = Data(repeating: 0x4A, count: 32)
+        let nostr64PeerID = PeerID(str: "nostr_" + fakeKey.hexEncodedString())
+        let bridge64PeerID = PeerID(str: "bridge:" + fakeKey.hexEncodedString())
+        #expect(service.setBlocked(nostr64PeerID, blocked: true) == nil)
+        #expect(service.setBlocked(bridge64PeerID, blocked: true) == nil)
+        #expect(!identity.isBlocked(fingerprint: fakeKey.sha256Fingerprint()))
+
+        // 2. Offline 16-hex short ID known only via NostrPeerRouteStore (no CryptographicIdentity yet)
+        // resolves unambiguously on cold launch before any mesh snapshot warms fingerprintCache.
+        let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let routeShortID = PeerID(publicKey: routeNoiseKey)
+        let routeFP = routeNoiseKey.sha256Fingerprint()
+        let routeNostr = try NostrIdentity.generate()
+        #expect(routeStore.upsert(
+            noisePublicKey: routeNoiseKey,
+            nostrPubkey: routeNostr.publicKeyHex,
+            nickname: "ColdRouteShort"
+        ))
+        // Create a fresh cold-launch service that hasn't populated peerIndex for the short ID.
+        let coldService = UnifiedPeerService(
+            meshService: MockTransport(),
+            identityManager: identity,
+            favoritesService: favorites
+        )
+        coldService.configureNostrPeerRouteStore(routeStore)
+        #expect(coldService.getFingerprint(for: routeShortID) == nil)
+        #expect(coldService.setBlocked(routeShortID, blocked: true) == routeFP)
+        #expect(coldService.isBlocked(routeShortID))
+        #expect(identity.isNostrBlocked(pubkeyHexLowercased: routeNostr.publicKeyHex))
+
+        // 3. Offline 16-hex short ID known only via FavoritesPersistenceService (one-sided favorite,
+        // not in peerIndex under short ID and no CryptographicIdentity row) resolves unambiguously.
+        let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let favShortID = PeerID(publicKey: favNoiseKey)
+        let favFP = favNoiseKey.sha256Fingerprint()
+        #expect(favorites.addFavorite(peerNoisePublicKey: favNoiseKey, peerNickname: "ColdFavShort"))
+        let coldService2 = UnifiedPeerService(
+            meshService: MockTransport(),
+            identityManager: identity,
+            favoritesService: favorites
+        )
+        #expect(coldService2.getFingerprint(for: favShortID) == nil)
+        #expect(coldService2.canModifyBlockState(for: favShortID))
+        #expect(coldService2.setBlocked(favShortID, blocked: true) == favFP)
+        #expect(coldService2.isBlocked(favShortID))
+        #expect(!coldService2.canModifyBlockState(for: nostr64PeerID))
+        #expect(!coldService2.canModifyBlockState(for: bridge64PeerID))
+
+        // 4. Ambiguous 16-hex short prefix with >1 candidate refuses block/unblock mutation.
+        let ambiguousIdentity = TestIdentityManager()
+        let ambiguousShort = PeerID(str: "1122334455667788")
+        ambiguousIdentity.upsertCryptographicIdentity(
+            fingerprint: ambiguousShort.bare + String(repeating: "a", count: 48),
+            noisePublicKey: Data(repeating: 0xAA, count: 32),
+            signingPublicKey: nil,
+            claimedNickname: "CollideA"
+        )
+        ambiguousIdentity.upsertCryptographicIdentity(
+            fingerprint: ambiguousShort.bare + String(repeating: "b", count: 48),
+            noisePublicKey: Data(repeating: 0xBB, count: 32),
+            signingPublicKey: nil,
+            claimedNickname: "CollideB"
+        )
+        let ambiguousService = UnifiedPeerService(
+            meshService: MockTransport(),
+            identityManager: ambiguousIdentity,
+            favoritesService: favorites
+        )
+        #expect(!ambiguousService.canModifyBlockState(for: ambiguousShort))
+        #expect(ambiguousService.setBlocked(ambiguousShort, blocked: true) == nil)
+    }
+
+    @Test @MainActor
     func updatePeers_staleUnreachableMeshEntryDoesNotSuppressOfflineFavorite() async {
         await SharedStateTestGate.shared.withSharedAccess {
             let favoritesService = FavoritesPersistenceService.shared
