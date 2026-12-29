@@ -26,6 +26,7 @@ struct BLEReceiptRoutingTests {
         let file = directory.appendingPathComponent("outbox.sealed")
         let suite = "BLEReceiptRoutingTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
+        let notificationCenter = NotificationCenter()
         defer {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: directory)
@@ -44,7 +45,12 @@ struct BLEReceiptRoutingTests {
             )
         }
         func diskOutbox() -> MessageOutboxStore {
-            MessageOutboxStore(keychain: sender.keychain, fileURL: file)
+            MessageOutboxStore(
+                keychain: sender.keychain,
+                fileURL: file,
+                defaults: defaults,
+                notificationCenter: notificationCenter
+            )
         }
         let alice = endpoint(sender, outbox: diskOutbox())
         let carol = endpoint(recipient)
