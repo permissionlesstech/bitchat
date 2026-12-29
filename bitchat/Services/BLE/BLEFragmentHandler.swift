@@ -209,7 +209,7 @@ final class BLEFragmentHandler {
             }) else {
                 return false
             }
-            SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(BLEService.packetTypeLabel(originalPacket.type)) bytes=\(reassembled.count)", category: .ble)
+            SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(BLEMeshEngine.packetTypeLabel(originalPacket.type)) bytes=\(reassembled.count)", category: .ble)
             originalPacket.ttl = 0
             env.processReassembledPacket(originalPacket, linkPeerID)
             return true

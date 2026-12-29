@@ -392,7 +392,7 @@ struct IdentityPrekeyBLERoutingFixTests {
             let oldNoisePub = ble.noiseStaticPublicKeyData()
 
             // Seed pre-reload transport state: prekey throttle, linkAuth, ingressLinks, privateMediaSessions.
-            ble.sendPrekeyBundle()
+            ble.engine.sendPrekeyBundle()
             let firstBundleSent = await TestHelpers.waitUntil(
                 { tap.first(ofType: .prekeyBundle) != nil },
                 timeout: TestConstants.settleTimeout
@@ -443,7 +443,7 @@ struct IdentityPrekeyBLERoutingFixTests {
             bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
             bridgeCourier.localVerifiedPeers = { [] }
             bridgeCourier.openSubscription = { _ in }
-            bridgeCourier.closeSubscription = {}
+            bridgeCourier.closeSubscription = { _ in }
             bridgeCourier.scheduleTimer = { _, _ in }
             bridgeCourier.refresh()
             let oldTags = bridgeCourier.myTagsHex
@@ -481,14 +481,16 @@ struct IdentityPrekeyBLERoutingFixTests {
             // Verify linkAuth, ingressLinks, and privateMediaSessions were cleared.
             #expect(ble.privateMediaSessions.currentGeneration(for: dummyPeer) == nil)
             let authCleared = ble.onEngine {
-                ble.linkAuth.links(ownedBy: dummyPeer).isEmpty && ble.ingressLinks.link(for: dummyPacket) == nil
+                ble.engine.linkAuth.links(ownedBy: dummyPeer).isEmpty && ble.engine.ingressLinks.link(for: dummyPacket) == nil
             }
             #expect(authCleared)
 
             // Verify BridgeCourierService.shared.refresh() updated myTagsHex to the new Noise key.
             let expectedNewTags = Set(
-                CourierEnvelope.candidateTags(noiseStaticKey: newNoise.publicKey.rawRepresentation, around: Date())
-                    .map { $0.hexEncodedString() }
+                BridgeCourierService.watchedDays(around: Date()).map {
+                    CourierEnvelope.recipientTag(noiseStaticKey: newNoise.publicKey.rawRepresentation, epochDay: $0)
+                        .hexEncodedString()
+                }
             )
             #expect(bridgeCourier.myTagsHex == expectedNewTags)
             #expect(bridgeCourier.myTagsHex != oldTags)

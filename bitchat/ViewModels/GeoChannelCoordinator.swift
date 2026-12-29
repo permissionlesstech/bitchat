@@ -2,11 +2,11 @@
 // GeoChannelCoordinator.swift
 // bitchat
 //
-// Centralizes Combine wiring for location channel selection and sampling.
+// Centralizes observation wiring for location channel selection and sampling.
 //
 
-import Combine
 import Foundation
+import Observation
 import Tor
 
 /// The narrow surface `GeoChannelCoordinator` needs from its owner.
@@ -36,7 +36,7 @@ final class GeoChannelCoordinator {
 
     private weak var context: (any GeoChannelContext)?
 
-    private var cancellables = Set<AnyCancellable>()
+    private var observations = Set<ObservationToken>()
     private var permissionState: LocationChannelManager.PermissionState
 
     init(
@@ -56,53 +56,54 @@ final class GeoChannelCoordinator {
     }
 
     func start() {
-        locationManager.$selectedChannel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channel in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.context?.switchLocationChannel(to: channel)
-                    self.updateSampling()
-                }
-            }
-            .store(in: &cancellables)
+        observations.removeAll()
 
-        // These sinks run one main-queue turn after the change, and a panic
+        ObservationToken.observe({ [weak self] in
+            self?.locationManager.selectedChannel
+        }) { [weak self] channel in
+            guard let self, let channel else { return }
+            self.context?.switchLocationChannel(to: channel)
+            self.updateSampling()
+        }
+        .store(in: &observations)
+
+        // These callbacks run one main-queue turn after the change, and a panic
         // wipe clears both lists in one go. `updateSampling` reads both lists
-        // live, so whichever sink runs first already sees the wipe and never
-        // opens the old cells again.
-        locationManager.$availableChannels
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateSampling()
-            }
-            .store(in: &cancellables)
+        // live, so whichever fires already sees the wipe and never opens the
+        // old cells again.
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.locationManager.availableChannels
+            _ = self.bookmarksStore.bookmarks
+        } onChange: { [weak self] in
+            self?.updateSampling()
+        }
+        .store(in: &observations)
 
-        bookmarksStore.$bookmarks
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateSampling()
+        ObservationToken.observe({ [weak self] in
+            self?.locationManager.permissionState
+        }) { [weak self] state in
+            guard let self, let state else { return }
+            self.permissionState = state
+            if state == .authorized {
+                self.locationManager.refreshChannels()
             }
-            .store(in: &cancellables)
+            // Revocation also clears the cached channels, but recompute
+            // regardless of direction so tearing down regional sampling
+            // never depends on that list being current.
+            self.updateSampling()
+        }
+        .store(in: &observations)
 
-        locationManager.$permissionState
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                guard let self else { return }
-                self.permissionState = state
-                if state == .authorized {
-                    self.locationManager.refreshChannels()
-                }
-                // Revocation also clears the cached channels, but recompute
-                // regardless of direction so tearing down regional sampling
-                // never depends on that list being current.
+        let initialChannel = locationManager.selectedChannel
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.locationManager.selectedChannel == initialChannel else { return }
+                self.context?.switchLocationChannel(to: initialChannel)
                 self.updateSampling()
             }
-            .store(in: &cancellables)
+        }
 
         permissionState = locationManager.permissionState
         if permissionState == .authorized {

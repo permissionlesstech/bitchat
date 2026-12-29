@@ -574,7 +574,7 @@ struct ViewSmokeTests {
         // environment, so it can only render mounted with one installed.
         let appInfo = AppInfoView()
             .environment(LocationChannelsModel(manager: makeSmokeLocationManager()))
-        let header = SectionHeader("app_info.features.title")
+        let header = SectionHeader("app_info.privacy.title")
         let featureRow = FeatureRow(info: feature)
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
         let paymentLightning = PaymentChipView(paymentType: .lightning("lightning:lnbc1test"))
