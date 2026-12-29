@@ -639,6 +639,9 @@ final class BLEMeshEngine: @unchecked Sendable {
             // These callbacks belong to pre-panic transfer state. Invoking
             // them would let queued UI work recreate or resend wiped media.
             privateMediaSessions.panicReset()
+            privateMediaTransferAdmissions.removeAll()
+            requestSyncManager.removeAll()
+            logRateLimiter.removeAll()
             // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
             reconnectLogDebouncer.removeAll()
