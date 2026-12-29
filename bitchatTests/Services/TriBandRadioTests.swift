@@ -815,6 +815,57 @@ struct UWBRangingServiceTests {
         #expect(sasAlice == sasBob)
     }
 
+    /// Closing the crew radar ends its ranging, but not for a peer whose radar is
+    /// still open: that one asks again, once.
+    @Test func closingTheCrewRadarEndsItsRangingUnlessThePeersIsOpen() {
+        let group = Data(repeating: 0x09, count: 16)
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        func makeService(_ backend: MockUWBBackend) -> UWBRangingService {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            let service = UWBRangingService(backend: backend, userDefaults: defaults)
+            service.setEnabled(true)
+            service.isPeerAuthorizedForCrewRanging = { _, _ in true }
+            return service
+        }
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        let alice = makeService(backendA)
+        let bob = makeService(backendB)
+        var messages = 0
+        alice.sendHandshakePayload = { payload, _ in
+            messages += 1
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            messages += 1
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        // Only Alice's radar is open.
+        #expect(alice.startCrewRanging(with: bobID, groupID: group))
+        #expect(bob.activeSessionPeers == [aliceID])
+        alice.stopCrewRanging(groupID: Data(repeating: 0x0A, count: 16))
+        #expect(alice.activeSessionPeers == [bobID])
+        alice.stopCrewRanging(groupID: group)
+        #expect(alice.activeSessionPeers.isEmpty)
+        #expect(bob.activeSessionPeers.isEmpty)
+
+        // Both are open, and Alice closes hers.
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group))
+        #expect(alice.startCrewRanging(with: bobID, groupID: group))
+        alice.stopCrewRanging(groupID: group)
+        #expect(bob.activeSessionPeers == [aliceID])
+        #expect(alice.activeSessionPeers == [bobID])
+
+        // A second stop is final, so that two phones cannot go on forever.
+        alice.stopSession(for: bobID)
+        #expect(bob.activeSessionPeers.isEmpty)
+        #expect(alice.activeSessionPeers.isEmpty)
+        #expect(messages < 20)
+    }
+
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
         let defaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaults)
@@ -882,7 +933,7 @@ struct UWBRangingServiceTests {
 
         let expectedExpiry = t0.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
         #expect(store.nextOverallExpiryDate() == expectedExpiry)
-        #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == expectedExpiry)
+        #expect(store.nextOverallExpiryDate() == expectedExpiry)
         #expect(store.activeUWBSample(forFingerprint: memberFP) == sample)
 
         // Wait until the store's autonomous expiry scheduler arms for the 10 s UWB TTL.
@@ -908,7 +959,7 @@ struct UWBRangingServiceTests {
         #expect(store.uwbSamplesByFingerprint.isEmpty)
         #expect(store.activeUWBSample(forFingerprint: memberFP) == nil)
         #expect(store.nextOverallExpiryDate() == nil)
-        #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == nil)
+        #expect(store.nextOverallExpiryDate() == nil)
         #expect(publishedSnapshots.last?.isEmpty == true)
     }
 
@@ -2385,6 +2436,46 @@ struct LoRaBridgeServiceTests {
         let seventhPacket = BitchatPacket.from(seventhRaw)!
         #expect(seventhPacket.type == MessageType.groupMessage.rawValue)
         #expect(seventhPacket.payload == Data("CRITICAL-SOS".utf8))
+    }
+
+    /// A LoRa link has no airtime for a live share's pin every 10 seconds, and a
+    /// pin must never delay someone's words.
+    @Test func liveCrewPinsCrossLoRaOnceAMinutePerSenderBehindGroupChat() throws {
+        var now = Date(timeIntervalSince1970: 1_765_000_000)
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, now: { now }, userDefaults: makeIsolatedDefaults())
+        bridge.scheduleDrain = { _, _ in }
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "radio-1")
+
+        func pin(from sender: UInt8, at offset: UInt64, isLive: Bool = true) throws -> BitchatPacket {
+            BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data(repeating: sender, count: 8),
+                recipientID: nil,
+                timestamp: 1_765_000_000_000 + offset,
+                payload: try GroupMessageEnvelope(
+                    groupID: Data(repeating: 1, count: 16),
+                    epoch: 1,
+                    nonce: Data(repeating: 2, count: 12),
+                    ciphertext: Data(repeating: 3, count: 64),
+                    isSilentTelemetry: isLive
+                ).encode(),
+                signature: nil,
+                ttl: 5
+            )
+        }
+
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 0)))
+        now = now.addingTimeInterval(10)
+        #expect(!bridge.enqueueForLoRaBridge(try pin(from: 1, at: 10_000)))
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 2, at: 10_001)))
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 10_002, isLive: false)))
+        now = now.addingTimeInterval(51)
+        #expect(bridge.enqueueForLoRaBridge(try pin(from: 1, at: 61_000)))
+
+        #expect(try pin(from: 1, at: 0).isLiveCrewPin)
+        #expect(try !pin(from: 1, at: 0, isLive: false).isLiveCrewPin)
     }
 
     @Test func loraReassemblySurvivesMultiWindowLongFastAirtimeSchedule() throws {

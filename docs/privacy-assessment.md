@@ -21,7 +21,7 @@ The user-facing contract is `PRIVACY_POLICY.md`. This document records implement
 - Mesh transport is peer-to-peer. Optional internet features use third-party Nostr relays, Blossom media servers, and Cashu mints, which can observe public content, coarse geohashes, timing, relay, and (if Tor is turned off) network metadata.
 - Private payloads (including Offline Crew Mode GPS pins) are end-to-end encrypted, but public mesh, board, bridge, and geohash content is intentionally visible to its participants.
 - Local storage is bounded where practical and included in panic wipe, but it is not wholly ephemeral. The app persists the stores listed below.
-- The main app, Share Extension, and Notification Service Extension each bundle a `PrivacyInfo.xcprivacy` manifest declaring their required-reason API use; the main app manifest also declares the opt-in push gateway's collected identifiers (`DeviceID`, `UserID`) to match App Store Connect.
+- The main app, Share Extension, Notification Service Extension, and Live Activity Extension each bundle a `PrivacyInfo.xcprivacy` manifest declaring their required-reason API use; the main app manifest also declares the opt-in push gateway's collected identifiers (`DeviceID`, `UserID`) to match App Store Connect.
 - A locked device discloses less than an unlocked one, but not nothing. Notification previews are hidden by default, and the iOS app-switcher snapshot is covered by default (opt-out for standard persisted chats in Everyday Mode when private history is enabled; always on in Stealth Mode, when chat history is RAM-only globally or per-conversation, or while sensitive sheets are open); see "Locked and Seized Devices".
 
 ## BLE Discovery and Metadata
@@ -81,7 +81,9 @@ Residual risk: Nostr relay, Blossom server, and Cashu mint retention and logging
 
 - When-in-use CoreLocation access computes geohash choices, bridge cells, friendly place labels, and opt-in Offline Crew Mode pins. Permission revocation stops live sampling and releases subscriptions.
 - Exact coordinates are never persisted to disk by bitchat and are never placed into public mesh, geohash, Place Feed, or bridge payloads.
-- **Offline Crew Mode (opt-in per private group, hard-disabled in Stealth Mode):** When a member explicitly shares a Crew Radar pin or attaches location to a Crew Check-In, exact coordinates (microdegree precision), accuracy, optional heading, battery %, and TTL (default 30 min) are sealed inside an Ed25519-signed ChaCha20-Poly1305 `GroupMessageEnvelope` and sent over BLE mesh and Nostr (per-member `kind 1059` gift wraps). Received pins live in RAM only (`CrewRadarStore`), auto-expire after their TTL, and clear immediately on Stealth Mode, group removal, or panic wipe. Check-in status text (without coordinates) is appended to the group timeline.
+- **Offline Crew Mode (opt-in per private group, hard-disabled in Stealth Mode):** While a member explicitly shares their live location with the group (Crew Check-Ins then carry it too), exact coordinates (microdegree precision), accuracy, optional heading, battery %, and TTL (at most 2 min) are sealed inside an Ed25519-signed ChaCha20-Poly1305 `GroupMessageEnvelope` and sent over BLE mesh and Nostr (per-member `kind 1059` gift wraps). Received pins live in RAM only (`CrewRadarStore`), auto-expire after their TTL, and clear immediately on Stealth Mode, group removal, or panic wipe. Check-in status text (without coordinates) is appended to the group timeline.
+- **Live sharing (`CrewLocationSharer`):** Sends a pin over BLE mesh every 10 seconds and over Nostr every 30 seconds until the chosen end (1/4/8/24 h or until stopped). Shares are RAM-only, so a restart ends them. A share continues in the background with When In Use access, the iOS location indicator, and a Live Activity whose state holds only status, time, and (unless previews are hidden) crew names. BLE gossip sync does not carry live pins, and the LoRa bridge sends at most one per minute and sender. Relays can observe the regular timing of the gift wraps, but not their contents or the group.
+- **Open radar without sharing:** `LocationStateManager` reads the user's position only while the radar is on screen, keeps it in RAM to center the radar, and never sends it. Fixes read for the radar or a share do not start geohash work or reverse geocoding.
 - Selected/bookmarked geohashes, teleport flags, and display names persist in local preferences; a fine geohash can identify a small area.
 - Friendly place names use `CLGeocoder.reverseGeocodeLocation`. Apple may process the supplied location under its own privacy terms, so this operation is not accurately described as wholly on-device.
 - Automatic presence is limited to lower-precision geohashes; precise posts occur through user-selected channels, Place Feed posts, notices, or the bridge behavior presented in the UI.
@@ -112,7 +114,7 @@ Residual risk: Enabling Tri-Band layers advertises `.uwbRanging`, `.wifiBulk`, o
 - File timestamps/metadata: `C617.1` for app-container files and `3B52.1` for user-granted files
 - System boot time: `35F9.1` for elapsed-time deadlines and timers
 
-`bitchatShareExtension/PrivacyInfo.xcprivacy` and `bitchatNotificationServiceExtension/PrivacyInfo.xcprivacy` each declare app-group UserDefaults reason `1C8F.1`, no tracking domains, and no direct data collection. All three manifests must remain bundled in their respective executable targets.
+`bitchatShareExtension/PrivacyInfo.xcprivacy` and `bitchatNotificationServiceExtension/PrivacyInfo.xcprivacy` each declare app-group UserDefaults reason `1C8F.1`, no tracking domains, and no direct data collection. `bitchatLiveActivityExtension/PrivacyInfo.xcprivacy` declares no accessed API, tracking, or collection. All four manifests must remain bundled in their respective executable targets.
 
 ## Locked and Seized Devices
 
@@ -137,7 +139,7 @@ The panic action clears identity/session state, encrypted private chat history (
 ## Release Review Checklist
 
 - Reconcile every new Application Support, UserDefaults, keychain, cache, push gateway, or relay write with this assessment and `PRIVACY_POLICY.md`.
-- Re-scan required-reason APIs and validate all three bundled `PrivacyInfo.xcprivacy` files (`bitchat`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`) before archive submission.
+- Re-scan required-reason APIs and validate all four bundled `PrivacyInfo.xcprivacy` files (`bitchat`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`, `bitchatLiveActivityExtension`) before archive submission.
 - Verify panic wipe reaches any newly added persistent store.
 - Treat geohash precision, bridge-cell changes, new relay tags, and announce fields as privacy-surface changes.
 - Re-run real-device Bluetooth, background/locked-device recovery, location revocation, and audio-route checks; simulators cannot validate the physical side of those behaviors.

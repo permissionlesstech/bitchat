@@ -302,12 +302,13 @@ final class PrivateConversationModel {
         return ok
     }
 
-    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
-        chatViewModel.groupCoordinator.sendCrewLocationBeacon(beacon, to: groupPeerID)
-    }
-
-    func sendCrewCheckIn(_ status: CrewCheckInStatus, location: CrewLocationBeacon?, to groupPeerID: PeerID) {
-        chatViewModel.groupCoordinator.sendCrewCheckIn(status, location: location, to: groupPeerID)
+    /// Sends a check-in and returns whether it is on its way. Out of reach of
+    /// everyone it goes without the location, because only then can it wait in
+    /// the outbox: a call for help must not get lost for the sake of a pin.
+    func sendCrewCheckIn(_ status: CrewCheckInStatus, location: CrewLocationBeacon?, to groupPeerID: PeerID) -> Bool {
+        let groups = chatViewModel.groupCoordinator
+        let deliverable = groups.canDeliverCrewLocation(to: groupPeerID) ? location : nil
+        return groups.sendCrewCheckIn(status, location: deliverable, to: groupPeerID)
     }
 
     func crewInviteURL(for group: BitchatGroup) -> URL? {

@@ -451,6 +451,7 @@ jobs:
               PTTAudioTests \
               PTTBurstPlayerTests \
               LocationStateManagerTests \
+              CrewShareBackgroundTests \
               NotificationServiceTests \
               NotificationServiceProcessorTests \
               PushExtensionsMediaFixTests \

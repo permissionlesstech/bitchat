@@ -16,12 +16,14 @@ Technical context for capabilities, permissions, and privacy controls in **bitch
 - **`bluetooth-central` & `bluetooth-peripheral`:** Maintains BLE mesh discovery and encrypted message relay in background.
 - **`push-to-talk`:** Powers iOS `PTChannelManager` Lock-Screen Push-to-Talk channels (`com.apple.developer.push-to-talk`).
 - **`audio`:** Used only for active Push-to-Talk voice transmission/playback and active voice-note playback while locked/backgrounded; audio sessions deactivate promptly when finished (never plays silent background audio).
+- **`location`:** Used only while the user shares their live location with a private group (**Offline Crew Mode → Crew Radar → Share live location**). The user starts each share in the foreground and picks 1 h, 4 h, 8 h, 24 h, or until stopped. The app keeps **When In Use** access and never asks for Always. While the share runs, iOS shows its location indicator, and a Live Activity shows the time left and a Stop button. When no share runs, location updates stop in the background. To test: create a group, open its Crew Radar, turn on **Share live location**, and lock the phone.
 - **`fetch` (`chat.bitchat.refresh`):** Periodic background refresh for pending encrypted message deliveries and mesh maintenance.
 - **`remote-notification`:** Delivers opt-in content-blind APNs wake-ups (Everyday Mode only, off by default) decrypted locally inside `bitchatNotificationServiceExtension`.
 
 ## 4. Entitlements & Special Capabilities
 - **`com.apple.developer.usernotifications.filtering`:** Used strictly in `bitchatNotificationServiceExtension` to suppress unwanted or blank notifications locally after decrypting an incoming `kind 1059` Nostr gift wrap when the sender is blocked, muted, or already delivered.
 - **`com.apple.developer.push-to-talk` & `com.apple.developer.usernotifications.time-sensitive`:** Used for opt-in Push-to-Talk channels and user-initiated Offline Crew Mode SOS alerts.
+- **`bitchatLiveActivityExtension` (Live Activity):** A WidgetKit extension that draws the live-location share on the Lock Screen and in the Dynamic Island. It needs no entitlements or app group, and never receives coordinates.
 - **macOS `com.apple.security.network.server`:** Used solely for the bundled in-process Tor/Arti loopback SOCKS5 proxy (`127.0.0.1`) and direct Noise-authenticated local Wi-Fi bulk file transfers (`_bitchat-bulk._tcp`).
 
 ## 5. App Transport Security (`.onion` Exception)

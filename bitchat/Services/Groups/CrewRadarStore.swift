@@ -7,6 +7,9 @@
 // couriers, or Nostr. Computes offline Haversine distance & bearing for the
 // zero-tile Crew Radar compass view.
 //
+// Also holds which groups this device shares its live location with, and until
+// when. `CrewLocationSharer` sends the pins.
+//
 // Privacy invariant: strictly opt-in, never persisted to disk, auto-expires
 // after each beacon's TTL, and wiped immediately on Stealth Mode or panic wipe.
 //
@@ -28,6 +31,16 @@ struct CrewMemberPin: Equatable, Identifiable, Sendable {
     let checkIn: CrewCheckInPayload?
     let checkInExpiresAt: Date?
     let updatedAt: Date
+    /// When the member sent the location and the check-in. They arrive in any
+    /// order, so each is replaced only by a newer one of its own kind.
+    var locationSentAt: Date?
+    var checkInSentAt: Date?
+
+    /// The check-in, when it asks for help.
+    var urgentStatus: CrewCheckInStatus? {
+        guard let status = checkIn?.status, status.isUrgent else { return nil }
+        return status
+    }
 
     /// Returns a copy with any expired coordinate or check-in stripped, or `nil`
     /// once both fields have expired.
@@ -60,8 +73,47 @@ struct CrewMemberPin: Equatable, Identifiable, Sendable {
             locationExpiresAt: activeLocationExpiry,
             checkIn: activeCheckIn,
             checkInExpiresAt: activeCheckInExpiry,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            locationSentAt: activeLocation == nil ? nil : locationSentAt,
+            checkInSentAt: activeCheckIn == nil ? nil : checkInSentAt
         )
+    }
+}
+
+/// How long a live location share lasts.
+enum CrewShareDuration: CaseIterable, Identifiable, Sendable {
+    case oneHour
+    case fourHours
+    case eightHours
+    case oneDay
+    case untilStopped
+
+    var id: Self { self }
+
+    var seconds: TimeInterval? {
+        switch self {
+        case .oneHour: return 3600
+        case .fourHours: return 4 * 3600
+        case .eightHours: return 8 * 3600
+        case .oneDay: return 24 * 3600
+        case .untilStopped: return nil
+        }
+    }
+}
+
+/// This device's live location share with one group.
+struct CrewShare: Equatable, Sendable {
+    let startedAt: Date
+    /// `nil` when the share runs until the user stops it.
+    let endsAt: Date?
+
+    init(duration: CrewShareDuration, startedAt: Date) {
+        self.startedAt = startedAt
+        self.endsAt = duration.seconds.map { startedAt.addingTimeInterval($0) }
+    }
+
+    func isActive(at date: Date) -> Bool {
+        endsAt.map { $0 > date } ?? true
     }
 }
 
@@ -69,15 +121,6 @@ struct CrewRelativeVector: Equatable, Sendable {
     let distanceMeters: Double
     /// True bearing from user to peer in degrees `[0, 360)`.
     let bearingDegrees: Double
-    /// 8-point cardinal direction (`N`, `NE`, `E`, `SE`, `S`, `SW`, `W`, `NW`).
-    let cardinalDirection: String
-
-    var formattedDistance: String {
-        if distanceMeters < 1000 {
-            return "\(Int(distanceMeters.rounded())) m"
-        }
-        return String(format: "%.1f km", distanceMeters / 1000.0)
-    }
 }
 
 @Observable
@@ -92,7 +135,8 @@ final class CrewRadarStore {
     /// Group ID -> (Member Fingerprint -> Latest Pin)
     private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
     /// Groups for which THIS device is actively sharing opt-in encrypted location pins.
-    private(set) var sharingGroupIDs: Set<Data> = []
+    /// In memory only: a restart ends every share.
+    private(set) var sharesByGroupID: [Data: CrewShare] = [:]
     /// Live RAM-only Ultra Wideband centimeter fixes keyed by member Noise fingerprint.
     /// Auto-expires after `UWBProximityVerificationPolicy.sampleTTLSeconds` and clears
     /// on Stealth Mode or panic wipe.
@@ -109,7 +153,8 @@ final class CrewRadarStore {
         sleepForInterval: @escaping @Sendable (TimeInterval) async -> Void = { interval in
             guard interval > 0 else { return }
             let clamped = min(interval + 0.01, 3600.0)
-            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+            // Counts on while the phone sleeps, as the end of a share is hours away.
+            try? await Task.sleep(for: .seconds(clamped), clock: .continuous)
         },
         onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)? = nil
     ) {
@@ -224,24 +269,25 @@ final class CrewRadarStore {
 
         guard incomingLocation != nil || incomingCheckIn != nil else { return }
 
+        // A location and a check-in can overtake each other on the way here
+        // (mesh, courier, relay), so each kind is compared with its own kind.
         let existing = pinsByGroupID[groupID]?[memberFingerprint]?.pruned(at: current)
-        if let existing, existing.updatedAt > timestamp {
-            return
-        }
-
-        let mergedLocation = incomingLocation ?? existing?.location
-        let mergedLocationExpiry = incomingLocation != nil ? incomingLocationExpiry : existing?.locationExpiresAt
-        let mergedCheckIn = incomingCheckIn ?? existing?.checkIn
-        let mergedCheckInExpiry = incomingCheckIn != nil ? incomingCheckInExpiry : existing?.checkInExpiresAt
+        let takesLocation = incomingLocation != nil
+            && (existing?.locationSentAt.map { $0 <= timestamp } ?? true)
+        let takesCheckIn = incomingCheckIn != nil
+            && (existing?.checkInSentAt.map { $0 <= timestamp } ?? true)
+        guard takesLocation || takesCheckIn else { return }
 
         let merged = CrewMemberPin(
             memberFingerprint: memberFingerprint,
             nickname: nickname,
-            location: mergedLocation,
-            locationExpiresAt: mergedLocationExpiry,
-            checkIn: mergedCheckIn,
-            checkInExpiresAt: mergedCheckInExpiry,
-            updatedAt: timestamp
+            location: takesLocation ? incomingLocation : existing?.location,
+            locationExpiresAt: takesLocation ? incomingLocationExpiry : existing?.locationExpiresAt,
+            checkIn: takesCheckIn ? incomingCheckIn : existing?.checkIn,
+            checkInExpiresAt: takesCheckIn ? incomingCheckInExpiry : existing?.checkInExpiresAt,
+            updatedAt: max(timestamp, existing?.updatedAt ?? timestamp),
+            locationSentAt: takesLocation ? timestamp : existing?.locationSentAt,
+            checkInSentAt: takesCheckIn ? timestamp : existing?.checkInSentAt
         )
         pinsByGroupID[groupID, default: [:]][memberFingerprint] = merged
         rescheduleExpiryTimerIfNeeded()
@@ -255,41 +301,22 @@ final class CrewRadarStore {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// Returns the earliest upcoming expiry timestamp among stored pins for `groupID`
-    /// (and, when supplied, active UWB fixes for `memberFingerprints`), or `nil` when none
-    /// are stored. Used to drive expiry-based SwiftUI refreshes.
-    func nextExpiryDate(for groupID: Data, memberFingerprints: Set<String> = []) -> Date? {
-        var earliest: Date?
-        if let groupPins = pinsByGroupID[groupID] {
-            for pin in groupPins.values {
-                for candidate in [pin.locationExpiresAt, pin.checkInExpiresAt].compactMap({ $0 }) {
-                    if let currentEarliest = earliest {
-                        if candidate < currentEarliest {
-                            earliest = candidate
-                        }
-                    } else {
-                        earliest = candidate
-                    }
-                }
-            }
-        }
-        for fp in memberFingerprints {
-            if let sample = uwbSamplesByFingerprint[fp] {
-                let candidate = sample.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
-                if let currentEarliest = earliest {
-                    if candidate < currentEarliest {
-                        earliest = candidate
-                    }
-                } else {
-                    earliest = candidate
-                }
-            }
-        }
-        return earliest
+    /// Pins of the current members only. Someone removed from the group stays
+    /// off the radar even while their last pin has not expired.
+    func activePins(for group: BitchatGroup) -> [CrewMemberPin] {
+        let members = Set(group.members.map(\.fingerprint))
+        return activePins(for: group.groupID).filter { members.contains($0.memberFingerprint) }
+    }
+
+    /// Everyone else who asks for help, the latest first.
+    func urgentPins(for group: BitchatGroup, excluding ownFingerprint: String) -> [CrewMemberPin] {
+        activePins(for: group)
+            .filter { $0.urgentStatus != nil && $0.memberFingerprint != ownFingerprint }
+            .sorted { ($0.checkInSentAt ?? $0.updatedAt) > ($1.checkInSentAt ?? $1.updatedAt) }
     }
 
     /// Returns the earliest upcoming expiry timestamp across all stored groups
-    /// and live UWB radar samples, or `nil` when nothing is scheduled to expire.
+    /// and live UWB radar samples, and the next end of a share, or `nil` when nothing is scheduled to expire.
     func nextOverallExpiryDate() -> Date? {
         var earliest: Date?
         for groupPins in pinsByGroupID.values {
@@ -304,6 +331,9 @@ final class CrewRadarStore {
                     }
                 }
             }
+        }
+        for endsAt in sharesByGroupID.values.compactMap(\.endsAt) {
+            earliest = earliest.map { min($0, endsAt) } ?? endsAt
         }
         for sample in uwbSamplesByFingerprint.values {
             let candidate = sample.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
@@ -340,6 +370,7 @@ final class CrewRadarStore {
             }
         }
         pruneExpiredUWBSamples()
+        endExpiredShares()
     }
 
     private func cancelExpiryTimer() {
@@ -394,28 +425,52 @@ final class CrewRadarStore {
     }
 
     private func syncCoordinateCapture() {
-        onCoordinateCaptureChanged?(!sharingGroupIDs.isEmpty)
+        onCoordinateCaptureChanged?(!sharesByGroupID.isEmpty)
     }
 
-    func setLocationSharing(_ enabled: Bool, for groupID: Data) {
-        if enabled {
-            guard PrivacyModeSettings.mode != .stealth else { return }
-            sharingGroupIDs.insert(groupID)
-        } else {
-            sharingGroupIDs.remove(groupID)
-        }
+    /// Starts sharing with a group, or starts it again from now with another duration.
+    func startSharing(for duration: CrewShareDuration, with groupID: Data) {
+        guard PrivacyModeSettings.mode != .stealth else { return }
+        sharesByGroupID[groupID] = CrewShare(duration: duration, startedAt: now())
         syncCoordinateCapture()
+        rescheduleExpiryTimerIfNeeded()
+    }
+
+    /// Stops sharing. Receivers drop our last pin when its TTL ends.
+    func stopSharing(with groupID: Data) {
+        guard sharesByGroupID.removeValue(forKey: groupID) != nil else { return }
+        syncCoordinateCapture()
+        rescheduleExpiryTimerIfNeeded()
+    }
+
+    func stopAllSharing() {
+        guard !sharesByGroupID.isEmpty else { return }
+        sharesByGroupID.removeAll(keepingCapacity: false)
+        syncCoordinateCapture()
+        rescheduleExpiryTimerIfNeeded()
+    }
+
+    func share(with groupID: Data) -> CrewShare? {
+        sharesByGroupID[groupID].flatMap { $0.isActive(at: now()) ? $0 : nil }
     }
 
     func isSharingLocation(for groupID: Data) -> Bool {
-        sharingGroupIDs.contains(groupID)
+        share(with: groupID) != nil
+    }
+
+    func endExpiredShares() {
+        let current = now()
+        let running = sharesByGroupID.filter { $0.value.isActive(at: current) }
+        guard running.count != sharesByGroupID.count else { return }
+        sharesByGroupID = running
+        syncCoordinateCapture()
     }
 
     func removeGroup(_ groupID: Data) {
         pinsByGroupID.removeValue(forKey: groupID)
-        let removedSharing = sharingGroupIDs.remove(groupID) != nil
+        let removedShare = sharesByGroupID.removeValue(forKey: groupID) != nil
         rescheduleExpiryTimerIfNeeded()
-        if removedSharing {
+        if removedShare {
             syncCoordinateCapture()
         }
     }
@@ -423,7 +478,7 @@ final class CrewRadarStore {
     func wipe() {
         cancelExpiryTimer()
         pinsByGroupID.removeAll(keepingCapacity: false)
-        sharingGroupIDs.removeAll(keepingCapacity: false)
+        sharesByGroupID.removeAll(keepingCapacity: false)
         uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
         syncCoordinateCapture()
     }
@@ -434,7 +489,7 @@ final class CrewRadarStore {
 
     // MARK: - Offline Haversine Distance & Bearing Math
 
-    static func relativeVector(
+    nonisolated static func relativeVector(
         fromLat: Double,
         fromLon: Double,
         toLat: Double,
@@ -456,12 +511,9 @@ final class CrewRadarStore {
         var bearing = atan2(y, x) * 180.0 / .pi
         bearing = (bearing + 360.0).truncatingRemainder(dividingBy: 360.0)
 
-        let cardinals = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-        let idx = Int(((bearing + 22.5).truncatingRemainder(dividingBy: 360.0)) / 45.0) % 8
         return CrewRelativeVector(
             distanceMeters: distance,
-            bearingDegrees: bearing,
-            cardinalDirection: cardinals[idx]
+            bearingDegrees: bearing
         )
     }
 }

@@ -209,6 +209,9 @@ extension BLEMeshEngine {
             return true
         }
         let spacingSeconds = Double(plan.spacingMs) / 1_000.0
+        // Sync carries neither a live pin nor its parts.
+        let isCarriedBySync = request.packet.type != MessageType.requestSync.rawValue
+            && !request.packet.isLiveCrewPin
 
         // Drive the fragment train with a single self-chaining timer instead of
         // allocating and arming O(totalFragments) DispatchWorkItems upfront.
@@ -220,7 +223,7 @@ extension BLEMeshEngine {
                     guard isActive else { return }
                 }
                 let fragmentPacket = fragments[index]
-                if request.packet.type != MessageType.requestSync.rawValue,
+                if isCarriedBySync,
                    fragmentPacket.recipientID == nil || fragmentPacket.recipientID?.allSatisfy({ $0 == 0xFF }) == true {
                     self.gossipSyncManager?.onPublicPacketSeen(fragmentPacket)
                 }
@@ -345,6 +348,9 @@ extension BLEMeshEngine {
             },
             purgeCorruptedBroadcastStream: { [weak self] key in
                 self?.gossipSyncManager?.removeFragments(forKey: key)
+            },
+            stopCarryingBroadcastStream: { [weak self] key in
+                self?.gossipSyncManager?.stopCarryingFragments(forKey: key)
             }
         )
     }

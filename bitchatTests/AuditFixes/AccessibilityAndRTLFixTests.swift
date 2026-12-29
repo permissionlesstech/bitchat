@@ -389,9 +389,23 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
 
     @MainActor
     func test_crewRadarAccessibilitySummaryDescribesEmptyAndActivePins() {
-        let emptySummary = CrewRadarSheetView.radarAccessibilitySummary(pins: [], ownCoordinate: nil)
-        XCTAssertTrue(emptySummary.contains("North up"))
-        XCTAssertTrue(emptySummary.contains(String(localized: "crew.radar.title", defaultValue: "Crew Radar")))
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x31, count: 16),
+            name: "crew",
+            epoch: 1,
+            members: ["fp-me", "fp-alice"].map {
+                GroupMember(fingerprint: $0, signingKey: Data(repeating: 1, count: 32), nickname: "alice")
+            },
+            creatorFingerprint: "fp-me"
+        )
+        let me = CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
+        func summary(pins: [CrewMemberPin], ownPosition: CLLocationCoordinate2D?) -> String {
+            CrewRadarScene(group: group, ownFingerprint: "fp-me", pins: pins, ownPosition: ownPosition)
+                .accessibilitySummary(heading: nil)
+        }
+        let emptySummary = summary(pins: [], ownPosition: me)
+        XCTAssertTrue(emptySummary.contains(CrewRadarText.title))
+        XCTAssertTrue(emptySummary.contains(CrewRadarText.noPins))
 
         let now = Date()
         let pin = CrewMemberPin(
@@ -403,15 +417,13 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
             checkInExpiresAt: now.addingTimeInterval(600),
             updatedAt: now
         )
-        let me = CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
-        let activeSummary = CrewRadarSheetView.radarAccessibilitySummary(pins: [pin], ownCoordinate: me)
-        XCTAssertTrue(activeSummary.contains("1 active pin"))
+        let activeSummary = summary(pins: [pin], ownPosition: me)
         XCTAssertTrue(activeSummary.contains("alice"))
-        XCTAssertTrue(activeSummary.contains("NE"))
-        XCTAssertTrue(activeSummary.contains(String(localized: "crew.checkin.sos", defaultValue: "Need Help / SOS")))
+        XCTAssertTrue(activeSummary.contains(CrewRadarText.direction(45)))
+        XCTAssertTrue(activeSummary.contains(CrewRadarText.status(.sos)))
 
-        let noOwnFixSummary = CrewRadarSheetView.radarAccessibilitySummary(pins: [pin], ownCoordinate: nil)
-        XCTAssertTrue(noOwnFixSummary.contains(String(localized: "crew.radar.gps_pin", defaultValue: "GPS pin")))
+        let noOwnFixSummary = summary(pins: [pin], ownPosition: nil)
+        XCTAssertTrue(noOwnFixSummary.contains("Distances from alice"))
     }
 
     // MARK: - M32: PlacesTab Split Policy, Group Mention/DM Consistency, Legend Icons

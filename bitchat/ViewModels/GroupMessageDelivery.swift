@@ -144,25 +144,34 @@ final class GroupMessageDelivery {
     }
 
     /// Broadcasts a silent, sender-signed, end-to-end encrypted Crew Radar location pin
-    /// over BLE mesh + Nostr to all members of `groupPeerID`.
-    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
+    /// over BLE mesh to all members of `groupPeerID` and, with `viaRelays`, over
+    /// Nostr too. A live share sends a pin every few seconds, more than relays
+    /// would take, so it asks for them only now and then.
+    @discardableResult
+    func sendCrewLocationBeacon(
+        _ beacon: CrewLocationBeacon,
+        to groupPeerID: PeerID,
+        viaRelays: Bool = true
+    ) -> CrewPinDispatch {
         guard let context, !context.isStealthMode,
               let group = context.groupStore.group(for: groupPeerID),
               let key = context.groupStore.key(forGroupID: group.groupID) else {
-            return
+            return CrewPinDispatch()
         }
         let messageID = UUID().uuidString
         let timestamp = Date()
         let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
         let signingKey = context.mySigningPublicKey()
-        guard signingKey.count == 32 else { return }
+        guard signingKey.count == 32 else { return CrewPinDispatch() }
 
         guard let sealed = try? GroupCrypto.sealMessage(
             content: "",
             messageID: messageID,
             senderNickname: context.nickname,
             senderSigningKey: signingKey,
-            senderNostrBinding: currentSignedNostrBinding(),
+            // Its 169 bytes would push a pin over what fits one Bluetooth packet.
+            // Messages and check-ins without a location carry it.
+            senderNostrBinding: nil,
             crewLocation: beacon,
             crewCheckIn: nil,
             timestampMs: timestampMs,
@@ -171,7 +180,7 @@ final class GroupMessageDelivery {
             key: key,
             sign: { [weak context] data in context?.signWithNoiseKey(data) }
         ) else {
-            return
+            return CrewPinDispatch()
         }
 
         let myFingerprint = context.myNoiseFingerprint()
@@ -188,25 +197,41 @@ final class GroupMessageDelivery {
         context.broadcastGroupMessagePayload(sealed)
         // Privacy invariant: exact GPS coordinates are RAM-only and must never
         // be persisted in `GroupOutboxStore` on disk or retried hours past TTL.
-        sendDirectNostrFanout(sealed: sealed, group: group)
+        let sentOverRelays = viaRelays && sendDirectNostrFanout(sealed: sealed, group: group)
+        return CrewPinDispatch(isAccepted: true, sentOverRelays: sentOverRelays)
+    }
+
+    /// Whether a check-in that carries our location can reach someone right now.
+    /// One that cannot fails at once, as coordinates never wait in the outbox.
+    func canDeliverCrewLocation(to groupPeerID: PeerID) -> Bool {
+        guard let context, let group = context.groupStore.group(for: groupPeerID) else { return false }
+        let myFingerprint = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
+        if otherMembers.contains(where: { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }) {
+            return true
+        }
+        return context.isNostrDMRelayConnected()
+            && otherMembers.contains { context.resolvedNostrPubkeyHex(for: $0) != nil }
     }
 
     /// Broadcasts a structured Crew Check-In (e.g. Safe / Moving / Meetup / SOS)
-    /// with optional encrypted GPS pin over BLE mesh + Nostr.
+    /// with optional encrypted GPS pin over BLE mesh + Nostr. Returns whether it
+    /// went out or waits in the outbox.
+    @discardableResult
     func sendCrewCheckIn(
         _ status: CrewCheckInStatus,
         location: CrewLocationBeacon? = nil,
         to groupPeerID: PeerID
-    ) {
+    ) -> Bool {
         guard let context, let group = context.groupStore.group(for: groupPeerID),
               let key = context.groupStore.key(forGroupID: group.groupID) else {
-            return
+            return false
         }
         let messageID = UUID().uuidString
         let timestamp = Date()
         let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
         let signingKey = context.mySigningPublicKey()
-        guard signingKey.count == 32 else { return }
+        guard signingKey.count == 32 else { return false }
 
         let safeLocation = context.isStealthMode ? nil : location
         let checkIn = CrewCheckInPayload(status: status, batteryPercent: safeLocation?.batteryPercent)
@@ -220,7 +245,8 @@ final class GroupMessageDelivery {
             messageID: messageID,
             senderNickname: context.nickname,
             senderSigningKey: signingKey,
-            senderNostrBinding: currentSignedNostrBinding(),
+            // With a location there is no room for it in one Bluetooth packet.
+            senderNostrBinding: safeLocation == nil ? currentSignedNostrBinding() : nil,
             crewLocation: safeLocation,
             crewCheckIn: checkIn,
             timestampMs: timestampMs,
@@ -229,7 +255,7 @@ final class GroupMessageDelivery {
             key: key,
             sign: { [weak context] data in context?.signWithNoiseKey(data) }
         ) else {
-            return
+            return false
         }
 
         let myFingerprint = context.myNoiseFingerprint()
@@ -298,6 +324,8 @@ final class GroupMessageDelivery {
                 timestamp: timestamp
             )
         }
+        if case .failed = initialStatus { return false }
+        return true
     }
 
     // MARK: - Durable delivery
@@ -476,15 +504,19 @@ private extension GroupMessageDelivery {
 
     // MARK: - Ephemeral delivery
 
-    func sendDirectNostrFanout(sealed: Data, group: BitchatGroup) {
-        guard let context, context.isNostrDMRelayConnected() else { return }
+    /// Whether relays were connected and got a copy for at least one member.
+    func sendDirectNostrFanout(sealed: Data, group: BitchatGroup) -> Bool {
+        guard let context, context.isNostrDMRelayConnected() else { return false }
         let myFP = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFP }
+        var isSent = false
         for member in otherMembers {
             if let pubkeyHex = context.resolvedNostrPubkeyHex(for: member) {
                 context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { _ in }
+                isSent = true
             }
         }
+        return isSent
     }
 
     func sendConfirmedDirectNostrFanout(

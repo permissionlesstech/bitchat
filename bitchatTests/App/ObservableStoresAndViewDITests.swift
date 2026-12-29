@@ -477,7 +477,7 @@ struct ObservableStoresAndViewDITests {
             ],
             creatorFingerprint: String(repeating: "aa", count: 32)
         )
-        services.crewRadarStore.setLocationSharing(true, for: group.groupID)
+        services.crewRadarStore.startSharing(for: .oneHour, with: group.groupID)
         #expect(!CrewRadarStore.shared.isSharingLocation(for: group.groupID))
 
         let voiceVM = VoiceRecordingViewModel()
@@ -490,12 +490,13 @@ struct ObservableStoresAndViewDITests {
         _ = mount(
             CrewRadarSheetView(
                 group: group,
-                crewInviteURL: URL(string: "https://bitchat.free/crew/test"),
+                ownFingerprint: group.members.first?.fingerprint ?? "",
                 radarStore: services.crewRadarStore,
+                sharer: services.crewLocationSharer,
                 locationManager: services.locationStateManager,
                 triBandRadio: services.triBandRadioCoordinator,
-                onSendLocationBeacon: { _ in },
-                onSendCheckIn: { _, _ in },
+                peerColor: { _, _ in .blue },
+                onSendCheckIn: { _, _ in true },
                 onOpenWalkieTalkie: {}
             )
         )

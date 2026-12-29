@@ -1120,367 +1120,367 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat አማራጭ የጂኦሃሽ ቻናሎችን፣ የድልድይ ሴሎችን፣ የአቅራቢያ ቦታ ስያሜዎችን እና በምርጫ የሚበሩ ከጫፍ እስከ ጫፍ የተመሰጠሩ የቡድን ራዳር ፒኖችን ለማስላት አካባቢዎን ይጠቀማል።"
+            "value": "bitchat አማራጭ የጂኦሃሽ ቻናሎችን፣ የድልድይ ሴሎችን፣ የአቅራቢያ ቦታ ስያሜዎችን እና በምርጫ የሚበሩ ከጫፍ እስከ ጫፍ የተመሰጠሩ የቡድን ራዳር ፒኖችን ለማስላት አካባቢዎን ይጠቀማል። የቀጥታ አካባቢዎን ለቡድን ሲያጋሩ፣ ከበስተጀርባም ይጠቀምበታል።"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يستخدم bitchat موقعك لحساب قنوات geohash الاختيارية، وخلايا الجسر، وتسميات الأماكن القريبة، ودبابيس Crew Radar المشفرة من طرف إلى طرف عند اختيارك تفعيلها."
+            "value": "يستخدم bitchat موقعك لحساب قنوات geohash الاختيارية، وخلايا الجسر، وتسميات الأماكن القريبة، ودبابيس Crew Radar المشفرة من طرف إلى طرف عند اختيارك تفعيلها. عندما تشارك موقعك المباشر مع مجموعة، يُستخدم موقعك في الخلفية أيضًا."
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat istəyə bağlı geohash kanallarını, körpü xanalarını, yaxın məkan adlarını və istəyə bağlı ucdan-uca şifrələnmiş Komanda Radarı işarələrini hesablamaq üçün məkanınızdan istifadə edir."
+            "value": "bitchat istəyə bağlı geohash kanallarını, körpü xanalarını, yaxın məkan adlarını və istəyə bağlı ucdan-uca şifrələnmiş Komanda Radarı işarələrini hesablamaq üçün məkanınızdan istifadə edir. Canlı məkanınızı komanda ilə paylaşdığınız müddətdə ondan arxa fonda da istifadə olunur."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat выкарыстоўвае вашу геалакацыю для вызначэння неабавязковых геахэш-каналаў, ячэек моста, назваў месцаў побач і дабравольных пазнак Радара каманды са скразным шыфраваннем."
+            "value": "bitchat выкарыстоўвае вашу геалакацыю для вызначэння неабавязковых геахэш-каналаў, ячэек моста, назваў месцаў побач і дабравольных пазнак Радара каманды са скразным шыфраваннем. Пакуль вы дзеліцеся геалакацыяй з камандай, яна выкарыстоўваецца і ў фонавым рэжыме."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat използва местоположението ви за изчисляване на геохеш канали по избор, клетки за моста, имена на близки места и криптирани от край до край маркери за Екипния радар по желание."
+            "value": "bitchat използва местоположението ви за изчисляване на геохеш канали по избор, клетки за моста, имена на близки места и криптирани от край до край маркери за Екипния радар по желание. Докато споделяте местоположението си на живо с екип, то се използва и във фонов режим."
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ঐচ্ছিক জিওহ্যাশ চ্যানেল, ব্রিজ সেল, কাছাকাছি স্থানের লেবেল এবং আপনার সম্মতিতে চালু করা এন্ড-টু-এন্ড এনক্রিপ্টেড Crew Radar পিন গণনা করতে bitchat আপনার অবস্থান ব্যবহার করে।"
+            "value": "ঐচ্ছিক জিওহ্যাশ চ্যানেল, ব্রিজ সেল, কাছাকাছি স্থানের লেবেল এবং আপনার সম্মতিতে চালু করা এন্ড-টু-এন্ড এনক্রিপ্টেড Crew Radar পিন গণনা করতে bitchat আপনার অবস্থান ব্যবহার করে। আপনি কোনও ক্রুর সঙ্গে লাইভ লোকেশন শেয়ার করার সময় এটি ব্যাকগ্রাউন্ডেও ব্যবহৃত হয়।"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat شوێنەکەت بەکاردەهێنێت بۆ هەژمارکردنی کەناڵە ئارەزوومەندانەکانی جیۆهاش، خانەکانی پرد، ناوی شوێنە نزیکەکان، و پینە ئارەزوومەندانەکانی ڕاداری تیم بە شفرەکردنی سەرتاسەری."
+            "value": "bitchat شوێنەکەت بەکاردەهێنێت بۆ هەژمارکردنی کەناڵە ئارەزوومەندانەکانی جیۆهاش، خانەکانی پرد، ناوی شوێنە نزیکەکان، و پینە ئارەزوومەندانەکانی ڕاداری تیم بە شفرەکردنی سەرتاسەری. کاتێک شوێنی ڕاستەوخۆت لەگەڵ تیمێک هاوبەش دەکەیت، لە پاشبنەماشدا بەکاردێت."
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat používá vaši polohu k výpočtu volitelných geohash kanálů, buněk mostu, názvů okolních míst a volitelných koncově šifrovaných špendlíků Radaru skupiny."
+            "value": "bitchat používá vaši polohu k výpočtu volitelných geohash kanálů, buněk mostu, názvů okolních míst a volitelných koncově šifrovaných špendlíků Radaru skupiny. Dokud sdílíte živou polohu se skupinou, používá se i na pozadí."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat bruger din lokalitet til at beregne valgfrie geohash-kanaler, broceller, stednavne i nærheden og valgfrie end-to-end-krypterede Crew-radar-pins."
+            "value": "bitchat bruger din lokalitet til at beregne valgfrie geohash-kanaler, broceller, stednavne i nærheden og valgfrie end-to-end-krypterede Crew-radar-pins. Mens du deler din liveplacering med et crew, bruges den også i baggrunden."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat verwendet deinen Standort, um optionale Geohash-Kanäle, Bridge-Zellen, Bezeichnungen für Orte in der Nähe und freiwillig aktivierbare, Ende-zu-Ende-verschlüsselte Pins für Crew Radar zu berechnen."
+            "value": "bitchat verwendet deinen Standort, um optionale Geohash-Kanäle, Bridge-Zellen, Bezeichnungen für Orte in der Nähe und freiwillig aktivierbare, Ende-zu-Ende-verschlüsselte Pins für Crew Radar zu berechnen. Solange du deinen Live-Standort mit einer Crew teilst, wird er auch im Hintergrund verwendet."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Το bitchat χρησιμοποιεί την τοποθεσία σας για τον υπολογισμό προαιρετικών καναλιών geohash, κελιών γέφυρας, ετικετών κοντινών μερών και προαιρετικών πινέζων Ραντάρ παρέας με κρυπτογράφηση από άκρο σε άκρο."
+            "value": "Το bitchat χρησιμοποιεί την τοποθεσία σας για τον υπολογισμό προαιρετικών καναλιών geohash, κελιών γέφυρας, ετικετών κοντινών μερών και προαιρετικών πινέζων Ραντάρ παρέας με κρυπτογράφηση από άκρο σε άκρο. Όσο κοινοποιείτε τη ζωντανή τοποθεσία σας σε μια παρέα, χρησιμοποιείται και στο παρασκήνιο."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat uses your location to compute optional geohash channels, bridge cells, nearby place labels, and opt-in end-to-end encrypted Crew Radar pins."
+            "value": "bitchat uses your location to compute optional geohash channels, bridge cells, nearby place labels, and opt-in end-to-end encrypted Crew Radar pins. While you share your live location with a crew, it is also used in the background."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat usa tu ubicación para calcular canales geohash opcionales, celdas puente, etiquetas de lugares cercanos y pines de Crew Radar de activación voluntaria cifrados de extremo a extremo."
+            "value": "bitchat usa tu ubicación para calcular canales geohash opcionales, celdas puente, etiquetas de lugares cercanos y pines de Crew Radar de activación voluntaria cifrados de extremo a extremo. Mientras compartes tu ubicación en tiempo real con un grupo, también se usa en segundo plano."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat usa tu ubicación para calcular canales geohash opcionales, celdas de puente, etiquetas de lugares cercanos y pines opcionales de Radar del grupo cifrados de extremo a extremo."
+            "value": "bitchat usa tu ubicación para calcular canales geohash opcionales, celdas de puente, etiquetas de lugares cercanos y pines opcionales de Radar del grupo cifrados de extremo a extremo. Mientras compartes tu ubicación en tiempo real con un grupo, también se usa en segundo plano."
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat از موقعیت مکانی شما برای محاسبه کانال‌های اختیاری جیوهش، سلول‌های پل، برچسب مکان‌های نزدیک و پین‌های Crew Radar با رمزگذاری سرتاسری که خودتان فعال می‌کنید استفاده می‌کند."
+            "value": "bitchat از موقعیت مکانی شما برای محاسبه کانال‌های اختیاری جیوهش، سلول‌های پل، برچسب مکان‌های نزدیک و پین‌های Crew Radar با رمزگذاری سرتاسری که خودتان فعال می‌کنید استفاده می‌کند. تا وقتی موقعیت زنده‌تان را با گروه به اشتراک می‌گذارید، در پس‌زمینه هم استفاده می‌شود."
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat käyttää sijaintiasi valinnaisten geohash-kanavien, siltasolujen, läheisten paikkanimien sekä valinnaisten päästä päähän salattujen Porukkatutkan sijaintimerkkien laskemiseen."
+            "value": "bitchat käyttää sijaintiasi valinnaisten geohash-kanavien, siltasolujen, läheisten paikkanimien sekä valinnaisten päästä päähän salattujen Porukkatutkan sijaintimerkkien laskemiseen. Kun jaat sijaintiasi livenä porukalle, sitä käytetään myös taustalla."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ginagamit ng bitchat ang iyong lokasyon upang kalkulahin ang mga opsyonal na geohash channel, mga bridge cell, mga label ng kalapit na lugar, at mga end-to-end encrypted na pin ng Crew Radar kapag pinili mong i-on ang mga ito."
+            "value": "Ginagamit ng bitchat ang iyong lokasyon upang kalkulahin ang mga opsyonal na geohash channel, mga bridge cell, mga label ng kalapit na lugar, at mga end-to-end encrypted na pin ng Crew Radar kapag pinili mong i-on ang mga ito. Habang ibinabahagi mo ang live na lokasyon mo sa isang crew, ginagamit din ito sa background."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat utilise votre position pour calculer des canaux geohash facultatifs, des cellules pont, des libellés de lieux à proximité et, si vous choisissez de les activer, des repères Crew Radar chiffrés de bout en bout."
+            "value": "bitchat utilise votre position pour calculer des canaux geohash facultatifs, des cellules pont, des libellés de lieux à proximité et, si vous choisissez de les activer, des repères Crew Radar chiffrés de bout en bout. Tant que vous partagez votre position en direct avec un groupe, elle est aussi utilisée en arrière-plan."
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat વૈકલ્પિક જિયોહેશ ચેનલો, બ્રિજ સેલ્સ, નજીકના સ્થળ લેબલ્સ અને વૈકલ્પિક એન્ડ-ટુ-એન્ડ એન્ક્રિપ્ટેડ ક્રૂ રડાર પિન્સની ગણતરી કરવા તમારા લોકેશનનો ઉપયોગ કરે છે."
+            "value": "bitchat વૈકલ્પિક જિયોહેશ ચેનલો, બ્રિજ સેલ્સ, નજીકના સ્થળ લેબલ્સ અને વૈકલ્પિક એન્ડ-ટુ-એન્ડ એન્ક્રિપ્ટેડ ક્રૂ રડાર પિન્સની ગણતરી કરવા તમારા લોકેશનનો ઉપયોગ કરે છે. જ્યારે તમે ક્રૂ સાથે તમારું લાઇવ લોકેશન શેર કરો છો, ત્યારે તે બેકગ્રાઉન્ડમાં પણ વપરાય છે."
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat yana amfani da wurinka don lissafa tashoshin geohash na zaɓi, yankunan gada, sunayen wuraren kusa, da alamomin Radar Tawaga na zaɓi masu rufaffen sirri daga farko zuwa ƙarshe."
+            "value": "bitchat yana amfani da wurinka don lissafa tashoshin geohash na zaɓi, yankunan gada, sunayen wuraren kusa, da alamomin Radar Tawaga na zaɓi masu rufaffen sirri daga farko zuwa ƙarshe. Yayin da kake raba wurinka kai tsaye da tawaga, ana amfani da shi a bango ma."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat משתמשת במיקום שלך כדי לחשב ערוצי geohash אופציונליים, תאי גישור, תוויות של מקומות בקרבת מקום וסיכות Crew Radar מוצפנות מקצה לקצה המופעלות לפי בחירתך."
+            "value": "bitchat משתמשת במיקום שלך כדי לחשב ערוצי geohash אופציונליים, תאי גישור, תוויות של מקומות בקרבת מקום וסיכות Crew Radar מוצפנות מקצה לקצה המופעלות לפי בחירתך. כל עוד המיקום החי שלך משותף עם קבוצה, נעשה בו שימוש גם ברקע."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat वैकल्पिक जियोहैश चैनल, ब्रिज सेल, आस-पास के स्थानों के लेबल और आपकी सहमति से चालू किए जाने वाले एंड-टू-एंड एन्क्रिप्टेड Crew Radar पिन की गणना करने के लिए आपके स्थान का उपयोग करता है।"
+            "value": "bitchat वैकल्पिक जियोहैश चैनल, ब्रिज सेल, आस-पास के स्थानों के लेबल और आपकी सहमति से चालू किए जाने वाले एंड-टू-एंड एन्क्रिप्टेड Crew Radar पिन की गणना करने के लिए आपके स्थान का उपयोग करता है। जब तक आप किसी क्रू के साथ अपनी लाइव लोकेशन शेयर करते हैं, इसका उपयोग बैकग्राउंड में भी होता है।"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat koristi vašu lokaciju za izračun neobveznih geohash kanala, ćelija mosta, oznaka obližnjih mjesta te izbornih oznaka Radara ekipe šifriranih s kraja na kraj."
+            "value": "bitchat koristi vašu lokaciju za izračun neobveznih geohash kanala, ćelija mosta, oznaka obližnjih mjesta te izbornih oznaka Radara ekipe šifriranih s kraja na kraj. Dok dijelite lokaciju uživo s ekipom, ona se koristi i u pozadini."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "A bitchat a tartózkodási helyedet opcionális geohash-csatornák, hídcellák, közeli helynevek, valamint választható, végponttól végpontig titkosított Csapatradar-jelölők kiszámítására használja."
+            "value": "A bitchat a tartózkodási helyedet opcionális geohash-csatornák, hídcellák, közeli helynevek, valamint választható, végponttól végpontig titkosított Csapatradar-jelölők kiszámítására használja. Amíg élőben megosztod a helyzeted egy csapattal, az alkalmazás a háttérben is használja."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat menggunakan lokasi Anda untuk menghitung saluran geohash opsional, sel jembatan, label tempat di sekitar, dan pin Crew Radar terenkripsi ujung-ke-ujung yang hanya aktif atas pilihan Anda."
+            "value": "bitchat menggunakan lokasi Anda untuk menghitung saluran geohash opsional, sel jembatan, label tempat di sekitar, dan pin Crew Radar terenkripsi ujung-ke-ujung yang hanya aktif atas pilihan Anda. Selama Anda membagikan lokasi langsung ke kru, lokasi juga digunakan di latar belakang."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat usa la tua posizione per calcolare canali geohash opzionali, celle bridge, etichette di luoghi nelle vicinanze e segnaposto Crew Radar crittografati end-to-end attivabili su tua scelta."
+            "value": "bitchat usa la tua posizione per calcolare canali geohash opzionali, celle bridge, etichette di luoghi nelle vicinanze e segnaposto Crew Radar crittografati end-to-end attivabili su tua scelta. Finché condividi la posizione in tempo reale con un gruppo, viene usata anche in background."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchatは、オプションのジオハッシュチャンネル、ブリッジセル、付近の場所のラベル、および任意で有効にできるエンドツーエンドで暗号化されたCrew Radarピンを算出するために位置情報を使用します。"
+            "value": "bitchatは、オプションのジオハッシュチャンネル、ブリッジセル、付近の場所のラベル、および任意で有効にできるエンドツーエンドで暗号化されたCrew Radarピンを算出するために位置情報を使用します。クルーに現在地をライブ共有している間は、バックグラウンドでも位置情報を使用します。"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat იყენებს თქვენს მდებარეობას არასავალდებულო გეოჰეშ-არხების, ხიდის უჯრედების, ახლომდებარე ადგილების სახელებისა და ნებაყოფლობითი, გამჭოლად დაშიფრული „გუნდის რადარის“ ნიშნულების გამოსათვლელად."
+            "value": "bitchat იყენებს თქვენს მდებარეობას არასავალდებულო გეოჰეშ-არხების, ხიდის უჯრედების, ახლომდებარე ადგილების სახელებისა და ნებაყოფლობითი, გამჭოლად დაშიფრული „გუნდის რადარის“ ნიშნულების გამოსათვლელად. სანამ მდებარეობას გუნდს პირდაპირ უზიარებთ, ის ფონურ რეჟიმშიც გამოიყენება."
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat қосымша геохэш арналарын, көпір ұяшықтарын, жақын орын белгілерін және қалау бойынша өтпелі шифрланған «Топ радары» белгілерін есептеу үшін орналасқан жеріңізді пайдаланады."
+            "value": "bitchat қосымша геохэш арналарын, көпір ұяшықтарын, жақын орын белгілерін және қалау бойынша өтпелі шифрланған «Топ радары» белгілерін есептеу үшін орналасқан жеріңізді пайдаланады. Топпен тікелей орныңызды бөліскен кезде ол фондық режимде де пайдаланылады."
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ប្រើទីតាំងរបស់អ្នកដើម្បីគណនាឆានែលកូដភូមិសាស្ត្រតាមជម្រើស ក្រឡាស្ពានតភ្ជាប់ ឈ្មោះទីកន្លែងនៅក្បែរ និងទីតាំងខ្ទាស់រ៉ាដាក្រុមដែលបានអ៊ិនគ្រីបពីចុងម្ខាងទៅចុងម្ខាងតាមការជ្រើសរើស។"
+            "value": "bitchat ប្រើទីតាំងរបស់អ្នកដើម្បីគណនាឆានែលកូដភូមិសាស្ត្រតាមជម្រើស ក្រឡាស្ពានតភ្ជាប់ ឈ្មោះទីកន្លែងនៅក្បែរ និងទីតាំងខ្ទាស់រ៉ាដាក្រុមដែលបានអ៊ិនគ្រីបពីចុងម្ខាងទៅចុងម្ខាងតាមការជ្រើសរើស។ ពេលអ្នកចែករំលែកទីតាំងផ្ទាល់ជាមួយក្រុម វាក៏ត្រូវបានប្រើនៅផ្ទៃខាងក្រោយផងដែរ។"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ಐಚ್ಛಿಕ ಜಿಯೋಹ್ಯಾಶ್ ಚಾನೆಲ್‌ಗಳು, ಬ್ರಿಡ್ಜ್ ಸೆಲ್‌ಗಳು, ಸಮೀಪದ ಸ್ಥಳದ ಲೇಬಲ್‌ಗಳು ಮತ್ತು ಐಚ್ಛಿಕ ಎಂಡ್-ಟು-ಎಂಡ್ ಎನ್‌ಕ್ರಿಪ್ಟ್ ಮಾಡಿದ ಕ್ರ್ಯೂ ರೇಡಾರ್ ಪಿನ್‌ಗಳನ್ನು ಲೆಕ್ಕಹಾಕಲು bitchat ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಬಳಸುತ್ತದೆ."
+            "value": "ಐಚ್ಛಿಕ ಜಿಯೋಹ್ಯಾಶ್ ಚಾನೆಲ್‌ಗಳು, ಬ್ರಿಡ್ಜ್ ಸೆಲ್‌ಗಳು, ಸಮೀಪದ ಸ್ಥಳದ ಲೇಬಲ್‌ಗಳು ಮತ್ತು ಐಚ್ಛಿಕ ಎಂಡ್-ಟು-ಎಂಡ್ ಎನ್‌ಕ್ರಿಪ್ಟ್ ಮಾಡಿದ ಕ್ರ್ಯೂ ರೇಡಾರ್ ಪಿನ್‌ಗಳನ್ನು ಲೆಕ್ಕಹಾಕಲು bitchat ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಬಳಸುತ್ತದೆ. ನೀವು ಕ್ರ್ಯೂ ಜೊತೆ ಲೈವ್ ಸ್ಥಳವನ್ನು ಹಂಚಿಕೊಳ್ಳುವಾಗ, ಅದನ್ನು ಹಿನ್ನೆಲೆಯಲ್ಲಿಯೂ ಬಳಸಲಾಗುತ್ತದೆ."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat은 선택적 지오해시 채널, 브리지 셀, 주변 장소 레이블 및 직접 선택해 활성화하는 종단간 암호화된 Crew Radar 핀을 계산하기 위해 사용자의 위치를 사용합니다."
+            "value": "bitchat은 선택적 지오해시 채널, 브리지 셀, 주변 장소 레이블 및 직접 선택해 활성화하는 종단간 암호화된 Crew Radar 핀을 계산하기 위해 사용자의 위치를 사용합니다. 크루와 실시간 위치를 공유하는 동안에는 백그라운드에서도 위치를 사용합니다."
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "ഓപ്ഷണൽ ജിയോഹാഷ് ചാനലുകൾ, ബ്രിഡ്ജ് സെല്ലുകൾ, സമീപ സ്ഥല ലേബലുകൾ, തിരഞ്ഞെടുക്കാവുന്ന എൻഡ്-ടു-എൻഡ് എൻക്രിപ്റ്റ് ചെയ്ത ക്രൂ റഡാർ പിന്നുകൾ എന്നിവ കണക്കാക്കാൻ bitchat നിങ്ങളുടെ ലൊക്കേഷൻ ഉപയോഗിക്കുന്നു."
+            "value": "ഓപ്ഷണൽ ജിയോഹാഷ് ചാനലുകൾ, ബ്രിഡ്ജ് സെല്ലുകൾ, സമീപ സ്ഥല ലേബലുകൾ, തിരഞ്ഞെടുക്കാവുന്ന എൻഡ്-ടു-എൻഡ് എൻക്രിപ്റ്റ് ചെയ്ത ക്രൂ റഡാർ പിന്നുകൾ എന്നിവ കണക്കാക്കാൻ bitchat നിങ്ങളുടെ ലൊക്കേഷൻ ഉപയോഗിക്കുന്നു. നിങ്ങൾ ഒരു ക്രൂവുമായി ലൈവ് ലൊക്കേഷൻ പങ്കിടുമ്പോൾ, അത് പശ്ചാത്തലത്തിലും ഉപയോഗിക്കുന്നു."
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "पर्यायी जिओहॅश चॅनेल्स, ब्रिज सेल्स, जवळपासच्या ठिकाणांची नावे आणि ऐच्छिक एंड-टू-एंड एन्क्रिप्ट केलेले क्रू रडार पिन्स मोजण्यासाठी bitchat तुमचे लोकेशन वापरते."
+            "value": "पर्यायी जिओहॅश चॅनेल्स, ब्रिज सेल्स, जवळपासच्या ठिकाणांची नावे आणि ऐच्छिक एंड-टू-एंड एन्क्रिप्ट केलेले क्रू रडार पिन्स मोजण्यासाठी bitchat तुमचे लोकेशन वापरते. तुम्ही क्रूसोबत लाइव्ह लोकेशन शेअर करत असताना ते बॅकग्राउंडमध्येही वापरले जाते."
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat menggunakan lokasi anda untuk mengira saluran geohash pilihan, sel jambatan, label tempat berdekatan, serta pin Crew Radar disulitkan hujung ke hujung yang hanya diaktifkan dengan persetujuan anda."
+            "value": "bitchat menggunakan lokasi anda untuk mengira saluran geohash pilihan, sel jambatan, label tempat berdekatan, serta pin Crew Radar disulitkan hujung ke hujung yang hanya diaktifkan dengan persetujuan anda. Semasa anda berkongsi lokasi langsung dengan krew, lokasi juga digunakan di latar belakang."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat သည် စိတ်ကြိုက်ရွေးချယ်နိုင်သော ဂျီအိုဟက်ရှ် ချန်နယ်များ၊ ဘရစ်ချ်ဆဲလ်များ၊ အနီးရှိ နေရာအမည်များနှင့် စိတ်ကြိုက်ဖွင့်သုံးသည့် အစအဆုံး ကုဒ်ဝှက် အဖွဲ့ရေဒါ တည်နေရာပင်များကို တွက်ချက်ရန် သင့်တည်နေရာကို အသုံးပြုပါသည်။"
+            "value": "bitchat သည် စိတ်ကြိုက်ရွေးချယ်နိုင်သော ဂျီအိုဟက်ရှ် ချန်နယ်များ၊ ဘရစ်ချ်ဆဲလ်များ၊ အနီးရှိ နေရာအမည်များနှင့် စိတ်ကြိုက်ဖွင့်သုံးသည့် အစအဆုံး ကုဒ်ဝှက် အဖွဲ့ရေဒါ တည်နေရာပင်များကို တွက်ချက်ရန် သင့်တည်နေရာကို အသုံးပြုပါသည်။ သင့်တိုက်ရိုက်တည်နေရာကို အဖွဲ့နှင့် မျှဝေနေစဉ် နောက်ခံတွင်လည်း အသုံးပြုပါသည်။"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat bruker posisjonen din til å beregne valgfrie geohash-kanaler, broceller, nærliggende stedsnavn og valgfrie ende-til-ende-krypterte Lagradar-markører."
+            "value": "bitchat bruker posisjonen din til å beregne valgfrie geohash-kanaler, broceller, nærliggende stedsnavn og valgfrie ende-til-ende-krypterte Lagradar-markører. Mens du deler posisjonen din direkte med et lag, brukes den også i bakgrunnen."
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "वैकल्पिक जियोह्यास च्यानलहरू, ब्रिज सेलहरू, नजिकका स्थानका लेबलहरू र तपाईंको सहमतिमा सक्रिय गरिने एन्ड-टु-एन्ड इन्क्रिप्टेड Crew Radar पिनहरू गणना गर्न bitchat ले तपाईंको स्थान प्रयोग गर्छ।"
+            "value": "वैकल्पिक जियोह्यास च्यानलहरू, ब्रिज सेलहरू, नजिकका स्थानका लेबलहरू र तपाईंको सहमतिमा सक्रिय गरिने एन्ड-टु-एन्ड इन्क्रिप्टेड Crew Radar पिनहरू गणना गर्न bitchat ले तपाईंको स्थान प्रयोग गर्छ। तपाईंले क्रूसँग लाइभ लोकेसन सेयर गर्दा यो पृष्ठभूमिमा पनि प्रयोग हुन्छ।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat gebruikt je locatie om optionele geohash-kanalen, bridge-cellen, plaatslabels in de buurt en opt-in end-to-end versleutelde Crew Radar-pins te berekenen."
+            "value": "bitchat gebruikt je locatie om optionele geohash-kanalen, bridge-cellen, plaatslabels in de buurt en opt-in end-to-end versleutelde Crew Radar-pins te berekenen. Zolang je je live locatie met een crew deelt, wordt die ook op de achtergrond gebruikt."
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ਵਿਕਲਪਿਕ ਜੀਓਹੈਸ਼ ਚੈਨਲਾਂ, ਬ੍ਰਿਜ ਸੈੱਲਾਂ, ਨੇੜਲੀਆਂ ਥਾਵਾਂ ਦੇ ਲੇਬਲਾਂ ਅਤੇ ਇੱਛੁਕ ਐਂਡ-ਟੂ-ਐਂਡ ਐਨਕ੍ਰਿਪਟਡ ਕਰੂ ਰਡਾਰ ਪਿੰਨਾਂ ਦੀ ਗਣਨਾ ਕਰਨ ਲਈ ਤੁਹਾਡੇ ਟਿਕਾਣੇ ਦੀ ਵਰਤੋਂ ਕਰਦਾ ਹੈ।"
+            "value": "bitchat ਵਿਕਲਪਿਕ ਜੀਓਹੈਸ਼ ਚੈਨਲਾਂ, ਬ੍ਰਿਜ ਸੈੱਲਾਂ, ਨੇੜਲੀਆਂ ਥਾਵਾਂ ਦੇ ਲੇਬਲਾਂ ਅਤੇ ਇੱਛੁਕ ਐਂਡ-ਟੂ-ਐਂਡ ਐਨਕ੍ਰਿਪਟਡ ਕਰੂ ਰਡਾਰ ਪਿੰਨਾਂ ਦੀ ਗਣਨਾ ਕਰਨ ਲਈ ਤੁਹਾਡੇ ਟਿਕਾਣੇ ਦੀ ਵਰਤੋਂ ਕਰਦਾ ਹੈ। ਜਦੋਂ ਤੁਸੀਂ ਕਰੂ ਨਾਲ ਆਪਣਾ ਲਾਈਵ ਟਿਕਾਣਾ ਸਾਂਝਾ ਕਰਦੇ ਹੋ, ਇਹ ਬੈਕਗ੍ਰਾਊਂਡ ਵਿੱਚ ਵੀ ਵਰਤਿਆ ਜਾਂਦਾ ਹੈ।"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat używa Twojej lokalizacji do obliczania opcjonalnych kanałów geohash, komórek mostkowych, etykiet pobliskich miejsc oraz włączanych na życzenie, szyfrowanych end-to-end pinezek Crew Radar."
+            "value": "bitchat używa Twojej lokalizacji do obliczania opcjonalnych kanałów geohash, komórek mostkowych, etykiet pobliskich miejsc oraz włączanych na życzenie, szyfrowanych end-to-end pinezek Crew Radar. Gdy udostępniasz ekipie lokalizację na żywo, jest ona używana także w tle."
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ستاسو موقعیت د اختیاري جیوهش کانالونو، د پله حجرو، د نږدې ځایونو نومونو، او د ډلې رادار اختیاري سرتاسري کوډګذاري شویو پینونو د محاسبې لپاره کاروي."
+            "value": "bitchat ستاسو موقعیت د اختیاري جیوهش کانالونو، د پله حجرو، د نږدې ځایونو نومونو، او د ډلې رادار اختیاري سرتاسري کوډګذاري شویو پینونو د محاسبې لپاره کاروي. کله چې تاسو له ډلې سره خپل ژوندی موقعیت شریکوئ، په شالید کې هم کارول کېږي."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat usa sua localização para calcular canais geohash opcionais, células de ponte, rótulos de locais próximos e pins do Crew Radar ativados voluntariamente e criptografados de ponta a ponta."
+            "value": "bitchat usa sua localização para calcular canais geohash opcionais, células de ponte, rótulos de locais próximos e pins do Crew Radar ativados voluntariamente e criptografados de ponta a ponta. Enquanto você compartilha sua localização em tempo real com um grupo, ela também é usada em segundo plano."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat utiliza a sua localização para calcular canais geohash opcionais, células de ponte, etiquetas de locais próximos e marcadores do Crew Radar ativados por si e encriptados ponto a ponto."
+            "value": "bitchat utiliza a sua localização para calcular canais geohash opcionais, células de ponte, etiquetas de locais próximos e marcadores do Crew Radar ativados por si e encriptados ponto a ponto. Enquanto partilha a sua localização em tempo real com um grupo, esta também é utilizada em segundo plano."
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat folosește locația ta pentru a calcula canale geohash opționale, celule de punte, etichete ale locurilor din apropiere și repere Radar Echipă criptate end-to-end la alegere."
+            "value": "bitchat folosește locația ta pentru a calcula canale geohash opționale, celule de punte, etichete ale locurilor din apropiere și repere Radar Echipă criptate end-to-end la alegere. Cât timp îți partajezi locația live cu o echipă, aceasta este folosită și în fundal."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat использует вашу геопозицию для вычисления опциональных geohash-каналов, мостовых ячеек, подписей ближайших мест и включаемых по желанию маркеров Crew Radar со сквозным шифрованием."
+            "value": "bitchat использует вашу геопозицию для вычисления опциональных geohash-каналов, мостовых ячеек, подписей ближайших мест и включаемых по желанию маркеров Crew Radar со сквозным шифрованием. Пока вы транслируете геопозицию группе, она используется и в фоновом режиме."
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "විකල්ප ජියෝහෑෂ් නාලිකා, සේතු කොටු, අසල ස්ථාන ලේබල සහ විකල්ප අන්තයෙන් අන්තයට සංකේතනය කළ කණ්ඩායම් රේඩාර් ස්ථාන සලකුණු ගණනය කිරීමට bitchat ඔබේ ස්ථානය භාවිත කරයි."
+            "value": "විකල්ප ජියෝහෑෂ් නාලිකා, සේතු කොටු, අසල ස්ථාන ලේබල සහ විකල්ප අන්තයෙන් අන්තයට සංකේතනය කළ කණ්ඩායම් රේඩාර් ස්ථාන සලකුණු ගණනය කිරීමට bitchat ඔබේ ස්ථානය භාවිත කරයි. ඔබ කණ්ඩායමක් සමඟ සජීවී ස්ථානය බෙදාගන්නා විට, එය පසුබිමේදීද භාවිත වේ."
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat користи вашу локацију за израчунавање опционих геохеш канала, ћелија моста, назива оближњих места и опционих ознака за Радар екипе шифрованих с краја на крај."
+            "value": "bitchat користи вашу локацију за израчунавање опционих геохеш канала, ћелија моста, назива оближњих места и опционих ознака за Радар екипе шифрованих с краја на крај. Док делите локацију уживо са екипом, она се користи и у позадини."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat använder din plats för att beräkna valfria geohash-kanaler, bryggceller, platsetiketter i närheten och heltäckande krypterade Crew Radar-nålar som du själv väljer att aktivera."
+            "value": "bitchat använder din plats för att beräkna valfria geohash-kanaler, bryggceller, platsetiketter i närheten och heltäckande krypterade Crew Radar-nålar som du själv väljer att aktivera. När du delar din plats live med en grupp används den även i bakgrunden."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat hutumia eneo lako kukokotoa chaneli za hiari za geohash, seli za daraja, majina ya maeneo ya karibu, na pini za hiari za Rada ya Kikosi zilizosimbwa fiche mwanzo hadi mwisho."
+            "value": "bitchat hutumia eneo lako kukokotoa chaneli za hiari za geohash, seli za daraja, majina ya maeneo ya karibu, na pini za hiari za Rada ya Kikosi zilizosimbwa fiche mwanzo hadi mwisho. Unaposhiriki eneo lako moja kwa moja na kikosi, hutumika pia chinichini."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat விருப்பத்தேர்வு geohash சேனல்கள், பிரிட்ஜ் செல்கள், அருகிலுள்ள இடப் பெயர்கள் மற்றும் நீங்களே தேர்வு செய்யும் எண்ட்-டு-எண்ட் மறைகுறியாக்கப்பட்ட Crew Radar பின்களைக் கணக்கிட உங்கள் இருப்பிடத்தைப் பயன்படுத்துகிறது."
+            "value": "bitchat விருப்பத்தேர்வு geohash சேனல்கள், பிரிட்ஜ் செல்கள், அருகிலுள்ள இடப் பெயர்கள் மற்றும் நீங்களே தேர்வு செய்யும் எண்ட்-டு-எண்ட் மறைகுறியாக்கப்பட்ட Crew Radar பின்களைக் கணக்கிட உங்கள் இருப்பிடத்தைப் பயன்படுத்துகிறது. குழுவுடன் உங்கள் நேரலை இருப்பிடத்தைப் பகிரும்போது, அது பின்னணியிலும் பயன்படுத்தப்படும்."
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "ఐచ్ఛిక జియోహ్యాష్ ఛానెల్‌లు, బ్రిడ్జ్ సెల్‌లు, సమీప ప్రదేశాల పేర్లు మరియు ఐచ్ఛిక ఎండ్-టు-ఎండ్ ఎన్‌క్రిప్ట్ చేసిన క్రూ రాడార్ పిన్‌లను లెక్కించడానికి bitchat మీ లొకేషన్‌ను ఉపయోగిస్తుంది."
+            "value": "ఐచ్ఛిక జియోహ్యాష్ ఛానెల్‌లు, బ్రిడ్జ్ సెల్‌లు, సమీప ప్రదేశాల పేర్లు మరియు ఐచ్ఛిక ఎండ్-టు-ఎండ్ ఎన్‌క్రిప్ట్ చేసిన క్రూ రాడార్ పిన్‌లను లెక్కించడానికి bitchat మీ లొకేషన్‌ను ఉపయోగిస్తుంది. మీరు క్రూతో లైవ్ లొకేషన్ షేర్ చేస్తున్నప్పుడు, అది బ్యాక్‌గ్రౌండ్‌లో కూడా ఉపయోగించబడుతుంది."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ใช้ตำแหน่งที่ตั้งของคุณเพื่อคำนวณช่อง geohash แบบเลือกใช้ เซลล์บริดจ์ ป้ายชื่อสถานที่ใกล้เคียง และหมุด Crew Radar แบบเลือกเข้าร่วมที่เข้ารหัสตั้งแต่ต้นทางถึงปลายทาง"
+            "value": "bitchat ใช้ตำแหน่งที่ตั้งของคุณเพื่อคำนวณช่อง geohash แบบเลือกใช้ เซลล์บริดจ์ ป้ายชื่อสถานที่ใกล้เคียง และหมุด Crew Radar แบบเลือกเข้าร่วมที่เข้ารหัสตั้งแต่ต้นทางถึงปลายทาง ขณะที่คุณแชร์ตำแหน่งสดกับกลุ่ม ตำแหน่งจะถูกใช้ในเบื้องหลังด้วย"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat; isteğe bağlı geohash kanallarını, köprü hücrelerini, yakındaki yer etiketlerini ve onayınızla etkinleştirilen uçtan uca şifreli Crew Radar pinlerini hesaplamak için konumunuzu kullanır."
+            "value": "bitchat; isteğe bağlı geohash kanallarını, köprü hücrelerini, yakındaki yer etiketlerini ve onayınızla etkinleştirilen uçtan uca şifreli Crew Radar pinlerini hesaplamak için konumunuzu kullanır. Canlı konumunuzu bir ekiple paylaştığınız sürece konumunuz arka planda da kullanılır."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat використовує вашу геопозицію для обчислення необов'язкових geohash-каналів, мостових комірок, підписів найближчих місць і маркерів Crew Radar із наскрізним шифруванням, які вмикаються за вашим бажанням."
+            "value": "bitchat використовує вашу геопозицію для обчислення необов'язкових geohash-каналів, мостових комірок, підписів найближчих місць і маркерів Crew Radar із наскрізним шифруванням, які вмикаються за вашим бажанням. Поки ви ділитеся геопозицією з групою, вона використовується й у фоновому режимі."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat اختیاری geohash چینلز، برج سیلز، قریبی مقامات کے لیبلز، اور آپ کی مرضی سے فعال کیے گئے اینڈ ٹو اینڈ انکرپٹڈ Crew Radar پنز کا حساب لگانے کے لیے آپ کا مقام استعمال کرتا ہے۔"
+            "value": "bitchat اختیاری geohash چینلز، برج سیلز، قریبی مقامات کے لیبلز، اور آپ کی مرضی سے فعال کیے گئے اینڈ ٹو اینڈ انکرپٹڈ Crew Radar پنز کا حساب لگانے کے لیے آپ کا مقام استعمال کرتا ہے۔ جب تک آپ کسی گروپ کے ساتھ اپنا لائیو مقام شیئر کرتے ہیں، یہ پس منظر میں بھی استعمال ہوتا ہے۔"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ixtiyoriy geohash kanallari, ko‘prik hududlari, yaqin joy nomlari va ixtiyoriy uchdan-uchga shifrlangan Jamoa radari belgilarini hisoblash uchun joylashuvingizdan foydalanadi."
+            "value": "bitchat ixtiyoriy geohash kanallari, ko‘prik hududlari, yaqin joy nomlari va ixtiyoriy uchdan-uchga shifrlangan Jamoa radari belgilarini hisoblash uchun joylashuvingizdan foydalanadi. Jamoa bilan jonli joylashuvingizni ulashayotganingizda u fonda ham ishlatiladi."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat sử dụng vị trí của bạn để tính toán các kênh geohash tùy chọn, ô cầu nối, nhãn địa điểm lân cận và các ghim Crew Radar được mã hóa đầu cuối mà bạn chủ động bật."
+            "value": "bitchat sử dụng vị trí của bạn để tính toán các kênh geohash tùy chọn, ô cầu nối, nhãn địa điểm lân cận và các ghim Crew Radar được mã hóa đầu cuối mà bạn chủ động bật. Khi bạn chia sẻ vị trí trực tiếp với một nhóm, vị trí cũng được dùng ở chế độ nền."
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat 使用你的位置來計算選用的 Geohash 頻道、橋接單元、附近地點標籤，以及選用的端對端加密小隊雷達圖釘。"
+            "value": "bitchat 使用你的位置來計算選用的 Geohash 頻道、橋接單元、附近地點標籤，以及選用的端對端加密小隊雷達圖釘。當你與小隊分享即時位置時，亦會在背景使用位置。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat 使用您的位置来计算可选的 geohash 频道、桥接单元、附近地点标签，以及您主动开启的端到端加密 Crew Radar 图钉。"
+            "value": "bitchat 使用您的位置来计算可选的 geohash 频道、桥接单元、附近地点标签，以及您主动开启的端到端加密 Crew Radar 图钉。当您与小队共享实时位置时，也会在后台使用位置。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat 使用您的位置來計算選用的 geohash 頻道、橋接單元、附近地點標籤，以及您主動啟用的端對端加密 Crew Radar 圖釘。"
+            "value": "bitchat 使用您的位置來計算選用的 geohash 頻道、橋接單元、附近地點標籤，以及您主動啟用的端對端加密 Crew Radar 圖釘。當您與小隊分享即時位置時，也會在背景使用位置。"
           }
         }
       }

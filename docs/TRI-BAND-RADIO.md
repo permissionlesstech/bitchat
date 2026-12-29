@@ -14,7 +14,7 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 ## Band 1: Ultra Wideband (`UWBRangingService`)
 
 - **Authenticated Token Exchange (`NoisePayloadType.uwbHandshake = 0x23`)**: `NIDiscoveryToken` archives (`NSKeyedArchiver` with `requiringSecureCoding: true`) travel strictly inside an established Noise XX session — never in cleartext BLE announces.
-- **Indoor Crew Radar Precision**: When a group member has an active UWB fix (`CrewRadarStore.uwbSamplesByFingerprint`), `CrewRadarSheetView` renders a cyan precision pin with live centimeter/meter distance and relative directional azimuth even with zero GPS fix (indoors, underground, or GPS-denied environments). Samples expire automatically after 10 seconds and live in RAM only.
+- **Indoor Crew Radar Precision**: When a group member has an active UWB fix (`CrewRadarStore.uwbSamplesByFingerprint`), the Crew Radar marks that member with a ring and a dotted line, labels them with the live distance, and zooms the scale in on them, even with zero GPS fix (indoors, underground, or GPS-denied environments). Samples expire automatically after 10 seconds and live in RAM only.
 - **Speed-of-Light Point-to-Verify + Mutual SAS (`UWBProximityVerificationPolicy`)**:
   - Requires an authenticated Noise XX session, both peers' Noise static fingerprints, and fresh mutual 16-byte nonces + UWB discovery tokens.
   - Requires `distanceMeters <= 0.35 m` sustained across `3` consecutive readings within a `4.0 s` sliding window (preventing single-spike multipath false positives).
@@ -48,9 +48,9 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 - **Compact Airtime Envelope & Reassembly**:
   - 11-byte header (`"BC"`, version/compressed flags, 4-byte packet ID, chunk index/total, CRC-16/CCITT-FALSE), opportunistic zlib compression, and bounded 24-slot / 240-second `LoRaReassemblyBuffer` (surviving multi-window `LongFast` airtime schedules up to 12 chunks).
 - **Priority Admission & Fair-Use Duty Cycle (`LoRaRelayPolicy`)**:
-  - Priority 0 (Critical): Encrypted Group messages (`groupMessage` — Crew SOS, Check-Ins, Radar pins, `<= 1200 B`).
+  - Priority 0 (Critical): Encrypted Group messages (`groupMessage` — group chat, Crew SOS, Check-Ins, `<= 1200 B`).
   - Priority 1 (High): Noise-sealed offline `courierEnvelope` (`<= 1536 B`) and compact `noiseEncrypted` (`<= 768 B`).
-  - Priority 2 (Normal): Compact public `message` and `boardPost` (`<= 768 B`).
+  - Priority 2 (Normal): Compact public `message` and `boardPost` (`<= 768 B`), and live Crew Radar pins, at most one per minute and sender.
   - Explicitly blocks `voiceFrame`, `fileTransfer`, `fragment`, `requestSync`, `announce`, `prekeyBundle`, and `nostrCarrier` from choking LoRa airtime.
   - Rolling 60-second frame budget (`LongFast: 6/min`, `MediumFast: 14/min`, `ShortFast: 24/min`) and 512-entry packet-ID deduplication prevent both ISM band saturation and BLE↔LoRa echo loops.
 - **Privacy & Safety**: Dedicated `CBCentralManager` isolated from `BLEService`; hard-disabled in Stealth Mode (disconnecting any paired radio and withdrawing `.loraBridge` from BLE announces), cleared across identity backup restores, and disconnected, drained, and wiped synchronously on panic wipe.

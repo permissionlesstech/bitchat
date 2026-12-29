@@ -190,6 +190,10 @@ extension BLEService {
         engine.gossipSyncManager?._hasPrekeyBundle(for: peerID) ?? false
     }
 
+    func _test_declinedSyncPacketCount() -> Int {
+        engine.gossipSyncManager?._declinedCount ?? 0
+    }
+
     var _test_pendingPrekeyBundleCount: Int {
         engine.onEngine { engine.pendingPrekeyBundles.count }
     }
