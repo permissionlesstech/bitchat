@@ -129,6 +129,10 @@ final class GroupOutboxStore {
     private var lifecycleGeneration: UInt64 = 0
     private var onEntriesRestored: (() -> Void)?
     private(set) var entries: [Entry] = []
+    /// Whether the chat of a group is set to RAM-only ("Ephemeral"). Entries
+    /// of such a group stay queued in memory and are never sealed to disk,
+    /// as every entry does in Stealth Mode.
+    var isRAMOnlyGroup: (@MainActor (Data) -> Bool)?
 
     private var shouldPersistToDisk: Bool {
         fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
@@ -395,6 +399,11 @@ final class GroupOutboxStore {
         }
     }
 
+    /// Seals the queue again after a group chat's RAM-only setting changed.
+    func refreshPersistence() {
+        persist()
+    }
+
     func wipe() {
         lifecycleGeneration &+= 1
         isInitialLoadPending = false
@@ -599,12 +608,13 @@ final class GroupOutboxStore {
         }
         let expectedWrite = writeGate.advance()
         let gate = writeGate
-        if entries.isEmpty {
+        // Entries of a RAM-only group are delivered from memory and never sealed.
+        let snapshot = entries.filter { !(isRAMOnlyGroup?($0.groupID) ?? false) }
+        if snapshot.isEmpty {
             fileStore.removeOffMain(shouldExecute: { gate.isCurrent(expectedWrite) })
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
-        let snapshot = entries
         let store = fileStore
         let sealed = sealedStore
         AppSupportFileStore.performOffMain {
