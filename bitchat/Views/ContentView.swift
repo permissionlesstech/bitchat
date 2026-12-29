@@ -280,7 +280,7 @@ struct ContentView: View {
                     if let place = activePlaceChannel {
                         locationChannelsModel.select(.location(place))
                     }
-                case .chats, .settings:
+                case .chats, .wallet, .settings:
                     break
                 }
             }
@@ -368,6 +368,12 @@ struct ContentView: View {
                 title: String(localized: "tab.places", defaultValue: "Places", comment: "Navigation item for Places location channels"),
                 systemImage: "globe.americas.fill",
                 accessibilityID: "bitchat.nav.tab.places"
+            ),
+            SectionNavItem(
+                tab: .wallet,
+                title: "Wallet",
+                systemImage: "wallet.bifold.fill",
+                accessibilityID: "bitchat.nav.tab.wallet"
             ),
             SectionNavItem(
                 tab: .settings,
@@ -719,6 +725,9 @@ struct ContentView: View {
                         privateConversationModel.endConversation()
                     }
                 }
+
+            case .wallet:
+                WalletTabView(navItems: rootNavItems, onSelectTab: selectRootTab)
 
             case .settings:
                 AppInfoView(

@@ -354,7 +354,8 @@ struct BLEIngressPacketGuardTests {
         ]
         let nonSyncableTypes: [MessageType] = [
             .leave, .courierEnvelope, .noiseHandshake, .noiseEncrypted,
-            .requestSync, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2
+            .requestSync, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2,
+            .cashuPaymentRequest, .cashuPaymentCancel
         ]
 
         func makeFragmentWrapping(originalType: UInt8, recipient: PeerID?) -> BitchatPacket {

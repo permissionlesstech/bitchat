@@ -120,6 +120,17 @@ protocol MeshCourierTransporting: AnyObject {
     func sendCourierMessage(_ content: String, messageID: String, recipientNoiseKey: Data, via couriers: [PeerID]) -> Bool
 }
 
+/// Cashu nearby payments: signed request broadcasts, the rest 1:1 over Noise sessions.
+protocol MeshCashuPaying: AnyObject {
+    func sendCashuPayload(_ type: NoisePayloadType, _ payload: Data, to peerID: PeerID)
+    func broadcastCashu(_ type: MessageType, payload: Data)
+    /// The handshake hash of the peer's established Noise session, for the emoji check.
+    func noiseHandshakeHash(for peerID: PeerID) -> Data?
+    func clearNoiseSession(for peerID: PeerID)
+    /// The Ed25519 key of the peer's verified announce.
+    func signingPublicKey(of peerID: PeerID) -> Data?
+}
+
 /// Private groups: creator-signed state travels 1:1 over Noise sessions;
 /// group messages flood like public broadcasts.
 protocol MeshGroupMessaging: AnyObject {

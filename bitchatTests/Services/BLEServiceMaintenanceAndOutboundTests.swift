@@ -304,6 +304,56 @@ struct BLEServiceMaintenanceAndOutboundTests {
         }
         #expect(archived.contains { $0.content == "archived hello" })
     }
+
+    @Test("Cashu broadcasts leave signed for the broadcast recipient and count only under a verified announce; both ends of a session hold its handshake hash")
+    func cashuBroadcastsAndHandshakeHash() async throws {
+        let sender = makeService()
+        let receiver = makeService()
+        let captured = OutboundPacketCollector()
+        sender._test_onOutboundPacket = captured.record
+        let body = Data("synthetic-request".utf8)
+        sender.broadcastCashu(.cashuPaymentRequest, payload: body)
+        await sender._test_drainAllPipelines()
+        let packet = try #require(captured.snapshot().first { $0.type == MessageType.cashuPaymentRequest.rawValue })
+        // What the Cashu wallet app expects of a request broadcast.
+        #expect(packet.recipientID == Data(repeating: 0xFF, count: 8) && packet.ttl == 7 && packet.version == 1 && packet.payload == body)
+        #expect(receiver.noiseService.verifyPacketSignature(packet, publicKey: sender.noiseService.getSigningPublicKeyData()))
+
+        func copy(payload: Data = body, timestamp: UInt64? = nil, signed: Bool = true) -> BitchatPacket {
+            let unsigned = BitchatPacket(type: packet.type, senderID: packet.senderID, recipientID: packet.recipientID,
+                                         timestamp: timestamp ?? packet.timestamp, payload: payload, signature: nil, ttl: packet.ttl)
+            return signed ? sender.noiseService.signPacket(unsigned) ?? unsigned : unsigned
+        }
+        // A sender whose announce was not verified vouches for nothing, so its request is not relayed either.
+        #expect(!receiver.engine.handleCashuBroadcast(packet, cancel: false, from: sender.myPeerID))
+        receiver.peerRegistry.mutate { registry in
+            registry.upsert(BLEPeerInfo(
+                peerID: sender.myPeerID, nickname: "alice", isConnected: true,
+                noisePublicKey: sender.noiseService.getStaticPublicKeyData(),
+                signingPublicKey: sender.noiseService.getSigningPublicKeyData(),
+                isVerifiedNickname: true, lastSeen: Date()
+            ))
+        }
+        #expect(receiver.engine.handleCashuBroadcast(packet, cancel: false, from: sender.myPeerID))
+        #expect(!receiver.engine.handleCashuBroadcast(copy(signed: false), cancel: false, from: sender.myPeerID))
+        #expect(!receiver.engine.handleCashuBroadcast(BitchatPacket(
+            type: packet.type, senderID: packet.senderID, recipientID: packet.recipientID, timestamp: packet.timestamp,
+            payload: Data("synthetic-other".utf8), signature: packet.signature, ttl: packet.ttl
+        ), cancel: false, from: sender.myPeerID))
+        #expect(!receiver.engine.handleCashuBroadcast(copy(timestamp: packet.timestamp - 1_000_000), cancel: false, from: sender.myPeerID))
+        #expect(!receiver.engine.handleCashuBroadcast(copy(timestamp: packet.timestamp + 1_000_000), cancel: false, from: sender.myPeerID))
+        #expect(!receiver.engine.handleCashuBroadcast(packet, cancel: false, from: receiver.myPeerID))
+
+        #expect(sender.noiseHandshakeHash(for: receiver.myPeerID) == nil)
+        let m1 = try sender._test_noiseInitiateHandshake(with: receiver.myPeerID)
+        let m2 = try #require(try receiver._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: m1))
+        let m3 = try #require(try sender._test_noiseProcessHandshakeMessage(from: receiver.myPeerID, message: m2))
+        _ = try receiver._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: m3)
+        let hash = try #require(sender.noiseHandshakeHash(for: receiver.myPeerID))
+        #expect(hash.count == 32 && receiver.noiseHandshakeHash(for: sender.myPeerID) == hash)
+        sender.clearNoiseSession(for: receiver.myPeerID)
+        #expect(sender.noiseHandshakeHash(for: receiver.myPeerID) == nil)
+    }
 }
 
 @MainActor

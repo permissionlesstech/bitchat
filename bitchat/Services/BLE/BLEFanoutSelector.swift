@@ -212,6 +212,8 @@ enum BLEFanoutSelector {
             // causes permanent loss for the nodes behind it.
             && packetType != MessageType.voiceFrame.rawValue
             && packetType != MessageType.nostrCarrier.rawValue
+            && packetType != MessageType.cashuPaymentRequest.rawValue
+            && packetType != MessageType.cashuPaymentCancel.rawValue
     }
 
     private static func subsetSize(for count: Int) -> Int {

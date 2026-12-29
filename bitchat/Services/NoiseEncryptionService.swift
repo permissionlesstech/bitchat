@@ -393,6 +393,10 @@ final class NoiseEncryptionService: @unchecked Sendable {
         return sessionManager.getRemoteStaticKey(for: peerID.toShort())?.rawRepresentation
     }
 
+    func getHandshakeHash(_ peerID: PeerID) -> Data? {
+        sessionManager.getSession(for: peerID.toShort())?.getHandshakeHash()
+    }
+
     // MARK: - Courier Envelopes (one-way Noise X)
 
     /// Domain separation for courier envelopes so X-pattern transcripts can

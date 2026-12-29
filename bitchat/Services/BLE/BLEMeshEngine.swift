@@ -668,12 +668,13 @@ final class BLEMeshEngine: @unchecked Sendable {
         payload: Data,
         timestamp: Date = Date(),
         version: UInt8 = 1,
+        recipientID: Data? = nil,
         logLabel: String
     ) -> BitchatPacket? {
         let basePacket = BitchatPacket(
             type: type.rawValue,
             senderID: myPeerIDData,
-            recipientID: nil,
+            recipientID: recipientID,
             timestamp: UInt64(timestamp.timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,

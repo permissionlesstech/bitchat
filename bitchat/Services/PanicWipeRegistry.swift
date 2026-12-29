@@ -170,6 +170,7 @@ final class PanicWipeRegistry: @unchecked Sendable {
             NostrFollowsStore.shared,
             NostrProfileStore.shared,
             CashuWalletStore.shared,
+            CashuWallet.shared,
             CrewRadarStore.shared,
             PrekeyBundleStore.shared,
             BoardStore.shared,
@@ -284,7 +285,11 @@ extension NostrProfileStore: PanicWipeable {
 extension CashuWalletStore: PanicWipeable {
     nonisolated var panicWipeID: String { "CashuWalletStore" }
     nonisolated var panicWipePhase: PanicWipePhase { .persistentStores }
-    func wipeForPanic() { wipe() }
+    func wipeForPanic() {
+        // The ecash outlives a panic: what this superseded wallet still holds goes to the new one first.
+        CashuPocketMigration.carry(from: self)
+        wipe()
+    }
 }
 
 extension CrewRadarStore: PanicWipeable {

@@ -229,11 +229,16 @@ enum AppRootTab: String, Hashable {
     case chats
     case nearby
     case places
+    case wallet
     case settings
 
     static let storageKey = "app.lastSelectedTab"
 
     static func persisted(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> AppRootTab {
+        #if DEBUG
+        // A screenshot of a wallet state (CashuDebugHook) starts on the wallet.
+        if ProcessInfo.processInfo.arguments.contains("-cashuPreview") { return .wallet }
+        #endif
         guard let raw = defaults.string(forKey: storageKey),
               let tab = AppRootTab(rawValue: raw) else {
             return .chats

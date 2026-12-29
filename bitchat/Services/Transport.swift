@@ -75,6 +75,9 @@ enum TransportEvent: Sendable {
     /// Public live-voice burst packet (MessageType 0x29), already
     /// signature-verified against the claimed sender.
     case publicVoiceFrameReceived(peerID: PeerID, nickname: String, payload: Data, timestamp: Date)
+    /// Cashu payment request (MessageType 0x30) or cancel (0x31), signature-verified
+    /// against the keys of the sender's verified announce.
+    case cashuBroadcastReceived(peerID: PeerID, nickname: String, noiseKey: Data, signingKey: Data, cancel: Bool, payload: Data)
     case peerConnected(PeerID)
     case peerDisconnected(PeerID)
     case peerListUpdated([PeerID])
@@ -309,6 +312,7 @@ extension BLEService: MeshFileTransferring {}
 extension BLEService: MeshVoiceStreaming {}
 extension BLEService: MeshCourierTransporting {}
 extension BLEService: MeshGroupMessaging {}
+extension BLEService: MeshCashuPaying {}
 extension BLEService: MeshBoardBroadcasting {}
 extension BLEService: MeshDiagnosing {}
 extension BLEService: MeshVerifying {}

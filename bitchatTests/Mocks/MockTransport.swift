@@ -17,7 +17,7 @@ import BitFoundation
 final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     MeshFileTransferring, MeshVerifying, MeshCourierTransporting,
     MeshDiagnosing, MeshPublicArchiving, MeshVoiceStreaming,
-    MeshGroupMessaging, MeshBoardBroadcasting,
+    MeshGroupMessaging, MeshBoardBroadcasting, MeshCashuPaying,
     MeshBackgroundLifecycleControlling, @unchecked Sendable {
 
     // MARK: - Protocol Properties
@@ -160,7 +160,42 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     private(set) lazy var mockNoiseService = NoiseEncryptionService(keychain: mockKeychain)
 
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? {
-        mockNoiseService.getPeerPublicKeyData(peerID)
+        noiseSessionKeys[peerID] ?? mockNoiseService.getPeerPublicKeyData(peerID)
+    }
+
+    // MARK: - Cashu nearby payments
+
+    /// Peers with an established Noise session: their static key, handshake hash and announced signing key.
+    var noiseSessionKeys: [PeerID: Data] = [:]
+    var handshakeHashes: [PeerID: Data] = [:]
+    var announcedSigningKeys: [PeerID: Data] = [:]
+    var capabilities: [PeerID: PeerCapabilities] = [:]
+    private(set) var sentCashuPayloads: [(type: NoisePayloadType, payload: Data, peerID: PeerID)] = []
+    private(set) var cashuBroadcasts: [(type: MessageType, payload: Data)] = []
+    private(set) var clearedNoiseSessions: [PeerID] = []
+
+    func sendCashuPayload(_ type: NoisePayloadType, _ payload: Data, to peerID: PeerID) {
+        sentCashuPayloads.append((type, payload, peerID))
+    }
+
+    func broadcastCashu(_ type: MessageType, payload: Data) {
+        cashuBroadcasts.append((type, payload))
+    }
+
+    func noiseHandshakeHash(for peerID: PeerID) -> Data? {
+        handshakeHashes[peerID]
+    }
+
+    func clearNoiseSession(for peerID: PeerID) {
+        clearedNoiseSessions.append(peerID)
+    }
+
+    func signingPublicKey(of peerID: PeerID) -> Data? {
+        announcedSigningKeys[peerID]
+    }
+
+    func peerCapabilities(_ peerID: PeerID) -> PeerCapabilities {
+        capabilities[peerID] ?? []
     }
 
     func noiseIdentityFingerprint() -> String {

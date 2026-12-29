@@ -46,6 +46,7 @@ class NoiseSession: @unchecked Sendable {
         var sessionStartTime = Date()
         var lastActivityTime = Date()
         var remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
+        var handshakeHash: Data?
     }
 
     // Keys
@@ -142,9 +143,10 @@ class NoiseSession: @unchecked Sendable {
     }
 
     private func completeHandshake(_ handshake: NoiseHandshakeState, session: inout SessionState) throws {
-        let (send, receive, _) = try handshake.getTransportCiphers(useExtractedNonce: true)
+        let (send, receive, hash) = try handshake.getTransportCiphers(useExtractedNonce: true)
         session.sendCipher = send
         session.receiveCipher = receive
+        session.handshakeHash = hash
         session.remoteStaticPublicKey = handshake.getRemoteStaticPublicKey()
         session.state = .established
         session.handshakeState = nil
@@ -252,6 +254,12 @@ class NoiseSession: @unchecked Sendable {
         sessionState.withLock { $0.remoteStaticPublicKey }
     }
 
+    /// The final handshake hash of the established session: both ends hold the same value,
+    /// a device in the middle of two handshakes holds two.
+    func getHandshakeHash() -> Data? {
+        sessionState.withLock { $0.state == .established ? $0.handshakeHash : nil }
+    }
+
     enum ResetReason {
         case expired
         case replaced
@@ -263,6 +271,7 @@ class NoiseSession: @unchecked Sendable {
             let wasEstablished = session.state == .established
             session.state = .uninitialized
             session.handshakeState = nil
+            session.handshakeHash = nil
             session.messageCount = 0
             let now = Date()
             session.sessionStartTime = now
