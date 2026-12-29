@@ -401,8 +401,10 @@ final class MessageDeduplicationService {
     // MARK: - Clear
 
     /// Clears all caches. This is the wipe/panic path: the persisted
-    /// private-envelope record goes with everything else.
-    func clearAll() {
+    /// private-envelope record goes with everything else. Returns `false` when
+    /// that record may still be on disk.
+    @discardableResult
+    func clearAll() -> Bool {
         clearAllGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
@@ -417,7 +419,7 @@ final class MessageDeduplicationService {
         nostrEventCache.clear()
         ephemeralNostrEventCache.clear()
         pendingPersistIDs.removeAll()
-        nostrEventStore?.wipe()
+        return nostrEventStore?.wipe() ?? true
     }
 
     /// Clears only the ephemeral geohash Nostr event cache. Runs on every

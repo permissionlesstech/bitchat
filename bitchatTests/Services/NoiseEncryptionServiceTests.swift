@@ -821,7 +821,7 @@ struct NoiseEncryptionServiceTests {
         #expect(timedOut)
     }
 
-    @Test("Lost reconnect message three restores then retries once")
+    @Test("Lost reconnect message three restores, retries, and keeps the session while the retry gets no answer")
     func lostReconnectCompletionGetsOneLocalRetry() async throws {
         let alice = makeNoiseService()
         let bob = makeNoiseService()
@@ -861,13 +861,14 @@ struct NoiseEncryptionServiceTests {
             timeout: TestConstants.settleTimeout
         )
         try #require(retryPrepared)
-        // "Once": a request is recorded before its callback is dispatched;
-        // with nothing left to answer it, one minted by the expiring retry
-        // would stay on record.
+        // The retry expires without an answer. Nothing told Bob which keys
+        // Alice holds, so he goes back to the session he kept, and the next
+        // attempt waits out the rollback cooldown: it is on record and not
+        // yet delivered.
         bob.onHandshakeRecoveryRequired = nil
         #expect(bob._test_fireOrdinaryInitiatorTimeout(for: alicePeerID))
-        #expect(!bob.hasSession(with: alicePeerID))
-        #expect(!bob._test_hasPendingHandshakeRecovery(for: alicePeerID))
+        #expect(bob.hasEstablishedSession(with: alicePeerID))
+        #expect(bob._test_hasPendingHandshakeRecovery(for: alicePeerID))
         #expect(recovery.timeoutCount == 1)
         #expect(recovery.errorCount == 0)
     }
@@ -937,15 +938,17 @@ struct NoiseEncryptionServiceTests {
         } catch {
             Issue.record("Unexpected managed failure: \(error)")
         }
-        do {
-            _ = try legacy.processHandshakeMessage(
+        // A released peer tore its responder down on this crossed message.
+        // This build keeps waiting for message 3 instead, so clearing the
+        // session reproduces the released behaviour without changing wire
+        // bytes. This side did not own retry intent.
+        #expect(
+            try legacy.processHandshakeMessage(
                 from: endpoints.higherPeerID,
                 message: modernMessage2
-            )
-            Issue.record("Expected the legacy responder message to fail")
-        } catch {
-            // Expected; this side did not own retry intent.
-        }
+            ) == nil
+        )
+        legacy.clearSession(for: endpoints.higherPeerID)
 
         let recoveryRequested = await TestHelpers.waitUntil(
             { recovery.requests.count == 1 },
@@ -1353,8 +1356,9 @@ struct NoiseEncryptionServiceTests {
         let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
 
         try establishSessions(alice: alice, bob: bob)
-        // The initiator exchange consumed two authorizations for this peer.
-        for _ in 2..<NoiseSecurityConstants.maxHandshakesPerMinute {
+        // Starting the exchange consumed one local authorization for this
+        // peer. Reading its answer is not charged to that budget.
+        for _ in 1..<NoiseSecurityConstants.maxHandshakesPerMinute {
             do {
                 _ = try alice.initiateHandshake(with: bobPeerID)
                 Issue.record("Expected the established-session guard")

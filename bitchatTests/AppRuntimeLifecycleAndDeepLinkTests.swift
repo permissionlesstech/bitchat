@@ -590,7 +590,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         pushWakeupEnabled: Bool = true,
         torAwaitResult: Bool = true,
         onTorAwait: ((Box<Bool>) -> Void)? = nil,
-        onSleep: (@Sendable () async -> Void)? = nil
+        onSleep: (@Sendable () async -> Void)? = nil,
+        hasUnconfirmedGiftWraps: @escaping () -> Bool = { false }
     ) async throws -> PushWakeTestHarness {
         let suiteName = "runtime-push-wake-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -667,6 +668,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         }
         deps.isApplicationBackgrounded = { backgroundedAtLaunch }
         deps.isPushWakeupEnabled = { pushWakeupEnabled }
+        deps.hasUnconfirmedGiftWraps = hasUnconfirmedGiftWraps
         deps.pushWakeupSyncDurationSeconds = 0
         deps.sleepForPushWakeup = { _ in
             if let onSleep {
@@ -724,6 +726,29 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             userTorEnabled: true,
             torAutoStartAllowed: true
         ) == .awaitTorAndReconnect)
+    }
+
+    @Test(
+        "A silent push wake stays open while an ack waits for a relay, and ends before its limit",
+        // The sync is one sleep. An ack that never gets an answer keeps the
+        // wake open for at most 16 of its 18 seconds, in steps of 0.5 seconds.
+        arguments: [(answeredAfterChecks: 3, sleeps: 4...4), (answeredAfterChecks: Int.max, sleeps: 5...33)]
+    )
+    func silentPushWakeWaitsForAcks(answeredAfterChecks: Int, sleeps: ClosedRange<Int>) async throws {
+        let sleepCount = Box(0)
+        let ackChecks = Box(0)
+        let harness = try await makePushWakeHarness(
+            onSleep: { sleepCount.withLock { $0 += 1 } },
+            hasUnconfirmedGiftWraps: { ackChecks.withLock { $0 += 1; return $0 <= answeredAfterChecks } }
+        )
+        defer { harness.defaults.removePersistentDomain(forName: harness.suiteName) }
+        harness.runtime.chatViewModel.setAppActive(false)
+
+        let outcome = await harness.runtime.handleSilentPushWakeup(userInfo: [:])
+
+        #expect(outcome == .noData)
+        #expect(sleeps.contains(sleepCount.withLock { $0 }))
+        #expect(harness.events.withLock { $0 }.contains("disconnectNostrRelays"))
     }
 
     @Test("Warm background silent push fails without connecting relays when Tor readiness fails")
@@ -2065,9 +2090,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                         fallbackExtension: "jpg",
                         defaultPrefix: "img"
                     ))
-                    #expect(!bleService.isPanicSuspended)
+                    #expect(!bleService.engine.isPanicSuspended)
                     bleRuntime.applicationWillTerminate()
-                    #expect(bleService.isPanicSuspended)
+                    #expect(bleService.engine.isPanicSuspended)
                     #expect(!FileManager.default.fileExists(atPath: bleStealthImage.path))
                     #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
                 }

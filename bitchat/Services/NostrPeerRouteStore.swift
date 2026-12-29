@@ -17,7 +17,6 @@ import Combine
 import CryptoKit
 import Foundation
 import Observation
-import Security
 
 @Observable
 @MainActor
@@ -27,6 +26,11 @@ final class NostrPeerRouteStore {
         let nostrPubkeyHex: String
         var peerNickname: String
         let updatedAt: Date
+    }
+
+    private struct PendingUpsert {
+        let route: Route
+        let authenticatedOverNoise: Bool
     }
 
     private nonisolated static let encryptionKeychainKey = "nostrPeerRoutesEncryptionKey"
@@ -41,13 +45,16 @@ final class NostrPeerRouteStore {
     @ObservationIgnored private var routeByShortPeerID: [PeerID: Route] = [:]
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let sealedStore: SealedFileStore
     @ObservationIgnored private var protectedDataChanges: AnyCancellable?
     @ObservationIgnored private var retryAfterLoad = false
     @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
     @ObservationIgnored private var cachedKey: SymmetricKey?
+    @ObservationIgnored private var hasUnloadedDiskData = false
     private var loadUnavailable = false
     private var isInitialLoadPending = false
     @ObservationIgnored private var needsPersistAfterLoad = false
+    @ObservationIgnored private var pendingUpserts: [Data: PendingUpsert] = [:]
     @ObservationIgnored private var removedFingerprintsDuringLoad: Set<String> = []
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     typealias RouteReadCompletion = @Sendable (Result<Data?, Error>) -> Void
@@ -88,21 +95,22 @@ final class NostrPeerRouteStore {
             protection: .untilFirstUserAuthentication
         )
         self.fileStore = fileStore
+        self.sealedStore = SealedFileStore(
+            fileStore: fileStore,
+            keychainKey: Self.encryptionKeychainKey
+        )
         self.readRoutesAsync = readRoutesAsync ?? fileStore.readRawAsync
         if persistsToDisk {
             protectedDataChanges = notificationCenter
                 .publisher(for: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.retryUnavailableLoad() }
-            privacySettingsChanges = notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
-                .sink { [weak self] _ in
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated { self?.syncPersistencePreference() }
-                    } else {
-                        Task { @MainActor [weak self] in self?.syncPersistencePreference() }
-                    }
-                }
+            privacySettingsChanges = Self.subscribePrivacySettingsChanges(
+                center: notificationCenter,
+                store: self
+            )
             if lastPersistenceEnabled {
+                hasUnloadedDiskData = true
                 if loadSynchronously {
                     loadFromDisk()
                 } else {
@@ -138,6 +146,25 @@ final class NostrPeerRouteStore {
         for waiter in waiters {
             waiter.resume(returning: ready)
         }
+    }
+
+    private nonisolated static func subscribePrivacySettingsChanges(
+        center: NotificationCenter,
+        store: NostrPeerRouteStore
+    ) -> AnyCancellable {
+        center
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak store] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        store?.syncPersistencePreference()
+                    }
+                } else {
+                    Task { @MainActor [weak store] in
+                        store?.syncPersistencePreference()
+                    }
+                }
+            }
     }
 
     private func syncPersistencePreference() {
@@ -197,11 +224,15 @@ final class NostrPeerRouteStore {
               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else {
             return false
         }
-        if loadUnavailable && !isInitialLoadPending {
+        if loadUnavailable {
             loadFromDisk()
         }
         // Prevent hijacking a Nostr pubkey already bound to another Noise key.
         if let existingOwner = noiseKeyByNostrHex[hex], existingOwner != noisePublicKey {
+            return false
+        }
+        if let pendingOwner = pendingUpserts.values.first(where: { $0.route.nostrPubkeyHex == hex })?.route.peerNoisePublicKey,
+           pendingOwner != noisePublicKey {
             return false
         }
         // Only a Noise session for this key may change its stored npub.
@@ -210,13 +241,44 @@ final class NostrPeerRouteStore {
            existing.nostrPubkeyHex != hex {
             return false
         }
+        if !authenticatedOverNoise,
+           let existingPending = pendingUpserts[noisePublicKey],
+           existingPending.route.nostrPubkeyHex != hex {
+            return false
+        }
+        let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isInitialLoadPending || hasUnloadedDiskData {
+            let existingPending = pendingUpserts[noisePublicKey]
+            let resolvedNick = cleanNick.isEmpty
+                ? (existingPending?.route.peerNickname ?? routes[noisePublicKey]?.peerNickname ?? "")
+                : cleanNick
+            let next = Route(
+                peerNoisePublicKey: noisePublicKey,
+                nostrPubkeyHex: hex,
+                peerNickname: resolvedNick,
+                updatedAt: now
+            )
+            let nextAuthenticated = (existingPending?.authenticatedOverNoise ?? false)
+                || (routes[noisePublicKey]?.nostrPubkeyHex == hex)
+                || authenticatedOverNoise
+            if let existingPending,
+               existingPending.route.nostrPubkeyHex == next.nostrPubkeyHex,
+               existingPending.route.peerNickname == next.peerNickname,
+               existingPending.authenticatedOverNoise == nextAuthenticated {
+                return false
+            }
+            pendingUpserts[noisePublicKey] = PendingUpsert(
+                route: next,
+                authenticatedOverNoise: nextAuthenticated
+            )
+            return true
+        }
         // Without Noise, a new route does not push out an older one.
         if !authenticatedOverNoise,
            routes[noisePublicKey] == nil,
            routes.count >= Self.maxRoutes {
             return false
         }
-        let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedNick = cleanNick.isEmpty ? (routes[noisePublicKey]?.peerNickname ?? "") : cleanNick
         let next = Route(
             peerNoisePublicKey: noisePublicKey,
@@ -230,16 +292,7 @@ final class NostrPeerRouteStore {
             return false
         }
         routes[noisePublicKey] = next
-        if routes.count > Self.maxRoutes {
-            let overflow = routes.count - Self.maxRoutes
-            let oldestKeys = routes.values
-                .sorted { $0.updatedAt < $1.updatedAt }
-                .prefix(overflow)
-                .map(\.peerNoisePublicKey)
-            for key in oldestKeys {
-                routes.removeValue(forKey: key)
-            }
-        }
+        trimOverflowRoutes(&routes)
         persist()
         return true
     }
@@ -248,6 +301,10 @@ final class NostrPeerRouteStore {
         if isInitialLoadPending || loadUnavailable {
             removedFingerprintsDuringLoad.insert(fingerprint)
             needsPersistAfterLoad = true
+        }
+        let matchingPending = pendingUpserts.keys.filter { $0.sha256Fingerprint() == fingerprint }
+        for key in matchingPending {
+            pendingUpserts.removeValue(forKey: key)
         }
         let matching = routes.keys.filter { $0.sha256Fingerprint() == fingerprint }
         guard !matching.isEmpty else { return }
@@ -261,7 +318,9 @@ final class NostrPeerRouteStore {
         lifecycleGeneration &+= 1
         retryAfterLoad = false
         isInitialLoadPending = false
+        hasUnloadedDiskData = false
         needsPersistAfterLoad = false
+        pendingUpserts.removeAll()
         removedFingerprintsDuringLoad.removeAll()
         loadUnavailable = false
         cachedKey = nil
@@ -295,29 +354,12 @@ final class NostrPeerRouteStore {
     }
 
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {
-        if let cachedKey { return cachedKey }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedKey = key
-            return key
-        case .itemNotFound, .success:
-            var bytes = Data(count: 32)
-            let status = bytes.withUnsafeMutableBytes { buf -> OSStatus in
-                guard let base = buf.baseAddress else { return errSecParam }
-                return SecRandomCopyBytes(kSecRandomDefault, 32, base)
-            }
-            guard status == errSecSuccess,
-                  keychain.saveIdentityKey(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            return nil
-        }
+        SealedFileStore.loadOrCreateKey(
+            in: keychain,
+            key: Self.encryptionKeychainKey,
+            cached: &cachedKey,
+            onUnavailable: { loadUnavailable = true }
+        )
     }
 
     private func retryUnavailableLoad() {
@@ -329,17 +371,109 @@ final class NostrPeerRouteStore {
         }
     }
 
+    private func trimOverflowRoutes(_ map: inout [Data: Route]) {
+        guard map.count > Self.maxRoutes else { return }
+        let overflow = map.count - Self.maxRoutes
+        let oldestKeys = map.values
+            .sorted { $0.updatedAt < $1.updatedAt }
+            .prefix(overflow)
+            .map(\.peerNoisePublicKey)
+        for key in oldestKeys {
+            map.removeValue(forKey: key)
+        }
+    }
+
     private func mergeStoredRoutes(_ decoded: [Route]) {
-        var loaded = routes
+        var merged: [Data: Route] = [:]
+        var ownerByPubkey: [String: Data] = [:]
         for route in decoded {
             let key = route.peerNoisePublicKey
             guard key.count == FavoritesPersistenceService.expectedNoiseKeyLength,
-                  loaded[key] == nil else { continue }
+                  let hex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex) else {
+                continue
+            }
             if !removedFingerprintsDuringLoad.isEmpty,
-               removedFingerprintsDuringLoad.contains(key.sha256Fingerprint()) { continue }
-            loaded[key] = route
+               removedFingerprintsDuringLoad.contains(key.sha256Fingerprint()) {
+                continue
+            }
+            guard merged[key] == nil, ownerByPubkey[hex] == nil else { continue }
+            if route.nostrPubkeyHex == hex {
+                merged[key] = route
+            } else {
+                merged[key] = Route(
+                    peerNoisePublicKey: key,
+                    nostrPubkeyHex: hex,
+                    peerNickname: route.peerNickname,
+                    updatedAt: route.updatedAt
+                )
+            }
+            ownerByPubkey[hex] = key
         }
-        routes = loaded
+
+        var overlay: [Data: PendingUpsert] = [:]
+        for (key, route) in routes {
+            overlay[key] = PendingUpsert(route: route, authenticatedOverNoise: true)
+        }
+        let stagedUpserts = pendingUpserts
+        pendingUpserts.removeAll()
+        for (key, pending) in stagedUpserts {
+            overlay[key] = pending
+        }
+
+        let orderedOverlay = overlay.values.sorted { lhs, rhs in
+            if lhs.route.updatedAt != rhs.route.updatedAt {
+                return lhs.route.updatedAt < rhs.route.updatedAt
+            }
+            return lhs.route.peerNoisePublicKey.lexicographicallyPrecedes(rhs.route.peerNoisePublicKey)
+        }
+
+        for candidate in orderedOverlay {
+            let key = candidate.route.peerNoisePublicKey
+            guard key.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+                  let hex = FavoritesPersistenceService.nostrPubkeyHex(from: candidate.route.nostrPubkeyHex) else {
+                continue
+            }
+            if let existingOwner = ownerByPubkey[hex], existingOwner != key {
+                continue
+            }
+            let existing = merged[key]
+            // Only a Noise session for this key may change its stored npub.
+            if !candidate.authenticatedOverNoise,
+               let existing,
+               existing.nostrPubkeyHex != hex {
+                continue
+            }
+            // Without Noise, a new route does not push out an older one.
+            if !candidate.authenticatedOverNoise,
+               existing == nil,
+               merged.count >= Self.maxRoutes {
+                continue
+            }
+            let resolvedNick = candidate.route.peerNickname.isEmpty
+                ? (existing?.peerNickname ?? "")
+                : candidate.route.peerNickname
+            let next = Route(
+                peerNoisePublicKey: key,
+                nostrPubkeyHex: hex,
+                peerNickname: resolvedNick,
+                updatedAt: candidate.route.updatedAt
+            )
+            if let previousHex = existing?.nostrPubkeyHex, previousHex != hex {
+                ownerByPubkey.removeValue(forKey: previousHex)
+            }
+            if existing?.nostrPubkeyHex != next.nostrPubkeyHex || existing?.peerNickname != next.peerNickname {
+                if stagedUpserts[key] != nil {
+                    needsPersistAfterLoad = true
+                }
+            }
+            merged[key] = next
+            ownerByPubkey[hex] = key
+        }
+
+        trimOverflowRoutes(&merged)
+        if routes != merged {
+            routes = merged
+        }
     }
 
     private func finishLoad() {
@@ -364,41 +498,35 @@ final class NostrPeerRouteStore {
             finishLoad()
             return
         }
-        defer { finishLoad() }
-        AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL else {
-            loadUnavailable = false
-            return
+        if isInitialLoadPending {
+            lifecycleGeneration &+= 1
+            isInitialLoadPending = false
+            retryAfterLoad = false
         }
-        let sealedData: Data
-        do {
-            sealedData = try Data(contentsOf: fileURL)
-        } catch where AppSupportFileStore.isMissingFileError(error) {
-            loadUnavailable = false
-            return
-        } catch {
-            loadUnavailable = true
-            return
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedKey = key
-            do {
-                let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                let plaintext = try ChaChaPoly.open(box, using: key)
-                let decoded = try JSONDecoder().decode([Route].self, from: plaintext)
-                loadUnavailable = false
-                mergeStoredRoutes(decoded)
-            } catch {
-                loadUnavailable = false
-                fileStore.removeIgnoringErrors()
+        defer {
+            finishLoad()
+            if !isInitialLoadPending {
+                finishRouteWaiters(ready: hasCompleteRouteState)
             }
-        case .itemNotFound, .success:
+        }
+        switch sealedStore.readAndOpenJSON([Route].self, keychain: keychain) {
+        case .loaded(let decoded, let key):
+            cachedKey = key
             loadUnavailable = false
+            hasUnloadedDiskData = false
+            mergeStoredRoutes(decoded)
+        case .empty:
+            loadUnavailable = false
+            hasUnloadedDiskData = false
+            mergeStoredRoutes([])
+        case .corrupt:
+            loadUnavailable = false
+            hasUnloadedDiskData = false
             fileStore.removeIgnoringErrors()
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+            mergeStoredRoutes([])
+        case .unavailable:
             loadUnavailable = true
+            hasUnloadedDiskData = true
         }
     }
 
@@ -407,38 +535,9 @@ final class NostrPeerRouteStore {
         isInitialLoadPending = true
         let keychainRef = keychain
         let store = fileStore
+        let sealed = sealedStore
         readRoutesAsync { [weak self] result in
-            enum Outcome {
-                case loaded([Route], SymmetricKey)
-                case empty
-                case corrupt
-                case unavailable
-            }
-            let outcome: Outcome = {
-                switch result {
-                case .success(nil):
-                    return .empty
-                case .success(let sealedData?):
-                    switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                    case .success(let keyData) where keyData.count == 32:
-                        let key = SymmetricKey(data: keyData)
-                        do {
-                            let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                            let plaintext = try ChaChaPoly.open(box, using: key)
-                            let decoded = try JSONDecoder().decode([Route].self, from: plaintext)
-                            return .loaded(decoded, key)
-                        } catch {
-                            return .corrupt
-                        }
-                    case .itemNotFound, .success:
-                        return .corrupt
-                    case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                        return .unavailable
-                    }
-                case .failure(let error):
-                    return AppSupportFileStore.isMissingFileError(error) ? .empty : .unavailable
-                }
-            }()
+            let outcome = sealed.openAsyncReadResult(result, as: [Route].self, keychain: keychainRef)
 
             Task { @MainActor [weak self] in
                 guard let self, self.lifecycleGeneration == generation else { return }
@@ -454,16 +553,22 @@ final class NostrPeerRouteStore {
                 case .loaded(let decoded, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
+                    self.hasUnloadedDiskData = false
                     self.mergeStoredRoutes(decoded)
                 case .empty:
                     self.loadUnavailable = false
+                    self.hasUnloadedDiskData = false
+                    self.mergeStoredRoutes([])
                 case .corrupt:
                     self.loadUnavailable = false
+                    self.hasUnloadedDiskData = false
+                    self.mergeStoredRoutes([])
                     if self.routes.isEmpty {
                         store.removeOffMain()
                     }
                 case .unavailable:
                     self.loadUnavailable = true
+                    self.hasUnloadedDiskData = true
                 }
                 self.finishLoad()
                 // An unlock during the read can immediately start a second load.
@@ -494,11 +599,11 @@ final class NostrPeerRouteStore {
         }
         let snapshot = Array(routes.values)
         let store = fileStore
+        let sealed = sealedStore
         AppSupportFileStore.performOffMain {
             do {
-                let plaintext = try JSONEncoder().encode(snapshot)
-                let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-                try store.writeRaw(sealed)
+                let payload = try sealed.sealJSON(snapshot, using: key)
+                try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to persist Nostr peer routes: \(error)", category: .nostr)
             }
