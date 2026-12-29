@@ -791,6 +791,42 @@ struct PushWakeupServiceTests {
         // A panic wipe must reach the gateway that has the latest token.
         #expect(service.preparePanicRevocation()?.request.url?.host == "new.example")
     }
+
+    @Test @MainActor func endOfAnEarlierGatewaySwitchKeepsTheHoldOfALaterOne() async throws {
+        let suite = "push-switch-overlap-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let requests = RequestRecorder()
+        let earlierReply = AsyncGate()
+        let laterReply = AsyncGate()
+        let service = makeRevocationService(defaults: defaults, keychain: MockKeychain(), identity: try NostrIdentity.generate()) { request in
+            requests.record(request)
+            guard request.url?.path == "/v1/unregister" else { return }
+            let removals = requests.all.filter { $0.url?.path == "/v1/unregister" }.count
+            await (removals == 1 ? earlierReply : laterReply).wait()
+        }
+        service.updateDeviceToken(Data(repeating: 12, count: 32))
+        await service.configure(enabled: true, gatewayURL: "https://old.example")
+        let earlier = Task { await service.configure(enabled: true, gatewayURL: "https://skipped.example") }
+        await earlierReply.waitUntilWaiting()
+        let later = Task { await service.configure(enabled: true, gatewayURL: "https://new.example") }
+        await laterReply.waitUntilWaiting()
+
+        await earlierReply.open()
+        await earlier.value
+        service.updateDeviceToken(Data(repeating: 13, count: 32))
+        await TestHelpers.waitForMainQueueTurn()
+        await laterReply.open()
+        await later.value
+
+        #expect(PushWakeupSettings.gatewayURL(in: defaults) == "https://new.example")
+        #expect(requests.all.compactMap { $0.url?.absoluteString } == [
+            "https://old.example/v1/register",
+            "https://old.example/v1/unregister",
+            "https://old.example/v1/unregister",
+            "https://new.example/v1/register"
+        ])
+    }
     #endif
 
     @Test @MainActor func panicWipeRevokesSystemPushAndDispatchesPreSignedUnregisterAfterKeychainClear() async throws {

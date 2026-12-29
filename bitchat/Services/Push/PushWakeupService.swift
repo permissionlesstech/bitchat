@@ -503,9 +503,14 @@ final class PushWakeupService {
         if !previousRegistered.isEmpty,
            Self.normalizedGatewayURL(previousRegistered).lowercased() != normalizedNew.lowercased() {
             switchingGatewayGeneration = gen
+            defer {
+                // A later switch may hold registration by now. Leave its value alone.
+                if switchingGatewayGeneration == gen {
+                    switchingGatewayGeneration = nil
+                }
+            }
             await unregisterFromGateway(gatewayURL: previousRegistered)
             guard wipeGeneration == gen else { return }
-            switchingGatewayGeneration = nil
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         }
