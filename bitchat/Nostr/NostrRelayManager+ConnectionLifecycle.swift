@@ -126,6 +126,8 @@ extension NostrRelayManager {
         let task = session.webSocketTask(with: url)
 
         storeConnection(task, for: poolKey)
+        // Fresh socket, fresh NIP-42 state: nothing survives replacement.
+        authentication[poolKey] = NostrRelayAuthentication(connectionID: ObjectIdentifier(task))
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
         closeGiftWrapSendPoolWhenQuiet(poolKey, connection: task)
@@ -501,6 +503,16 @@ extension NostrRelayManager {
         error: Error,
         connection: NostrRelayConnectionProtocol? = nil
     ) {
+        // Discard authentication bound to this exact socket before the stale
+        // connection guard so a released or already-removed socket can never
+        // retain an authentication session.
+        if let connection {
+            if authentication[poolKey]?.connectionID == ObjectIdentifier(connection) {
+                authentication.removeValue(forKey: poolKey)
+            }
+        } else {
+            authentication.removeValue(forKey: poolKey)
+        }
         if let connection, connections[poolKey] !== connection { return }
         let wasConnected = connectedConnection(for: poolKey) != nil
         let removedConnection = removeConnection(for: poolKey)
@@ -719,6 +731,7 @@ extension NostrRelayManager {
             relayStates[index].nextReconnectTime = nil
             relayStates[index].lastError = nil
             invalidSignatureStrikes.removeValue(forKey: poolKey)
+            authentication.removeValue(forKey: poolKey)
             subscriptions.removeValue(forKey: poolKey)
             idleTeardownTokens.removeValue(forKey: poolKey)
             cancelConnectTimeoutTask(for: poolKey)
@@ -761,6 +774,10 @@ extension NostrRelayManager {
 
     var debugInFlightFireAndForgetWriteCount: Int {
         inFlightFireAndForgetWrites.count
+    }
+
+    var debugAuthenticationSessionCount: Int {
+        authentication.count
     }
 
     func debugInvalidSignatureStrikeCount(for relayUrl: String) -> Int {

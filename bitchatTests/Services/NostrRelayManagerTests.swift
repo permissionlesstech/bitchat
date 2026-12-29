@@ -4839,6 +4839,761 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(parkedEOSECount, 1)
     }
 
+    // MARK: - NIP-42 Relay Authentication (`#p` inbox REQs)
+
+    func test_relayAuth_accountInboxSubscriptionAuthenticatesAndReplaysOriginalRequest() async throws {
+        let relayURL = "wss://auth-account-inbox.example"
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "chat-messages",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 },
+            authenticationIdentity: { account }
+        )
+
+        let initialSent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(initialSent)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let originalReq = connection.sentStrings[0]
+
+        // A challenge alone must never disclose identity.
+        try connection.emitAuth(challenge: "synthetic-challenge")
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(try extractAuthProofs(connection).isEmpty)
+
+        // CLOSED auth-required triggers a kind-22242 proof signed with the inbox identity.
+        try connection.emitClosed(subscriptionID: "chat-messages", message: "auth-required: authenticate")
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+        XCTAssertEqual(eoseCount, 0)
+
+        let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+        XCTAssertEqual(proof.kind, NostrProtocol.EventKind.relayAuth.rawValue)
+        XCTAssertEqual(proof.pubkey, account.publicKeyHex)
+        XCTAssertEqual(proof.content, "")
+        XCTAssertEqual(proof.tags, [["relay", relayURL], ["challenge", "synthetic-challenge"]])
+        XCTAssertTrue(proof.isValidSignature())
+
+        // Accepting the proof replays the exact original REQ once.
+        try connection.emitOK(eventID: proof.id, success: true, reason: "")
+        let replayed = await waitUntil {
+            connection.sentStrings.filter { $0 == originalReq }.count == 2
+        }
+        XCTAssertTrue(replayed)
+
+        try connection.emitEOSE(subscriptionID: "chat-messages")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
+    func test_relayAuth_channelDmInboxProvesItsChannelKeyIndependentlyOfAccountKey() async throws {
+        let relayURL = "wss://auth-channel-inbox.example"
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+        let channelIdentity = try NostrIdentity.generate()
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: channelIdentity.publicKeyHex),
+            id: "dm-channel",
+            relayUrls: [relayURL],
+            isolationContext: .nostrGeo("9q8yy"),
+            handler: { _ in },
+            authenticationIdentity: { channelIdentity }
+        )
+
+        let connected = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(connected)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitAuth(challenge: "channel-challenge")
+        try connection.emitClosed(subscriptionID: "dm-channel", message: "auth-required: channel inbox")
+
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+        let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+        XCTAssertEqual(proof.pubkey, channelIdentity.publicKeyHex)
+        XCTAssertNotEqual(proof.pubkey, account.publicKeyHex)
+    }
+
+    func test_relayAuth_twoInboxKeysOnOneRelayReceiveIndependentProofsAndRetries() async throws {
+        let relayURL = "wss://auth-two-keys.example"
+        let context = makeContext(permission: .denied)
+        let first = try NostrIdentity.generate()
+        let second = try NostrIdentity.generate()
+        var firstEOSE = 0
+        var secondEOSE = 0
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: first.publicKeyHex),
+            id: "inbox-first",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { firstEOSE += 1 },
+            authenticationIdentity: { first }
+        )
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: second.publicKeyHex),
+            id: "inbox-second",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { secondEOSE += 1 },
+            authenticationIdentity: { second }
+        )
+
+        let sentBoth = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 2
+        }
+        XCTAssertTrue(sentBoth)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitAuth(challenge: "shared-socket-challenge")
+        try connection.emitClosed(subscriptionID: "inbox-first", message: "auth-required: first")
+        try connection.emitClosed(subscriptionID: "inbox-second", message: "auth-required: second")
+
+        let bothProofsSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 2
+        }
+        XCTAssertTrue(bothProofsSent)
+        let proofs = try extractAuthProofs(connection)
+        let firstProof = try XCTUnwrap(proofs.first(where: { $0.pubkey == first.publicKeyHex }))
+        let secondProof = try XCTUnwrap(proofs.first(where: { $0.pubkey == second.publicKeyHex }))
+
+        // Accepting only the first key must replay only `inbox-first`.
+        try connection.emitOK(eventID: firstProof.id, success: true, reason: "")
+        let firstReplayed = await waitUntil {
+            connection.sentStrings.filter { $0.contains("\"REQ\"") && $0.contains("inbox-first") }.count == 2
+        }
+        XCTAssertTrue(firstReplayed)
+        XCTAssertEqual(connection.sentStrings.filter { $0.contains("\"REQ\"") && $0.contains("inbox-second") }.count, 1)
+        XCTAssertEqual(firstEOSE, 0)
+        XCTAssertEqual(secondEOSE, 0)
+
+        // Denying the second key settles its EOSE immediately without replaying it.
+        try connection.emitOK(eventID: secondProof.id, success: false, reason: "restricted: denied")
+        let secondSettled = await waitUntil { secondEOSE == 1 }
+        XCTAssertTrue(secondSettled)
+        XCTAssertEqual(connection.sentStrings.filter { $0.contains("\"REQ\"") && $0.contains("inbox-second") }.count, 1)
+    }
+
+    func test_relayAuth_nonInboxOmittedAndMismatchedSignersNeverAuthenticateAndSettleEOSE() async throws {
+        let relayURL = "wss://auth-fail-closed.example"
+        let context = makeContext(permission: .denied)
+        let identityA = try NostrIdentity.generate()
+        let identityB = try NostrIdentity.generate()
+        var passiveEOSE = 0
+        var omittedEOSE = 0
+        var mismatchedEOSE = 0
+
+        // 1. Passive non-#p filter must never authenticate even if a signer is supplied.
+        context.manager.subscribe(
+            filter: NostrFilter.geohashEphemeral("9q8yy"),
+            id: "passive-geo",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { passiveEOSE += 1 },
+            authenticationIdentity: { identityA }
+        )
+        // 2. #p inbox with omitted signer must never authenticate.
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: identityA.publicKeyHex),
+            id: "omitted-signer",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { omittedEOSE += 1 }
+        )
+        // 3. #p inbox whose signer does not match the filter's #p key must fail closed.
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: identityA.publicKeyHex),
+            id: "mismatched-signer",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { mismatchedEOSE += 1 },
+            authenticationIdentity: { identityB }
+        )
+
+        let sentAll = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 3
+        }
+        XCTAssertTrue(sentAll)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitAuth(challenge: "fail-closed-challenge")
+        try connection.emitClosed(subscriptionID: "passive-geo", message: "auth-required: passive")
+        try connection.emitClosed(subscriptionID: "omitted-signer", message: "auth-required: omitted")
+        try connection.emitClosed(subscriptionID: "mismatched-signer", message: "auth-required: mismatch")
+
+        let allSettled = await waitUntil {
+            passiveEOSE == 1 && omittedEOSE == 1 && mismatchedEOSE == 1
+        }
+        XCTAssertTrue(allSettled)
+        XCTAssertTrue(try extractAuthProofs(connection).isEmpty)
+        XCTAssertEqual(connection.sentStrings.filter { $0.contains("\"REQ\"") }.count, 3)
+    }
+
+    func test_relayAuth_nonAuthClosedClearsSubscriptionAndSettlesEOSEImmediately() async throws {
+        let relayURL = "wss://closed-non-auth.example"
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "rate-limited-sub",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 },
+            authenticationIdentity: { account }
+        )
+
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(sent)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitClosed(subscriptionID: "rate-limited-sub", message: "error: rate-limited")
+
+        let settled = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(try extractAuthProofs(connection).isEmpty)
+        XCTAssertTrue(context.manager.isRelayPoolIdle(RelayPoolKey(url: relayURL, context: .nostrDM)))
+    }
+
+    func test_relayAuth_lostConsentBeforeProofDoesNotJamChallengeForLaterSubscription() async throws {
+        let relayURL = "wss://auth-consent-loss.example"
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+        var allowFirstSigner = true
+        var firstEOSE = 0
+        var secondEOSE = 0
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "sub-loses-consent",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { firstEOSE += 1 },
+            authenticationIdentity: { allowFirstSigner ? account : nil }
+        )
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "sub-still-consents",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { secondEOSE += 1 },
+            authenticationIdentity: { account }
+        )
+
+        let sentBoth = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 2
+        }
+        XCTAssertTrue(sentBoth)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        // First subscription is rejected before the challenge arrives, then loses consent.
+        try connection.emitClosed(subscriptionID: "sub-loses-consent", message: "auth-required: first")
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        allowFirstSigner = false
+
+        // When AUTH arrives, no proof is sent for the revoked sub, and its EOSE settles.
+        try connection.emitAuth(challenge: "shared-challenge")
+        let firstSettled = await waitUntil { firstEOSE == 1 }
+        XCTAssertTrue(firstSettled)
+        XCTAssertTrue(try extractAuthProofs(connection).isEmpty)
+
+        // The second subscription on the same challenge must NOT be stuck.
+        try connection.emitClosed(subscriptionID: "sub-still-consents", message: "auth-required: second")
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+        let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+        try connection.emitOK(eventID: proof.id, success: true, reason: "")
+        let secondReplayed = await waitUntil {
+            connection.sentStrings.filter { $0.contains("\"REQ\"") && $0.contains("sub-still-consents") }.count == 2
+        }
+        XCTAssertTrue(secondReplayed)
+        try connection.emitEOSE(subscriptionID: "sub-still-consents")
+        let secondSettled = await waitUntil { secondEOSE == 1 }
+        XCTAssertTrue(secondSettled)
+    }
+
+    func test_relayAuth_malformedAuthenticationFramesCannotBeCoercedIntoSuccessfulResponses() async throws {
+        let relayURL = "wss://auth-malformed-ok.example"
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "strict-bool-sub",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            authenticationIdentity: { account }
+        )
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(sent)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitAuth(challenge: "strict-challenge")
+        try connection.emitClosed(subscriptionID: "strict-bool-sub", message: "auth-required: authenticate")
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+        let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+
+        // Coerced JSON values must never authorize retries.
+        try connection.emitRawString("[\"OK\",\"\(proof.id)\",\"true\",\"\"]")
+        try connection.emitRawString("[\"OK\",\"\(proof.id)\",1,\"\"]")
+        try connection.emitRawString("[\"OK\",\"\(proof.id)\",null,\"\"]")
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(connection.sentStrings.filter { $0.contains("\"REQ\"") }.count, 1)
+
+        // A real JSON boolean `true` authorizes the single retry.
+        try connection.emitOK(eventID: proof.id, success: true, reason: "")
+        let replayed = await waitUntil {
+            connection.sentStrings.filter { $0.contains("\"REQ\"") }.count == 2
+        }
+        XCTAssertTrue(replayed)
+    }
+
+    func test_relayAuth_unsubscribeReplaceAndResetDuringSignerResolutionPreventStaleReplay() async throws {
+        let relayURL = "wss://auth-revalidation.example"
+        let account = try NostrIdentity.generate()
+
+        // 1. Unsubscribe during signer resolution prevents stale AUTH and REQ.
+        do {
+            let context = makeContext(permission: .denied)
+            var signerCalls = 0
+            context.manager.subscribe(
+                filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+                id: "unsub-during-signer",
+                relayUrls: [relayURL],
+                isolationContext: .nostrDM,
+                handler: { _ in },
+                authenticationIdentity: {
+                    signerCalls += 1
+                    context.manager.unsubscribe(id: "unsub-during-signer")
+                    return account
+                }
+            )
+            let sent = await waitUntil {
+                context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            }
+            XCTAssertTrue(sent)
+            let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+            try connection.emitAuth(challenge: "unsub-challenge")
+            try connection.emitClosed(subscriptionID: "unsub-during-signer", message: "auth-required: authenticate")
+            let called = await waitUntil { signerCalls == 1 }
+            XCTAssertTrue(called)
+            await drainMainQueue()
+            XCTAssertTrue(try extractAuthProofs(connection).isEmpty)
+            XCTAssertEqual(connection.sentStrings.filter { $0.contains("\"REQ\"") }.count, 1)
+        }
+
+        // 2. Replacement during replay signer resolution does not replay the superseded filter.
+        do {
+            let context = makeContext(permission: .denied)
+            var shouldReplace = false
+            let replacementFilter = NostrFilter.giftWrapsFor(
+                pubkey: account.publicKeyHex,
+                since: Date(timeIntervalSince1970: 1_700_000_500),
+                limit: 5
+            )
+            context.manager.subscribe(
+                filter: NostrFilter.giftWrapsFor(
+                    pubkey: account.publicKeyHex,
+                    since: Date(timeIntervalSince1970: 1_700_000_000),
+                    limit: 20
+                ),
+                id: "replaced-sub",
+                relayUrls: [relayURL],
+                isolationContext: .nostrDM,
+                handler: { _ in },
+                authenticationIdentity: {
+                    if shouldReplace {
+                        shouldReplace = false
+                        context.manager.subscribe(
+                            filter: replacementFilter,
+                            id: "replaced-sub",
+                            relayUrls: [relayURL],
+                            isolationContext: .nostrDM,
+                            handler: { _ in },
+                            authenticationIdentity: { account }
+                        )
+                    }
+                    return account
+                }
+            )
+            let sent = await waitUntil {
+                context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            }
+            XCTAssertTrue(sent)
+            let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+            let originalReq = connection.sentStrings[0]
+
+            try connection.emitAuth(challenge: "replace-challenge")
+            try connection.emitClosed(subscriptionID: "replaced-sub", message: "auth-required: authenticate")
+            let proofSent = await waitUntil {
+                (try? self.extractAuthProofs(connection).count) == 1
+            }
+            XCTAssertTrue(proofSent)
+            let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+
+            shouldReplace = true
+            try connection.emitOK(eventID: proof.id, success: true, reason: "")
+            let replacedSent = await waitUntil {
+                connection.sentStrings.contains { $0.contains("\"limit\":5") }
+            }
+            XCTAssertTrue(replacedSent)
+            await drainMainQueue()
+            XCTAssertEqual(connection.sentStrings.filter { $0 == originalReq }.count, 1)
+        }
+
+        // 3. Panic reset during signer resolution clears auth sessions and prevents replay.
+        do {
+            let context = makeContext(permission: .denied)
+            var shouldReset = false
+            context.manager.subscribe(
+                filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+                id: "reset-sub",
+                relayUrls: [relayURL],
+                isolationContext: .nostrDM,
+                handler: { _ in },
+                authenticationIdentity: {
+                    if shouldReset {
+                        shouldReset = false
+                        context.manager.resetForPanicWipe()
+                    }
+                    return account
+                }
+            )
+            let sent = await waitUntil {
+                context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+            }
+            XCTAssertTrue(sent)
+            let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+            try connection.emitAuth(challenge: "reset-challenge")
+            try connection.emitClosed(subscriptionID: "reset-sub", message: "auth-required: authenticate")
+            let proofSent = await waitUntil {
+                (try? self.extractAuthProofs(connection).count) == 1
+            }
+            XCTAssertTrue(proofSent)
+            let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+
+            shouldReset = true
+            try connection.emitOK(eventID: proof.id, success: true, reason: "")
+            let wiped = await waitUntil {
+                context.manager.debugAuthenticationSessionCount == 0
+            }
+            XCTAssertTrue(wiped)
+            XCTAssertEqual(connection.sentStrings.filter { $0.contains("\"REQ\"") }.count, 1)
+        }
+    }
+
+    func test_relayAuth_staleSocketClosedAndAuthFramesAreIgnoredAfterReconnect() async throws {
+        let relayURL = "wss://auth-stale-socket.example"
+        let poolKey = RelayPoolKey(url: relayURL, context: .nostrDM)
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "reconnect-inbox",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 },
+            authenticationIdentity: { account }
+        )
+        let firstSent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(firstSent)
+        let oldConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        // Reconnect replaces the socket with a fresh connection and fresh EOSE tracker.
+        context.manager.retryConnection(to: relayURL, isolationContext: .nostrDM)
+        let secondSent = await waitUntil {
+            guard let latest = context.sessionFactory.latestConnection(for: relayURL),
+                  latest !== oldConnection else { return false }
+            return latest.sentStrings.count == 1
+        }
+        XCTAssertTrue(secondSent)
+        let newConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        // Re-register EOSE tracking on the live subscription via replacement ID so we
+        // verify stale-socket CLOSED frames cannot touch the active connection.
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "active-inbox",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 },
+            authenticationIdentity: { account }
+        )
+        let activeSent = await waitUntil {
+            newConnection.sentStrings.contains { $0.contains("active-inbox") }
+        }
+        XCTAssertTrue(activeSent)
+        let eoseBeforeStale = eoseCount
+
+        // Stale-socket AUTH and CLOSED frames must be ignored completely.
+        let epoch = context.manager.inboundRouter.currentResetEpoch()
+        context.manager.handleParsedMessage(
+            .auth(challenge: "stale-challenge"),
+            from: poolKey,
+            expectedResetEpoch: epoch,
+            connectionID: ObjectIdentifier(oldConnection)
+        )
+        context.manager.handleParsedMessage(
+            .closed(subscriptionId: "active-inbox", message: "error: stale-close"),
+            from: poolKey,
+            expectedResetEpoch: epoch,
+            connectionID: ObjectIdentifier(oldConnection)
+        )
+        XCTAssertEqual(eoseCount, eoseBeforeStale)
+        XCTAssertFalse(context.manager.isRelayPoolIdle(poolKey))
+
+        // The replacement socket still authenticates cleanly with its own challenge.
+        try newConnection.emitAuth(challenge: "fresh-challenge")
+        try newConnection.emitClosed(subscriptionID: "active-inbox", message: "auth-required: fresh")
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(newConnection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+        let proof = try XCTUnwrap(try extractAuthProofs(newConnection).first)
+        XCTAssertEqual(proof.tags, [["relay", relayURL], ["challenge", "fresh-challenge"]])
+    }
+
+    func test_relayAuth_nonStandingPoolStaysNonIdleWhileAuthIsInFlight() async throws {
+        let relayURL = "wss://auth-idle-guard.example"
+        let poolKey = RelayPoolKey(url: relayURL, context: .nostrGeo("9q8yy"))
+        let context = makeContext(permission: .denied)
+        let channelIdentity = try NostrIdentity.generate()
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: channelIdentity.publicKeyHex),
+            id: "geo-dm-idle",
+            relayUrls: [relayURL],
+            isolationContext: .nostrGeo("9q8yy"),
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 },
+            authenticationIdentity: { channelIdentity }
+        )
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(sent)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitAuth(challenge: "idle-challenge")
+        try connection.emitClosed(subscriptionID: "geo-dm-idle", message: "auth-required: authenticate")
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+        XCTAssertFalse(context.manager.isRelayPoolIdle(poolKey))
+
+        let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+        try connection.emitOK(eventID: proof.id, success: false, reason: "restricted: denied")
+        let deniedSettled = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(deniedSettled)
+        XCTAssertTrue(context.manager.isRelayPoolIdle(poolKey))
+    }
+
+    func test_relayAuth_droppedRelaySessionsDoNotAccumulateAfterRepeatedRelease() async throws {
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+        for index in 0..<3 {
+            let url = "wss://released-auth-\(index).example"
+            let poolKey = RelayPoolKey(url: url, context: .nostrGeo("9q8y\(index)"))
+            context.manager.subscribe(
+                filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+                id: "release-sub-\(index)",
+                relayUrls: [url],
+                isolationContext: poolKey.context,
+                handler: { _ in },
+                authenticationIdentity: { account }
+            )
+            let connected = await waitUntil {
+                context.manager.debugAuthenticationSessionCount == 1
+            }
+            XCTAssertTrue(connected)
+            context.manager.dropRelayPools([poolKey])
+            XCTAssertEqual(context.manager.debugAuthenticationSessionCount, 0)
+        }
+    }
+
+    func test_relayAuth_kind1059GiftWrapWriteNeverAuthenticatesOnAuthRequired() async throws {
+        let relayURL = "wss://auth-giftwrap-no-proof.example"
+        let context = makeContext(permission: .denied)
+        let ephemeral = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let giftWrap = try NostrEvent(
+            pubkey: ephemeral.publicKeyHex,
+            createdAt: Date(),
+            kind: .giftWrap,
+            tags: [["p", recipient.publicKeyHex]],
+            content: "ciphertext"
+        ).sign(with: ephemeral.schnorrSigningKey())
+
+        context.manager.sendEvent(giftWrap, to: [relayURL], isolationContext: .nostrDM)
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.contains { $0.contains(giftWrap.id) } == true
+        }
+        XCTAssertTrue(sent)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        try connection.emitAuth(challenge: "wrap-challenge")
+        try connection.emitOK(eventID: giftWrap.id, success: false, reason: "auth-required: identify sender")
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertTrue(try extractAuthProofs(connection).isEmpty)
+    }
+
+    func test_relayAuth_strfryErrorPrefixedAuthRequiredAuthenticatesAndReplays() async throws {
+        let relayURL = "wss://auth-strfry-inbox.example"
+        let context = makeContext(permission: .denied)
+        let account = try NostrIdentity.generate()
+
+        context.manager.subscribe(
+            filter: NostrFilter.giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "chat-messages",
+            relayUrls: [relayURL],
+            isolationContext: .nostrDM,
+            handler: { _ in },
+            authenticationIdentity: { account }
+        )
+
+        let initialSent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(initialSent)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let originalReq = connection.sentStrings[0]
+
+        try connection.emitAuth(challenge: "strfry-challenge")
+        try connection.emitClosed(
+            subscriptionID: "chat-messages",
+            message: "ERROR: auth-required: we only accept auth'd users"
+        )
+        let proofSent = await waitUntil {
+            (try? self.extractAuthProofs(connection).count) == 1
+        }
+        XCTAssertTrue(proofSent)
+
+        let proof = try XCTUnwrap(try extractAuthProofs(connection).first)
+        XCTAssertEqual(proof.pubkey, account.publicKeyHex)
+        XCTAssertEqual(proof.tags, [["relay", relayURL], ["challenge", "strfry-challenge"]])
+
+        try connection.emitOK(eventID: proof.id, success: true, reason: "")
+        let replayed = await waitUntil {
+            connection.sentStrings.filter { $0 == originalReq }.count == 2
+        }
+        XCTAssertTrue(replayed)
+    }
+
+    func test_relayAuth_fourElementClosedSettlesEOSEAndKeepsRelayInSubscriptionIntentForNextReconnect() async throws {
+        let relayURL = "wss://closed-geo-reconnect.example"
+        let poolKey = RelayPoolKey(url: relayURL, context: .nostrGeo("9q8yy"))
+        let context = makeContext(permission: .denied)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: .geohashEphemeral("9q8yy"),
+            id: "geo-closed-reconnect",
+            relayUrls: [relayURL],
+            isolationContext: poolKey.context,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        let sent = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(sent)
+        let firstConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let originalReq = firstConnection.sentStrings[0]
+
+        // NIP-01 allows a fourth element (retry-after ms); the frame must settle
+        // EOSE immediately and mark the pool idle.
+        try firstConnection.emitRawString(#"["CLOSED","geo-closed-reconnect","rate-limited: slow down","2500"]"#)
+        let settled = await waitUntil {
+            eoseCount == 1 &&
+            context.manager.isRelayPoolIdle(poolKey) &&
+            context.scheduler.scheduled.contains(where: { $0.delay == TransportConfig.nostrIdleRelayTeardownSeconds })
+        }
+        XCTAssertTrue(settled)
+
+        // Idle teardown closes the socket without pruning `relayURL` from
+        // subscription intent, so the next reconnect re-sends the REQ.
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrIdleRelayTeardownSeconds)
+        let tornDown = await waitUntil {
+            context.manager.relays.allSatisfy { $0.url != relayURL } &&
+            firstConnection.cancelCallCount >= 1
+        }
+        XCTAssertTrue(tornDown)
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "geo-closed-reconnect"))
+
+        context.manager.resetForNetworkRecovery()
+        let reconnected = await waitUntil {
+            guard let secondConnection = context.sessionFactory.latestConnection(for: relayURL),
+                  secondConnection !== firstConnection else {
+                return false
+            }
+            return secondConnection.sentStrings.contains(originalReq)
+        }
+        XCTAssertTrue(reconnected)
+    }
+
+    private func extractAuthProofs(_ connection: MockRelayConnection) throws -> [NostrEvent] {
+        var proofs: [NostrEvent] = []
+        for raw in connection.sentStrings {
+            guard let data = raw.data(using: .utf8),
+                  let frame = try JSONSerialization.jsonObject(with: data) as? [Any],
+                  frame.count >= 2,
+                  frame[0] as? String == "AUTH",
+                  let eventJSON = frame[1] as? [String: Any] else {
+                continue
+            }
+            proofs.append(try NostrEvent(from: eventJSON))
+        }
+        return proofs
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],
@@ -5285,6 +6040,14 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
 
     func emitNotice(message: String) throws {
         try emit(jsonObject: ["NOTICE", message])
+    }
+
+    func emitAuth(challenge: String) throws {
+        try emit(jsonObject: ["AUTH", challenge])
+    }
+
+    func emitClosed(subscriptionID: String, message: String) throws {
+        try emit(jsonObject: ["CLOSED", subscriptionID, message])
     }
 
     func emitRawString(_ string: String) throws {

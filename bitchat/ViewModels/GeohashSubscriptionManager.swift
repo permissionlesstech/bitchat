@@ -432,16 +432,33 @@ final class GeohashSubscriptionManager {
             pubkey: identity.publicKeyHex,
             since: Date().addingTimeInterval(-TransportConfig.nostrDMSubscribeLookbackSeconds)
         )
-        relayManager.subscribe(filter: dmFilter, id: dmSub, isolationContext: geoIsolationContext) { [weak self] giftWrap in
-            MainActor.assumeIsolated {
-                self?.inbound.handleGiftWrap(
-                    giftWrap,
-                    id: identity,
-                    geohash: expectedGeohash,
-                    outerSignatureAlreadyVerified: true
-                )
+        relayManager.subscribe(
+            filter: dmFilter,
+            id: dmSub,
+            isolationContext: geoIsolationContext,
+            handler: { [weak self] giftWrap in
+                MainActor.assumeIsolated {
+                    self?.inbound.handleGiftWrap(
+                        giftWrap,
+                        id: identity,
+                        geohash: expectedGeohash,
+                        outerSignatureAlreadyVerified: true
+                    )
+                }
+            },
+            authenticationIdentity: { [weak context] in
+                MainActor.assumeIsolated {
+                    guard let context,
+                          context.geoDmSubscriptionID == dmSub,
+                          context.currentGeohash?.lowercased() == expectedGeohash,
+                          let current = try? context.deriveNostrIdentity(forGeohash: expectedGeohash),
+                          current.publicKeyHex == identity.publicKeyHex else {
+                        return nil
+                    }
+                    return current
+                }
             }
-        }
+        )
     }
 
     @MainActor
@@ -657,11 +674,25 @@ final class GeohashSubscriptionManager {
 
         let filter = Self.accountInboxFilter(pubkey: currentIdentity.publicKeyHex)
 
-        context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages", isolationContext: .nostrDM) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
+        context.nostrRelayManager?.subscribe(
+            filter: filter,
+            id: "chat-messages",
+            isolationContext: .nostrDM,
+            handler: { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
+                }
+            },
+            authenticationIdentity: { [weak context] in
+                MainActor.assumeIsolated {
+                    guard let current = context?.currentNostrIdentity(),
+                          current.publicKeyHex == currentIdentity.publicKeyHex else {
+                        return nil
+                    }
+                    return current
+                }
             }
-        }
+        )
         observeDMRelayListInputs()
         publishDMRelayListIfChanged()
     }
@@ -784,17 +815,30 @@ final class GeohashSubscriptionManager {
             relayManager.subscribe(
                 filter: dmFilter,
                 id: dmSub,
-                isolationContext: .nostrGeo(expectedGeohash)
-            ) { [weak self] giftWrap in
-                MainActor.assumeIsolated {
-                    self?.inbound.handleGiftWrap(
-                        giftWrap,
-                        id: identity,
-                        geohash: channel.geohash,
-                        outerSignatureAlreadyVerified: true
-                    )
+                isolationContext: .nostrGeo(expectedGeohash),
+                handler: { [weak self] giftWrap in
+                    MainActor.assumeIsolated {
+                        self?.inbound.handleGiftWrap(
+                            giftWrap,
+                            id: identity,
+                            geohash: channel.geohash,
+                            outerSignatureAlreadyVerified: true
+                        )
+                    }
+                },
+                authenticationIdentity: { [weak context] in
+                    MainActor.assumeIsolated {
+                        guard let context,
+                              context.geoDmSubscriptionID == dmSub,
+                              context.currentGeohash?.lowercased() == expectedGeohash,
+                              let current = try? context.deriveNostrIdentity(forGeohash: expectedGeohash),
+                              current.publicKeyHex == identity.publicKeyHex else {
+                            return nil
+                        }
+                        return current
+                    }
                 }
-            }
+            )
         }
     }
 }
