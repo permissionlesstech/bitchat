@@ -256,7 +256,7 @@ extension ChatViewModel {
         // Clear read receipt tracking
         clearReadReceiptsForPanic()
         flushPersistedReadReceiptsSynchronously()
-        deduplicationService.clearAll()
+        let processedEventWipeCompleted = deduplicationService.clearAll()
 
         // IMPORTANT: Clear Nostr-related state
         // Drop relay subscriptions, handlers, pending sends, paced ACKs, and
@@ -317,7 +317,8 @@ extension ChatViewModel {
                 && torStateWipeCompleted
                 && gossipArchiveWipeCompleted
                 && registryWipeCompleted
-                && transientContainersWipeCompleted {
+                && transientContainersWipeCompleted
+                && processedEventWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
