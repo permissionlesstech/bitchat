@@ -2020,6 +2020,54 @@ struct UWBRangingServiceTests {
         #expect(backendA.ranPeers.last?.1 == Data("bob-dual-2".utf8))
         #expect(backendB.ranPeers.last?.1 == Data("alice-dual-2".utf8))
         #expect(aliceOutbound.isEmpty)
+
+        // 6. Triple-open reordering (`B1`, `B2`, `B3`; deliver `B3`, then reopen `A2`, then deliver
+        //    delayed `B1` into Subcase A and `B2` into Subcase B before `R_B3`): Subcase B must
+        //    preserve `A2`'s live `localNonce` across uncorrelated `.crewRadar` replacements so
+        //    `R_B3` still repairs Alice to `B3` without echoing.
+        alice.stopAllSessions(notifyPeers: false)
+        bob.stopAllSessions(notifyPeers: false)
+        aliceOutbound.removeAll()
+        bobOutbound.removeAll()
+
+        backendB.tokenToReturn = Data("bob-triple-1".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobTriple1 = bobOutbound.removeFirst()
+
+        backendB.tokenToReturn = Data("bob-triple-2".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobTriple2 = bobOutbound.removeFirst()
+
+        backendB.tokenToReturn = Data("bob-triple-3".utf8)
+        #expect(bob.startCrewRanging(with: aliceID, groupID: groupID))
+        let bobTriple3 = bobOutbound.removeFirst()
+
+        backendA.tokenToReturn = Data("alice-triple-1".utf8)
+        alice.handleInboundHandshakePayload(bobTriple3, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-triple-3".utf8))
+        aliceOutbound.removeAll()
+
+        backendA.tokenToReturn = Data("alice-triple-2".utf8)
+        #expect(alice.startCrewRanging(with: bobID, groupID: groupID))
+        let aliceTriple2 = aliceOutbound.removeFirst()
+        bob.handleInboundHandshakePayload(aliceTriple2, from: aliceID)
+        #expect(backendB.ranPeers.last?.1 == Data("alice-triple-2".utf8))
+        let bobTripleReply3 = bobOutbound.removeFirst()
+
+        // Delayed B1 fills Subcase A, then delayed B2 enters Subcase B; both replies are dropped by Bob.
+        alice.handleInboundHandshakePayload(bobTriple1, from: bobID)
+        alice.handleInboundHandshakePayload(bobTriple2, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-triple-2".utf8))
+        while !aliceOutbound.isEmpty {
+            bob.handleInboundHandshakePayload(aliceOutbound.removeFirst(), from: aliceID)
+        }
+        #expect(bobOutbound.isEmpty)
+
+        // Fresh correlated reply R_B3 still matches A2's live nonce and repairs Alice to B3 with zero echo.
+        alice.handleInboundHandshakePayload(bobTripleReply3, from: bobID)
+        #expect(backendA.ranPeers.last?.1 == Data("bob-triple-3".utf8))
+        #expect(backendB.ranPeers.last?.1 == Data("alice-triple-2".utf8))
+        #expect(aliceOutbound.isEmpty)
     }
 
     @Test func lateOpenCrewRadarConvergesWithoutCacheAcrossResetsAndCrossGroupConsent() throws {

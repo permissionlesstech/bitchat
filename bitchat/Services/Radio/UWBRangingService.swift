@@ -905,10 +905,16 @@ final class UWBRangingService {
                 // correlated reply without echoing back.
                 guard existing.purpose == .crewRadar,
                       existing.remoteTokenData != payload.discoveryTokenData else {
+                    if existing.purpose == .crewRadar {
+                        existing.localNonce = nil
+                        sessions[shortPeer] = existing
+                    }
                     return
                 }
                 if existing.remoteHasMonotonicTimestamp,
                    payload.timestampMs < existing.remoteTimestampMs {
+                    existing.localNonce = nil
+                    sessions[shortPeer] = existing
                     return
                 }
                 guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
@@ -949,8 +955,15 @@ final class UWBRangingService {
             }
 
             postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
+            // Preserve our outstanding `.crewRadar` initiation nonce across uncorrelated
+            // `.crewRadar` replacements (our local `NISession` and token are unchanged),
+            // so a fresher correlated reply arriving after multiple delayed initiations
+            // can still repair `remoteTokenData`. Clear `localNonce` when leaving another
+            // purpose (e.g. `.proximityVerify`).
+            if existing.purpose != .crewRadar {
+                existing.localNonce = nil
+            }
             existing.purpose = payload.purpose
-            existing.localNonce = nil
             existing.localNonceCommitment = nil
             existing.acceptedAnswerSentAtMs = nil
             existing.remoteTokenData = payload.discoveryTokenData
