@@ -37,6 +37,10 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
                 subscribedCentralCount: linkStateStore.subscribedCentralCount
             ) {
             case let .reusePublishedService(shouldStartAdvertising, shouldAnnounceToSubscribedCentrals):
+                // CoreBluetooth already restored (or previously published) our
+                // matching BitChat GATT service. Reusing it avoids tearing down
+                // the GATT database and firing redundant Service Changed
+                // indications to already-connected peers.
                 if shouldStartAdvertising {
                     restartPeripheralAdvertising(on: peripheral)
                 }
@@ -92,6 +96,8 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             SecureLogger.error("❌ Bluetooth LE peripheral role not supported", category: .ble)
 
         case .resetting:
+            // CoreBluetooth drops all published GATT services on stack reset;
+            // clear local state so the subsequent poweredOn rebuilds cleanly.
             SecureLogger.info("🔄 Bluetooth peripheral stack resetting...", category: .ble)
             let centralIDs = linkStateStore.subscribedCentrals.map { $0.identifier.uuidString }
             pendingNotifications.removeAll()
@@ -132,6 +138,10 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             category: .ble
         )
 
+        // Recover our published characteristic when the restored GATT database
+        // already matches what poweredOn would publish, along with any centrals
+        // still subscribed to it. Otherwise leave `characteristic` nil so
+        // poweredOn rebuilds the service cleanly.
         if let restoredCharacteristic = Self.restoredBitChatCharacteristic(from: restoredServices) {
             characteristic = restoredCharacteristic
             for central in restoredCharacteristic.subscribedCentrals ?? [] {
@@ -141,6 +151,7 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             characteristic = nil
         }
 
+        // Via the sampler for a fresh background budget (see central-restore).
         delegate?.linkLayerDidRequestBluetoothStatusLog(context: "peripheral-restore")
 
         if characteristic != nil && peripheral.state == .poweredOn && (!peripheral.isAdvertising || peripheralRestoredNeedsAdvertisingRestart) {
@@ -216,6 +227,7 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
         let announceDelay = TransportConfig.blePostAnnounceDelaySeconds
         #endif
 
+        // BCH-01-004: Rate-limit subscription-triggered announces to prevent enumeration attacks
         let now = ContinuousClock.now
         switch subscriptionAnnounceLimiter.decision(for: centralUUID, now: now) {
         case .allowed:
@@ -227,6 +239,7 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
                 return
             }
 
+            // Still flush directed packets for legitimate mesh operation
             delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
                 sendAnnounce: false,
                 afterDelay: announceDelay
@@ -234,6 +247,9 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             return
         }
 
+        // Send announce to the newly subscribed central promptly (especially
+        // when backgrounded so the full handshake finishes within the brief
+        // CoreBluetooth wake window).
         delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
             sendAnnounce: true,
             afterDelay: announceDelay
@@ -310,12 +326,15 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             SecureLogger.debug("📥 Received \(requests.count) write requests from central", category: .ble)
         }
 
+        // IMPORTANT: Respond immediately to prevent timeouts!
+        // We must respond within a few milliseconds or the central will timeout
         for request in requests {
             peripheral.respond(to: request, withResult: .success)
         }
         guard !isPanicSuspended, !requests.isEmpty else { return }
         extendBackgroundWakeIfNeeded(reason: "rx-write")
 
+        // Fast path for the ~99% single-request case (avoids Dictionary(grouping:) + sort allocations)
         if requests.count == 1 {
             let request = requests[0]
             let centralUUID = request.central.identifier.uuidString
@@ -345,6 +364,8 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             return
         }
 
+        // For long writes, CoreBluetooth may deliver multiple CBATTRequest values
+        // with offsets. Combine per-central request values by offset before decoding.
         let grouped = Dictionary(grouping: requests, by: { $0.central.identifier.uuidString })
         for (centralUUID, group) in grouped {
             let sorted = group.sorted { $0.offset < $1.offset }
@@ -395,6 +416,9 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
     }
 
     private func processDecodedCentralWrite(_ packet: BitchatPacket, centralUUID: String, central: CBCentral) {
+        // bleQueue: physical bookkeeping only. A writer is a live central
+        // whether or not it subscribed; track it so directed replies and
+        // the fanout planner can reach it.
         linkStateStore.addSubscribedCentral(central)
         wakeMaintenanceCadenceIfNeeded()
         emitLinkEvent(.frameDecoded(
@@ -421,6 +445,9 @@ extension BLELinkLayer {
         .readable, .writeable
     ]
 
+    /// Returns the restored BitChat characteristic only when the restored GATT
+    /// database already matches what `peripheralManagerDidUpdateState(.poweredOn)`
+    /// would publish. Returning `nil` falls back to `removeAllServices()` + `add(service)`.
     static func restoredBitChatCharacteristic(
         from restoredServices: [CBMutableService]
     ) -> CBMutableCharacteristic? {
@@ -439,6 +466,10 @@ extension BLELinkLayer {
         return restored
     }
 
+    /// Returns whether CoreBluetooth's restored peripheral advertisement data
+    /// already matches BitChat's privacy-preserving service-only advert.
+    /// Handles `CBUUID`, `String`, `UUID`, and `Data` representations that iOS
+    /// may surface inside `CBPeripheralManagerRestoredStateAdvertisementDataKey`.
     static func restoredAdvertisementMatchesBitChat(
         _ restoredAdvertisement: [String: Any]
     ) -> Bool {

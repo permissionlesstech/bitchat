@@ -98,6 +98,7 @@ extension ChatViewModel {
         encryptedHistoryStore.onPendingWriteRetry = { [weak self] in
             guard let self,
                   !self.isPanicResetting,
+                  !self.panicRecoveryBlocked,
                   PrivacyModeSettings.shouldPersistPrivateHistory(in: self.userDefaults) else { return }
             self.persistPrivateHistoryImmediately()
         }
@@ -176,6 +177,12 @@ extension ChatViewModel {
             } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer || didApplyDeferredReceipts) {
                 schedulePersistPrivateHistory()
             }
+        }
+        // The saved timers are known now. An outbox file from an earlier
+        // session must hold nothing of a chat that is set to RAM-only.
+        if snapshot.timersByPeerID.values.contains(.ephemeral) {
+            messageRouter.refreshOutboxPersistence()
+            groupOutboxStore?.refreshPersistence()
         }
         // Restore wire modes and geohash tags BEFORE key mappings so external
         // standard NIP-17 account conversations immediately register direct Nostr routes.
@@ -271,6 +278,12 @@ extension ChatViewModel {
         // Replay any authenticated DELIVERED/READ receipts that arrived before
         // encrypted history finished loading (cold launch or locked-screen wake).
         didApplyDeferredReceipts = replayPendingDeliveryReceiptsAfterHistoryRestore()
+
+        // Messages that expired while the app was not running were dropped by
+        // the load and never reach a timeline, so the expiry sweep cannot
+        // delete their local media files. Do it here, after the kept messages
+        // are in place, so a file that a kept message still names survives.
+        cleanupLocalBLEMedia(in: encryptedHistoryStore.consumeMessagesDroppedAtLoad())
     }
 
     func persistPrivateHistoryImmediately() {

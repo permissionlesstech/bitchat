@@ -112,6 +112,10 @@ final class EncryptedHistoryStore {
     /// Fallback snapshot captured when standalone callers invoke `save(...)`
     /// while `loadUnavailable` is true without a `ChatViewModel` recovery hook.
     @ObservationIgnored var pendingUnavailableSnapshot: Snapshot?
+    /// Messages that a load dropped as expired and that name a local media
+    /// file. The store cannot delete those files itself; the owner takes the
+    /// messages with `consumeMessagesDroppedAtLoad()` and deletes them.
+    @ObservationIgnored private var messagesDroppedAtLoad: [BitchatMessage] = []
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
     @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
@@ -412,7 +416,7 @@ final class EncryptedHistoryStore {
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
                 case empty
-                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], SymmetricKey)
+                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], [BitchatMessage], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
                 case failed
@@ -441,8 +445,8 @@ final class EncryptedHistoryStore {
                     do {
                         let decoded = try sealed.openJSON(Snapshot.self, from: sealedBytes, using: key)
                             .movingLocationThreadsToGeohashKeys()
-                        let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
-                        return .loaded(pruned, orphanedMedia, key)
+                        let (pruned, orphanedMedia, dropped) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
+                        return .loaded(pruned, orphanedMedia, dropped, key)
                     } catch {
                         SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
                         return .failed
@@ -461,7 +465,7 @@ final class EncryptedHistoryStore {
                     return
                 }
                 guard self.loadGate.matches(loadGeneration) else {
-                    if case .loaded(let pruned, _, _) = outcome {
+                    if case .loaded(let pruned, _, _, _) = outcome {
                         completion(pruned, false)
                     } else {
                         completion(nil, false)
@@ -491,7 +495,7 @@ final class EncryptedHistoryStore {
                     runWithTestCacheScope {
                         completion(nil, true)
                     }
-                case .loaded(let pruned, let orphanedMedia, let key):
+                case .loaded(let pruned, let orphanedMedia, let dropped, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
                     self.applyLoadedTimers(pruned.timersByPeerID)
@@ -502,6 +506,7 @@ final class EncryptedHistoryStore {
                     )
                     // Publish readiness only after installing persisted timers.
                     self.isLoadInFlight = false
+                    self.rewriteFileAfterLoadDropped(dropped, keeping: pruned)
                     runWithTestCacheScope {
                         for descriptor in orphanedMedia {
                             BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
@@ -555,9 +560,6 @@ final class EncryptedHistoryStore {
                     needsWriteRetry = false
                     pendingWriteRetrySnapshot = nil
                     clearDiskFileOnly()
-                } else if fileStore.fileURL == nil {
-                    needsWriteRetry = false
-                    pendingWriteRetrySnapshot = nil
                 } else if let onPendingWriteRetry {
                     onPendingWriteRetry()
                 } else if pendingWriteRetrySnapshot != nil {
@@ -595,16 +597,8 @@ final class EncryptedHistoryStore {
             if let recovery = self.onProtectedDataRecovery {
                 recovery(snapshot, hadDeferredSave)
             } else if let pendingSnapshot {
-                let hasPendingEmptyRemoval = self.needsWriteRetry && self.pendingWriteRetrySnapshot?.isEmpty == true
-                let merged = Self.mergeSnapshots(
-                    disk: hasPendingEmptyRemoval ? nil : snapshot,
-                    live: pendingSnapshot,
-                    timers: self.timers,
-                    now: now
-                )
+                let merged = Self.mergeSnapshots(disk: snapshot, live: pendingSnapshot, timers: self.timers, now: now)
                 self.persistSnapshot(merged, synchronous: false)
-            } else if self.needsWriteRetry, self.pendingWriteRetrySnapshot != nil {
-                self.retryPendingStandaloneSnapshot(now: now)
             }
         }
     }
@@ -621,7 +615,7 @@ final class EncryptedHistoryStore {
         do {
             let decoded = try sealedStore.openJSON(Snapshot.self, from: sealedBytes, using: key)
                 .movingLocationThreadsToGeohashKeys()
-            let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
+            let (pruned, orphanedMedia, dropped) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
             for descriptor in orphanedMedia {
                 BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
             }
@@ -632,12 +626,34 @@ final class EncryptedHistoryStore {
                 threadMessages: pruned.deletedThreadMessages,
                 beforeByKey: pruned.deletedBeforeByKey
             )
+            rewriteFileAfterLoadDropped(dropped, keeping: pruned)
             return pruned
         } catch {
             loadUnavailable = true
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
             return nil
         }
+    }
+
+    /// A load drops expired messages in memory only, so the file still holds
+    /// them. Queues the rewrite at once instead of leaving it to a later save,
+    /// which may never come if the app is not opened again. The queue is
+    /// serial, so every later read and write of the file comes after it.
+    private func rewriteFileAfterLoadDropped(_ dropped: [BitchatMessage], keeping pruned: Snapshot) {
+        guard !dropped.isEmpty else { return }
+        let localMediaPrefixes = [MimeType.Category.audio, .image, .file].map(\.messagePrefix)
+        messagesDroppedAtLoad.append(contentsOf: dropped.filter { message in
+            localMediaPrefixes.contains { message.content.hasPrefix($0) }
+        })
+        persistSnapshot(pruned, synchronous: false)
+    }
+
+    /// Returns and clears the messages that loads dropped as expired and whose
+    /// local media files are still to be deleted.
+    func consumeMessagesDroppedAtLoad() -> [BitchatMessage] {
+        let dropped = messagesDroppedAtLoad
+        messagesDroppedAtLoad = []
+        return dropped
     }
 
     /// Completes any in-flight `loadAsync` synchronously on `@MainActor` so a
@@ -784,6 +800,7 @@ final class EncryptedHistoryStore {
         pendingUnavailableSnapshot = nil
         needsWriteRetry = false
         pendingWriteRetrySnapshot = nil
+        messagesDroppedAtLoad = []
         loadUnavailable = false
         cachedKey = nil
         deletedMessageIDs.removeAll()
@@ -805,6 +822,7 @@ final class EncryptedHistoryStore {
         pendingUnavailableSnapshot = nil
         needsWriteRetry = false
         pendingWriteRetrySnapshot = nil
+        messagesDroppedAtLoad = []
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()
