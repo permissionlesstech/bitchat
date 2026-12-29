@@ -44,6 +44,7 @@ extension NostrRelayManager {
         let requestedRelays = relayUrls ?? defaultRelays
         let targetRelays = allowedRelayList(from: requestedRelays)
         guard !targetRelays.isEmpty else { return }
+        recoverGiftWrapSendPoolsIfBackedOff(in: context)
         ensureConnections(to: targetRelays, isolationContext: context)
 
         let now = dependencies.now()
@@ -112,14 +113,16 @@ extension NostrRelayManager {
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
             // Kick dormant/unstarted Tor and arm pending DM connections so a
             // user sending while queued always wakes the Tor/relay pipeline.
-            if context == .nostrDM, !targetRelays.isEmpty {
+            // A wrap arms the inbox pools: its own pool opens when it is sent.
+            if context.carriesAccountDMs, !targetRelays.isEmpty {
                 dependencies.ensureTorRunning?()
-                ensureConnections(to: targetRelays, isolationContext: context)
+                ensureConnections(to: targetRelays, isolationContext: .nostrDM)
             }
             completion(false)
             return
         }
 
+        recoverGiftWrapSendPoolsIfBackedOff(in: context)
         let targetPools = targetRelays.map { RelayPoolKey(url: $0, context: context) }
         let connectedTargets = targetPools.compactMap { poolKey -> (RelayPoolKey, NostrRelayConnectionProtocol)? in
             guard let connection = connectedConnection(for: poolKey) else { return nil }
@@ -127,26 +130,28 @@ extension NostrRelayManager {
         }
         let eligiblePoolSet = Set(targetPools.filter { !isPermanentlyFailed($0) })
 
-        // Secondary isolated pools (`.nostrCourier`, `.nostrGeo`) open lazily
-        // on demand even when `.nostrDM` is already connected (`isDMRelayConnected`).
+        // Secondary isolated pools (`.nostrCourier`, `.nostrGeo`, gift-wrap
+        // pools) open lazily on demand even when `.nostrDM` is already
+        // connected (`isDMRelayConnected`), or for the wraps of a place when
+        // the inbox of that place is.
         // Allow those isolated sends to open their dedicated sockets within the
         // standard confirmed-send ACK deadline rather than failing solely because
         // the isolated socket hasn't completed its initial PING yet.
         if connectedTargets.isEmpty {
-            guard context != .nostrDM, isDMRelayConnected, !eligiblePoolSet.isEmpty else {
+            guard context != .nostrDM, isInboxConnected(forSendsIn: context), !eligiblePoolSet.isEmpty else {
                 // If an outbound DM finds zero connected AND zero in-flight DM
                 // relays (e.g. all standing relays backed off or hit permanent
                 // DNS/attempt limits during a transient outage), kick immediate
                 // recovery (rate-limited) instead of silently staying dead.
-                if context == .nostrDM,
+                if context.carriesAccountDMs,
                    !targetRelays.isEmpty,
                    !connections.keys.contains(where: { $0.context == .nostrDM }) {
                     let now = dependencies.now()
-                    let canKick = lastSendTriggeredRecoveryAt.map {
+                    let canKick = lastSendTriggeredRecovery[.nostrDM].map {
                         now.timeIntervalSince($0) >= Self.sendTriggeredRecoveryCooldownSeconds
                     } ?? true
                     if canKick {
-                        lastSendTriggeredRecoveryAt = now
+                        lastSendTriggeredRecovery[.nostrDM] = now
                         if shouldUseTor {
                             dmTorFailedPoolsInCurrentWave.removeAll()
                             dependencies.rotateSessionForContext?(.nostrDM)
@@ -191,6 +196,7 @@ extension NostrRelayManager {
         confirmedSends[eventID] = ConfirmedSendState(
             token: token,
             event: event,
+            startedAt: dependencies.now(),
             awaitingPools: connectedPoolSet,
             awaitingConnectPools: awaitingConnectPools,
             pendingOKCountByPool: pendingOKCountByPool,
@@ -219,12 +225,16 @@ extension NostrRelayManager {
         }
     }
 
-    func flushConfirmedSendsAwaitingConnect(for poolKey: RelayPoolKey) {
-        guard let connection = connectedConnection(for: poolKey) else { return }
-        let matchingIDs = confirmedSends.compactMap { eventID, state in
-            state.awaitingConnectPools.contains(poolKey) ? eventID : nil
-        }
-        for eventID in matchingIDs {
+    /// Writes the confirmed sends that waited for `poolKey`, oldest first and
+    /// at most `limit` of them. Returns how many waited.
+    @discardableResult
+    func flushConfirmedSendsAwaitingConnect(for poolKey: RelayPoolKey, limit: Int = .max) -> Int {
+        guard let connection = connectedConnection(for: poolKey) else { return 0 }
+        let matchingIDs = confirmedSends
+            .filter { $0.value.awaitingConnectPools.contains(poolKey) }
+            .sorted { $0.value.startedAt < $1.value.startedAt }
+            .map(\.key)
+        for eventID in matchingIDs.prefix(limit) {
             guard var state = confirmedSends[eventID],
                   state.awaitingConnectPools.remove(poolKey) != nil else { continue }
             guard let encodedMessage = encodeEventMessage(state.event) else {
@@ -267,6 +277,7 @@ extension NostrRelayManager {
                 self?.finishConfirmedWrite(eventID: eventID, poolKey: poolKey, token: token, succeeded: succeeded)
             }
         }
+        return matchingIDs.count
     }
 
     private func finishConfirmedWrite(eventID: String, poolKey: RelayPoolKey, token: UUID, succeeded: Bool) {
@@ -296,7 +307,10 @@ extension NostrRelayManager {
             state.pendingWriteTokensByPool.removeAll()
             state.awaitingPools.removeAll()
             state.awaitingConnectPools.remove(poolKey)
-            if state.awaitingConnectPools.isEmpty {
+            if poolKey.context.isGiftWrapSend {
+                confirmedSends.removeValue(forKey: eventID)
+                sendAcceptedGiftWrap(state.event, to: state.awaitingConnectPools.union(state.failedConnectPools))
+            } else if state.awaitingConnectPools.isEmpty {
                 confirmedSends.removeValue(forKey: eventID)
             } else {
                 confirmedSends[eventID] = state
@@ -320,7 +334,9 @@ extension NostrRelayManager {
         state.pendingOKCountByPool.removeValue(forKey: poolKey)
         state.pendingWriteTokensByPool.removeValue(forKey: poolKey)
         state.awaitingPools.remove(poolKey)
-        state.awaitingConnectPools.remove(poolKey)
+        if state.awaitingConnectPools.remove(poolKey) != nil {
+            state.failedConnectPools.insert(poolKey)
+        }
         if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
             confirmedSends.removeValue(forKey: eventID)
             state.completion?(false)
@@ -340,6 +356,11 @@ extension NostrRelayManager {
 
     func isPendingSendExpired(enqueuedAt: Date, now: Date) -> Bool {
         now.timeIntervalSince(enqueuedAt) >= TransportConfig.nostrPendingSendTTLSeconds
+    }
+
+    func removeExpiredPendingSends() {
+        let now = dependencies.now()
+        messageQueue.removeAll { isPendingSendExpired(enqueuedAt: $0.enqueuedAt, now: now) }
     }
 
     func sendFireAndForgetToRelay(
@@ -464,7 +485,7 @@ extension NostrRelayManager {
         let now = dependencies.now()
         let timestamp = enqueuedAt ?? now
         guard !isPendingSendExpired(enqueuedAt: timestamp, now: now) else { return }
-        messageQueue.removeAll { isPendingSendExpired(enqueuedAt: $0.enqueuedAt, now: now) }
+        removeExpiredPendingSends()
         messageQueue.append(
             PendingSend(
                 event: event,
@@ -490,7 +511,9 @@ extension NostrRelayManager {
         }
     }
 
-    func flushMessageQueue(for targetPool: RelayPoolKey? = nil) {
+    /// Writes what is queued for `targetPool`, or for every connected pool when
+    /// nil. `limit` counts the events for `targetPool`, oldest first.
+    func flushMessageQueue(for targetPool: RelayPoolKey? = nil, limit: Int = .max) {
         guard !messageQueue.isEmpty else { return }
         let now = dependencies.now()
         let locationAuthorized = hasLocationPermission && dependencies.hasLocationPermission()
@@ -499,6 +522,7 @@ extension NostrRelayManager {
 
         if let target = targetPool {
             guard let conn = connectedConnection(for: target) else { return }
+            var written = 0
             for var item in messageQueue {
                 if item.requiresLocationAuthorization && !locationAuthorized {
                     continue
@@ -506,7 +530,8 @@ extension NostrRelayManager {
                 if isPendingSendExpired(enqueuedAt: item.enqueuedAt, now: now) {
                     continue
                 }
-                if item.pendingPools.contains(target) {
+                if written < limit, item.pendingPools.contains(target) {
+                    written += 1
                     let retryCount = item.retryCountByPool.removeValue(forKey: target) ?? 0
                     item.pendingPools.remove(target)
                     if item.encodedMessage == nil {
@@ -603,6 +628,13 @@ extension NostrRelayManager {
                 forFilter: filter,
                 encodedRequestData: message
             )
+            // A subscription names keys. The pools that publish gift wraps
+            // must never carry one.
+            guard !resolvedContext.isGiftWrapSend else {
+                SecureLogger.error("❌ Refused subscription id=\(id): \(resolvedContext.rawValue) only publishes", category: .nostr)
+                onEOSE?()
+                return
+            }
             let usesDefaultRelays = (relayUrls == nil)
             let baseUrls = relayUrls ?? defaultRelays
             let desiredUrls = allowedRelayList(from: baseUrls)
@@ -963,6 +995,7 @@ extension NostrRelayManager {
         let hasConfirmedSends = confirmedSends.values.contains {
             $0.awaitingPools.contains(poolKey)
                 || $0.awaitingConnectPools.contains(poolKey)
+                || $0.failedConnectPools.contains(poolKey)
         }
         let hasInFlightWrites = inFlightFireAndForgetWrites.keys.contains { $0.poolKey == poolKey }
         return !hasActiveSubs && !hasPendingSubs && !hasConfirmedSends && !hasInFlightWrites && !hasPendingMessages(for: poolKey)
