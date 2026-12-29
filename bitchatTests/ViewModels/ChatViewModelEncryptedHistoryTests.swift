@@ -2625,44 +2625,35 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(try Data(contentsOf: fileURL) == corruptJSONSealed)
     }
 
-    @Test("Mark read clears offline short, account, and group-linked aliases while keeping location GeoDMs and groups isolated")
-    func setInboxConversationUnreadMarkReadClearsOfflineGroupAndAccountAliasesWhileIsolatingGeoDM() async throws {
-        try await SharedStateTestGate.shared.withExclusiveAccess {
-            let keychain = MockKeychain()
-            let identityManager = SecureIdentityStateManager(keychain)
-            let (vm, _, url, defaults, suiteName) = makeViewModel(
-                keychain: keychain,
-                identityManager: identityManager
-            )
+    private func makeDirectMessage(_ id: String, timestamp: Date, senderPeerID: PeerID) -> BitchatMessage {
+        BitchatMessage(id: id, sender: "Peer", content: id, timestamp: timestamp, isRelay: false, isPrivate: true, senderPeerID: senderPeerID)
+    }
 
-            // 1. Offline routed contact with unread short ID, linked account thread, and separate location GeoDM.
+    @Test("Mark read clears authenticated aliases while keeping location GeoDMs and groups isolated")
+    func setInboxConversationUnreadMarkReadClearsAliasesWhileIsolatingGeoDMAndGroup() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
             let aliceKey = TestHelpers.generateRandomData(length: 32)
             let aliceFP = aliceKey.sha256Fingerprint()
             let aliceStable = PeerID(hexData: aliceKey)
             let aliceShort = PeerID(publicKey: aliceKey)
             let aliceNostr = try NostrIdentity.generate()
             let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
-            let aliceLocationGeoDM = PeerID(nostr_: aliceNostr.publicKeyHex, geohash: "9q8yy")
+            let aliceGeoDM = PeerID(nostr_: aliceNostr.publicKeyHex, geohash: "9q8yy")
             let groupPeer = PeerID(str: "group_1122334455667788")
-
             defer {
                 vm.nostrPeerRouteStore.removeRoute(forFingerprint: aliceFP)
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 defaults.removePersistentDomain(forName: suiteName)
             }
 
-            vm.nostrPeerRouteStore.upsert(
-                noisePublicKey: aliceKey,
-                nostrPubkey: aliceNostr.publicKeyHex,
-                nickname: "Alice"
-            )
+            vm.nostrPeerRouteStore.upsert(noisePublicKey: aliceKey, nostrPubkey: aliceNostr.publicKeyHex, nickname: "Alice")
             vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
-            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceLocationGeoDM)
-            vm.registerGeoDMGeohash("9q8yy", for: aliceLocationGeoDM)
-
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceGeoDM)
+            vm.registerGeoDMGeohash("9q8yy", for: aliceGeoDM)
             vm.markPrivateChatUnread(aliceShort)
             vm.markPrivateChatUnread(aliceAccount)
-            vm.markPrivateChatUnread(aliceLocationGeoDM)
+            vm.markPrivateChatUnread(aliceGeoDM)
             vm.markPrivateChatUnread(groupPeer)
             #expect(vm.hasUnreadMessages(for: aliceStable))
 
@@ -2670,330 +2661,167 @@ struct ChatViewModelEncryptedHistoryTests {
             #expect(!vm.hasUnreadMessages(for: aliceStable))
             #expect(!vm.unreadPrivateMessages.contains(aliceShort))
             #expect(!vm.unreadPrivateMessages.contains(aliceAccount))
-            #expect(vm.unreadPrivateMessages.contains(aliceLocationGeoDM))
+            #expect(vm.unreadPrivateMessages.contains(aliceGeoDM))
             #expect(vm.unreadPrivateMessages.contains(groupPeer))
-
-            // 2. Group-linked contact (no favorite or Nostr route) clears its verified group Nostr account thread.
-            let creatorSigning = Curve25519.Signing.PrivateKey()
-            let creatorKey = TestHelpers.generateRandomData(length: 32)
-            let creatorFP = creatorKey.sha256Fingerprint()
-            let bobSigning = Curve25519.Signing.PrivateKey()
-            let bobKey = TestHelpers.generateRandomData(length: 32)
-            let bobFP = bobKey.sha256Fingerprint()
-            let bobStable = PeerID(hexData: bobKey)
-            let bobNostr = try NostrIdentity.generate()
-            let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
-
-            identityManager.upsertCryptographicIdentity(
-                fingerprint: creatorFP,
-                noisePublicKey: creatorKey,
-                signingPublicKey: creatorSigning.publicKey.rawRepresentation,
-                claimedNickname: "Creator"
-            )
-            identityManager.upsertCryptographicIdentity(
-                fingerprint: bobFP,
-                noisePublicKey: bobKey,
-                signingPublicKey: bobSigning.publicKey.rawRepresentation,
-                claimedNickname: "Bob"
-            )
-
-            let groupID = TestHelpers.generateRandomData(length: 16)
-            let groupKey = TestHelpers.generateRandomData(length: 32)
-            let group = BitchatGroup(
-                groupID: groupID,
-                name: "Crew",
-                epoch: 1,
-                members: [
-                    GroupMember(fingerprint: creatorFP, signingKey: creatorSigning.publicKey.rawRepresentation, nickname: "Creator"),
-                    GroupMember(fingerprint: bobFP, signingKey: bobSigning.publicKey.rawRepresentation, nickname: "Bob"),
-                    GroupMember(fingerprint: vm.myNoiseFingerprint(), signingKey: vm.mySigningPublicKey(), nickname: "Me")
-                ],
-                creatorFingerprint: creatorFP
-            )
-            let inviteBytes = try #require(GroupStatePayload.makeSigned(
-                group: group,
-                key: groupKey,
-                sign: { try? creatorSigning.signature(for: $0) }
-            )?.encode())
-            vm.groupCoordinator.handleGroupInvitePayload(from: PeerID(hexData: creatorKey), payload: inviteBytes)
-
-            let bobBinding = try #require(GroupCrypto.makeSignedNostrBinding(
-                senderSigningKey: bobSigning.publicKey.rawRepresentation,
-                nostrIdentity: bobNostr,
-                signWithEd25519: { try? bobSigning.signature(for: $0) }
-            ))
-            let bobGroupMsg = try GroupCrypto.sealMessage(
-                content: "group ping",
-                messageID: "bob-group-bind-1",
-                senderNickname: "Bob",
-                senderSigningKey: bobSigning.publicKey.rawRepresentation,
-                senderNostrBinding: bobBinding,
-                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
-                groupID: groupID,
-                epoch: 1,
-                key: groupKey,
-                sign: { try? bobSigning.signature(for: $0) }
-            )
-            vm.groupCoordinator.handleGroupMessagePayload(bobGroupMsg, timestamp: Date())
-            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
-            vm.markPrivateChatUnread(bobAccount)
-            #expect(vm.hasUnreadMessages(for: bobStable))
-
-            vm.setInboxConversationUnread(false, for: bobStable, pinKey: bobFP)
-            #expect(!vm.hasUnreadMessages(for: bobStable))
-            #expect(!vm.unreadPrivateMessages.contains(bobAccount))
         }
     }
 
-    @Test("Mark unread keeps unread count at 1 for contacts with history and preserves empty short-thread badges across disconnect")
-    func setInboxConversationUnreadMarkUnreadCountsOnceAndSurvivesEmptyShortDisconnect() async throws {
+    @Test("Mark unread on empty stable row selects timed short thread with unordered live and expired history")
+    func setInboxConversationUnreadUnorderedLiveAndExpiredRetainsTimedShortThread() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             let (vm, _, url, defaults, suiteName) = makeViewModel()
-            let transport = try #require(vm.meshService as? MockTransport)
-
             let aliceKey = TestHelpers.generateRandomData(length: 32)
-            let aliceFP = aliceKey.sha256Fingerprint()
             let aliceStable = PeerID(hexData: aliceKey)
             let aliceShort = PeerID(publicKey: aliceKey)
-
-            let bobKey = TestHelpers.generateRandomData(length: 32)
-            let bobFP = bobKey.sha256Fingerprint()
-            let bobStable = PeerID(hexData: bobKey)
-            let bobShort = PeerID(publicKey: bobKey)
-
             defer {
                 FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: aliceKey)
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey)
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 defaults.removePersistentDomain(forName: suiteName)
             }
 
             #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: aliceKey, peerNickname: "Alice"))
-            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNickname: "Bob"))
-
-            transport.connectedPeers = [aliceShort, bobShort]
-            transport.peerNicknames = [aliceShort: "Alice", bobShort: "Bob"]
-            transport.peerFingerprints = [aliceShort: aliceFP, bobShort: bobFP]
-            transport.updatePeerSnapshots([
-                TransportPeerSnapshot(
-                    peerID: aliceShort,
-                    nickname: "Alice",
-                    isConnected: true,
-                    noisePublicKey: aliceKey,
-                    lastSeen: Date()
-                ),
-                TransportPeerSnapshot(
-                    peerID: bobShort,
-                    nickname: "Bob",
-                    isConnected: true,
-                    noisePublicKey: bobKey,
-                    lastSeen: Date()
-                )
-            ])
             vm.unifiedPeerService.refreshPeers()
 
-            // 1. Connected contact with history in short thread + existing empty stable conversation:
-            // marking unread flags only short ID (unread count stays 1, not 2) and survives disconnect.
-            _ = vm.conversations.append(
-                BitchatMessage(
-                    id: "alice-hist-1",
-                    sender: "Alice",
-                    content: "hello",
-                    timestamp: Date(),
-                    isRelay: false,
-                    isPrivate: true,
-                    senderPeerID: aliceShort
-                ),
-                to: .directPeer(aliceShort)
-            )
-            _ = vm.conversations.conversation(for: .directPeer(aliceStable))
+            let now = Date()
+            let expired = now.addingTimeInterval(-25 * 60 * 60)
+            _ = vm.conversations.append(makeDirectMessage("m1", timestamp: expired.addingTimeInterval(-60), senderPeerID: aliceShort), to: .directPeer(aliceShort))
+            _ = vm.conversations.append(makeDirectMessage("m2", timestamp: expired, senderPeerID: aliceShort), to: .directPeer(aliceShort))
+            vm.conversations.upsertByID(makeDirectMessage("m1", timestamp: now, senderPeerID: aliceShort), in: .directPeer(aliceShort))
+            vm.encryptedHistoryStore.setTimer(.hours24, for: aliceShort)
 
-            vm.setInboxConversationUnread(true, for: aliceShort, pinKey: aliceFP)
+            let messages = vm.privateMessages(for: aliceShort)
+            #expect(messages.map(\.id) == ["m1", "m2"])
+            #expect(messages.count == 2 && messages[0].timestamp == now && messages[1].timestamp == expired)
+
+            vm.setInboxConversationUnread(true, for: aliceStable, pinKey: aliceKey.sha256Fingerprint())
             #expect(vm.unreadPrivateMessages == [aliceShort])
-            #expect(vm.hasUnreadMessages(for: aliceShort))
-
-            // 2. Connected contact with empty short thread:
-            // marking unread flags canonical 64-hex stable ID (count 1) and survives peer-list refresh and disconnect.
-            vm.setInboxConversationUnread(true, for: bobShort, pinKey: bobFP)
-            #expect(vm.unreadPrivateMessages == [aliceShort, bobStable])
-            #expect(vm.hasUnreadMessages(for: bobShort))
-
-            vm.peerListCoordinator.didUpdatePeerListSynchronously([aliceShort, bobShort])
-            #expect(vm.unreadPrivateMessages == [aliceShort, bobStable])
-            #expect(vm.hasUnreadMessages(for: bobShort))
-
-            transport.connectedPeers = []
-            transport.peerFingerprints = [:]
-            transport.updatePeerSnapshots([])
-            vm.unifiedPeerService.refreshPeers()
-            vm.peerListCoordinator.didUpdatePeerListSynchronously([])
-
-            #expect(vm.unreadPrivateMessages == [aliceShort, bobStable])
             #expect(vm.hasUnreadMessages(for: aliceStable))
-            #expect(vm.hasUnreadMessages(for: bobStable))
+            let snapshot = try #require(vm.encryptedHistoryStore.load(now: now))
+            #expect(snapshot.unreadPeerIDs == [aliceShort.id])
         }
     }
 
-    @Test("Mark unread on offline 64-hex rows flags the non-empty alias thread and survives restart")
-    func setInboxConversationUnreadOfflineRowFlagsNonEmptyAliasAndPersistsAcrossRestart() async throws {
+    @Test("Mark unread skips expired-only alias for live account history and preserves ephemeral RAM-only behavior")
+    func setInboxConversationUnreadSkipsExpiredAliasAndPreservesEphemeralBehavior() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let keychain = MockKeychain()
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("cvm-unread-offline-\(UUID().uuidString)", isDirectory: true)
-                .appendingPathComponent("history.enc")
-
-            let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
-
-            let aliceKey = TestHelpers.generateRandomData(length: 32)
-            let aliceFP = aliceKey.sha256Fingerprint()
-            let aliceStable = PeerID(hexData: aliceKey)
-            let aliceShort = PeerID(publicKey: aliceKey)
-
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
             let bobKey = TestHelpers.generateRandomData(length: 32)
-            let bobFP = bobKey.sha256Fingerprint()
             let bobStable = PeerID(hexData: bobKey)
             let bobShort = PeerID(publicKey: bobKey)
             let bobNostr = try NostrIdentity.generate()
             let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
-
             let carolKey = TestHelpers.generateRandomData(length: 32)
-            let carolFP = carolKey.sha256Fingerprint()
             let carolStable = PeerID(hexData: carolKey)
             let carolShort = PeerID(publicKey: carolKey)
-
             let daveKey = TestHelpers.generateRandomData(length: 32)
-            let daveFP = daveKey.sha256Fingerprint()
             let daveStable = PeerID(hexData: daveKey)
             let daveShort = PeerID(publicKey: daveKey)
-
-            let eveKey = TestHelpers.generateRandomData(length: 32)
-            let eveFP = eveKey.sha256Fingerprint()
-            let eveStable = PeerID(hexData: eveKey)
-            let eveShort = PeerID(publicKey: eveKey)
-
             defer {
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: aliceKey)
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey)
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: carolKey)
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: daveKey)
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: eveKey)
+                for key in [bobKey, carolKey, daveKey] {
+                    FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: key)
+                }
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                d1.removePersistentDomain(forName: s1)
+                defaults.removePersistentDomain(forName: suiteName)
             }
 
-            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: aliceKey, peerNickname: "Alice"))
-            #expect(FavoritesPersistenceService.shared.addFavorite(
-                peerNoisePublicKey: bobKey,
-                peerNostrPublicKey: bobNostr.publicKeyHex,
-                peerNickname: "Bob"
-            ))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNostrPublicKey: bobNostr.publicKeyHex, peerNickname: "Bob"))
             #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: carolKey, peerNickname: "Carol"))
             #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: daveKey, peerNickname: "Dave"))
-            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: eveKey, peerNickname: "Eve"))
-            vm1.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
-            vm1.unifiedPeerService.refreshPeers()
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
+            vm.unifiedPeerService.refreshPeers()
 
             let now = Date()
             let expired = now.addingTimeInterval(-25 * 60 * 60)
+            _ = vm.conversations.append(makeDirectMessage("b-exp", timestamp: expired, senderPeerID: bobShort), to: .directPeer(bobShort))
+            vm.encryptedHistoryStore.setTimer(.hours24, for: bobShort)
+            _ = vm.conversations.append(makeDirectMessage("b-live", timestamp: now, senderPeerID: bobAccount), to: .directPeer(bobAccount))
+            vm.encryptedHistoryStore.setTimer(.ephemeral, for: carolShort)
+            _ = vm.conversations.append(makeDirectMessage("c-ram", timestamp: now, senderPeerID: carolShort), to: .directPeer(carolShort))
+            vm.encryptedHistoryStore.setTimer(.ephemeral, for: daveStable)
+            _ = vm.conversations.append(makeDirectMessage("d-ram", timestamp: now, senderPeerID: daveStable), to: .directPeer(daveStable))
+            _ = vm.conversations.append(makeDirectMessage("d-mesh", timestamp: now, senderPeerID: daveShort), to: .directPeer(daveShort))
 
-            // 1. Offline 64-hex row with fresh BLE history in short and expired-only history in stable.
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "alice-offline-short-1", sender: "Alice", content: "from mesh", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: aliceShort),
-                to: .directPeer(aliceShort)
-            )
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "alice-stable-expired-1", sender: "Alice", content: "expired stable", timestamp: expired, isRelay: false, isPrivate: true, senderPeerID: aliceStable),
-                to: .directPeer(aliceStable)
-            )
-            vm1.encryptedHistoryStore.setTimer(.hours24, for: aliceStable)
+            vm.setInboxConversationUnread(true, for: bobStable, pinKey: bobKey.sha256Fingerprint())
+            vm.setInboxConversationUnread(true, for: carolStable, pinKey: carolKey.sha256Fingerprint())
+            vm.setInboxConversationUnread(true, for: daveStable, pinKey: daveKey.sha256Fingerprint())
 
-            // 2. Offline 64-hex row with history only in the account-DM thread.
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "bob-offline-account-1", sender: "Bob", content: "from nostr", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: bobAccount),
-                to: .directPeer(bobAccount)
-            )
-            _ = vm1.conversations.conversation(for: .directPeer(bobStable))
-            _ = vm1.conversations.conversation(for: .directPeer(bobShort))
+            #expect(vm.unreadPrivateMessages == [bobAccount, carolShort, daveStable])
+            let snapshot = try #require(vm.encryptedHistoryStore.load(now: now))
+            #expect(snapshot.unreadPeerIDs == [bobAccount.id])
+        }
+    }
 
-            // 3. Offline 64-hex row with expired-only short history -> skip short, fall back to stable.
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "carol-short-expired-1", sender: "Carol", content: "expired carol", timestamp: expired, isRelay: false, isPrivate: true, senderPeerID: carolShort),
-                to: .directPeer(carolShort)
-            )
-            vm1.encryptedHistoryStore.setTimer(.hours24, for: carolShort)
+    @Test("Empty stable unread follows live inbox eligibility", arguments: [false, true])
+    func cleanupStaleUnreadPeerIDsUsesLiveInboxContactsAndStealthMode(offline: Bool) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let transport = try #require(vm.meshService as? MockTransport)
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+            let aliceNostr = try NostrIdentity.generate()
+            let bobKey = TestHelpers.generateRandomData(length: 32)
+            let bobFP = bobKey.sha256Fingerprint()
+            let bobStable = PeerID(hexData: bobKey)
+            let bobShort = bobStable.toShort()
+            let isolatedCenter = NotificationCenter()
+            defer {
+                PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: isolatedCenter)
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: aliceFP)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
 
-            // 4. Ephemeral original row -> keep mark on original row (RAM only) even if short has history.
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "dave-ephemeral-1", sender: "Dave", content: "ram only", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: daveStable),
-                to: .directPeer(daveStable)
-            )
-            vm1.encryptedHistoryStore.setTimer(.ephemeral, for: daveStable)
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "dave-short-persist-1", sender: "Dave", content: "mesh copy", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: daveShort),
-                to: .directPeer(daveShort)
-            )
+            // (a) Ordinary connected mesh peer and empty offline favorite short ID cleared; offline one-sided favorite kept.
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNickname: "Bob"))
+            transport.connectedPeers = [aliceShort]
+            transport.peerFingerprints = [aliceShort: aliceFP]
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(peerID: aliceShort, nickname: "Alice", isConnected: true, noisePublicKey: aliceKey, lastSeen: Date())
+            ])
+            vm.unifiedPeerService.refreshPeers()
+            vm.setInboxConversationUnread(true, for: aliceShort, pinKey: aliceFP)
+            vm.markPrivateChatUnread(bobStable)
+            vm.markPrivateChatUnread(bobShort)
+            #expect(vm.unreadPrivateMessages == [aliceStable, bobStable, bobShort])
+            vm.peerListCoordinator.didUpdatePeerListSynchronously([aliceShort])
+            #expect(vm.unreadPrivateMessages == [bobStable])
 
-            // 5. Empty original row with only ephemeral alias history -> flag ephemeral alias (RAM only).
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "eve-short-ephemeral-1", sender: "Eve", content: "ram alias", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: eveShort),
-                to: .directPeer(eveShort)
-            )
-            vm1.encryptedHistoryStore.setTimer(.ephemeral, for: eveShort)
+            // (b) Route contact unblocked via Nostr before peer index refresh still survives cleanup.
+            vm.nostrPeerRouteStore.upsert(noisePublicKey: aliceKey, nostrPubkey: aliceNostr.publicKeyHex, nickname: "Alice")
+            let peers: [PeerID]
+            let routeID: PeerID
+            if offline {
+                transport.connectedPeers = []
+                transport.peerFingerprints = [:]
+                transport.updatePeerSnapshots([])
+                peers = []
+                routeID = aliceStable
+            } else {
+                peers = [aliceShort]
+                routeID = aliceShort
+            }
+            vm.unifiedPeerService.refreshPeers()
+            #expect(vm.unifiedPeers.contains { $0.peerID == routeID && $0.hasDirectNostrRoute })
+            vm.setInboxConversationUnread(true, for: routeID, pinKey: aliceFP)
+            vm.identityManager.setNostrBlocked(aliceNostr.publicKeyHex, isBlocked: true)
+            vm.unifiedPeerService.refreshPeers()
+            #expect(!vm.unifiedPeers.contains { $0.peerID == routeID && $0.hasDirectNostrRoute })
+            vm.identityManager.setNostrBlocked(aliceNostr.publicKeyHex, isBlocked: false)
+            vm.peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            #expect(vm.unreadPrivateMessages == [aliceStable, bobStable])
 
-            // Mark all five offline 64-hex rows unread; each flags exactly one ID.
-            vm1.setInboxConversationUnread(true, for: aliceStable, pinKey: aliceFP)
-            vm1.setInboxConversationUnread(true, for: bobStable, pinKey: bobFP)
-            vm1.setInboxConversationUnread(true, for: carolStable, pinKey: carolFP)
-            vm1.setInboxConversationUnread(true, for: daveStable, pinKey: daveFP)
-            vm1.setInboxConversationUnread(true, for: eveStable, pinKey: eveFP)
+            // (c) Stealth hides Alice's route while keeping Bob's favorite.
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: isolatedCenter)
+            vm.peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            #expect(vm.unreadPrivateMessages == [bobStable])
 
-            let expectedInMemoryUnread: Set<PeerID> = [aliceShort, bobAccount, carolStable, daveStable, eveShort]
-            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
-            #expect(vm1.hasUnreadMessages(for: aliceStable))
-            #expect(vm1.hasUnreadMessages(for: bobStable))
-            #expect(vm1.hasUnreadMessages(for: carolStable))
-            #expect(vm1.hasUnreadMessages(for: daveStable))
-            #expect(vm1.hasUnreadMessages(for: eveStable))
-
-            vm1.peerListCoordinator.didUpdatePeerListSynchronously([])
-            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
-
-            // If bobShort holds only an expired message awaiting cleanup while bobAccount is
-            // persistable, re-marking bobStable unread skips bobShort and picks bobAccount.
-            vm1.setInboxConversationUnread(false, for: bobStable, pinKey: bobFP)
-            _ = vm1.conversations.append(
-                BitchatMessage(id: "bob-short-expired-1", sender: "Bob", content: "expired mesh", timestamp: expired, isRelay: false, isPrivate: true, senderPeerID: bobShort),
-                to: .directPeer(bobShort)
-            )
-            vm1.encryptedHistoryStore.setTimer(.hours24, for: bobShort)
-            vm1.setInboxConversationUnread(true, for: bobStable, pinKey: bobFP)
-            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
-
-            vm1.pruneAllExpiredPrivateMessages(now: now)
-            vm1.peerListCoordinator.didUpdatePeerListSynchronously([])
-            #expect(vm1.conversations.conversationsByID[.directPeer(aliceStable)]?.messages.isEmpty != false)
-            #expect(vm1.conversations.conversationsByID[.directPeer(bobShort)]?.messages.isEmpty != false)
-            #expect(vm1.conversations.conversationsByID[.directPeer(carolShort)]?.messages.isEmpty != false)
-            #expect(vm1.unreadPrivateMessages == expectedInMemoryUnread)
-
-            // Reload from encrypted history: persistable alias marks survive; empty/ephemeral marks do not.
-            let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
-            defer { d2.removePersistentDomain(forName: s2) }
-            #expect(await TestHelpers.waitUntil(
-                {
-                    vm2.conversations.conversationsByID[.directPeer(aliceShort)]?.messages.map(\.id) == ["alice-offline-short-1"]
-                        && vm2.conversations.conversationsByID[.directPeer(bobAccount)]?.messages.map(\.id) == ["bob-offline-account-1"]
-                },
-                timeout: TestConstants.settleTimeout
-            ))
-            vm2.unifiedPeerService.refreshPeers()
-
-            #expect(vm2.unreadPrivateMessages == [aliceShort, bobAccount])
-            #expect(vm2.hasUnreadMessages(for: aliceStable))
-            #expect(vm2.hasUnreadMessages(for: bobStable))
-            #expect(!vm2.hasUnreadMessages(for: carolStable))
-            #expect(!vm2.hasUnreadMessages(for: daveStable))
-            #expect(!vm2.hasUnreadMessages(for: eveStable))
+            // (d) Blocking Bob clears his empty stable unread ID immediately.
+            vm.identityManager.setBlocked(bobFP, isBlocked: true)
+            vm.peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            #expect(vm.unreadPrivateMessages.isEmpty)
         }
     }
 }

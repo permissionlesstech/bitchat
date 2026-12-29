@@ -48,8 +48,10 @@ private final class MockChatPeerListContext: ChatPeerListContext {
     }
 
     // Peers & sessions
-    var unifiedPeers: [BitchatPeer] = []
-    var unifiedFavorites: [BitchatPeer] = []
+    let isStealthMode = false
+    var unifiedPeersByID: [PeerID: BitchatPeer] = [:]
+    func unifiedPeer(for peerID: PeerID) -> BitchatPeer? { unifiedPeersByID[peerID] }
+    func hasInboxContact(for _: Data, includeRoutes _: Bool) -> Bool { false }
     var connectedMeshPeers: Set<PeerID> = []
     var reachableMeshPeers: Set<PeerID> = []
     var activeMeshPeerCountValue = 0
@@ -157,13 +159,11 @@ struct ChatPeerListCoordinatorContextTests {
         let geoDMWithoutMessages = PeerID(str: "nostr_" + String(repeating: "cd", count: 8))
         let noiseKeyWithMessages = PeerID(str: String(repeating: "ef", count: 32))
 
-        context.unifiedPeers = [
-            BitchatPeer(
-                peerID: currentPeer,
-                noisePublicKey: Data(repeating: 0x01, count: 32),
-                nickname: "alice"
-            )
-        ]
+        context.unifiedPeersByID[currentPeer] = BitchatPeer(
+            peerID: currentPeer,
+            noisePublicKey: Data(repeating: 0x01, count: 32),
+            nickname: "alice"
+        )
         context.unreadPrivateMessages = [
             currentPeer,
             staleShortPeer,
@@ -506,30 +506,5 @@ struct ChatPeerListCoordinatorContextTests {
                 continuation.resume()
             }
         }
-    }
-
-    @Test @MainActor
-    func didUpdatePeerList_preservesEmptyStableAliasesForUnifiedPeersAndFavorites() {
-        let context = MockChatPeerListContext()
-        let coordinator = ChatPeerListCoordinator(context: context)
-
-        let connectedKey = Data(repeating: 0x22, count: 32)
-        let connectedShort = PeerID(publicKey: connectedKey)
-        let connectedStable = PeerID(hexData: connectedKey)
-        let oneSidedFavKey = Data(repeating: 0x44, count: 32)
-        let oneSidedFavStable = PeerID(hexData: oneSidedFavKey)
-        let staleShort = PeerID(publicKey: Data(repeating: 0x33, count: 32))
-
-        context.unifiedPeers = [
-            BitchatPeer(peerID: connectedShort, noisePublicKey: connectedKey, nickname: "alice", isConnected: true)
-        ]
-        context.unifiedFavorites = [
-            BitchatPeer(peerID: oneSidedFavStable, noisePublicKey: oneSidedFavKey, nickname: "bob", isConnected: false)
-        ]
-        context.unreadPrivateMessages = [connectedStable, oneSidedFavStable, staleShort]
-
-        coordinator.didUpdatePeerListSynchronously([connectedShort])
-
-        #expect(context.unreadPrivateMessages == [connectedStable, oneSidedFavStable])
     }
 }
