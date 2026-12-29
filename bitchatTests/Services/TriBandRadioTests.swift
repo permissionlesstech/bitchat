@@ -446,6 +446,25 @@ private func makeIsolatedDefaults() -> UserDefaults {
     return defaults
 }
 
+/// The peer's answer to the Point-to-Verify commitment carried by `commitData`.
+private func proximityVerifyAnswer(
+    toCommit commitData: Data,
+    discoveryTokenData: Data,
+    nonce: Data,
+    timestampMs: UInt64 = 1_765_000_000_000
+) -> Data {
+    guard case let .commit(commitment)? = UWBHandshakePayload.decode(commitData)?.proximityVerifyStep,
+          let answer = UWBHandshakePayload(
+              proximityVerify: .answer(nonce: nonce, inReplyToCommitment: commitment),
+              discoveryTokenData: discoveryTokenData,
+              timestampMs: timestampMs
+          ) else {
+        Issue.record("Expected a Point-to-Verify commitment to answer")
+        return Data()
+    }
+    return answer.encode()
+}
+
 // MARK: - Protocol & Crypto Tests
 
 @Suite("TriBandRadioPayloads & LoRaFrameCodec")
@@ -637,18 +656,17 @@ struct UWBRangingServiceTests {
         #expect(sentHandshakes.count == 1)
         #expect(service.verificationState == .awaitingToken(peerID: peer))
 
-        // Peer replies with its UWB discovery token + fresh 16-byte nonce over Noise
+        // Peer answers our commitment with its UWB discovery token + fresh 16-byte nonce over Noise
         let peerNonce = Data(repeating: 0x55, count: 16)
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: sentHandshakes[0],
             discoveryTokenData: Data("remote-peer-token".utf8),
-            challengeNonce: peerNonce,
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply.encode(), from: peer)
+            nonce: peerNonce
+        )
+        service.handleInboundHandshakePayload(reply, from: peer)
         #expect(backend.ranPeers.count == 1)
-        // Must not ping-pong a second handshake after receiving the reply
-        #expect(sentHandshakes.count == 1)
+        // The answer is followed by one message only: the reveal of our nonce
+        #expect(sentHandshakes.count == 2)
 
         // Two close samples, then peer moves away (0.80 m) -> resets consecutive count
         backend.emitSample(for: peer, distance: 0.25)
@@ -795,8 +813,8 @@ struct UWBRangingServiceTests {
         #expect(alice.startProximityVerification(with: bobID))
 
         // Bob MUST reciprocate his existing token + fresh nonce exactly once (no loop),
-        // and Alice MUST call runSession on her replacement NISession!
-        #expect(aToBCount == 2)
+        // Alice MUST call runSession on her replacement NISession and then reveal her nonce!
+        #expect(aToBCount == 3)
         #expect(bToACount == 2)
         #expect(backendA.ranPeers.count == 2)
         #expect(backendB.ranPeers.count == 2)
@@ -1031,10 +1049,12 @@ struct UWBRangingServiceTests {
             userDefaults: defaultsA,
             tokenExchangeTimeoutSeconds: 0.04
         )
+        // Bob waits for Alice's reveal with the same kind of timeout. Only
+        // Alice's is under test here, so his must not run out first.
         let bob = UWBRangingService(
             backend: backendB,
             userDefaults: defaultsB,
-            tokenExchangeTimeoutSeconds: 0.04
+            tokenExchangeTimeoutSeconds: 3_600
         )
         alice.setEnabled(true)
         bob.setEnabled(true)
@@ -1121,7 +1141,7 @@ struct UWBRangingServiceTests {
             backend: backendB,
             now: { now },
             userDefaults: defaultsB,
-            tokenExchangeTimeoutSeconds: 1.0
+            tokenExchangeTimeoutSeconds: 3_600
         )
         aliceFIFO.setEnabled(true)
         bobFIFO.setEnabled(true)
@@ -1156,13 +1176,15 @@ struct UWBRangingServiceTests {
         #expect(bobFIFO.startProximityVerification(with: aliceID))
         #expect(bToA.count == 2)
 
-        while !bToA.isEmpty {
-            aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+        // Bob's commitment, Alice's answer, Bob's reveal.
+        while !bToA.isEmpty || !aToB.isEmpty {
+            while !bToA.isEmpty {
+                aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+            }
+            while !aToB.isEmpty {
+                bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+            }
         }
-        while !aToB.isEmpty {
-            bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
-        }
-        #expect(aToB.isEmpty && bToA.isEmpty)
 
         for _ in 0..<3 {
             backendA.emitSample(for: bobID, distance: 0.18)
@@ -1377,13 +1399,12 @@ struct UWBRangingServiceTests {
         // `.readyToConfirm` MUST be cleared and SAS confirmation MUST fail silently.
         blockedPeers.remove(bob)
         #expect(service.startProximityVerification(with: bob))
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: sentHandshakes[sentHandshakes.count - 1].0,
             discoveryTokenData: Data("bob-verify-token".utf8),
-            challengeNonce: Data(repeating: 0x44, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply.encode(), from: bob)
+            nonce: Data(repeating: 0x44, count: 16)
+        )
+        service.handleInboundHandshakePayload(reply, from: bob)
         for _ in 0..<3 {
             backend.emitSample(for: bob, distance: 0.20)
             currentTime = currentTime.addingTimeInterval(0.3)
@@ -1402,13 +1423,12 @@ struct UWBRangingServiceTests {
         // Also confirm `handlePeerBlocked` clears `.readyToConfirm` directly.
         blockedPeers.remove(bob)
         #expect(service.startProximityVerification(with: bob))
-        let reply2 = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply2 = proximityVerifyAnswer(
+            toCommit: sentHandshakes[sentHandshakes.count - 1].0,
             discoveryTokenData: Data("bob-verify-token-2".utf8),
-            challengeNonce: Data(repeating: 0x45, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply2.encode(), from: bob)
+            nonce: Data(repeating: 0x45, count: 16)
+        )
+        service.handleInboundHandshakePayload(reply2, from: bob)
         for _ in 0..<3 {
             backend.emitSample(for: bob, distance: 0.20)
             currentTime = currentTime.addingTimeInterval(0.3)
@@ -1548,14 +1568,14 @@ struct UWBRangingServiceTests {
         service.isPeerAuthorizedForCrewRanging = { _, _ in false }
 
         #expect(service.startProximityVerification(with: peer))
-        let verifyReply = try #require(UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let verifyReply = proximityVerifyAnswer(
+            toCommit: sent[sent.count - 1],
             discoveryTokenData: Data("peer-verify-token".utf8),
-            challengeNonce: Data(repeating: 0x33, count: 16),
+            nonce: Data(repeating: 0x33, count: 16),
             timestampMs: 1_765_000_000_000
-        ))
-        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
-        #expect(sent.count == 1)
+        )
+        service.handleInboundHandshakePayload(verifyReply, from: peer)
+        #expect(sent.count == 2) // commit + reveal
         #expect(backend.ranPeers.count == 1)
         let stateBeforePivot = service.verificationState
 
@@ -1574,7 +1594,7 @@ struct UWBRangingServiceTests {
         service.handleInboundHandshakePayload(pivotWithGroup.encode(), from: peer)
         service.handleInboundHandshakePayload(pivotWithoutGroup.encode(), from: peer)
 
-        #expect(sent.count == 1)
+        #expect(sent.count == 2)
         #expect(backend.ranPeers.count == 1)
         #expect(service.verificationState == stateBeforePivot)
     }
@@ -1614,13 +1634,13 @@ struct UWBRangingServiceTests {
         #expect(backend.ranPeers.isEmpty)
         #expect(sent.count == 1)
 
-        let verifyReply = try #require(UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let verifyReply = proximityVerifyAnswer(
+            toCommit: sent[sent.count - 1],
             discoveryTokenData: Data("verify-token".utf8),
-            challengeNonce: Data(repeating: 0x44, count: 16),
+            nonce: Data(repeating: 0x44, count: 16),
             timestampMs: 1_765_000_001_000
-        ))
-        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
+        )
+        service.handleInboundHandshakePayload(verifyReply, from: peer)
         #expect(backend.ranPeers.count == 1)
         if case .ranging(peerID: peer, _, _, _) = service.verificationState {
             // Expected
@@ -1628,25 +1648,50 @@ struct UWBRangingServiceTests {
             Issue.record("Expected ranging state after verify reply, got \(service.verificationState)")
         }
 
-        // Direction 2: Awaiting Crew Radar reply must upgrade to inbound Point-to-Verify and reciprocate
-        // a responder nonce instead of swallowing it in Subcase A.
+        // Direction 2: Awaiting Crew Radar reply must upgrade to inbound Point-to-Verify commit
+        // (replying with a responder answer) and protect `.awaitingToken` until the reveal arrives.
         service.stopAllSessions(notifyPeers: false)
         sent.removeAll()
         #expect(service.startCrewRanging(with: peer, groupID: crewGroupID))
         #expect(sent.count == 1)
         let peerNonce = Data(repeating: 0x88, count: 16)
-        let inboundVerify = try #require(UWBHandshakePayload(
-            purpose: .proximityVerify,
-            discoveryTokenData: Data("peer-verify-upgrade".utf8),
-            challengeNonce: peerNonce,
+        let peerToken = Data("peer-verify-upgrade".utf8)
+        let peerCommitment = UWBProximityVerificationPolicy.nonceCommitment(
+            nonce: peerNonce,
+            tokenData: peerToken
+        )
+        let inboundVerifyCommit = try #require(UWBHandshakePayload(
+            proximityVerify: .commit(nonceCommitment: peerCommitment),
+            discoveryTokenData: peerToken,
             timestampMs: 1_765_000_002_000
         ))
-        service.handleInboundHandshakePayload(inboundVerify.encode(), from: peer)
+        service.handleInboundHandshakePayload(inboundVerifyCommit.encode(), from: peer)
         #expect(sent.count == 2)
-        let decodedReply = try #require(UWBHandshakePayload.decode(sent[1]))
-        #expect(decodedReply.purpose == .proximityVerify)
-        #expect(decodedReply.challengeNonce != nil)
-        #expect(decodedReply.inReplyToNonce == peerNonce)
+        let decodedAnswer = try #require(UWBHandshakePayload.decode(sent[1]))
+        guard case let .answer(responderNonce, inReplyToCommitment) = decodedAnswer.proximityVerifyStep else {
+            Issue.record("Expected Point-to-Verify .answer step, got \(String(describing: decodedAnswer.proximityVerifyStep))")
+            return
+        }
+        #expect(inReplyToCommitment == peerCommitment)
+        #expect(service.verificationState == .awaitingToken(peerID: peer))
+
+        // Background Crew Radar arriving while responder awaits the peer's `.reveal` must be ignored.
+        let crewDuringAwaitReveal = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("crew-during-reveal".utf8),
+            challengeNonce: Data(repeating: 0x89, count: 16),
+            groupID: crewGroupID,
+            timestampMs: 1_765_000_003_000
+        ))
+        service.handleInboundHandshakePayload(crewDuringAwaitReveal.encode(), from: peer)
+        #expect(sent.count == 2)
+        #expect(service.verificationState == .awaitingToken(peerID: peer))
+
+        let inboundVerifyReveal = try #require(UWBHandshakePayload(
+            proximityVerify: .reveal(nonce: peerNonce, inReplyToNonce: responderNonce),
+            timestampMs: 1_765_000_004_000
+        ))
+        service.handleInboundHandshakePayload(inboundVerifyReveal.encode(), from: peer)
         if case .ranging(peerID: peer, _, _, _) = service.verificationState {
             // Expected
         } else {
@@ -2081,14 +2126,14 @@ struct UWBRangingServiceTests {
         service.isPeerAuthorizedForCrewRanging = { incoming, gid in incoming == peer && gid == crewGroupID }
 
         #expect(service.startProximityVerification(with: peer))
-        let verifyReply = try #require(UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let verifyReply1 = proximityVerifyAnswer(
+            toCommit: sent[sent.count - 1],
             discoveryTokenData: sharedPeerToken,
-            challengeNonce: Data(repeating: 0x77, count: 16),
+            nonce: Data(repeating: 0x77, count: 16),
             timestampMs: 1_765_000_010_000
-        ))
-        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
-        #expect(sent.count == 1)
+        )
+        service.handleInboundHandshakePayload(verifyReply1, from: peer)
+        #expect(sent.count == 2) // commit + reveal
         #expect(backend.ranPeers.count == 1)
         let verifyState = service.verificationState
 
@@ -2100,7 +2145,7 @@ struct UWBRangingServiceTests {
             timestampMs: 1_765_000_010_000
         ))
         service.handleInboundHandshakePayload(staleSameTokenCrew.encode(), from: peer)
-        #expect(sent.count == 1)
+        #expect(sent.count == 2)
         #expect(backend.ranPeers.count == 1)
         #expect(service.verificationState == verifyState)
 
@@ -2114,7 +2159,7 @@ struct UWBRangingServiceTests {
             timestampMs: 1_765_000_009_000
         ))
         service.handleInboundHandshakePayload(staleOlderTokenCrew.encode(), from: peer)
-        #expect(sent.count == 1)
+        #expect(sent.count == 2)
         #expect(backend.ranPeers.count == 1)
         #expect(service.verificationState == verifyState)
 
@@ -2135,7 +2180,7 @@ struct UWBRangingServiceTests {
             timestampMs: 1_765_000_020_000
         ))
         service.handleInboundHandshakePayload(newerCrewWhileReady.encode(), from: peer)
-        #expect(sent.count == 1)
+        #expect(sent.count == 2)
         #expect(backend.ranPeers.count == 1)
         #expect(service.verificationState == readyState)
 
@@ -2144,8 +2189,14 @@ struct UWBRangingServiceTests {
         service.cancelProximityVerification()
         sent.removeAll()
         #expect(service.startProximityVerification(with: peer))
-        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
-        #expect(sent.count == 1)
+        let verifyReply2 = proximityVerifyAnswer(
+            toCommit: sent[sent.count - 1],
+            discoveryTokenData: sharedPeerToken,
+            nonce: Data(repeating: 0x78, count: 16),
+            timestampMs: 1_765_000_010_000
+        )
+        service.handleInboundHandshakePayload(verifyReply2, from: peer)
+        #expect(sent.count == 2)
         let ranBeforeRecovery = backend.ranPeers.count
         let newerCrewRecovery = try #require(UWBHandshakePayload(
             purpose: .crewRadar,
@@ -2155,7 +2206,7 @@ struct UWBRangingServiceTests {
             timestampMs: 1_765_000_025_000
         ))
         service.handleInboundHandshakePayload(newerCrewRecovery.encode(), from: peer)
-        #expect(sent.count == 2)
+        #expect(sent.count == 3)
         #expect(backend.ranPeers.count == ranBeforeRecovery + 1)
         #expect(service.verificationState == .idle)
 
@@ -2165,8 +2216,14 @@ struct UWBRangingServiceTests {
         service.stopAllSessions(notifyPeers: false)
         sent.removeAll()
         #expect(service.startProximityVerification(with: peer))
-        service.handleInboundHandshakePayload(verifyReply.encode(), from: peer)
-        #expect(sent.count == 1)
+        let verifyReply3 = proximityVerifyAnswer(
+            toCommit: sent[sent.count - 1],
+            discoveryTokenData: sharedPeerToken,
+            nonce: Data(repeating: 0x79, count: 16),
+            timestampMs: 1_765_000_010_000
+        )
+        service.handleInboundHandshakePayload(verifyReply3, from: peer)
+        #expect(sent.count == 2)
         let ranBeforeLegacyRecovery = backend.ranPeers.count
         let legacyClockRollbackCrew = try #require(UWBHandshakePayload(
             purpose: .crewRadar,
@@ -2176,7 +2233,7 @@ struct UWBRangingServiceTests {
             timestampMs: 1_765_000_005_000
         ))
         service.handleInboundHandshakePayload(legacyClockRollbackCrew.encode(), from: peer)
-        #expect(sent.count == 2)
+        #expect(sent.count == 3)
         #expect(backend.ranPeers.count == ranBeforeLegacyRecovery + 1)
         #expect(backend.ranPeers.last?.1 == Data("legacy-rollback-crew-token".utf8))
         #expect(service.verificationState == .idle)
@@ -3565,13 +3622,12 @@ struct TriBandRadioCoordinatorTests {
         let peer = PeerID(str: "0102030405060708")
         transport.peerCapabilities[peer] = [.uwbRanging]
         #expect(uwb.startProximityVerification(with: peer))
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: transport.sentUWB[transport.sentUWB.count - 1].0,
             discoveryTokenData: Data("peer-token".utf8),
-            challengeNonce: Data(repeating: 0x33, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+            nonce: Data(repeating: 0x33, count: 16)
+        )
+        uwb.handleInboundHandshakePayload(reply, from: peer)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
@@ -3587,7 +3643,12 @@ struct TriBandRadioCoordinatorTests {
         // If the live-session check rejects commit (e.g. rotated/disconnected session), coordinator returns false
         allowVerificationCommit = false
         #expect(uwb.startProximityVerification(with: peer))
-        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+        let secondReply = proximityVerifyAnswer(
+            toCommit: transport.sentUWB[transport.sentUWB.count - 1].0,
+            discoveryTokenData: Data("peer-token".utf8),
+            nonce: Data(repeating: 0x34, count: 16)
+        )
+        uwb.handleInboundHandshakePayload(secondReply, from: peer)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
