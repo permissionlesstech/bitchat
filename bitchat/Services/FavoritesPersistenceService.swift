@@ -60,15 +60,16 @@ final class FavoritesPersistenceService {
         case decodeFailure
     }
 
-    /// Tracks whether favorites loaded cleanly, failed with a retryable
-    /// Keychain error (e.g. locked boot), or failed to decode rather than
-    /// `.itemNotFound`. While not `.loaded`, `saveFavorites()` refuses to
-    /// overwrite the Keychain with an incomplete in-memory map so existing
-    /// favorites are never clobbered.
-    @ObservationIgnored private var loadState: LoadState = .loaded
+    /// Tracks whether persisted favorites have loaded from Keychain. While not
+    /// `.loaded`, `saveFavorites()` refuses to overwrite the Keychain with an
+    /// incomplete in-memory map so existing favorites are never clobbered.
+    private var loadState: LoadState = .loaded
+    /// False while saved favorites could not be read or decoded, so `favorites`
+    /// may lack peers that are saved.
+    var hasLoadedFavorites: Bool { loadState == .loaded }
     /// Ordered log of mutations received while `loadState == .retryableFailure`
-    /// so `retryDeferredLoad()` can replay them directly onto the durable
-    /// Keychain baseline without clobbering untouched fields (e.g. `isFavorite`).
+    /// so `retryDeferredLoad()` can replay them onto the durable Keychain
+    /// baseline without clobbering untouched fields (e.g. `isFavorite`).
     @ObservationIgnored private var deferredMutations: [DeferredMutation] = []
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
@@ -237,19 +238,17 @@ final class FavoritesPersistenceService {
 
     /// Batch-imports favorite relationships from an identity recovery backup in
     /// one dictionary assignment, one index rebuild, and one Keychain write.
-    ///
-    /// Retries a pending deferred load first (restore runs after Keychain
-    /// unlock) and allows eligible imported records to replace undecodable
-    /// stored data when confirmed by the user.
     func importBackupRelationships(_ backups: [FavoriteRelationship]) {
-        retryDeferredLoad()
         guard !backups.isEmpty else { return }
+        retryDeferredLoad()
         let now = Date()
         var merged = favorites
         var importedAny = false
         for fav in backups {
-            guard fav.peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { continue }
-            guard fav.isFavorite || fav.theyFavoritedUs else { continue }
+            guard fav.peerNoisePublicKey.count == Self.expectedNoiseKeyLength,
+                  fav.isFavorite || fav.theyFavoritedUs else {
+                continue
+            }
             importedAny = true
             if loadState == .retryableFailure {
                 if fav.isFavorite && fav.theyFavoritedUs {
@@ -639,7 +638,7 @@ final class FavoritesPersistenceService {
         guard let (durable, needsCleanup) = decodeAndDeduplicate(data) else {
             loadState = .decodeFailure
             deferredMutations.removeAll()
-            SecureLogger.warning("⚠️ Favorites keychain data failed to decode after unlock; blocking writes to prevent overwrite", category: .security)
+            SecureLogger.warning("⚠️ Favorites payload could not be decoded after unlock; stopping retries and blocking writes", category: .security)
             return
         }
 
@@ -702,7 +701,7 @@ final class FavoritesPersistenceService {
     
     private func saveFavorites() {
         guard loadState == .loaded else {
-            SecureLogger.warning("⚠️ Skipping favorites save while existing keychain data is unavailable", category: .security)
+            SecureLogger.warning("⚠️ Skipping favorites save while persisted favorites have not loaded", category: .security)
             return
         }
         let relationships = Array(favorites.values)
@@ -745,7 +744,7 @@ final class FavoritesPersistenceService {
         
         guard let (loaded, needsCleanup) = decodeAndDeduplicate(data) else {
             loadState = .decodeFailure
-            SecureLogger.warning("⚠️ Favorites keychain data failed to decode at launch; blocking writes to prevent overwrite", category: .security)
+            SecureLogger.warning("⚠️ Favorites payload could not be decoded at launch; blocking writes to prevent overwrite", category: .security)
             return
         }
 
