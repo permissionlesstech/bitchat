@@ -96,6 +96,14 @@ final class LocationNotesPool {
         return counts
     }
 
+    /// Identity-change hook: clears pre-restore notes and re-derives/refreshes
+    /// every pooled manager in place so mounted Place/Home views stay live.
+    func resetForIdentityChange() {
+        for entry in entries.values {
+            entry.manager.resetForIdentityChange()
+        }
+    }
+
     /// Panic-wipe hook: cancel subscriptions, wipe in-memory notes/identities,
     /// and drop every pooled manager.
     func resetForPanic() {

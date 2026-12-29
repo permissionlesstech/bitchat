@@ -272,8 +272,8 @@ final class NostrProfileStore {
             receivedPubkeys.insert(event.pubkey.lowercased())
             self?.ingestMetadataEvent(event)
         }, { [weak self] in
-            guard let self else { return }
-            self.activeSubscriptionIDs.remove(subID)
+            // A reset ends the lookup early. Its keys must not come back.
+            guard let self, self.activeSubscriptionIDs.remove(subID) != nil else { return }
             self.dependencies.unsubscribe(subID)
             // When Tor or default relays are still disconnected, NostrRelayManager's
             // 10s EOSE fallback fires before any relay responded. Clear the cooldown
@@ -377,10 +377,12 @@ final class NostrProfileStore {
         connectivityCancellable = nil
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
         loadUnavailable = false
-        for subID in activeSubscriptionIDs {
+        // Empty the set first: unsubscribe runs the callback of a running lookup.
+        let endedSubscriptionIDs = activeSubscriptionIDs
+        activeSubscriptionIDs.removeAll(keepingCapacity: false)
+        for subID in endedSubscriptionIDs {
             dependencies.unsubscribe(subID)
         }
-        activeSubscriptionIDs.removeAll(keepingCapacity: false)
         profiles.removeAll(keepingCapacity: false)
         fetchOrder.removeAll(keepingCapacity: false)
         fetchOrderHead = 0
