@@ -719,7 +719,11 @@ extension CashuWalletStore {
     /// failing mint is not contacted each time; a manual Sync always retries.
     func syncPendingWithMints(respectingRecoveryBackoff: Bool = false) async {
         _ = reloadIfNeeded()
-        guard !isSyncing, !loadUnavailable else { return }
+        guard !isSyncing else { return }
+        guard !loadUnavailable else {
+            lastSyncError = CashuWalletError.storageUnavailable.localizedDescription
+            return
+        }
         let gen = wipeGeneration
         isSyncing = true
         lastSyncError = nil

@@ -83,8 +83,9 @@ extension CashuWalletStore {
             return true
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
             guard wipeGeneration == gen else { return true }
-            lastSyncError = error.localizedDescription
             if quarantineOnDefinitiveRejection {
+                // A rejected batch is retried per entry, so only an entry that fails alone is an error.
+                lastSyncError = error.localizedDescription
                 // Only transition a `.pendingClaim` proof to `.spent` when NUT-07
                 // `/v1/checkstate` confirms it is actually `SPENT` at the mint;
                 // non-spent swap rejections (e.g. HTTP 422 short keyset IDs, fee/keyset
