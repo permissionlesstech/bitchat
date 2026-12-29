@@ -3,25 +3,25 @@ import BitFoundation
 @testable import bitchat
 
 final class NoiseRateLimiterTests: XCTestCase {
-    func test_allowHandshake_blocksAfterPerPeerLimit() {
+    func test_allowLocalHandshake_blocksAfterPerPeerLimit() {
         let limiter = NoiseRateLimiter()
         let peerID = makePeerID(1)
 
         for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
-            XCTAssertTrue(limiter.allowHandshake(from: peerID))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
         }
 
-        XCTAssertFalse(limiter.allowHandshake(from: peerID))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: peerID))
     }
 
-    func test_allowHandshake_blocksAfterGlobalLimitAcrossPeers() {
+    func test_allowLocalHandshake_blocksAfterGlobalLimitAcrossPeers() {
         let limiter = NoiseRateLimiter()
 
         for index in 0..<NoiseSecurityConstants.maxGlobalHandshakesPerMinute {
-            XCTAssertTrue(limiter.allowHandshake(from: makePeerID(index)))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(index)))
         }
 
-        XCTAssertFalse(limiter.allowHandshake(from: makePeerID(10_000)))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: makePeerID(10_000)))
     }
 
     func test_reset_clearsPerPeerHandshakeLimit() async {
@@ -29,14 +29,14 @@ final class NoiseRateLimiterTests: XCTestCase {
         let peerID = makePeerID(7)
 
         for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
-            XCTAssertTrue(limiter.allowHandshake(from: peerID))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
         }
-        XCTAssertFalse(limiter.allowHandshake(from: peerID))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: peerID))
 
         limiter.reset(for: peerID)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertTrue(limiter.allowHandshake(from: peerID))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
     }
 
     func test_allowMessage_blocksAfterPerPeerLimit() {
@@ -54,18 +54,93 @@ final class NoiseRateLimiterTests: XCTestCase {
         let limiter = NoiseRateLimiter()
 
         for index in 0..<NoiseSecurityConstants.maxGlobalHandshakesPerMinute {
-            XCTAssertTrue(limiter.allowHandshake(from: makePeerID(index)))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(index)))
         }
-        XCTAssertFalse(limiter.allowHandshake(from: makePeerID(20_000)))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: makePeerID(20_000)))
 
         limiter.resetAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertTrue(limiter.allowHandshake(from: makePeerID(20_001)))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(20_001)))
     }
 
     private func makePeerID(_ value: Int) -> PeerID {
         PeerID(str: String(format: "%016x", value))
+    }
+
+    // MARK: - Separate handshake budgets
+
+    func test_allowInboundHandshake_limitsEachIngressOnItsOwn() {
+        let limiter = NoiseRateLimiter()
+        let flooded = NoiseHandshakeIngress.relayed(link: "c:relay")
+
+        for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
+            XCTAssertTrue(limiter.allowInboundHandshake(via: flooded))
+        }
+        XCTAssertFalse(limiter.allowInboundHandshake(via: flooded))
+
+        // The same link's bound peer, another link, and a packet with no
+        // link each keep a budget the flooded one cannot reach.
+        for other in [
+            NoiseHandshakeIngress.linkPeer(link: "c:relay"),
+            .relayed(link: "c:other"),
+            .linkPeer(link: "p:other"),
+            .unattributed
+        ] {
+            for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
+                XCTAssertTrue(limiter.allowInboundHandshake(via: other))
+            }
+            XCTAssertFalse(limiter.allowInboundHandshake(via: other))
+        }
+    }
+
+    func test_inboundAndRecoveryHandshakes_doNotSpendTheLocalBudget() {
+        let limiter = NoiseRateLimiter()
+        let peerID = makePeerID(1)
+
+        // More inbound handshakes, over more links, than the device starts
+        // in total, and every recovery one peer is allowed.
+        for link in 0..<NoiseSecurityConstants.maxGlobalHandshakesPerMinute {
+            XCTAssertTrue(limiter.allowInboundHandshake(via: .relayed(link: "c:\(link)")))
+            XCTAssertTrue(limiter.allowInboundHandshake(via: .linkPeer(link: "c:\(link)")))
+        }
+        for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
+            XCTAssertTrue(limiter.allowRecoveryHandshake(with: peerID))
+        }
+        XCTAssertFalse(limiter.allowRecoveryHandshake(with: peerID))
+
+        for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
+            XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
+        }
+        XCTAssertFalse(limiter.allowLocalHandshake(with: peerID))
+        let otherPeers = NoiseSecurityConstants.maxGlobalHandshakesPerMinute
+            - NoiseSecurityConstants.maxHandshakesPerMinute
+        for index in 0..<otherPeers {
+            XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(100 + index)))
+        }
+        XCTAssertFalse(limiter.allowLocalHandshake(with: makePeerID(10_000)))
+
+        // A full local budget leaves inbound handshakes and recoveries alone.
+        XCTAssertTrue(limiter.allowInboundHandshake(via: .relayed(link: "c:fresh")))
+        XCTAssertTrue(limiter.allowRecoveryHandshake(with: makePeerID(2)))
+    }
+
+    func test_inboundMap_doesNotRetainIngressPastItsWindow() {
+        let (limiter, advance) = makeLimiter()
+
+        for link in 0..<20 {
+            XCTAssertTrue(limiter.allowInboundHandshake(via: .relayed(link: "c:\(link)")))
+        }
+        XCTAssertEqual(limiter.trackedInboundHandshakeIngressCount, 20)
+
+        advance(NoiseSecurityConstants.handshakeRateLimitWindow + 1)
+        XCTAssertTrue(limiter.allowMessage(from: makePeerID(1)))
+
+        XCTAssertEqual(
+            limiter.trackedInboundHandshakeIngressCount,
+            0,
+            "links that are gone must not be retained once their window has passed"
+        )
     }
 
     // MARK: - Peer-map retention
@@ -84,12 +159,12 @@ final class NoiseRateLimiterTests: XCTestCase {
         // Stay inside the global per-minute budget so every peer is admitted.
         let peerCount = 20
         for index in 0..<peerCount {
-            XCTAssertTrue(limiter.allowHandshake(from: makePeerID(index + 1)))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(index + 1)))
         }
         XCTAssertEqual(limiter.trackedHandshakePeerCount, peerCount)
 
         advance(NoiseSecurityConstants.handshakeRateLimitWindow + 1)
-        XCTAssertTrue(limiter.allowHandshake(from: makePeerID(200)))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(200)))
 
         XCTAssertEqual(
             limiter.trackedHandshakePeerCount,
@@ -120,11 +195,11 @@ final class NoiseRateLimiterTests: XCTestCase {
     func test_pruningUsesEachMapsWindow() {
         let (limiter, advance) = makeLimiter()
         let peerID = makePeerID(1)
-        XCTAssertTrue(limiter.allowHandshake(from: peerID))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
         XCTAssertTrue(limiter.allowMessage(from: peerID))
 
         advance(NoiseSecurityConstants.messageRateLimitWindow)
-        XCTAssertTrue(limiter.allowHandshake(from: makePeerID(2)))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(2)))
         XCTAssertEqual(limiter.trackedMessagePeerCount, 0)
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 2)
 
@@ -139,20 +214,20 @@ final class NoiseRateLimiterTests: XCTestCase {
         let peerID = makePeerID(7)
 
         for _ in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
-            XCTAssertTrue(limiter.allowHandshake(from: peerID))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
         }
-        XCTAssertFalse(limiter.allowHandshake(from: peerID))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: peerID))
 
         // Inside the one-minute window, pruning must keep the peer's budget spent.
         advance(5)
         XCTAssertFalse(
-            limiter.allowHandshake(from: peerID),
+            limiter.allowLocalHandshake(with: peerID),
             "a peer still inside its window must stay rate limited across a prune"
         )
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
 
         advance(NoiseSecurityConstants.handshakeRateLimitWindow - 5)
-        XCTAssertTrue(limiter.allowHandshake(from: peerID))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: peerID))
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
     }
 
@@ -163,9 +238,9 @@ final class NoiseRateLimiterTests: XCTestCase {
         let globalLimit = NoiseSecurityConstants.maxGlobalHandshakesPerMinute
 
         for _ in 0..<perPeerLimit {
-            XCTAssertTrue(limiter.allowHandshake(from: targetPeer))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: targetPeer))
         }
-        XCTAssertFalse(limiter.allowHandshake(from: targetPeer))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: targetPeer))
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 1)
 
         limiter.reset(for: targetPeer)
@@ -173,24 +248,24 @@ final class NoiseRateLimiterTests: XCTestCase {
 
         advance(10)
         for _ in 0..<perPeerLimit {
-            XCTAssertTrue(limiter.allowHandshake(from: targetPeer))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: targetPeer))
         }
-        XCTAssertFalse(limiter.allowHandshake(from: targetPeer))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: targetPeer))
 
         let remainingPeers = globalLimit - 2 * perPeerLimit
         for index in 0..<remainingPeers {
-            XCTAssertTrue(limiter.allowHandshake(from: makePeerID(100 + index)))
+            XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(100 + index)))
         }
-        XCTAssertFalse(limiter.allowHandshake(from: makePeerID(200)))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: makePeerID(200)))
 
         // At t = 60, the t = 0 reset slots expire without clearing targetPeer's t = 10 budget.
         advance(NoiseSecurityConstants.handshakeRateLimitWindow - 10)
-        XCTAssertFalse(limiter.allowHandshake(from: targetPeer))
-        XCTAssertTrue(limiter.allowHandshake(from: makePeerID(200)))
+        XCTAssertFalse(limiter.allowLocalHandshake(with: targetPeer))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: makePeerID(200)))
         XCTAssertEqual(limiter.trackedHandshakePeerCount, remainingPeers + 2)
 
         advance(10)
-        XCTAssertTrue(limiter.allowHandshake(from: targetPeer))
+        XCTAssertTrue(limiter.allowLocalHandshake(with: targetPeer))
         XCTAssertEqual(limiter.trackedHandshakePeerCount, 2)
     }
 }

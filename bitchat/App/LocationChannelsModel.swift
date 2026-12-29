@@ -5,6 +5,7 @@ import Observation
 @MainActor
 final class LocationChannelsModel {
     private(set) var permissionState: LocationChannelManager.PermissionState
+    private(set) var locationLookupFailed: Bool
     private(set) var availableChannels: [GeohashChannel]
     private(set) var selectedChannel: ChannelID
     private(set) var teleported: Bool
@@ -33,6 +34,7 @@ final class LocationChannelsModel {
         self.gateway = gateway
         self.gatewayEnabled = gateway.isEnabled
         self.permissionState = manager.permissionState
+        self.locationLookupFailed = manager.locationLookupFailed
         self.availableChannels = manager.availableChannels
         self.selectedChannel = manager.selectedChannel
         self.teleported = manager.teleported
@@ -175,6 +177,7 @@ final class LocationChannelsModel {
 
     private func bind() {
         mirror({ [weak manager] in manager?.permissionState }, to: \.permissionState)
+        mirror({ [weak manager] in manager?.locationLookupFailed }, to: \.locationLookupFailed)
         mirror({ [weak manager] in manager?.availableChannels }, to: \.availableChannels)
         mirror({ [weak manager] in manager?.selectedChannel }, to: \.selectedChannel)
         mirror({ [weak manager] in manager?.teleported }, to: \.teleported)
