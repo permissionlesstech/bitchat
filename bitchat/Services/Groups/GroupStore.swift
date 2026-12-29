@@ -3,10 +3,10 @@
 // bitchat
 //
 // Persistence for private groups: symmetric keys in the keychain, metadata
-// (roster, name, epoch, verified Nostr bindings, who signed the recent
-// states, and the epoch and admins of a state that removed this device)
-// sealed at rest with ChaCha20-Poly1305 in Application Support (RAM-only in
-// Stealth Mode).
+// (roster, name, epoch, verified Nostr bindings, who signed the states since
+// the creator's last one, and the epoch and admins of a state that removed
+// this device) sealed at rest with ChaCha20-Poly1305 in Application Support
+// (RAM-only in Stealth Mode).
 // Both are dropped by the panic wipe.
 //
 // This is free and unencumbered software released into the public domain.
@@ -44,16 +44,56 @@ final class GroupStore {
             let admins: [String]
         }
 
+        /// What stays of consecutive steps that left `steps`. Each step of a
+        /// run comes from an admin that the step before it names, or names
+        /// the same admins as that step. When one signer of such a run holds
+        /// the role, the admins that its last step names hold it, whatever
+        /// the steps in between were. So `stands` reads a run as it reads
+        /// its steps.
+        struct Run: Codable, Equatable, Sendable {
+            /// An admin that signed in the run, or nil for this device, and
+            /// the epoch of the last step it signed there.
+            struct Signer: Codable, Equatable, Sendable {
+                let fingerprint: String?
+                let lastEpoch: UInt32
+            }
+
+            /// The signers of the run, in the order of their last steps.
+            var signers: [Signer]
+            /// The admins that the last step of the run names.
+            var admins: [String]
+
+            /// Whether `step`, the one after this run, belongs to it. This
+            /// device does not know its own fingerprint here, so a step of
+            /// its own belongs only when it names the same admins.
+            func continues(with step: Step) -> Bool {
+                let namesSigner = step.signer.map { admins.contains($0) } ?? false
+                return namesSigner || Set(step.admins) == Set(admins)
+            }
+        }
+
         static let maxSteps = 32
+        /// The most fingerprints that `earlierRuns` holds, signers and
+        /// admins together: as many as `maxSteps` steps of a full group
+        /// name.
+        static let maxEarlierFingerprints = maxSteps * BitchatGroup.maxMembers
 
         /// No state from the creator at or below this epoch replaces the
         /// stored one. It is the epoch this device joined at or first kept
         /// this record at, then the epoch of the last state from the creator,
         /// or the epoch before it when the stored state stood against it.
         var floorEpoch: UInt32
-        /// The states applied above `floorEpoch` that the creator did not
-        /// sign, oldest first, with one state for each epoch.
+        /// The latest states applied above `floorEpoch` that the creator did
+        /// not sign, oldest first, with one state for each epoch.
         var steps: [Step] = []
+        /// The steps before `steps` as runs, oldest first, or nil when there
+        /// are none. Their size follows the admins that signed and the runs
+        /// they form, not the number of steps.
+        var earlierRuns: [Run]?
+        /// The last epoch of a run that `earlierRuns` had no room for. The
+        /// record no longer shows who held the role before that epoch, so
+        /// the stored state stands against no creator state below it.
+        var incompleteBelowEpoch: UInt32?
 
         /// The epoch of the stored state this record describes.
         var currentEpoch: UInt32 { steps.last?.epoch ?? floorEpoch }
@@ -64,7 +104,7 @@ final class GroupStore {
             steps.removeAll { $0.epoch == step.epoch }
             steps.append(step)
             if steps.count > Self.maxSteps {
-                dropOneStep()
+                moveToEarlierRuns(steps.removeFirst())
             }
         }
 
@@ -76,20 +116,38 @@ final class GroupStore {
             guard epoch > floorEpoch, epoch <= currentEpoch else { return }
             floorEpoch = epoch - 1
             steps.removeAll { $0.epoch < epoch }
+            let runs = (earlierRuns ?? []).compactMap { run -> Run? in
+                var run = run
+                run.signers.removeAll { $0.lastEpoch < epoch }
+                return run.signers.isEmpty ? nil : run
+            }
+            earlierRuns = runs.isEmpty ? nil : runs
+            if let incomplete = incompleteBelowEpoch, incomplete <= epoch {
+                incompleteBelowEpoch = nil
+            }
         }
 
-        /// Makes room in a full record. A step is not needed when it names
-        /// its own signer and the same admin signed the next step: `stands`
-        /// gives the same answer without it. The step before the last always
-        /// stays, because another state can still replace the last one. When
-        /// every step is needed, the oldest one goes.
-        private mutating func dropOneStep() {
-            let unneeded = steps.indices.dropLast(2).first { index in
-                let step = steps[index]
-                guard step.signer == steps[index + 1].signer else { return false }
-                return step.signer.map { step.admins.contains($0) } ?? true
+        /// Moves the oldest step from `steps` to `earlierRuns`: into the
+        /// last run when it belongs there, otherwise into a new one. The
+        /// last step never moves, because another state can still replace
+        /// it at its epoch. When `earlierRuns` is full, its oldest run goes
+        /// and `incompleteBelowEpoch` notes up to where.
+        private mutating func moveToEarlierRuns(_ step: Step) {
+            var runs = earlierRuns ?? []
+            let signer = Run.Signer(fingerprint: step.signer, lastEpoch: step.epoch)
+            if let last = runs.indices.last, runs[last].continues(with: step) {
+                runs[last].signers.removeAll { $0.fingerprint == step.signer }
+                runs[last].signers.append(signer)
+                runs[last].admins = step.admins
+            } else {
+                runs.append(Run(signers: [signer], admins: step.admins))
             }
-            steps.remove(at: unneeded ?? 0)
+            while runs.reduce(0, { $0 + $1.signers.count + $1.admins.count }) > Self.maxEarlierFingerprints {
+                if let lastSigner = runs.removeFirst().signers.last {
+                    incompleteBelowEpoch = lastSigner.lastEpoch
+                }
+            }
+            earlierRuns = runs.isEmpty ? nil : runs
         }
 
         /// Whether the stored state stands once the creator has signed a state
@@ -105,7 +163,10 @@ final class GroupStore {
         /// never applies the earlier one. A step at `epoch` itself was made
         /// without the creator's state, so it gives no one the role. As the
         /// stored state it stands only when the creator's state names its
-        /// signer, and the key order then decides.
+        /// signer, and the key order then decides. An earlier run gives the
+        /// role to the admins that its last step names when one of its
+        /// signers above `epoch` holds it. That is the answer its steps
+        /// give, so the answer does not depend on how many steps there were.
         func stands(
             againstCreatorStateAt epoch: UInt32,
             naming admins: [String],
@@ -115,6 +176,17 @@ final class GroupStore {
             var authorized = Set(admins)
             if epoch == currentEpoch, let stored = steps.last {
                 return authorized.contains(stored.signer ?? localSigner)
+            }
+            if let incomplete = incompleteBelowEpoch, epoch < incomplete {
+                return false
+            }
+            for run in earlierRuns ?? [] {
+                let signerHoldsRole = run.signers.contains {
+                    $0.lastEpoch > epoch && authorized.contains($0.fingerprint ?? localSigner)
+                }
+                if signerHoldsRole {
+                    authorized = Set(run.admins)
+                }
             }
             var storedSignerHoldsRole = false
             for step in steps where step.epoch > epoch {
