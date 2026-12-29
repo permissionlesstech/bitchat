@@ -239,6 +239,48 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.hasNostrGroups)
     }
 
+    func test_pendingFavoriteNotification_holdsOpenGateUntilDelivered() async {
+        let context = makeService(permission: .denied, favorites: [Data([1])])
+        context.service.start()
+        XCTAssertTrue(context.service.activationAllowed)
+
+        context.service.setHasPendingFavoriteNotification(true)
+        context.favoritesSubject.send([])
+        // The service handles the favorites change on the main queue. Pass it.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        context.service.setHasNostrGroups(false)
+        XCTAssertTrue(context.service.activationAllowed)
+        XCTAssertTrue(context.service.hasNostrGroups)
+        // A second toggle while only the hold keeps the gate open.
+        context.service.setHasPendingFavoriteNotification(true)
+        XCTAssertTrue(context.service.activationAllowed)
+
+        context.service.setHasPendingFavoriteNotification(false)
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertFalse(context.service.hasNostrGroups)
+    }
+
+    func test_pendingFavoriteNotification_doesNotOpenClosedGate() {
+        let context = makeService(permission: .denied, favorites: [])
+        context.service.start()
+        context.service.setHasPendingFavoriteNotification(true)
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertFalse(context.service.hasNostrGroups)
+    }
+
+    func test_pendingFavoriteNotification_panicStopReleasesHold() {
+        let context = makeService(permission: .denied, favorites: [Data([1])])
+        context.service.start()
+        context.service.setHasPendingFavoriteNotification(true)
+        context.service.stopForPanic()
+        context.favoritesSubject.send([])
+        context.service.start()
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertFalse(context.service.hasNostrGroups)
+    }
+
     func test_hasFeedActivity_enablesNetworkWithoutPermissionOrMutualFavorites() async {
         var hasFeedActivity = false
         let feedActivitySubject = PassthroughSubject<Void, Never>()

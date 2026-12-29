@@ -136,11 +136,9 @@ struct ChatViewModelFriendInviteTests {
                     favoriteStatusForPeerID: { FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: $0) },
                     currentIdentity: { localNostr },
                     registerPendingGiftWrap: { _ in },
-                    sendEvent: { event in
+                    sendEvent: { _ in sentEvents += 1 },
+                    sendEventImmediately: { event, completion in
                         capturedEvents.append(event)
-                        sentEvents += 1
-                    },
-                    sendEventImmediately: { _, completion in
                         confirmedSends += 1
                         completion(true)
                     },
@@ -206,7 +204,8 @@ struct ChatViewModelFriendInviteTests {
             vm.setPanicRecoveryBlocked(false)
 
             vm.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
-            #expect(await TestHelpers.waitUntil({ sentEvents == 1 }, timeout: TestConstants.settleTimeout))
+            #expect(await TestHelpers.waitUntil({ confirmedSends == 1 }, timeout: TestConstants.settleTimeout))
+            #expect(sentEvents == 0)
 
             // Verify the flushed Nostr event preserved the signed identity bundle so an inviter
             // who never met the acceptor over BLE can verify and register the acceptor's Noise key.
@@ -243,7 +242,7 @@ struct ChatViewModelFriendInviteTests {
             vm.sendGroupMessageViaNostrConfirmed(Data([0x07]), toPubkeyHex: remoteNostr.publicKeyHex) {
                 unlockedMsgOutcome = $0
             }
-            #expect(await TestHelpers.waitUntil({ confirmedSends == 1 && unlockedMsgOutcome == true }, timeout: TestConstants.settleTimeout))
+            #expect(await TestHelpers.waitUntil({ confirmedSends == 2 && unlockedMsgOutcome == true }, timeout: TestConstants.settleTimeout))
         }
     }
 }

@@ -60,6 +60,8 @@ final class NetworkActivationService {
     /// or has verified direct Nostr routes so default Nostr relays stay active
     /// even without 1:1 mutual favorites or location permission.
     private(set) var hasNostrGroups: Bool = false
+    @ObservationIgnored private var hasGroupsOrRoutes = false
+    @ObservationIgnored private var holdsForFavoriteNotification = false
 
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var started = false
@@ -149,7 +151,8 @@ final class NetworkActivationService {
         self.locationChannelSelectedProvider = locationChannelSelectedProvider
         self.hasNostrGroupsPublisher = hasNostrGroupsPublisher
         self.externalHasNostrGroupsProvider = hasNostrGroupsProvider
-        self.hasNostrGroups = hasNostrGroupsProvider()
+        self.hasGroupsOrRoutes = hasNostrGroupsProvider()
+        self.hasNostrGroups = hasGroupsOrRoutes
         self.hasFeedActivityPublisher = hasFeedActivityPublisher
         self.hasFeedActivityProvider = hasFeedActivityProvider
         self.reachabilityMonitor = reachabilityMonitor
@@ -330,8 +333,24 @@ final class NetworkActivationService {
     }
 
     func setHasNostrGroups(_ hasGroups: Bool) {
-        guard hasGroups != hasNostrGroups else { return }
-        hasNostrGroups = hasGroups
+        hasGroupsOrRoutes = hasGroups
+        updateHasNostrGroups()
+    }
+
+    /// Keeps the network up while a favorite notification waits for a relay.
+    /// It only holds a gate that policy already opens: a notification must not
+    /// start Tor or relays for someone who uses no internet feature.
+    func setHasPendingFavoriteNotification(_ pending: Bool) {
+        holdsForFavoriteNotification = pending && basePolicyAllowed()
+        updateHasNostrGroups()
+    }
+
+    /// `NostrRelayManager` drops the default relays when `hasNostrGroups` and
+    /// its other inputs are false, so the hold must show in this value.
+    private func updateHasNostrGroups() {
+        let value = hasGroupsOrRoutes || holdsForFavoriteNotification
+        guard value != hasNostrGroups else { return }
+        hasNostrGroups = value
         reevaluate()
     }
 
@@ -345,6 +364,8 @@ final class NetworkActivationService {
         temporaryTorHolds.removeAll()
         reachabilityMonitor.stop()
         activationAllowed = false
+        hasGroupsOrRoutes = false
+        holdsForFavoriteNotification = false
         hasNostrGroups = false
         torAutoStartDesired = false
         userTorEnabled = true
