@@ -19,12 +19,13 @@ struct ContentNavigationRail: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    private let bridgeService = BridgeService.shared
-    private let pttPreferences = PTTPreferences.shared
-    private let profileStore = NostrProfileStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
-    @State private var railBoardPosts: [BoardPostPacket] = []
     @AppStorage(AppInfoView.selectedPaneStorageKey) private var appInfoSelectedPane: AppInfoView.Pane = .info
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
 
     let layout: DuoVerticalRailLayout
     let selectedTab: AppRootTab
@@ -61,9 +62,6 @@ struct ContentNavigationRail: View {
             }
         }
         .ignoresSafeArea(.container, edges: layout.ignoredSafeAreaEdges)
-        .onReceive(BoardStore.shared.$postsSnapshot) { posts in
-            railBoardPosts = posts
-        }
     }
 
     private var actions: [DuoRailActionItem] {
@@ -101,7 +99,7 @@ struct ContentNavigationRail: View {
 
     private var railMeshHasNotices: Bool {
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
-        return railBoardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
+        return viewServices.boardStore.postsSnapshot.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
     private var nearbyActions: [DuoRailActionItem] {

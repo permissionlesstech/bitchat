@@ -1,5 +1,5 @@
 import XCTest
-import UserNotifications
+@preconcurrency import UserNotifications
 import BitFoundation
 @testable import bitchat
 
@@ -263,20 +263,18 @@ final class NotificationServiceTests: XCTestCase {
 
     func test_deliver_takesBackARequestAWipeOvertakesInFlight() async {
         let center = FakeNotificationCenter()
-        let addStarted = expectation(description: "the center started taking the request")
-        center.holdAdds { addStarted.fulfill() }
+        center.holdAdds()
         let generation = NotificationPostGeneration()
         let postedIn = generation.current
 
-        let delivery = Task {
-            await NotificationService.deliver(
-                Self.request("dm-1"),
-                postedIn: postedIn,
-                to: center,
-                generation: generation
-            )
-        }
-        await fulfillment(of: [addStarted], timeout: TestConstants.settleTimeout)
+        let delivery = Self.startDelivery(
+            identifier: "dm-1",
+            postedIn: postedIn,
+            to: center,
+            generation: generation
+        )
+        let held = await center.waitUntilAddHeld(timeout: TestConstants.settleTimeout)
+        XCTAssertTrue(held, "the center started taking the request")
         generation.invalidate()
         center.releaseHeldAdd()
         await delivery.value
@@ -310,24 +308,22 @@ final class NotificationServiceTests: XCTestCase {
 
     func test_deliver_takesBackNearbyRequestWhenStealthActivationOvertakesInFlight() async {
         let center = FakeNotificationCenter()
-        let addStarted = expectation(description: "the center started taking the nearby request")
-        center.holdAdds { addStarted.fulfill() }
+        center.holdAdds()
         let generation = NotificationPostGeneration()
         let nearbyGeneration = NotificationPostGeneration()
         let postedIn = generation.current
         let nearbyPostedIn = nearbyGeneration.current
 
-        let delivery = Task {
-            await NotificationService.deliver(
-                Self.request(NotificationService.nearbyNotificationID),
-                postedIn: postedIn,
-                to: center,
-                generation: generation,
-                nearbyPostedIn: nearbyPostedIn,
-                nearbyGeneration: nearbyGeneration
-            )
-        }
-        await fulfillment(of: [addStarted], timeout: TestConstants.settleTimeout)
+        let delivery = Self.startDelivery(
+            identifier: NotificationService.nearbyNotificationID,
+            postedIn: postedIn,
+            to: center,
+            generation: generation,
+            nearbyPostedIn: nearbyPostedIn,
+            nearbyGeneration: nearbyGeneration
+        )
+        let held = await center.waitUntilAddHeld(timeout: TestConstants.settleTimeout)
+        XCTAssertTrue(held, "the center started taking the nearby request")
         nearbyGeneration.invalidate()
         center.releaseHeldAdd()
         await delivery.value
@@ -556,6 +552,26 @@ final class NotificationServiceTests: XCTestCase {
     private static func request(_ identifier: String) -> UNNotificationRequest {
         UNNotificationRequest(identifier: identifier, content: UNMutableNotificationContent(), trigger: nil)
     }
+
+    private static func startDelivery(
+        identifier: String,
+        postedIn: UInt,
+        to center: FakeNotificationCenter,
+        generation: NotificationPostGeneration,
+        nearbyPostedIn: UInt? = nil,
+        nearbyGeneration: NotificationPostGeneration? = nil
+    ) -> Task<Void, Never> {
+        Task.detached {
+            await NotificationService.deliver(
+                NotificationServiceTests.request(identifier),
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration
+            )
+        }
+    }
 }
 
 private final class FakeNotificationCenter: NotificationCenterPosting, @unchecked Sendable {
@@ -563,15 +579,27 @@ private final class FakeNotificationCenter: NotificationCenterPosting, @unchecke
     private var addedIDs: [String] = []
     private var removedDeliveredIDs: [String] = []
     private var removedPendingIDs: [String] = []
-    private var onAddHeld: (() -> Void)?
+    private var shouldHoldAdds = false
+    private var didHoldAdd = false
     private var heldAdd: CheckedContinuation<Void, Never>?
 
     var added: [String] { lock.withLock { addedIDs } }
     var removedDelivered: [String] { lock.withLock { removedDeliveredIDs } }
     var removedPending: [String] { lock.withLock { removedPendingIDs } }
 
-    func holdAdds(onHeld: @escaping () -> Void) {
-        lock.withLock { onAddHeld = onHeld }
+    func holdAdds() {
+        lock.withLock {
+            shouldHoldAdds = true
+            didHoldAdd = false
+        }
+    }
+
+    func waitUntilAddHeld(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !lock.withLock({ didHoldAdd }) && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return lock.withLock { didHoldAdd }
     }
 
     func releaseHeldAdd() {
@@ -583,10 +611,12 @@ private final class FakeNotificationCenter: NotificationCenterPosting, @unchecke
     }
 
     func add(_ request: UNNotificationRequest) async throws {
-        if let onHeld = lock.withLock({ onAddHeld }) {
+        if lock.withLock({ shouldHoldAdds }) {
             await withCheckedContinuation { continuation in
-                lock.withLock { heldAdd = continuation }
-                onHeld()
+                lock.withLock {
+                    heldAdd = continuation
+                    didHoldAdd = true
+                }
             }
         }
         lock.withLock { addedIDs.append(request.identifier) }
