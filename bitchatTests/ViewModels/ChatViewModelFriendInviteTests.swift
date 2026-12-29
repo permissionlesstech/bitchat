@@ -20,10 +20,10 @@ struct ChatViewModelFriendInviteTests {
     private func makeViewModel(
         transport: MockTransport,
         idBridge: NostrIdentityBridge = NostrIdentityBridge(keychain: MockKeychainHelper()),
+        keychain: MockKeychain = MockKeychain(),
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { true }
     ) -> (ChatViewModel, SecureIdentityStateManager) {
-        let keychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(keychain)
         let suiteName = "friend-invite-tests-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
@@ -131,6 +131,281 @@ struct ChatViewModelFriendInviteTests {
             #expect(status.isMutual)
             #expect(status.peerNostrPublicKey == nostr.npub)
             #expect(status.peerNickname == "Dave")
+        }
+    }
+
+    // MARK: - Invites accepted by both users
+
+    /// What one device keeps across a restart: its keys, its identity cache
+    /// and its privacy mode. Every view model in the test process writes to
+    /// the one shared favorites store, so a device's record of its contact is
+    /// the record under the contact's Noise key.
+    @MainActor
+    private struct Device {
+        let transport = MockTransport()
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let keychain = MockKeychain()
+        let nickname: String
+        let mode: PrivacyMode
+
+        var noiseKey: Data { transport.noiseStaticPublicKeyData() }
+        var signingKey: Data { transport.noiseSigningPublicKeyData() }
+    }
+
+    /// Starts the app on `device`. Starting it again is a restart.
+    private func launch(_ device: Device) -> (ChatViewModel, SecureIdentityStateManager) {
+        let (vm, identityManager) = makeViewModel(
+            transport: device.transport,
+            idBridge: device.idBridge,
+            keychain: device.keychain
+        )
+        vm.nickname = device.nickname
+        PrivacyModeSettings.setMode(device.mode, in: vm.userDefaults, notificationCenter: NotificationCenter())
+        return (vm, identityManager)
+    }
+
+    /// Puts `peer` in mesh range of `device`: connected, and with the signing
+    /// key that its Noise session authenticated.
+    private func connect(_ peer: Device, to device: Device, identities: SecureIdentityStateManager) {
+        device.transport.connectedPeers.insert(PeerID(hexData: peer.noiseKey))
+        identities.bindAuthenticatedSigningPublicKey(
+            peer.signingKey,
+            fingerprint: peer.noiseKey.sha256Fingerprint()
+        )
+    }
+
+    /// Delivers the sender's signed favorite notice as the mesh does: as a
+    /// private message from the sender's Noise key, without the co-signature.
+    private func deliverOverMesh(_ notice: FriendInvite, to receiver: ChatViewModel) {
+        let now = Date()
+        receiver.privateConversationCoordinator.handlePrivateMessage(BitchatMessage(
+            id: UUID().uuidString,
+            sender: notice.nickname,
+            content: notice.favoriteAcceptancePayload(includeEd25519Binding: false),
+            timestamp: now,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: receiver.nickname,
+            senderPeerID: notice.stablePeerID,
+            deliveryStatus: .delivered(to: receiver.nickname, at: now)
+        ))
+    }
+
+    /// Delivers the notice as a NIP-17 account DM through the inbound pipeline.
+    private func deliverOverNostr(
+        _ notice: FriendInvite,
+        from sender: NostrIdentity,
+        to receiver: ChatViewModel
+    ) async throws {
+        let me = try #require(receiver.currentNostrIdentity())
+        let content = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+            content: notice.favoriteAcceptancePayload(),
+            messageID: UUID().uuidString
+        ))
+        let giftWrap = try NostrProtocol.createPrivateMessage(
+            content: content,
+            recipientPubkey: me.publicKeyHex,
+            senderIdentity: sender
+        )
+        await receiver.nostrCoordinator.inbound.processNostrMessage(giftWrap)
+    }
+
+    /// The first user accepts the second user's invite, then the second user
+    /// accepts the first user's. After each step the acceptor's notice
+    /// reaches the other device.
+    private func acceptInvitesInTurn(
+        firstMode: PrivacyMode,
+        secondMode: PrivacyMode,
+        overMesh: Bool,
+        secondRestarts: Bool
+    ) async throws {
+        let first = Device(nickname: "First", mode: firstMode)
+        let second = Device(nickname: "Second", mode: secondMode)
+        let favorites = FavoritesPersistenceService.shared
+        defer {
+            favorites.clearFavoriteRelationship(peerNoisePublicKey: first.noiseKey)
+            favorites.clearFavoriteRelationship(peerNoisePublicKey: second.noiseKey)
+        }
+        let (firstVM, firstIdentities) = launch(first)
+        var (secondVM, secondIdentities) = launch(second)
+        if overMesh {
+            connect(second, to: first, identities: firstIdentities)
+            connect(first, to: second, identities: secondIdentities)
+        }
+        let firstInvite = try #require(firstVM.buildMyFriendInvite())
+        let secondInvite = try #require(secondVM.buildMyFriendInvite())
+        let firstNostr = try #require(try first.idBridge.getCurrentNostrIdentity())
+        let secondNostr = try #require(try second.idBridge.getCurrentNostrIdentity())
+        func deliver(_ notice: FriendInvite, from sender: NostrIdentity, to receiver: ChatViewModel) async throws {
+            if overMesh {
+                deliverOverMesh(notice, to: receiver)
+            } else {
+                try await deliverOverNostr(notice, from: sender, to: receiver)
+            }
+        }
+
+        guard case .success = firstVM.acceptFriendInvite(secondInvite) else {
+            Issue.record("The first user could not accept the second user's invite")
+            return
+        }
+        if overMesh {
+            #expect(first.transport.sentFavoriteNotifications.contains {
+                $0.peerID == secondInvite.stablePeerID && $0.isFavorite
+            })
+        }
+        try await deliver(firstInvite, from: firstNostr, to: secondVM)
+
+        // The second user has not added the first user yet.
+        let beforeAccepting = favorites.getFavoriteStatus(for: first.noiseKey)
+        if secondMode == .stealth {
+            #expect(beforeAccepting == nil)
+            #expect(secondVM.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: first.noiseKey) == nil)
+        } else {
+            #expect(beforeAccepting?.isFavorite == false)
+            #expect(beforeAccepting?.theyFavoritedUs == true)
+        }
+
+        if secondRestarts {
+            // A restart loses what the app held in memory. The old view model
+            // can outlive this line, so empty what it holds as well.
+            secondVM.privateConversationCoordinator.heldFavoriteNotices.removeAll()
+            (secondVM, secondIdentities) = launch(second)
+            if overMesh {
+                connect(first, to: second, identities: secondIdentities)
+            }
+        }
+
+        guard case .success = secondVM.acceptFriendInvite(firstInvite) else {
+            Issue.record("The second user could not accept the first user's invite")
+            return
+        }
+        try await deliver(secondInvite, from: secondNostr, to: firstVM)
+
+        let exchange: Comment = "over \(overMesh ? "the mesh" : "Nostr"), \(secondRestarts ? "with" : "without") a restart"
+        for (contactNoiseKey, contactNostr) in [(second.noiseKey, secondNostr), (first.noiseKey, firstNostr)] {
+            let contact = try #require(favorites.getFavoriteStatus(for: contactNoiseKey), exchange)
+            #expect(contact.isMutual, exchange)
+            #expect(contact.peerNostrPublicKey == contactNostr.npub, exchange)
+        }
+        if overMesh {
+            // Each device announced itself once: when its user accepted.
+            #expect(first.transport.sentFavoriteNotifications.count == 1, exchange)
+            #expect(second.transport.sentFavoriteNotifications.count == 1, exchange)
+        }
+    }
+
+    @Test(
+        "Two users who accept each other's invites are mutual contacts with each other's Nostr key",
+        arguments: [PrivacyMode.stealth, .everyday], [PrivacyMode.stealth, .everyday]
+    )
+    func invitesAcceptedInTurnMakeBothUsersMutual(firstMode: PrivacyMode, secondMode: PrivacyMode) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            for overMesh in [false, true] {
+                for secondRestarts in [false, true] {
+                    try await acceptInvitesInTurn(
+                        firstMode: firstMode,
+                        secondMode: secondMode,
+                        overMesh: overMesh,
+                        secondRestarts: secondRestarts
+                    )
+                }
+            }
+        }
+    }
+
+    @Test(
+        "A favorite notice from someone the user never added gets no answer, and in Stealth Mode leaves no record",
+        arguments: [PrivacyMode.stealth, .everyday]
+    )
+    func noticeFromAStrangerGetsNoAnswer(mode: PrivacyMode) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: mode)
+            let stranger = Device(nickname: "Stranger", mode: .everyday)
+            let (vm, identities) = launch(device)
+            let (strangerVM, _) = launch(stranger)
+            let favorites = FavoritesPersistenceService.shared
+            defer { favorites.clearFavoriteRelationship(peerNoisePublicKey: stranger.noiseKey) }
+            // The stranger is in mesh range, so an answer would go out at once.
+            connect(stranger, to: device, identities: identities)
+            device.transport.connectedPeers.insert(PeerID(publicKey: stranger.noiseKey))
+            let notice = try #require(strangerVM.buildMyFriendInvite())
+            let strangerNostr = try #require(try stranger.idBridge.getCurrentNostrIdentity())
+
+            deliverOverMesh(notice, to: vm)
+            try await deliverOverNostr(notice, from: strangerNostr, to: vm)
+
+            #expect(device.transport.sentFavoriteNotifications.isEmpty)
+            let record = favorites.getFavoriteStatus(for: stranger.noiseKey)
+            if mode == .stealth {
+                #expect(record == nil)
+                #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: stranger.noiseKey) == nil)
+            } else {
+                #expect(record?.isFavorite == false)
+                #expect(record?.theyFavoritedUs == true)
+            }
+        }
+    }
+
+    @Test("In Stealth Mode a Nostr invite counts for a favorite in mesh range only when its own signing key signed it")
+    func stealthNostrInviteForAMeshFavoriteNeedsItsOwnSignature() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let (vm, identities) = launch(device)
+            let friendNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let friendSigning = Curve25519.Signing.PrivateKey()
+            let friendNostr = try NostrIdentity.generate()
+            let favorites = FavoritesPersistenceService.shared
+            defer { favorites.clearFavoriteRelationship(peerNoisePublicKey: friendNoiseKey) }
+            // A favorite met over the mesh only: it has no Nostr key here, and
+            // its Noise session authenticated its signing key.
+            #expect(favorites.addFavorite(peerNoisePublicKey: friendNoiseKey, peerNickname: "Friend"))
+            identities.bindAuthenticatedSigningPublicKey(
+                friendSigning.publicKey.rawRepresentation,
+                fingerprint: friendNoiseKey.sha256Fingerprint()
+            )
+
+            // Anyone can sign an invite that names the favorite's Noise key:
+            // with the favorite's signing key and no co-signature, or with
+            // a signing key of their own.
+            let impostorNostr = try NostrIdentity.generate()
+            let impostorSigning = Curve25519.Signing.PrivateKey()
+            let forgedInvites = [
+                try #require(FriendInvite.makeSigned(
+                    nickname: "Friend",
+                    noisePublicKey: friendNoiseKey,
+                    signingPublicKey: friendSigning.publicKey.rawRepresentation,
+                    nostrIdentity: impostorNostr
+                )),
+                try #require(FriendInvite.makeSigned(
+                    nickname: "Friend",
+                    noisePublicKey: friendNoiseKey,
+                    signingPublicKey: impostorSigning.publicKey.rawRepresentation,
+                    nostrIdentity: impostorNostr,
+                    signWithEd25519: { try? impostorSigning.signature(for: $0) }
+                ))
+            ]
+            for forged in forgedInvites {
+                try await deliverOverNostr(forged, from: impostorNostr, to: vm)
+
+                let record = try #require(favorites.getFavoriteStatus(for: friendNoiseKey))
+                #expect(!record.theyFavoritedUs)
+                #expect(record.peerNostrPublicKey == nil)
+                #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoiseKey) == nil)
+                #expect(vm.privateConversationCoordinator.heldFavoriteNotices.isEmpty)
+            }
+
+            let genuine = try #require(FriendInvite.makeSigned(
+                nickname: "Friend",
+                noisePublicKey: friendNoiseKey,
+                signingPublicKey: friendSigning.publicKey.rawRepresentation,
+                nostrIdentity: friendNostr,
+                signWithEd25519: { try? friendSigning.signature(for: $0) }
+            ))
+            try await deliverOverNostr(genuine, from: friendNostr, to: vm)
+
+            let record = try #require(favorites.getFavoriteStatus(for: friendNoiseKey))
+            #expect(record.isMutual)
+            #expect(record.peerNostrPublicKey == friendNostr.npub)
         }
     }
 
