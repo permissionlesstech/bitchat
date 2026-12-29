@@ -3,7 +3,7 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: Messaging
 
     func handlePrivateMediaAdmissionExpiry(_ transferId: String) {
@@ -39,9 +39,7 @@ extension BLEService {
             case let .active(id, workItems):
                 workItems.forEach { $0.cancel() }
                 if let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.endFragmentScanPause(token: pauseToken)
-                    }
+                    self.emitEffect(.endFragmentScanPause(token: pauseToken))
                 }
                 TransferProgressManager.shared.cancel(id: transferId)
                 SecureLogger.debug("🛑 Cancelled transfer \(id.prefix(8))…", category: .ble)
@@ -69,10 +67,6 @@ extension BLEService {
 
     func sendMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date) {
         sendMessage(content, mentions: mentions, to: nil, messageID: messageID, timestamp: timestamp)
-    }
-    
-    func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
-        sendPrivateMessage(content, to: peerID, messageID: messageID)
     }
 
     func sendFileBroadcast(_ filePacket: BitchatFilePacket, transferId: String) {
@@ -716,7 +710,35 @@ extension BLEService {
                     storedURL: storedURL,
                     expectedWipeGeneration: expectedWipeGeneration
                 ) ?? false
+            },
+            authenticatedSigningPublicKey: { [weak self] peerID in
+                self?.authenticatedSigningPublicKey(for: peerID)
             }
+        )
+    }
+
+    /// The signing key bound to a peer's Noise identity inside an
+    /// authenticated Noise session (`AuthenticatedPeerStatePacket`). The
+    /// identity is the peer's Noise static key, taken from its live session,
+    /// from its announce, or from the stored identities. Only the stored ones
+    /// exist between a restart and the first announce. Only a key that the
+    /// peer ID derives from is used, so the binding of one identity never
+    /// answers for another.
+    func authenticatedSigningPublicKey(for peerID: PeerID) -> Data? {
+        let shortPeerID = peerID.toShort()
+        let liveNoiseKeys = [
+            noiseService.getPeerPublicKeyData(shortPeerID),
+            peerRegistry.info(for: shortPeerID)?.noisePublicKey
+        ].compactMap { $0 }
+        let storedNoiseKeys = identityManager
+            .getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+            .map(\.publicKey)
+        guard let noisePublicKey = (liveNoiseKeys + storedNoiseKeys)
+            .first(where: { PeerID(publicKey: $0) == shortPeerID }) else {
+            return nil
+        }
+        return identityManager.authenticatedSigningPublicKey(
+            forFingerprint: noisePublicKey.sha256Fingerprint()
         )
     }
     

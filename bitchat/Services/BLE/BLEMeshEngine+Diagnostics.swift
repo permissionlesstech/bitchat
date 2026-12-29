@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Mesh Diagnostics (/ping, /trace, topology map)
 
-extension BLEService {
+extension BLEMeshEngine {
     /// Sends a directed unencrypted ping probe (8-byte nonce + origin TTL).
     /// The completion fires exactly once on the main actor: with RTT/hops
     /// when the matching pong returns, or nil after the timeout window.
