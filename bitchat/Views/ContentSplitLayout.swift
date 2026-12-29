@@ -379,38 +379,17 @@ struct DuoVerticalRailLayout: Equatable, Sendable {
 }
 #endif
 
-private struct ContentFlexLayoutEnvironmentKey: EnvironmentKey {
-    static let defaultValue: ContentFlexLayout? = nil
-}
-
-private struct IsSplitLayoutEnvironmentKey: EnvironmentKey {
-    static let defaultValue: Bool = false
-}
-
-private struct UsesVerticalChromeRailEnvironmentKey: EnvironmentKey {
-    static let defaultValue: Bool = false
-}
-
 extension EnvironmentValues {
     /// Active horizontal-fold Tabletop layout when the device is bent in flex
     /// posture, or `nil` otherwise.
-    var contentFlexLayout: ContentFlexLayout? {
-        get { self[ContentFlexLayoutEnvironmentKey.self] }
-        set { self[ContentFlexLayoutEnvironmentKey.self] = newValue }
-    }
+    @Entry var contentFlexLayout: ContentFlexLayout?
 
     /// True when the root container is presenting the side-by-side book split
     /// layout (iPhone Duo inner display).
-    var isSplitLayout: Bool {
-        get { self[IsSplitLayoutEnvironmentKey.self] }
-        set { self[IsSplitLayoutEnvironmentKey.self] = newValue }
-    }
+    @Entry var isSplitLayout = false
 
     /// True when root navigation and tab actions are hosted in iPhone Duo's
     /// system vertical bar column so views drop redundant horizontal top-bar
     /// chrome.
-    var usesVerticalChromeRail: Bool {
-        get { self[UsesVerticalChromeRailEnvironmentKey.self] }
-        set { self[UsesVerticalChromeRailEnvironmentKey.self] = newValue }
-    }
+    @Entry var usesVerticalChromeRail = false
 }
