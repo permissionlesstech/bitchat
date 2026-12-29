@@ -294,7 +294,10 @@ final class NostrPeerRouteStore {
             return false
         }
         routes[noisePublicKey] = next
-        trimOverflowRoutes(&routes)
+        // Passing `&routes` rebuilds the index even when there is nothing to trim.
+        if routes.count > Self.maxRoutes {
+            trimOverflowRoutes(&routes)
+        }
         persist()
         return true
     }
