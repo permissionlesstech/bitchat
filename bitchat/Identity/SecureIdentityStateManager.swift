@@ -1061,6 +1061,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
     static let identityStateDidRecoverNotification = Notification.Name("bitchat.identityStateDidRecover")
     static let managerIDUserInfoKey = "managerID"
+
+    private static func postBlockedUsersDidChange() {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+            }
+        }
+    }
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -1110,9 +1120,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.saveIdentityCache(recording: .setNostrBlocked(pubkeyHex: key, isBlocked: isBlocked))
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
 
@@ -1153,9 +1161,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.saveIdentityCache(recording: .setAssociatedNostrBlock(fingerprint: fingerprint, nostrPubkeyHex: key))
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
     

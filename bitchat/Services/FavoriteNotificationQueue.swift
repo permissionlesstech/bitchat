@@ -173,6 +173,19 @@ final class FavoriteNotificationQueue {
         return (preservedNpub, preservedCustomPayload)
     }
 
+    func pruneBlockedRecipients() {
+        guard !pending.isEmpty, let isRecipientBlocked else { return }
+        for (storedPeerID, entry) in Array(pending) {
+            let liveNpub = routes.nostrTransport?.favoriteNotificationNpub(for: storedPeerID)
+            let candidateNpubs = [liveNpub, entry.cachedNostrNpub].compactMap { $0 }
+            let blocked = isRecipientBlocked(storedPeerID, nil)
+                || candidateNpubs.contains(where: { isRecipientBlocked(storedPeerID, $0) })
+            if blocked {
+                cancel(for: storedPeerID)
+            }
+        }
+    }
+
     func flush(for peerID: PeerID? = nil) {
         guard !pending.isEmpty else { return }
         let currentSenderPubkeyHex = routes.nostrTransport?.currentFavoriteNotificationSenderPubkeyHex()

@@ -726,6 +726,57 @@ struct UnifiedPeerServiceTests {
         }
     }
 
+    @Test("toggleFavorite rejects connected BLE peers whose bound Nostr pubkey is blocked and leaks zero controls")
+    @MainActor
+    func toggleFavorite_rejectsNostrBlockedContactOverBLE() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let blockedNostr = try NostrIdentity.generate()
+            let noiseKey = Data(repeating: 0x3E, count: 32)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let fullPeerID = PeerID(hexData: noiseKey)
+            let transport = MockTransport()
+            transport.connectedPeers.insert(shortPeerID)
+            let identity = TestIdentityManager()
+            let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+            routeStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: blockedNostr.publicKeyHex,
+                nickname: "nostr-blocked-ble-peer"
+            )
+            identity.setNostrBlocked(blockedNostr.publicKeyHex, isBlocked: true)
+
+            let router = MessageRouter(transports: [transport])
+            let service = UnifiedPeerService(
+                meshService: transport,
+                identityManager: identity
+            )
+            service.messageRouter = router
+            service.configureNostrPeerRouteStore(routeStore)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            let snapshots = [TransportPeerSnapshot(
+                peerID: shortPeerID,
+                nickname: "nostr-blocked-ble-peer",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            // Even though buildPeerFromMesh strips peer.nostrPublicKey when contactBlocked,
+            // toggleFavorite must refuse the mutation and emit zero BLE favorite notifications.
+            let peer = try #require(service.getPeer(by: shortPeerID))
+            #expect(peer.nostrPublicKey == nil)
+            #expect(!service.toggleFavorite(shortPeerID))
+            #expect(!service.toggleFavorite(fullPeerID))
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(transport.sentFavoriteNotifications.isEmpty)
+        }
+    }
+
     @Test @MainActor
     func isBlocked_resolvesUncachedNoiseKeyAndShortPeerID() async {
         let transport = MockTransport()
