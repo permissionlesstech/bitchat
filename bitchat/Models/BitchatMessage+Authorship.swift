@@ -27,8 +27,9 @@ extension BitchatMessage {
     /// - A `system` row is never mine, although local DM system lines carry
     ///   my mesh peer ID.
     /// - A row without a sender ID (public system lines) is not mine.
-    /// - A geochat row (`nostr:` + 8 hex) is mine when it carries the ID of my
-    ///   identity for the location channel on screen, `myGeoChatPeerID`.
+    /// - A geochat row (`nostr:` + the sender's whole key) is mine when it
+    ///   carries the ID of my identity for the location channel on screen,
+    ///   `myGeoChatPeerID`.
     /// - Every other row I write carries my mesh peer ID, `myPeerID`: mesh
     ///   public text and its echoes, mesh and geo DMs, group messages, media.
     ///
