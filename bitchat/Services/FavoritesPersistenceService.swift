@@ -1,3 +1,4 @@
+import BitNostrCore
 import BitLogger
 import BitFoundation
 import Foundation
@@ -13,6 +14,11 @@ import UIKit
 final class FavoritesPersistenceService {
 
     static let expectedNoiseKeyLength = 32
+    private nonisolated static let peerPublicKeyUserInfoKey = "peerPublicKey"
+
+    nonisolated static func peerPublicKey(from notification: Notification) -> Data? {
+        notification.userInfo?[peerPublicKeyUserInfoKey] as? Data
+    }
     
     struct FavoriteRelationship: Codable {
         let peerNoisePublicKey: Data
@@ -284,7 +290,7 @@ final class FavoritesPersistenceService {
         }
         favorites = merged
         saveFavorites()
-        NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+        postFavoriteStatusChanged()
     }
     
     /// Add or update a favorite
@@ -323,11 +329,7 @@ final class FavoritesPersistenceService {
         saveFavorites()
         
         // Notify observers
-        NotificationCenter.default.post(
-            name: .favoriteStatusChanged,
-            object: nil,
-            userInfo: ["peerPublicKey": peerNoisePublicKey]
-        )
+        postFavoriteStatusChanged(peerNoisePublicKey: peerNoisePublicKey)
         return true
     }
 
@@ -365,11 +367,7 @@ final class FavoritesPersistenceService {
         SecureLogger.info("💕 Establishing mutual favorite: \(relationship.peerNickname) (\(peerNoisePublicKey.hexEncodedString()))", category: .session)
         saveFavorites()
 
-        NotificationCenter.default.post(
-            name: .favoriteStatusChanged,
-            object: nil,
-            userInfo: ["peerPublicKey": peerNoisePublicKey]
-        )
+        postFavoriteStatusChanged(peerNoisePublicKey: peerNoisePublicKey)
         return true
     }
     
@@ -389,11 +387,7 @@ final class FavoritesPersistenceService {
         saveFavorites()
         
         // Notify observers
-        NotificationCenter.default.post(
-            name: .favoriteStatusChanged,
-            object: nil,
-            userInfo: ["peerPublicKey": peerNoisePublicKey]
-        )
+        postFavoriteStatusChanged(peerNoisePublicKey: peerNoisePublicKey)
     }
 
     /// Clears the entire favorite relationship for a peer (both `isFavorite`
@@ -410,11 +404,7 @@ final class FavoritesPersistenceService {
         SecureLogger.info("⭐️ Clearing favorite relationship: \(existing.peerNickname) (\(peerNoisePublicKey.hexEncodedString()))", category: .session)
         saveFavorites()
 
-        NotificationCenter.default.post(
-            name: .favoriteStatusChanged,
-            object: nil,
-            userInfo: ["peerPublicKey": peerNoisePublicKey]
-        )
+        postFavoriteStatusChanged(peerNoisePublicKey: peerNoisePublicKey)
     }
     
     /// Update when we learn a peer favorited/unfavorited us
@@ -461,11 +451,7 @@ final class FavoritesPersistenceService {
         saveFavorites()
         
         // Notify observers
-        NotificationCenter.default.post(
-            name: .favoriteStatusChanged,
-            object: nil,
-            userInfo: ["peerPublicKey": peerNoisePublicKey]
-        )
+        postFavoriteStatusChanged(peerNoisePublicKey: peerNoisePublicKey)
     }
 
     private static func applyAddFavorite(
@@ -603,7 +589,7 @@ final class FavoritesPersistenceService {
         )
         
         // Post notification for UI update
-        NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+        postFavoriteStatusChanged()
     }
 
     /// Re-attempts loading favorites from Keychain after a locked-boot
@@ -624,7 +610,7 @@ final class FavoritesPersistenceService {
             deferredMutations.removeAll()
             if hadDeferredMutations {
                 saveFavorites()
-                NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+                postFavoriteStatusChanged()
             }
             return
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
@@ -686,7 +672,7 @@ final class FavoritesPersistenceService {
         if needsCleanup || !pendingMutations.isEmpty {
             saveFavorites()
         }
-        NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+        postFavoriteStatusChanged()
         SecureLogger.info("✅ Recovered \(merged.count) favorite relationship(s) after unlock", category: .session)
     }
     
@@ -743,7 +729,7 @@ final class FavoritesPersistenceService {
         favorites = loaded
         if needsCleanup {
             saveFavorites()
-            NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+            postFavoriteStatusChanged()
         }
     }
 
@@ -812,10 +798,19 @@ final class FavoritesPersistenceService {
             lastUpdated: newer.lastUpdated
         )
     }
+    private func postFavoriteStatusChanged(peerNoisePublicKey: Data? = nil) {
+        let userInfo = peerNoisePublicKey.map { [Self.peerPublicKeyUserInfoKey: $0] }
+        NotificationCenter.default.post(
+            name: .favoriteStatusChanged,
+            object: nil,
+            userInfo: userInfo
+        )
+    }
 }
 
 // MARK: - Notification Names
 
 extension Notification.Name {
     static let favoriteStatusChanged = Notification.Name("FavoriteStatusChanged")
+    static let peerStatusUpdated = Notification.Name("peerStatusUpdated")
 }
