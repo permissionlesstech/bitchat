@@ -189,16 +189,13 @@ final class FavoritesPersistenceService {
         favoriteByFingerprint[fingerprint]
     }
 
-    private func rebuildNostrKeyIndex() {
-        var index: [String: Data] = [:]
-        index.reserveCapacity(favorites.count * 2)
-        var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
-        byFingerprint.reserveCapacity(favorites.count)
-        var byShortPeerID: [PeerID: FavoriteRelationship] = [:]
-        byShortPeerID.reserveCapacity(favorites.count)
-        // Sort deterministically so mutual favorites and newer updates win
-        // consistently if two records ever share a Nostr key.
-        let ordered = favorites.sorted { lhs, rhs in
+    /// Favorites in the order that decides who owns a Nostr key when two
+    /// records share it: the last one wins. Mutual favorites and newer updates
+    /// come last.
+    static func inNostrKeyOwnerOrder(
+        _ favorites: [Data: FavoriteRelationship]
+    ) -> [(key: Data, value: FavoriteRelationship)] {
+        favorites.sorted { lhs, rhs in
             if lhs.value.isMutual != rhs.value.isMutual {
                 return !lhs.value.isMutual && rhs.value.isMutual
             }
@@ -207,7 +204,16 @@ final class FavoritesPersistenceService {
             }
             return lhs.key.hexEncodedString() < rhs.key.hexEncodedString()
         }
-        for (noiseKey, relationship) in ordered {
+    }
+
+    private func rebuildNostrKeyIndex() {
+        var index: [String: Data] = [:]
+        index.reserveCapacity(favorites.count * 2)
+        var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
+        byFingerprint.reserveCapacity(favorites.count)
+        var byShortPeerID: [PeerID: FavoriteRelationship] = [:]
+        byShortPeerID.reserveCapacity(favorites.count)
+        for (noiseKey, relationship) in Self.inNostrKeyOwnerOrder(favorites) {
             let fp = noiseKey.sha256Fingerprint()
             byFingerprint[fp] = (noiseKey, relationship)
             if fp.count >= 16 {

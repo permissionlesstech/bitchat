@@ -234,12 +234,14 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
+        guard !identityManager.isBlocked(fingerprint: fingerprint) else { return nil }
         if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
-           entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey {
+           entry.relationship.isMutual,
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
             return PeerID(hexData: entry.noiseKey)
         }
         if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
-           !identityManager.isBlocked(fingerprint: fingerprint),
            !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
             return PeerID(hexData: route.peerNoisePublicKey)
         }
@@ -254,12 +256,14 @@ extension ChatViewModel: ChatGroupContext {
         if fingerprint == myNoiseFingerprint() {
             return myNostrPubkeyHex()
         }
+        guard !identityManager.isBlocked(fingerprint: fingerprint) else { return nil }
         // Prefer mutual favorites, then verified mutual-DM contact routes, then
         // explicitly added favorites (`isFavorite == true`, never unsolicited
         // one-sided `theyFavoritedUs` entries).
         var fallbackHex: String?
         if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
-           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey) {
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
             if entry.relationship.isMutual {
                 return hex
             }
@@ -268,7 +272,6 @@ extension ChatViewModel: ChatGroupContext {
             }
         }
         if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
-           !identityManager.isBlocked(fingerprint: fingerprint),
            !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
             return route.nostrPubkeyHex
         }
