@@ -812,6 +812,13 @@ final class PrivateConversationModel {
         )
         .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
+
         notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -1052,6 +1059,12 @@ final class PrivateConversationModel {
             return .meshReachable
         }
         let favorite = favoriteStatus(for: headerPeerID)
+        let isFavoriteBlocked = favorite.map {
+            chatViewModel.isNoiseContactBlockedForNostr(noiseKey: $0.peerNoisePublicKey, fingerprint: nil)
+        } ?? false
+        if isFavoriteBlocked || chatViewModel.isPeerBlocked(headerPeerID) {
+            return .offline
+        }
         let hasFavoriteNostr = (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
         if hasFavoriteNostr || chatViewModel.hasDirectNostrRoute(for: headerPeerID) {
             return nostrRelaysUp ? .nostrAvailable : .nostrQueued

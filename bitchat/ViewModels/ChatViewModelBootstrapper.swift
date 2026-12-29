@@ -33,7 +33,11 @@ struct ChatViewModelServiceBundle {
             weak var value: Transport?
         }
         let meshBox = WeakTransportBox(value: meshService)
-        let nostrTransport = nostrTransport ?? NostrTransport(keychain: keychain, idBridge: idBridge)
+        let nostrTransport = nostrTransport ?? NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager
+        )
         nostrTransport.senderPeerIDProvider = {
             meshBox.value?.myPeerID ?? PeerID(str: "")
         }
@@ -302,6 +306,9 @@ extension ChatViewModelBootstrapper {
         }
         .store(in: &viewModel.observations)
 
+        Self.subscribeBlockedUsersChanges(for: viewModel)
+            .store(in: &viewModel.cancellables)
+
         // The identity store saves keys only for peers that favorites, groups
         // or private chats refer to, so it follows those stores.
         ObservationToken.observe({ [weak viewModel] in
@@ -330,6 +337,25 @@ extension ChatViewModelBootstrapper {
 
         Self.subscribeIdentityStateRecovery(for: viewModel)
             .store(in: &viewModel.cancellables)
+    }
+
+    private nonisolated static func subscribeBlockedUsersChanges(
+        for viewModel: ChatViewModel
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        guard let viewModel, !viewModel.isPanicResetting else { return }
+                        viewModel.syncDirectNostrRoutes()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        guard let viewModel, !viewModel.isPanicResetting else { return }
+                        viewModel.syncDirectNostrRoutes()
+                    }
+                }
+            }
     }
 
     private nonisolated static func subscribeIdentityStateRecovery(
