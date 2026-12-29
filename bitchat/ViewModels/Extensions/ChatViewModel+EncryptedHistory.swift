@@ -29,7 +29,7 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            pendingPushHandoffAckIDs: persistedPendingDeliveryAckIDs,
             synchronous: true
         )
     }
@@ -165,6 +165,7 @@ extension ChatViewModel {
         defer {
             isRestoringPersistedHistory = false
             scheduleNextExpirationSweep(now: now)
+            requeueRestoredDeliveryAcks(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
             } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer || didApplyDeferredReceipts) {
@@ -281,7 +282,7 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
+            pendingPushHandoffAckIDs: persistedPendingDeliveryAckIDs
         )
     }
 
@@ -304,7 +305,7 @@ extension ChatViewModel {
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.persistedScopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
+                pendingPushHandoffAckIDs: self.persistedPendingDeliveryAckIDs
             )
             self.historyPersistTask = nil
         }
