@@ -9,10 +9,11 @@ import Testing
 ///
 /// and never the reverse. `onEngine` is the single place allowed to
 /// sync-enter the engine — it carries the debug trap that catches a
-/// bleQueue caller before it can pair with `readLinkState` into an ABBA
-/// deadlock (the class of the July 9 field freeze). A raw
-/// `messageQueue.sync` bypasses that trap, and a `DispatchQueue.main.sync`
-/// from transport code completes a cycle with the main actor's sync reads.
+/// bleQueue caller before it can pair with an engine wait for bleQueue (an
+/// accepted send) into an ABBA deadlock (the class of the July 9 field
+/// freeze). A raw `messageQueue.sync` bypasses that trap, and a
+/// `DispatchQueue.main.sync` from transport code completes a cycle with the
+/// main actor's sync reads.
 ///
 /// Waive a line with `queue-contract-ok:` plus a reason.
 struct BLEQueueContractTests {
@@ -83,9 +84,42 @@ struct BLEQueueContractTests {
         #expect(hits.isEmpty, "Engine delays must use BLEEngineScheduling so tests can drive protocol deadlines with a manual clock: \(hits)")
     }
 
+    /// CoreBluetooth can block bleQueue for 10 seconds or more, and then each
+    /// caller that waits for the queue is blocked too. Link state needs no
+    /// wait: `readLinkState` reads a lock-backed copy.
+    @Test func everyWaitForBleQueueStatesItsReason() throws {
+        let hits = try offenders(matching: "bleQueue.sync(") + offenders(matching: "bleQueue.sync {")
+        #expect(hits.isEmpty, "A blocked bleQueue blocks each caller that waits for it; read link state through readLinkState or use async (or waive with a reason): \(hits)")
+    }
+
+    /// Files that may name the physical types: the link layer, the radio
+    /// controller that it owns, and the file that defines the notification
+    /// buffer. Every other file is scanned, so a new or renamed engine file
+    /// cannot leave the scan by accident.
+    private static func isPhysicalLayerFile(_ name: String) -> Bool {
+        name.hasPrefix("BLELinkLayer")
+            || name == "BLERadioController.swift"
+            || name == "BLEOutboundNotificationBuffer.swift"
+    }
+
     @Test func coreBluetoothDelegatesAndPhysicalBuffersStayConfinedToBLELinkLayer() throws {
-        let lines = try Self.bleLines().filter { $0.file.hasPrefix("BLEService") && !$0.waived }
-        let forbiddenTokens = [
+        let lines = try Self.bleLines().filter { !Self.isPhysicalLayerFile($0.file) && !$0.waived }
+        // Swift cannot make these members private, because the central-role and
+        // peripheral-role extensions live in their own files.
+        let bleQueueOwnedMembers = [
+            "linkStateStore",
+            "centralManager",
+            "peripheralManager",
+            "characteristic",
+            "pendingNotifications",
+            "pendingWriteBuffers",
+            "pendingPeripheralWrites",
+            "subscriptionAnnounceLimiter",
+            "radio"
+        ]
+        let forbiddenTokens = bleQueueOwnedMembers.map { "linkLayer.\($0)" } + [
+            ".writeValue(",
+            "onSubscribedCentrals:",
             "CBCentralManagerDelegate",
             "CBPeripheralDelegate",
             "CBPeripheralManagerDelegate",

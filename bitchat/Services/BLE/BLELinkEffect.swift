@@ -14,8 +14,11 @@ import BitFoundation
 import Foundation
 
 /// Downward physical commands issued by the mesh engine and executed on
-/// `BLELinkLayer`'s dedicated `bleQueue`. CoreBluetooth handles and physical
-/// write/notification buffers never leak outside `BLELinkLayer`.
+/// `BLELinkLayer`'s dedicated `bleQueue`. The CoreBluetooth managers and the
+/// write/notification buffers never leave `BLELinkLayer`. Peripheral, central
+/// and characteristic handles do cross this port: the engine gets them from
+/// link snapshots and passes them back, but must not call methods on them that
+/// change a link.
 enum BLELinkEffect: @unchecked Sendable {
     case writePeripheral(
         data: Data,
