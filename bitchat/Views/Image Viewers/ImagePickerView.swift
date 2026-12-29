@@ -65,7 +65,6 @@ struct ImagePickerView: UIViewControllerRepresentable {
     }
 }
 
-@available(iOS 17, *)
 #Preview {
     @Previewable @State var isPresented = true
     @Previewable @State var selectedImage: UIImage?

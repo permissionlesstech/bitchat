@@ -15,10 +15,11 @@
 import AVFoundation
 import BitFoundation
 import BitLogger
-import Combine
+import Observation
 import SwiftUI
 
 struct EncryptedRemoteMediaMessageView: View {
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.openImagePreview) private var openImagePreview
@@ -123,16 +124,16 @@ struct EncryptedRemoteMediaMessageView: View {
                 || model.groupStore.isLocallyParticipated(groupID: group.groupID) {
                 return true
             }
-            if FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
+            if viewServices.favoritesPersistenceService.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
                 return true
             }
             return false
         }
         if let noiseKey = peer.noiseKey,
-           FavoritesPersistenceService.shared.isFavorite(noiseKey) {
+           viewServices.favoritesPersistenceService.isFavorite(noiseKey) {
             return true
         }
-        if FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
+        if viewServices.favoritesPersistenceService.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
             return true
         }
         if let header = privateConversationModel?.selectedHeaderState,
@@ -192,7 +193,11 @@ struct EncryptedRemoteMediaMessageView: View {
                         }
                         Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(verbatim: "[\(message.formattedTimestamp)]")
+                            .bitchatFont(size: 10)
+                            .foregroundColor(Color.gray.opacity(0.7))
+                            .fixedSize()
+                        Spacer(minLength: 4)
                         if showsDeliveryStatus {
                             MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
                         }
@@ -477,7 +482,7 @@ struct EncryptedRemoteMediaMessageView: View {
             }
         }
         do {
-            let (plaintext, cachedURL) = try await BlossomMediaService.shared.downloadAndDecryptData(
+            let (plaintext, cachedURL) = try await viewServices.blossomMediaService.downloadAndDecryptData(
                 descriptor,
                 allowDiskCache: !ramOnly,
                 mayWriteDisk: { !isRAMOnlyConversation }
@@ -509,21 +514,22 @@ struct EncryptedRemoteMediaMessageView: View {
     }
 }
 
+@Observable
 @MainActor
-final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, ExclusivePlayback {
-    @Published private(set) var isPlaying = false
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var progress: Double = 0
+final class EphemeralDataAudioPlayer: NSObject, AVAudioPlayerDelegate, ExclusivePlayback {
+    private(set) var isPlaying = false
+    private(set) var duration: TimeInterval = 0
+    private(set) var progress: Double = 0
 
     /// Internal lifecycle visibility for deterministic session-acquisition tests.
     var isPlaybackStartPending: Bool { playbackSession.isPending }
 
-    private nonisolated(unsafe) var player: AVAudioPlayer?
-    private nonisolated(unsafe) var timer: Timer?
-    private let playbackSession: VoiceNotePlaybackSession
-    private let exclusivity: VoiceNotePlaybackCoordinator
-    private var data: Data
-    private(set) var wipedByPanic = false
+    @ObservationIgnored private nonisolated(unsafe) var player: AVAudioPlayer?
+    @ObservationIgnored private nonisolated(unsafe) var timer: Timer?
+    @ObservationIgnored private let playbackSession: VoiceNotePlaybackSession
+    @ObservationIgnored private let exclusivity: VoiceNotePlaybackCoordinator
+    @ObservationIgnored private var data: Data
+    @ObservationIgnored private(set) var wipedByPanic = false
 
     init(
         data: Data,
@@ -693,18 +699,22 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
 }
 
 private struct EphemeralDataVoiceNoteView: View {
+    let data: Data
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
-    @StateObject private var player: EphemeralDataAudioPlayer
+    @State private var player: EphemeralDataAudioPlayer?
 
-    init(data: Data) {
-        _player = StateObject(wrappedValue: EphemeralDataAudioPlayer(data: data))
+    private func ensurePlayer() -> EphemeralDataAudioPlayer {
+        if let player { return player }
+        let created = EphemeralDataAudioPlayer(data: data)
+        player = created
+        return created
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            Button(action: player.toggle) {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+            Button(action: { ensurePlayer().toggle() }) {
+                Image(systemName: (player?.isPlaying ?? false) ? "pause.fill" : "play.fill")
                     .foregroundColor(.white)
                     .frame(width: 36, height: 36)
                     .background(Circle().fill(palette.accent))
@@ -713,13 +723,13 @@ private struct EphemeralDataVoiceNoteView: View {
 
             WaveformView(
                 samples: Array(repeating: 0.25, count: 64),
-                playbackProgress: player.progress,
+                playbackProgress: player?.progress ?? 0,
                 sendProgress: nil,
                 onSeek: { _ in },
                 isInteractive: false
             )
 
-            Text(player.formattedLabel)
+            Text(player?.formattedLabel ?? "--:--")
                 .bitchatFont(size: 13)
                 .foregroundColor(palette.secondary)
         }
@@ -733,10 +743,10 @@ private struct EphemeralDataVoiceNoteView: View {
                 .stroke(colorScheme == .dark ? palette.accent.opacity(0.3) : palette.accent.opacity(0.2), lineWidth: 1)
         )
         .task {
-            await player.loadDurationIfNeeded()
+            await ensurePlayer().loadDurationIfNeeded()
         }
         .onDisappear {
-            player.stop()
+            player?.stop()
         }
     }
 }

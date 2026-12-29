@@ -1684,4 +1684,27 @@ struct ConversationStoreTests {
         #expect(publicModel.messages.map(\.id) == ["pub-2"])
         #expect(privateModel.messages(for: peerID).map(\.id) == ["dm-2"])
     }
+
+    @Test("migrateConversation preserves higher delivery status on overlapping message IDs without downgrading")
+    @MainActor
+    func migrationPreservesHigherDeliveryStatusOnDuplicateIDs() {
+        let store = ConversationStore()
+        let source = makeDirectConversationID("stable-source")
+        let destination = makeDirectConversationID("short-dest")
+        let readAt = Date(timeIntervalSince1970: 100)
+
+        // Source has `.read` while destination still has `.sent` for "m1".
+        store.append(makeMessage(id: "m1", timestamp: 10, isPrivate: true, deliveryStatus: .read(by: "lulu", at: readAt)), to: source)
+        store.append(makeMessage(id: "m1", timestamp: 10, isPrivate: true, deliveryStatus: .sent), to: destination)
+
+        // Source has `.sent` while destination already has `.read` for "m2" (must not downgrade).
+        store.append(makeMessage(id: "m2", timestamp: 20, isPrivate: true, deliveryStatus: .sent), to: source)
+        store.append(makeMessage(id: "m2", timestamp: 20, isPrivate: true, deliveryStatus: .read(by: "lulu", at: readAt)), to: destination)
+
+        store.migrateConversation(from: source, to: destination)
+
+        let migrated = store.conversation(for: destination)
+        #expect(migrated.message(withID: "m1")?.deliveryStatus == .read(by: "lulu", at: readAt))
+        #expect(migrated.message(withID: "m2")?.deliveryStatus == .read(by: "lulu", at: readAt))
+    }
 }
