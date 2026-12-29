@@ -1,13 +1,13 @@
 import CoreFoundation
 import Foundation
-import os
+import Synchronization
 
 // MARK: - Message Deduplicator (shared)
 
 /// Thread-safe deduplicator with bounded eviction and time-based expiry.
 /// Used for both message ID deduplication (network layer) and content key deduplication (UI layer).
-final class MessageDeduplicator {
-    private let cacheLock: OSAllocatedUnfairLock<BoundedCache<String, Void>>
+final class MessageDeduplicator: Sendable {
+    private let cacheLock: Mutex<BoundedCache<String, Void>>
 
     /// Initialize with default config from TransportConfig
     convenience init() {
@@ -19,8 +19,8 @@ final class MessageDeduplicator {
 
     /// Initialize with custom config for content deduplication
     init(maxAge: TimeInterval, maxCount: Int) {
-        self.cacheLock = OSAllocatedUnfairLock(
-            initialState: BoundedCache(capacity: max(1, maxCount), ttl: maxAge)
+        self.cacheLock = Mutex(
+            BoundedCache(capacity: max(1, maxCount), ttl: maxAge)
         )
     }
 

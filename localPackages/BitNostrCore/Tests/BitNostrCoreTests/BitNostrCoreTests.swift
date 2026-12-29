@@ -1,6 +1,7 @@
 import BitNostrCore
 import BitSecp256k1
 import Compression
+import CryptoKit
 import Foundation
 import Testing
 
@@ -131,5 +132,55 @@ struct BitNostrCoreTests {
         framed.append(compressed)
         let inflated = EmbeddedBitChatCodec.decompressEmbeddedPayload(framed[...], version: 1, maxDecompressedBytes: 512)
         #expect(inflated == raw)
+    }
+
+    @Test("SealedEnvelopeCodec roundtrips raw, magic+AAD, and legacy empty-AAD fallback")
+    func sealedEnvelopeCodecRoundtrip() throws {
+        struct Record: Codable, Equatable {
+            let id: String
+            let value: Int
+        }
+        let key = SymmetricKey(size: .bits256)
+        let magic = Data("TEST".utf8)
+        let aad = Data("domain-aad-v1".utf8)
+        let record = Record(id: "r1", value: 42)
+
+        // Magic + AAD roundtrip
+        let sealedWithMagic = try SealedEnvelopeCodec.sealJSON(record, using: key, magic: magic, aad: aad)
+        #expect(sealedWithMagic.starts(with: magic))
+        let decoded = try SealedEnvelopeCodec.openJSON(Record.self, from: sealedWithMagic, using: key, magic: magic, aad: aad)
+        #expect(decoded == record)
+
+        // Wrong magic fails
+        #expect(throws: Error.self) {
+            _ = try SealedEnvelopeCodec.openJSON(Record.self, from: sealedWithMagic, using: key, magic: Data("NOPE".utf8), aad: aad)
+        }
+
+        // Wrong AAD fails when fallback disabled
+        #expect(throws: Error.self) {
+            _ = try SealedEnvelopeCodec.openJSON(Record.self, from: sealedWithMagic, using: key, magic: magic, aad: Data("other".utf8))
+        }
+
+        // Pre-AAD legacy file succeeds when fallbackToEmptyAAD is enabled
+        let legacyRaw = try SealedEnvelopeCodec.sealJSON(record, using: key)
+        let migrated = try SealedEnvelopeCodec.openJSON(
+            Record.self,
+            from: legacyRaw,
+            using: key,
+            aad: aad,
+            fallbackToEmptyAAD: true
+        )
+        #expect(migrated == record)
+
+        // Pre-AAD legacy file rejected when fallbackToEmptyAAD is false
+        #expect(throws: Error.self) {
+            _ = try SealedEnvelopeCodec.openJSON(
+                Record.self,
+                from: legacyRaw,
+                using: key,
+                aad: aad,
+                fallbackToEmptyAAD: false
+            )
+        }
     }
 }
