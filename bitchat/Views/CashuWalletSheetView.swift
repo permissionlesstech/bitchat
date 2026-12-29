@@ -11,13 +11,14 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Observation
 import SwiftUI
 
 struct CashuWalletSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var wallet: CashuWalletStore
-    @StateObject private var controller = ActionCoordinator()
+    private let wallet: CashuWalletStore
+    @State private var controller = ActionCoordinator()
 
     let onSendTokenToActiveChat: ((String) -> Void)?
 
@@ -26,7 +27,7 @@ struct CashuWalletSheetView: View {
         wallet: CashuWalletStore,
         onSendTokenToActiveChat: ((String) -> Void)? = nil
     ) {
-        _wallet = ObservedObject(wrappedValue: wallet)
+        self.wallet = wallet
         self.onSendTokenToActiveChat = onSendTokenToActiveChat
     }
 
@@ -442,27 +443,28 @@ struct CashuWalletSheetView: View {
     }
 
     /// Owns wallet sheet action state and fences in-flight sends against dismissal and re-entry.
+    @Observable
     @MainActor
-    final class ActionCoordinator: ObservableObject {
+    final class ActionCoordinator {
         struct PendingUntrustedMintClaim: Equatable {
             let rawToken: String
             let mintURLs: [String]
         }
 
-        @Published var receiveTokenInput = ""
-        @Published var sendAmountInput = ""
-        @Published var sendMemoInput = ""
-        @Published private(set) var generatedToken: String?
-        @Published private(set) var statusBanner: String?
-        @Published private(set) var errorBanner: String?
-        @Published private(set) var pendingUntrustedMintClaim: PendingUntrustedMintClaim?
-        @Published private(set) var isBusy = false
-        private(set) var isPresented = true
+        var receiveTokenInput = ""
+        var sendAmountInput = ""
+        var sendMemoInput = ""
+        private(set) var generatedToken: String?
+        private(set) var statusBanner: String?
+        private(set) var errorBanner: String?
+        private(set) var pendingUntrustedMintClaim: PendingUntrustedMintClaim?
+        private(set) var isBusy = false
+        @ObservationIgnored private(set) var isPresented = true
 
-        var copyToClipboard: (String) -> Void = { ClipboardHelper.copy($0) }
+        @ObservationIgnored var copyToClipboard: (String) -> Void = { ClipboardHelper.copy($0) }
 
-        private var activeActionID: UUID?
-        private var activeSendActionID: UUID?
+        @ObservationIgnored private var activeActionID: UUID?
+        @ObservationIgnored private var activeSendActionID: UUID?
 
         private static var copiedBannerText: String {
             String(

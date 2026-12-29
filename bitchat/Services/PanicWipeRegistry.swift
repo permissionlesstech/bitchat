@@ -11,6 +11,7 @@
 
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Ordered execution phases drained synchronously during a panic wipe.
 enum PanicWipePhase: Int, Comparable, Sendable {
@@ -56,17 +57,24 @@ final class PanicWipeRegistry: @unchecked Sendable {
         defaultParticipantsProvider: PanicWipeRegistry.builtInParticipants
     )
 
-    private struct WeakEntry {
+    private struct ParticipantBox: @unchecked Sendable {
+        let participant: any PanicWipeable
+    }
+
+    private struct WeakEntry: @unchecked Sendable {
         let phase: PanicWipePhase
         let order: UInt64
         weak var participant: (any PanicWipeable)?
     }
 
-    private let lock = NSLock()
-    /// Keyed by object, not by `panicWipeID`: two stores that share an ID by
-    /// mistake must both be wiped.
-    private var entries: [ObjectIdentifier: WeakEntry] = [:]
-    private var nextOrder: UInt64 = 0
+    private struct State: Sendable {
+        /// Keyed by object, not by `panicWipeID`: two stores that share an ID by
+        /// mistake must both be wiped.
+        var entries: [ObjectIdentifier: WeakEntry] = [:]
+        var nextOrder: UInt64 = 0
+    }
+
+    private let state = Mutex(State())
     private let defaultParticipantsProvider: (@MainActor () -> [any PanicWipeable])?
 
     init(defaultParticipantsProvider: (@MainActor () -> [any PanicWipeable])? = nil) {
@@ -79,18 +87,19 @@ final class PanicWipeRegistry: @unchecked Sendable {
     func register(_ participant: any PanicWipeable) {
         let id = ObjectIdentifier(participant)
         let phase = participant.panicWipePhase
-        lock.lock()
-        defer { lock.unlock() }
-        // Pruned first, because a new object can reuse a deallocated one's address.
-        entries = entries.filter { $0.value.participant != nil }
-        guard entries[id] == nil else { return }
-        let order = nextOrder
-        nextOrder &+= 1
-        entries[id] = WeakEntry(
-            phase: phase,
-            order: order,
-            participant: participant
-        )
+        let box = ParticipantBox(participant: participant)
+        state.withLock { state in
+            // Pruned first, because a new object can reuse a deallocated one's address.
+            state.entries = state.entries.filter { $0.value.participant != nil }
+            guard state.entries[id] == nil else { return }
+            let order = state.nextOrder
+            state.nextOrder &+= 1
+            state.entries[id] = WeakEntry(
+                phase: phase,
+                order: order,
+                participant: box.participant
+            )
+        }
     }
 
     /// Drains all registered participants deterministically by `PanicWipePhase`
@@ -105,16 +114,15 @@ final class PanicWipeRegistry: @unchecked Sendable {
                 register(participant)
             }
         }
-        let orderedParticipants: [any PanicWipeable] = {
-            lock.lock()
-            defer { lock.unlock() }
-            entries = entries.filter { $0.value.participant != nil }
-            return entries.values
+        let orderedParticipants: [ParticipantBox] = state.withLock { state in
+            state.entries = state.entries.filter { $0.value.participant != nil }
+            return state.entries.values
                 .sorted { ($0.phase, $0.order) < ($1.phase, $1.order) }
-                .compactMap(\.participant)
-        }()
+                .compactMap { $0.participant.map(ParticipantBox.init(participant:)) }
+        }
         var allSucceeded = true
-        for participant in orderedParticipants {
+        for entry in orderedParticipants {
+            let participant = entry.participant
             if !participant.wipeForPanicVerified() {
                 allSucceeded = false
                 SecureLogger.error(

@@ -740,13 +740,22 @@ final class PanicWipeCoverageTests: XCTestCase {
         )
         XCTAssertFalse(sender.courierStore.isEmpty)
 
-        let packetLock = NSLock()
-        var outboundCourierPackets: [BitchatPacket] = []
+        final class OutboundCourierCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [BitchatPacket] = []
+
+            func record(_ packet: BitchatPacket) {
+                guard packet.type == MessageType.courierEnvelope.rawValue else { return }
+                lock.withLock { storage.append(packet) }
+            }
+
+            var count: Int {
+                lock.withLock { storage.count }
+            }
+        }
+        let outboundCourierPackets = OutboundCourierCounter()
         sender._test_onOutboundPacket = { packet in
-            guard packet.type == MessageType.courierEnvelope.rawValue else { return }
-            packetLock.lock()
-            outboundCourierPackets.append(packet)
-            packetLock.unlock()
+            outboundCourierPackets.record(packet)
         }
 
         let sprayPolicyEvaluated = expectation(description: "spray policy evaluated")
@@ -756,7 +765,7 @@ final class PanicWipeCoverageTests: XCTestCase {
             return .favorite
         }
 
-        sender.sprayCourierMail(
+        sender.engine.sprayCourierMail(
             to: peerID,
             noiseKey: peerNoise.getStaticPublicKeyData(),
             isVerifiedPeer: true
@@ -764,9 +773,7 @@ final class PanicWipeCoverageTests: XCTestCase {
         await fulfillment(of: [sprayPolicyEvaluated], timeout: TestConstants.settleTimeout)
         await sender._test_drainPrivateMediaSendPipeline()
 
-        let sentCount = packetLock.withLock {
-            outboundCourierPackets.count
-        }
+        let sentCount = outboundCourierPackets.count
         XCTAssertEqual(sentCount, 0)
     }
 
