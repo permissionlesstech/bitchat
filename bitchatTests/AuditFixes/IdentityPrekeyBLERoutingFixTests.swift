@@ -443,7 +443,7 @@ struct IdentityPrekeyBLERoutingFixTests {
             bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
             bridgeCourier.localVerifiedPeers = { [] }
             bridgeCourier.openSubscription = { _ in }
-            bridgeCourier.closeSubscription = {}
+            bridgeCourier.closeSubscription = { _ in }
             bridgeCourier.scheduleTimer = { _, _ in }
             bridgeCourier.refresh()
             let oldTags = bridgeCourier.myTagsHex
@@ -487,8 +487,10 @@ struct IdentityPrekeyBLERoutingFixTests {
 
             // Verify BridgeCourierService.shared.refresh() updated myTagsHex to the new Noise key.
             let expectedNewTags = Set(
-                CourierEnvelope.candidateTags(noiseStaticKey: newNoise.publicKey.rawRepresentation, around: Date())
-                    .map { $0.hexEncodedString() }
+                BridgeCourierService.watchedDays(around: Date()).map {
+                    CourierEnvelope.recipientTag(noiseStaticKey: newNoise.publicKey.rawRepresentation, epochDay: $0)
+                        .hexEncodedString()
+                }
             )
             #expect(bridgeCourier.myTagsHex == expectedNewTags)
             #expect(bridgeCourier.myTagsHex != oldTags)
