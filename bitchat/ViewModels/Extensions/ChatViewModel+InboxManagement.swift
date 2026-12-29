@@ -331,6 +331,7 @@ extension ChatViewModel {
         content: String,
         senderPubkeyHex: String,
         peerID: PeerID,
+        recipientPubkeyHex: String,
         timestamp: Date,
         isLegacyV2: Bool,
         markAsRead: Bool = true
@@ -346,6 +347,7 @@ extension ChatViewModel {
             content: content,
             senderPubkey: normalizedPubkey,
             convKey: peerID,
+            recipientPubkeyHex: recipientPubkeyHex,
             messageTimestamp: timestamp
         )
         let conversationPeerID = result.conversationPeerID

@@ -40,7 +40,6 @@ enum NotificationServiceProcessor {
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     static let sealedMetadataKey = "pushExt.sealedMetadata"
     static let panicGenerationKey = "pushExt.panicGeneration"
-    static let maxSuppressedRequestIDs = 64
 
     struct SealedExtensionMetadata: Codable, Equatable, Sendable {
         var peerNames: [String: String]

@@ -1775,6 +1775,51 @@ struct ChatViewModelEncryptedHistoryTests {
         }
     }
 
+    @Test("Pending push ACKs follow retained messages across the 257th insert, alias migration and restart")
+    func pushHandoffAckRetentionFollowsThreadAcrossRestart() async throws {
+        let (vm, keychain, url, defaults, suite) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suite)
+        }
+        #expect(await TestHelpers.waitUntil { !vm.encryptedHistoryStore.isLoadInFlight })
+        let account = try NostrIdentity.generate()
+        let peer = PeerID(hexData: Data(repeating: 0x37, count: 32))
+        let alias = peer.toShort()
+        let other = PeerID(nostr_: String(repeating: "9", count: 64))
+        let messages = (0...256).map { index in
+            BitchatMessage(id: "push-\(index)", sender: "Alice", content: "hi", timestamp: Date(),
+                           isRelay: false, isPrivate: true, senderPeerID: alias)
+        }
+        vm.conversations.appendBatch(messages, to: .directPeer(alias))
+        for message in messages {
+            vm.recordPendingPushHandoffAck(PendingPushHandoffAck(
+                threadID: alias.id, messageID: message.id, recipientPubkeyHex: account.publicKeyHex
+            ))
+        }
+        #expect(vm.pendingPushHandoffAcks.count == 257)
+        vm.migratePrivateChat(from: alias, to: peer)
+        // A RAM-only marker must not hitch a ride on another thread's saved ID.
+        vm.encryptedHistoryStore.setTimer(.ephemeral, for: other)
+        vm.conversations.append(messages[0], to: .directPeer(other))
+        vm.recordPendingPushHandoffAck(PendingPushHandoffAck(
+            threadID: other.id, messageID: messages[0].id, recipientPubkeyHex: account.publicKeyHex
+        ))
+        #expect(vm.pendingPushHandoffAcks.count == 258)
+        vm.flushPersistedPrivateHistorySynchronously()
+        let (restored, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d2.removePersistentDomain(forName: s2) }
+        #expect(await TestHelpers.waitUntil { !restored.encryptedHistoryStore.isLoadInFlight })
+        let expected = Set(messages.map {
+            PendingPushHandoffAck(threadID: peer.id, messageID: $0.id, recipientPubkeyHex: account.publicKeyHex)
+        })
+        #expect(restored.pendingPushHandoffAcks == expected)
+
+        vm.conversations.removeConversation(.directPeer(peer))
+        _ = vm.pruneStaleSentReadReceipts()
+        #expect(vm.pendingPushHandoffAcks.map(\.threadID) == [other.id])
+    }
+
     @Test("Pending push-handoff DELIVERED ACK persists across restarts, skips ephemeral chats, and clears after replay")
     func pushHandoffPendingDeliveryAckSurvivesRestartAndClearsAfterReplay() async throws {
         // Cleanup resets the process-wide ACK queue. Reserve it for the
@@ -1801,7 +1846,7 @@ struct ChatViewModelEncryptedHistoryTests {
 
         let sender = try NostrIdentity.generate()
         let ephemeralSender = try NostrIdentity.generate()
-        let recipientIdentity = try NostrIdentity.generate()
+        let recipientIdentity = try #require(vm1.currentNostrIdentity())
         let peerID = PeerID(nostr_: sender.publicKeyHex)
         let ephemeralPeerID = PeerID(nostr_: ephemeralSender.publicKeyHex)
         let now = Date()
@@ -1813,6 +1858,7 @@ struct ChatViewModelEncryptedHistoryTests {
             content: "ram only",
             senderPubkeyHex: ephemeralSender.publicKeyHex,
             peerID: ephemeralPeerID,
+            recipientPubkeyHex: recipientIdentity.publicKeyHex,
             timestamp: now,
             isLegacyV2: false,
             markAsRead: false
@@ -1823,25 +1869,44 @@ struct ChatViewModelEncryptedHistoryTests {
             content: "arrived via push",
             senderPubkeyHex: sender.publicKeyHex,
             peerID: peerID,
+            recipientPubkeyHex: recipientIdentity.publicKeyHex,
             timestamp: now,
             isLegacyV2: false,
             markAsRead: false
         )
-        #expect(vm1.pendingPushHandoffAckIDs == ["push-ephemeral-1", "push-restart-1"])
+        let pending = PendingPushHandoffAck(
+            threadID: peerID.id, messageID: "push-restart-1", recipientPubkeyHex: recipientIdentity.publicKeyHex
+        )
+        #expect(vm1.pendingPushHandoffAcks.count == 2)
 
         // App exits before Nostr relays reconnect.
         vm1.flushPersistedPrivateHistorySynchronously()
         let sealed = try #require(vm1.encryptedHistoryStore.load())
-        #expect(sealed.pendingPushHandoffAckIDs == ["push-restart-1"])
+        #expect(sealed.pendingPushHandoffAcks == [pending])
 
-        // Legacy v1 snapshots without `pendingPushHandoffAckIDs` decode cleanly as empty.
+        // Legacy v1 snapshots without `pendingPushHandoffAcks` decode cleanly as empty.
         var jsonObject = try #require(
             JSONSerialization.jsonObject(with: try JSONEncoder().encode(sealed)) as? [String: Any]
         )
-        jsonObject.removeValue(forKey: "pendingPushHandoffAckIDs")
+        jsonObject.removeValue(forKey: "pendingPushHandoffAcks")
         let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
         let decodedLegacy = try JSONDecoder().decode(EncryptedHistoryStore.Snapshot.self, from: legacyData)
-        #expect(decodedLegacy.pendingPushHandoffAckIDs.isEmpty)
+        #expect(decodedLegacy.pendingPushHandoffAcks.isEmpty)
+
+        // A v2.2.2 ID with one account thread is recoverable on upgrade.
+        jsonObject["pendingPushHandoffAckIDs"] = [pending.messageID]
+        let upgraded = try JSONDecoder().decode(
+            EncryptedHistoryStore.Snapshot.self, from: JSONSerialization.data(withJSONObject: jsonObject)
+        )
+        #expect(upgraded.pendingPushHandoffAcks.map(\.threadID) == [peerID.id])
+        let secondThread = PeerID(nostr_: ephemeralSender.publicKeyHex)
+        var threads = try #require(jsonObject["messagesByPeerID"] as? [String: Any])
+        threads[secondThread.id] = threads[peerID.id]
+        jsonObject["messagesByPeerID"] = threads
+        let ambiguous = try JSONDecoder().decode(
+            EncryptedHistoryStore.Snapshot.self, from: JSONSerialization.data(withJSONObject: jsonObject)
+        )
+        #expect(ambiguous.pendingPushHandoffAcks.isEmpty)
 
         // Cold restart: vm2 restores both the message and its pending DELIVERED ACK marker.
         let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
@@ -1855,10 +1920,10 @@ struct ChatViewModelEncryptedHistoryTests {
             timeout: TestConstants.settleTimeout
         )
         #expect(vm2Restored)
-        #expect(vm2.pendingPushHandoffAckIDs == ["push-restart-1"])
+        #expect(vm2.pendingPushHandoffAcks == [pending])
         // Periodic plain-thread read-receipt pruning must NOT drop live `nostr_` pending push ACKs.
         _ = vm2.pruneSentReadReceipts(keeping: vm2.conversations.directMessageIDs())
-        #expect(vm2.pendingPushHandoffAckIDs == ["push-restart-1"])
+        #expect(vm2.pendingPushHandoffAcks == [pending])
 
         // Relay replay arrives on vm2 with read receipts disabled: must emit DELIVERED once
         // without duplicating the bubble, and clear the persisted pending ACK marker.
@@ -1882,6 +1947,15 @@ struct ChatViewModelEncryptedHistoryTests {
         vm2.geohashNostrTransportStorage = connectedGeoAckTransport
         let packet = PrivateMessagePacket(messageID: "push-restart-1", content: "arrived via push")
         let payload = NoisePayload(type: .privateMessage, data: try #require(packet.encode()))
+        // Even a replay in the same thread under another key must leave
+        // the receiving account's marker untouched.
+        let otherIdentity = try NostrIdentity.generate()
+        vm2.privateConversationCoordinator.handlePrivateMessage(
+            payload, senderPubkey: sender.publicKeyHex, convKey: peerID, id: otherIdentity,
+            messageTimestamp: now, isGeohashDM: true
+        )
+        #expect(!vm2.hasSentGeoDeliveryAck(pending.messageID, fromIdentity: otherIdentity.publicKeyHex))
+        #expect(vm2.pendingPushHandoffAcks == [pending])
         vm2.privateConversationCoordinator.handlePrivateMessage(
             payload,
             senderPubkey: sender.publicKeyHex,
@@ -1892,11 +1966,11 @@ struct ChatViewModelEncryptedHistoryTests {
         )
         #expect(vm2.conversations.conversationsByID[.directPeer(peerID)]?.messages.map(\.id) == ["push-restart-1"])
         #expect(vm2.hasSentGeoDeliveryAck("push-restart-1", fromIdentity: recipientIdentity.publicKeyHex))
-        #expect(vm2.pendingPushHandoffAckIDs.isEmpty)
+        #expect(vm2.pendingPushHandoffAcks.isEmpty)
 
         // Flush after replay and restart again: vm3 must NOT re-emit a redundant DELIVERED ACK.
         vm2.flushPersistedPrivateHistorySynchronously()
-        #expect(vm2.encryptedHistoryStore.load()?.pendingPushHandoffAckIDs == [])
+        #expect(vm2.encryptedHistoryStore.load()?.pendingPushHandoffAcks == [])
 
         let (vm3, _, _, d3, s3) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d3.removePersistentDomain(forName: s3) }
@@ -1909,7 +1983,7 @@ struct ChatViewModelEncryptedHistoryTests {
             timeout: TestConstants.settleTimeout
         )
         #expect(vm3Restored)
-        #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
+        #expect(vm3.pendingPushHandoffAcks.isEmpty)
 
         vm3.privateConversationCoordinator.handlePrivateMessage(
             payload,
@@ -1921,14 +1995,18 @@ struct ChatViewModelEncryptedHistoryTests {
         )
         #expect(!vm3.hasSentGeoDeliveryAck("push-restart-1", fromIdentity: recipientIdentity.publicKeyHex))
 
-        // Restore skips any ID already ACKed in-session, and panic clear wipes pending IDs.
-        _ = vm3.markGeoDeliveryAckSent("push-restart-1", fromIdentity: recipientIdentity.publicKeyHex)
-        vm3.restorePendingPushHandoffAcks(["push-restart-1"], validMessageIDs: ["push-restart-1"])
-        #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
-        vm3.recordPendingPushHandoffAck("push-panic-1")
-        #expect(vm3.pendingPushHandoffAckIDs == ["push-panic-1"])
+        // During async restore only this receiving account's ACK supersedes
+        // the marker, not a location identity's ACK for the same ID.
+        vm3.markGeoDeliveryAckSent(pending.messageID, fromIdentity: otherIdentity.publicKeyHex)
+        vm3.restorePendingPushHandoffAcks(sealed.pendingPushHandoffAcks)
+        #expect(vm3.consumePendingPushHandoffAck(pending))
+        vm3.markGeoDeliveryAckSent(pending.messageID, fromIdentity: recipientIdentity.publicKeyHex)
+        vm3.restorePendingPushHandoffAcks(sealed.pendingPushHandoffAcks)
+        #expect(vm3.pendingPushHandoffAcks.isEmpty)
+        vm3.recordPendingPushHandoffAck(pending)
+        #expect(vm3.pendingPushHandoffAcks == [pending])
         vm3.clearGeoDeliveryAcksForPanic()
-        #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
+        #expect(vm3.pendingPushHandoffAcks.isEmpty)
     }
 
     private func makeGeoDMTestViewModel(

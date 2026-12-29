@@ -621,7 +621,7 @@ final class EncryptedHistoryStore {
         withheldReadReceipts: Set<String> = [],
         scopedReadReceipts: Set<ScopedReadReceipt> = [],
         scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
-        pendingPushHandoffAckIDs: Set<String> = [],
+        pendingPushHandoffAcks: Set<PendingPushHandoffAck> = [],
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -641,7 +641,7 @@ final class EncryptedHistoryStore {
                     withheldReadReceipts: withheldReadReceipts,
                     scopedReadReceipts: scopedReadReceipts,
                     scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-                    pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                    pendingPushHandoffAcks: pendingPushHandoffAcks,
                     now: now
                 )
             }
@@ -667,7 +667,7 @@ final class EncryptedHistoryStore {
                         withheldReadReceipts: withheldReadReceipts,
                         scopedReadReceipts: scopedReadReceipts,
                         scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-                        pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                        pendingPushHandoffAcks: pendingPushHandoffAcks,
                         now: now
                     )
                 }
@@ -684,7 +684,7 @@ final class EncryptedHistoryStore {
                 withheldReadReceipts: withheldReadReceipts,
                 scopedReadReceipts: scopedReadReceipts,
                 scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                pendingPushHandoffAcks: pendingPushHandoffAcks,
                 now: now
             )
             let merged = Self.mergeSnapshots(disk: diskSnapshot, live: liveSnapshot, timers: timers, now: now)
@@ -702,7 +702,7 @@ final class EncryptedHistoryStore {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            pendingPushHandoffAcks: pendingPushHandoffAcks,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)

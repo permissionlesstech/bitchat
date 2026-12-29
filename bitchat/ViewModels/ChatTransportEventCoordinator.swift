@@ -131,10 +131,7 @@ extension ChatViewModel: ChatTransportEventContext {
         // off-mesh and Nostr relays are disconnected cannot emit a DELIVERED
         // ACK yet. Track the message ID so a subsequent live NIP-17 replay
         // emits the owed DELIVERED ACK instead of treating it as already-ACKed.
-        if conversations.directPeerID(forMessageID: messageID) != nil,
-           !sentGeoDeliveryAcks.contains(where: { $0.messageID == messageID }) {
-            recordPendingPushHandoffAck(messageID)
-        }
+        recordOwedDeliveryAck(messageID)
     }
 
     @discardableResult

@@ -15,6 +15,18 @@ final class ComposerDraftModel {
     var messageText = ""
     var replyTarget: MessageReplyTarget?
 
+    /// Only edits coming from the text field signal typing. Loading a saved
+    /// draft also changes messageText, but shouldn't move the reader.
+    private(set) var typingRevision: UInt64 = 0
+    var textFieldText: String {
+        get { messageText }
+        set {
+            guard newValue != messageText else { return }
+            messageText = newValue
+            if !newValue.isEmpty { typingRevision &+= 1 }
+        }
+    }
+
     private var textSelectionStorage: TextSelection?
 
     var textSelection: TextSelection? {

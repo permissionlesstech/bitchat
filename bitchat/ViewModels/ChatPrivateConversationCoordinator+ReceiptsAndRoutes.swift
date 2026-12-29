@@ -230,7 +230,19 @@ extension ChatPrivateConversationCoordinator {
                 continue
             }
             if item.consumesPushHandoffAck {
-                guard context.consumePendingPushHandoffAck(item.messageID) else { continue }
+                guard !item.isGeohashDM, let peer = item.conversationPeerID else { continue }
+                let recipientHex = item.identity.publicKeyHex.lowercased()
+                var aliases = accountConversationAliases(for: peer, accountPubkey: item.senderPubKey)
+                if peer.isGeoDM, let noiseKey = context.favoriteNoiseKey(forNostrPubkey: item.senderPubKey) {
+                    let stablePeer = PeerID(hexData: noiseKey)
+                    aliases.append(contentsOf: [stablePeer, stablePeer.toShort()])
+                }
+                let consumed = aliases.contains { alias in
+                    context.consumePendingPushHandoffAck(PendingPushHandoffAck(
+                        threadID: alias.id, messageID: item.messageID, recipientPubkeyHex: recipientHex
+                    ))
+                }
+                guard consumed else { continue }
             }
             sendDeliveryAckIfNeeded(
                 to: item.messageID,

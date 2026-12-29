@@ -312,9 +312,8 @@ final class AppRouteCoordinator {
         } else {
             threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
         }
-        if models.privateInboxModel.unreadPeerIDs.isEmpty {
-            threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
-        }
+        // Hidden previews share one thread across peers. An empty local
+        // inbox doesn't rule out another peer's push awaiting relay catch-up.
         clearDeliveredNotifications(threads: threads)
     }
 
@@ -347,6 +346,7 @@ final class AppRouteCoordinator {
                 content: content,
                 senderPubkeyHex: senderHex,
                 peerID: targetPeerID,
+                recipientPubkeyHex: currentIdentity.publicKeyHex,
                 timestamp: createdAt,
                 isLegacyV2: handoff.isLegacyV2 ?? true,
                 markAsRead: markAsRead

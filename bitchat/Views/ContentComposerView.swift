@@ -261,7 +261,7 @@ private struct ComposerTextField: View {
 
     var body: some View {
         let text = draftModel.messageText
-        TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
+        TextField("", text: $draftModel.textFieldText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
             .accessibilityIdentifier("bitchat.composer.input")
             .privacyAutocorrectionDisabled(

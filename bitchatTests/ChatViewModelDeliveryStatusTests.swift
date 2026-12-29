@@ -1262,7 +1262,7 @@ struct ChatViewModelDeliveryStatusTests {
             timestamp: Date()
         ))
         #expect(await TestHelpers.waitUntil({ nostrAckCount == 1 }, timeout: TestConstants.settleTimeout))
-        #expect(!vm.hasPendingPushHandoffAck("courier-online-1"))
+        #expect(!vm.pendingPushHandoffAcks.contains { $0.messageID == "courier-online-1" })
 
         // 2. Courier envelope opens while completely offline -> records pending ACK for later NIP-17 replay.
         relaySubject.send(false)
@@ -1274,7 +1274,7 @@ struct ChatViewModelDeliveryStatusTests {
             payload: payload2,
             timestamp: Date()
         ))
-        #expect(vm.hasPendingPushHandoffAck("courier-offline-2"))
+        #expect(vm.pendingPushHandoffAcks.contains { $0.messageID == "courier-offline-2" })
     }
 }
 
