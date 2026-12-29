@@ -41,9 +41,12 @@ There is a **Tor Routing** toggle in Settings, persisted under `networkActivatio
 Turning Tor off is a real change in exposure, not a performance tweak. Every fail-closed guard is conditioned on the preference, so with it off:
 
 - relay WebSockets connect directly, and every relay operator sees the device IP — including relays carrying private messages;
+- a relay that holds the account's inbox subscription sees the outgoing gift wraps and acks arrive from the same IP address, so it can link each one to the account that sent it. With Tor on they leave on a circuit of their own (`giftWrapSend`, and `ownKeyGiftWrapSend` for linked-device copies), apart from the `.nostrDM` circuit that names the account key;
 - Blossom media fetches (still tap-to-load), Cashu mint requests, push webhook registration, and the geo-relay directory fetch also go direct.
 
 The settings UI states this while the toggle is off.
+
+Some separations exist only as separate Tor circuits, so they are lost with Tor off, when every socket comes from one IP address. Courier drop tags are one of them. With Tor on, each UTC day's tags are requested on a circuit of their own, the device's own tag apart from the tags of the peers it watches for, and drops are published on a circuit that asks for nothing (`BridgeCourierService.DropWatch`). With Tor off, a relay can link a device's tags across days and link its drops to the tags it watches.
 
 `GeoRelayDirectory` keys its Tor wait on the *preference*, not on live readiness, and this distinction is load-bearing. With Tor off, waiting for a client that has been shut down would spend the full bootstrap timeout on every refresh and freeze the directory on its cached copy. With Tor on but not ready, the wait must still fail so the fetch is skipped rather than silently leaking the IP.
 
