@@ -230,7 +230,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
-            handleTriBandPeerBlocked(peerID)
+            handleTriBandPeerBlocked(peerID, fingerprint: fingerprint)
         }
         syncDirectNostrRoutes()
         addCommandOutput(
@@ -246,8 +246,8 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func handleTriBandPeerBlocked(_ peerID: PeerID) {
-        let cancelledWiFiTransferIDs = TriBandRadioCoordinator.shared.handlePeerBlocked(peerID)
+    func handleTriBandPeerBlocked(_ peerID: PeerID, fingerprint: String? = nil) {
+        let cancelledWiFiTransferIDs = TriBandRadioCoordinator.shared.handlePeerBlocked(peerID, fingerprint: fingerprint)
         failBlockedWiFiMediaTransfers(cancelledWiFiTransferIDs)
     }
 

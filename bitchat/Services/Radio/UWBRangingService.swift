@@ -695,6 +695,12 @@ final class UWBRangingService {
         }
     }
 
+    func stopCrewRadarSession(for peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        guard sessions[shortPeer]?.purpose == .crewRadar else { return }
+        stopSession(for: shortPeer, notifyPeer: false)
+    }
+
     func handlePeerBlocked(_ peerID: PeerID) {
         let shortPeer = peerID.toShort()
         if authorizedProximityVerifyPeer == shortPeer {

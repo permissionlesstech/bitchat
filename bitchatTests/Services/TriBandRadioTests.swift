@@ -3103,6 +3103,7 @@ struct TriBandRadioCoordinatorTests {
         #expect(!bobFallback)
         #expect(radarStore.activeUWBSample(forFingerprint: bobFP) == nil)
         #expect(radarStore.activeUWBSample(forFingerprint: carolFP)?.distanceMeters == 3.0)
+        #expect(Set(radarStore.activePins(for: groupID).map(\.memberFingerprint)) == [carolFP])
 
         // Verify `BLENoiseSessionQueues.removeTriBandPayloads` strips Tri-Band control payloads
         // for the blocked peer without dropping unrelated peers or non-Tri-Band control messages.

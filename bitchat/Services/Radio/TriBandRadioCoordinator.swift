@@ -228,12 +228,13 @@ final class TriBandRadioCoordinator {
     }
 
     @discardableResult
-    func handlePeerBlocked(_ peerID: PeerID) -> [String] {
+    func handlePeerBlocked(_ peerID: PeerID, fingerprint resolvedFingerprint: String? = nil) -> [String] {
         let shortPeer = peerID.toShort()
         transport?.cancelPendingTriBandPayloads(for: shortPeer)
         uwbService.handlePeerBlocked(shortPeer)
         let cancelledWiFiTransferIDs = wifiBulkService.handlePeerBlocked(shortPeer)
-        let fingerprint = resolveFingerprintForPeer?(peerID)
+        let fingerprint = resolvedFingerprint
+            ?? resolveFingerprintForPeer?(peerID)
             ?? (shortPeer != peerID ? resolveFingerprintForPeer?(shortPeer) : nil)
             ?? peerID.noiseKey?.sha256Fingerprint()
         crewRadarStore.removeUWBSample(forFingerprint: fingerprint, peerID: shortPeer)
@@ -241,6 +242,17 @@ final class TriBandRadioCoordinator {
             crewRadarStore.removePins(forFingerprint: fingerprint)
         }
         return cancelledWiFiTransferIDs
+    }
+
+    /// Stops a live Crew Radar UWB session for `fingerprint` without treating
+    /// the peer as blocked. Used when a member leaves their last shared crew.
+    func stopCrewRadarRanging(forFingerprint fingerprint: String) {
+        for peerID in uwbService.activeSessionPeers {
+            let resolved = resolveFingerprintForPeer?(peerID)
+                ?? peerID.noiseKey?.sha256Fingerprint()
+            guard resolved == fingerprint else { continue }
+            uwbService.stopCrewRadarSession(for: peerID)
+        }
     }
 
     // MARK: - High-Level Actions

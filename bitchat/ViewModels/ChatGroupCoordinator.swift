@@ -434,6 +434,7 @@ final class ChatGroupCoordinator {
             }
             if !isInAnotherGroup {
                 crewRadarStore.removeUWBSample(forFingerprint: member.fingerprint)
+                TriBandRadioCoordinator.shared.stopCrewRadarRanging(forFingerprint: member.fingerprint)
             }
         }
     }
