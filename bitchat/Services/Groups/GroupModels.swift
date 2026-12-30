@@ -45,6 +45,9 @@ struct GroupMember: Codable, Equatable {
 /// radar + structured check-ins).
 struct BitchatGroup: Codable, Equatable {
     static let maxMembers = 64
+    /// How many people's signing keys a device remembers for a group, which
+    /// includes people who are no longer in it.
+    static let maxRememberedSigningKeys = maxMembers * 4
     static let maxGroups = 64
     static let maxUnsolicitedGroupsPerCreator = 2
     static let maxTotalUnsolicitedGroups = 8
@@ -149,23 +152,6 @@ struct BitchatGroup: Codable, Equatable {
         guard let creator, let otherCreator = other.creator else { return false }
         return creator.fingerprint == otherCreator.fingerprint
             && creator.signingKey == otherCreator.signingKey
-    }
-
-    /// Whether every member present in both `self` and `other` (matched by Noise
-    /// fingerprint) preserves the exact same Ed25519 signing key. Prevents a rogue
-    /// co-admin from mutating another member's or co-admin's signing key to forge
-    /// messages/Crew Radar SOS pins or retain admin control after removal.
-    func preservesExistingMemberSigningKeys(in other: BitchatGroup) -> Bool {
-        let existingByFingerprint = Dictionary(
-            uniqueKeysWithValues: members.map { ($0.fingerprint, $0.signingKey) }
-        )
-        for member in other.members {
-            if let pinnedKey = existingByFingerprint[member.fingerprint],
-               pinnedKey != member.signingKey {
-                return false
-            }
-        }
-        return true
     }
 }
 

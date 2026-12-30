@@ -186,6 +186,110 @@ struct GroupStoreTests {
         #expect(reloaded.key(forGroupID: group.groupID) != nil)
     }
 
+    // MARK: - Remembered signing keys
+
+    @Test(arguments: [true, false])
+    func signingKeyOfAFormerMemberSurvivesARelaunch(loadSynchronously: Bool) async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let creator = makeMember(seed: 0xC1, nickname: "me")
+        let former = makeMember(seed: 0x11)
+        let groupID: Data
+        do {
+            let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+            groupID = try #require(store.createGroup(named: "hike", creator: creator)).groupID
+            _ = try #require(store.rotateKey(groupID: groupID, members: [creator, former]))
+            _ = try #require(store.rotateKey(groupID: groupID, members: [creator]))
+        }
+        AppSupportFileStore.drainPendingWrites()
+
+        let reloaded = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: loadSynchronously
+        )
+        #expect(await reloaded.waitForInboundState())
+        #expect(reloaded.group(withID: groupID)?.members == [creator])
+        #expect(reloaded.rememberedSigningKeys(inGroup: groupID) == [
+            creator.fingerprint: creator.signingKey,
+            former.fingerprint: former.signingKey
+        ])
+    }
+
+    @Test func fileWithoutRememberedSigningKeysTakesThemFromTheRoster() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let creator = makeMember(seed: 0xC1, nickname: "me")
+        let member = makeMember(seed: 0x11)
+        let group: BitchatGroup
+        do {
+            let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+            let created = try #require(store.createGroup(named: "hike", creator: creator))
+            group = try #require(store.rotateKey(groupID: created.groupID, members: [creator, member])).group
+        }
+        AppSupportFileStore.drainPendingWrites()
+        try JSONEncoder().encode([group]).write(to: fileURL)
+
+        let reloaded = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(reloaded.rememberedSigningKeys(inGroup: group.groupID) == [
+            creator.fingerprint: creator.signingKey,
+            member.fingerprint: member.signingKey
+        ])
+    }
+
+    @Test func madeUpMembersDoNotPushOutAnEarlierMembersSigningKey() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let creator = makeMember(seed: 0xC1, nickname: "me")
+        let early = makeMember(seed: 0x11)
+        let groupID = try #require(store.createGroup(named: "hike", creator: creator)).groupID
+        _ = try #require(store.rotateKey(groupID: groupID, members: [creator, early]))
+
+        var lastRoster: [GroupMember] = []
+        for round in UInt8(1)...8 {
+            lastRoster = [creator] + (UInt8(1)..<UInt8(BitchatGroup.maxMembers)).map { index in
+                GroupMember(
+                    fingerprint: (Data(repeating: round, count: 16) + Data(repeating: index, count: 16)).hexEncodedString(),
+                    signingKey: Data(repeating: index, count: 16) + Data(repeating: round, count: 16),
+                    nickname: "made up"
+                )
+            }
+            _ = try #require(store.rotateKey(groupID: groupID, members: lastRoster))
+        }
+
+        let remembered = store.rememberedSigningKeys(inGroup: groupID)
+        #expect(remembered.count == BitchatGroup.maxRememberedSigningKeys)
+        #expect(remembered[early.fingerprint] == early.signingKey)
+        #expect(lastRoster.allSatisfy { remembered[$0.fingerprint] == $0.signingKey })
+    }
+
+    @Test func leavingAGroupForgetsItsSigningKeys() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let creator = makeMember(seed: 0xC1, nickname: "me")
+        let left = try #require(store.createGroup(named: "left", creator: creator)).groupID
+        let wiped = try #require(store.createGroup(named: "wiped", creator: creator)).groupID
+
+        store.removeGroup(withID: left)
+        #expect(store.rememberedSigningKeys(inGroup: left).isEmpty)
+        #expect(!store.rememberedSigningKeys(inGroup: wiped).isEmpty)
+
+        store.wipe()
+        #expect(store.rememberedSigningKeys(inGroup: wiped).isEmpty)
+    }
+
     @Test func cachedKeyReadsDoNotRequeryKeychain() throws {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)
