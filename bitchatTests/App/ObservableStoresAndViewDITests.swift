@@ -406,6 +406,43 @@ struct ObservableStoresAndViewDITests {
         #expect(runtime.environmentModels.viewServices.locationStateManager !== LocationStateManager.shared)
     }
 
+    @Test("Replacing the identity clears the injected services that views show")
+    func identityReplacementClearsInjectedViewServices() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("identity-reset-di-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let services = makeIsolatedViewServices(tempDir: tempDir)
+            var deps = AppRuntimeDependencies.live()
+            deps.locationManager = { services.locationStateManager }
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                sharedContentStore: nil,
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: makeIsolatedDefaults(),
+                viewServices: services
+            )
+            services.crewRadarStore.recordTelemetry(
+                groupID: Data(repeating: 0x55, count: 16),
+                memberFingerprint: String(repeating: "b", count: 64),
+                nickname: "Scout",
+                location: CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194, accuracyMeters: 10, ttlSeconds: 600),
+                checkIn: nil,
+                timestamp: Date()
+            )
+            services.locationStateManager.setCrewCoordinateCaptureEnabled(true)
+            #expect(!services.crewRadarStore.pinsByGroupID.isEmpty)
+            #expect(services.locationStateManager.isCrewCoordinateCaptureEnabled)
+
+            runtime.privateConversationModel.reloadIdentityAfterRestore(didReplaceIdentity: true)
+
+            #expect(services.crewRadarStore.pinsByGroupID.isEmpty)
+            #expect(!services.locationStateManager.isCrewCoordinateCaptureEnabled)
+        }
+    }
+
     @Test("Refactored primary views and sheets render with isolated injected services without touching .shared")
     func refactoredSheetsRenderWithIsolatedServices() {
         let tempDir = FileManager.default.temporaryDirectory

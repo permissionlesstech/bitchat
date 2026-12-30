@@ -286,7 +286,7 @@ final class TriBandRadioCoordinator {
         uwbService.resetForIdentityChange()
         wifiBulkService.resetForIdentityChange()
         loraBridgeService.resetForIdentityChange()
-        CrewRadarStore.shared.clearUWBSamples()
+        crewRadarStore.clearUWBSamples()
         syncAdvertisedCapabilities()
     }
 
