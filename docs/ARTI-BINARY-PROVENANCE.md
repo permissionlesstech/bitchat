@@ -51,7 +51,7 @@ After rebuilding, verify that:
 
 ## Audited Rebuild
 
-The December 2026 artifact below was rebuilt from source on this host (incorporating per-run constant-time SOCKS5 authentication via `arti_start_authenticated`, ephemeral loopback binding with `EADDRINUSE` fallback and `arti_bound_port`, idle bidirectional SOCKS5 stream timeouts, true LRU `IsolationRegistry` eviction, mid-bootstrap dormancy tracking, `catch_unwind` FFI guards, and UTF-8 safe `arti_bootstrap_summary` truncation) with:
+The December 2026 artifact below was rebuilt from source on this host (incorporating per-run constant-time SOCKS5 authentication via `arti_start_authenticated`, ephemeral loopback binding with `EADDRINUSE` fallback and `arti_bound_port`, idle bidirectional SOCKS5 stream timeouts, true LRU `IsolationRegistry` eviction, mid-bootstrap dormancy tracking, and UTF-8 safe `arti_bootstrap_summary` truncation) with:
 
 ```text
 rustc 1.102.0-nightly (c82ce1563 2026-11-27)

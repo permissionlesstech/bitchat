@@ -8,19 +8,6 @@ extern "C" {
 #endif
 
 /**
- * Start Arti with a SOCKS5 proxy.
- *
- * @param data_dir Path to data directory for Tor state (C string)
- * @param socks_port Port for SOCKS5 proxy (e.g., 39050)
- * @return 0 on success, negative on error:
- *         -1: already running or prior runtime is still reaping (arti_is_running() == 2)
- *         -2: invalid data_dir
- *         -3: runtime initialization failed
- *         -4: bootstrap failed
- */
-int32_t arti_start(const char *data_dir, uint16_t socks_port);
-
-/**
  * Start Arti with an authenticated SOCKS5 proxy.
  *
  * @param data_dir Path to data directory for Tor state (C string)

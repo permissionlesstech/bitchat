@@ -305,7 +305,7 @@ no_includes = true
 sys_includes = ["stdint.h", "stdbool.h"]
 
 [export]
-include = ["arti_start", "arti_start_authenticated", "arti_stop", "arti_is_running", "arti_bootstrap_progress", "arti_bootstrap_summary", "arti_bound_port", "arti_go_dormant", "arti_wake"]
+include = ["arti_start_authenticated", "arti_stop", "arti_is_running", "arti_bootstrap_progress", "arti_bootstrap_summary", "arti_bound_port", "arti_go_dormant", "arti_wake"]
 
 [fn]
 args = "Auto"
@@ -334,15 +334,6 @@ EOF
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/**
- * Start Arti with a SOCKS5 proxy.
- *
- * @param data_dir Path to data directory for Tor state (C string)
- * @param socks_port Port for SOCKS5 proxy (e.g., 39050)
- * @return 0 on success, negative on error
- */
-int32_t arti_start(const char *data_dir, uint16_t socks_port);
 
 /**
  * Start Arti with an authenticated SOCKS5 proxy.

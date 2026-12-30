@@ -526,7 +526,7 @@ struct TorURLSessionTests {
 
         let box = SlowRuntimeBox()
         let runtime = ArtiRuntime(
-            start: { _, _ in box.recordStart() },
+            start: { _, _, _ in box.recordStart() },
             stop: { box.recordStop() },
             isRunning: { box.snapshot().running ? 1 : 0 },
             bootstrapProgress: { box.snapshot().progress },
@@ -581,7 +581,7 @@ struct TorURLSessionTests {
         try Data([1]).write(to: marker)
         let reaper = Reaper()
         let runtime = ArtiRuntime(
-            start: { _, _ in reaper.start() }, stop: { reaper.stop() },
+            start: { _, _, _ in reaper.start() }, stop: { reaper.stop() },
             isRunning: { reaper.isRunning ? 1 : 0 }, bootstrapProgress: { 100 },
             bootstrapSummary: { "Ready" }, probeSocks: { _ in true },
             dataDirectoryURL: { root }, bootstrapTimeout: 0.1, socksProbeTimeout: 0.1,
@@ -727,7 +727,7 @@ struct TorURLSessionTests {
         defer { torSession.rebuild() }
 
         let runtime = ArtiRuntime(
-            start: { _, _ in -99 },
+            start: { _, port, secret in state.startAuth(port: port, secret: secret) },
             stop: { state.stop() },
             isRunning: { state.snapshot().running ? 1 : 0 },
             bootstrapProgress: { state.snapshot().progress },
@@ -739,7 +739,6 @@ struct TorURLSessionTests {
             pollIntervalNanoseconds: 10_000_000,
             stopPollIntervalNanoseconds: 5_000_000,
             rebuildURLSession: { torSession.rebuild() },
-            startAuthenticated: { _, port, secret in state.startAuth(port: port, secret: secret) },
             boundPort: { state.snapshot().boundPort },
             requestedSocksPort: 0,
             configureURLSession: { port, secret in
@@ -752,7 +751,7 @@ struct TorURLSessionTests {
         manager.setAppForeground(true)
         manager.startIfNeeded()
 
-        // Wait for startAuthenticated to run while boundPort is still 0.
+        // Wait for start to run while boundPort is still 0.
         try #require(await waitUntilMainActor { state.snapshot().starts.count == 1 })
         try? await Task.sleep(nanoseconds: 40_000_000)
         #expect(!manager.isReady)

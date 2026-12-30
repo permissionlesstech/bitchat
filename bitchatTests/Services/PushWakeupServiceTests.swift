@@ -2506,7 +2506,7 @@ private final class FakeArtiRuntimeState: @unchecked Sendable {
     func makeManager(in directory: URL, notificationCenter: NotificationCenter) -> TorManager {
         TorManager(
             runtime: ArtiRuntime(
-                start: { path, _ in self.start(at: path) },
+                start: { path, _, _ in self.start(at: path) },
                 stop: { self.stop() },
                 isRunning: { self.isRunning() },
                 bootstrapProgress: { self.progress() },
