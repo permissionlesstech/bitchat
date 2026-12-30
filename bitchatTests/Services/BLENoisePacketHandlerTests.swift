@@ -22,6 +22,7 @@ struct BLENoisePacketHandlerTests {
         var hasSessionQueries: [PeerID] = []
         var initiatedHandshakes: [PeerID] = []
         var broadcastPackets: [BitchatPacket] = []
+        var broadcastsCompletingHandshake: [Bool] = []
         var lastSeenUpdates: [PeerID] = []
         var decryptCalls: [(payload: Data, peerID: PeerID)] = []
         var clearedSessions: [PeerID] = []
@@ -65,8 +66,9 @@ struct BLENoisePacketHandlerTests {
                 recorder.initiatedHandshakes.append(peerID)
                 recorder.events.append("initiateHandshake")
             },
-            broadcastPacket: { packet in
+            broadcastPacket: { packet, completesHandshake in
                 recorder.broadcastPackets.append(packet)
+                recorder.broadcastsCompletingHandshake.append(completesHandshake)
             },
             updatePeerLastSeen: { peerID in
                 recorder.lastSeenUpdates.append(peerID)
@@ -127,8 +129,9 @@ struct BLENoisePacketHandlerTests {
                 initiateHandshake: { peerID in
                     recorder.initiatedHandshakes.append(peerID)
                 },
-                broadcastPacket: { packet in
+                broadcastPacket: { packet, completesHandshake in
                     recorder.broadcastPackets.append(packet)
+                    recorder.broadcastsCompletingHandshake.append(completesHandshake)
                 },
                 updatePeerLastSeen: { peerID in
                     recorder.lastSeenUpdates.append(peerID)
@@ -235,6 +238,23 @@ struct BLENoisePacketHandlerTests {
         #expect(response?.ttl == TransportConfig.messageTTLDefault)
         #expect(response?.timestamp == UInt64(now.timeIntervalSince1970 * 1000))
         #expect(recorder.initiatedHandshakes.isEmpty)
+    }
+
+    /// A response is the last handshake message only when writing it
+    /// established the session: the side that started the handshake then
+    /// holds a session the peer has yet to learn of.
+    @Test(arguments: [true, false])
+    func handshakeResponseIsMarkedWhenItCompletesTheHandshake(establishesSession: Bool) {
+        let recorder = Recorder()
+        recorder.handshakeResult = .success(Data([0xAA, 0xBB]))
+        recorder.handshakeAuthenticated = establishesSession
+        let handler = makeHandler(recorder: recorder)
+        let packet = makeHandshakePacket(recipientID: Data(hexString: localPeerID.id))
+
+        handler.handleHandshake(packet, from: remotePeerID)
+
+        #expect(recorder.broadcastPackets.count == 1)
+        #expect(recorder.broadcastsCompletingHandshake == [establishesSession])
     }
 
     @Test

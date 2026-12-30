@@ -29,6 +29,22 @@ enum BLESourceRouteOriginationPolicy {
 
 // MARK: - Source-Route Failure Suppression
 
+/// What shows that a routed packet reached its recipient. Each needs the
+/// recipient's Noise keys, so only the recipient can produce it; a packet
+/// that merely carries the recipient's ID in its sender field shows nothing.
+enum BLESourceRouteConfirmation: Hashable {
+    /// A delivery or read receipt that names this private message.
+    case receipt(messageID: String)
+    /// The recipient's handshake message that completes the Noise handshake
+    /// on this side.
+    case handshake
+    /// A packet from the recipient that decrypts under the Noise session.
+    /// The side that starts a handshake also writes its last message, and
+    /// holds a session before the recipient has read it. Only what the
+    /// recipient then sends under that session shows that it did.
+    case sessionTraffic
+}
+
 /// Tracks whether source-routed sends to a recipient appear to be working,
 /// falling back to flooding when a routed send goes unconfirmed.
 struct BLESourceRouteFailureCache {
@@ -37,19 +53,28 @@ struct BLESourceRouteFailureCache {
         var suppressionSeconds: TimeInterval = TransportConfig.bleSourceRouteSuppressionSeconds
     }
 
+    /// Unconfirmed routed sends tracked per recipient. The oldest ones set
+    /// the deadline, so sends beyond the cap need no entry of their own.
+    static let maxAwaitedPerRecipient = 32
+
     private struct State {
-        var pendingSince: ContinuousClock.Instant?
+        var awaiting: [BLESourceRouteConfirmation: ContinuousClock.Instant] = [:]
         var suppressedUntil: ContinuousClock.Instant?
     }
 
     private let config: Config
+    /// Monotonic clock seam for calls that name no instant. Injected so the
+    /// engine's waits can be tested deterministically.
+    private let clock: () -> ContinuousClock.Instant
     private var states: [PeerID: State] = [:]
 
-    init(config: Config = Config()) {
+    init(config: Config = Config(), clock: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.config = config
+        self.clock = clock
     }
 
-    mutating func shouldAttemptRoute(to recipient: PeerID, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
+    mutating func shouldAttemptRoute(to recipient: PeerID, now: ContinuousClock.Instant? = nil) -> Bool {
+        let now = now ?? clock()
         guard var state = states[recipient] else { return true }
 
         if let until = state.suppressedUntil {
@@ -57,9 +82,9 @@ struct BLESourceRouteFailureCache {
             state.suppressedUntil = nil
         }
 
-        if let pending = state.pendingSince,
-           pending.duration(to: now) > .seconds(config.confirmationWindowSeconds) {
-            state.pendingSince = nil
+        let window = Duration.seconds(config.confirmationWindowSeconds)
+        if state.awaiting.values.contains(where: { $0.duration(to: now) > window }) {
+            state.awaiting.removeAll()
             state.suppressedUntil = now.advanced(by: .seconds(config.suppressionSeconds))
             states[recipient] = state
             return false
@@ -69,33 +94,44 @@ struct BLESourceRouteFailureCache {
         return true
     }
 
-    mutating func noteRoutedSend(to recipient: PeerID, now: ContinuousClock.Instant = ContinuousClock.now) {
+    /// Records a routed send that the recipient is expected to answer with
+    /// `confirmation`. A repeat of a send that is still unconfirmed keeps
+    /// its first deadline.
+    mutating func noteRoutedSend(
+        to recipient: PeerID,
+        awaiting confirmation: BLESourceRouteConfirmation,
+        now: ContinuousClock.Instant? = nil
+    ) {
         var state = states[recipient] ?? State()
-        if state.pendingSince == nil {
-            state.pendingSince = now
-        }
+        guard state.awaiting[confirmation] == nil,
+              state.awaiting.count < Self.maxAwaitedPerRecipient else { return }
+        state.awaiting[confirmation] = now ?? clock()
         states[recipient] = state
     }
 
-    mutating func noteInboundActivity(from peer: PeerID) {
-        guard var state = states[peer] else { return }
-        state.pendingSince = nil
-        if state.suppressedUntil == nil {
+    /// Ends the wait for one routed send: the recipient confirmed it, or the
+    /// outbox retired the message (it was acknowledged over another
+    /// transport, deleted or expired).
+    mutating func stopAwaiting(_ confirmation: BLESourceRouteConfirmation, from peer: PeerID) {
+        guard var state = states[peer],
+              state.awaiting.removeValue(forKey: confirmation) != nil else { return }
+        if state.awaiting.isEmpty, state.suppressedUntil == nil {
             states.removeValue(forKey: peer)
         } else {
             states[peer] = state
         }
     }
 
-    mutating func prune(now: ContinuousClock.Instant = ContinuousClock.now) {
-        let pendingRetention = config.confirmationWindowSeconds + config.suppressionSeconds
-        states = states.filter { _, state in
-            if let until = state.suppressedUntil, now < until { return true }
-            if let pending = state.pendingSince,
-               pending.duration(to: now) <= .seconds(pendingRetention) {
-                return true
+    mutating func prune(now: ContinuousClock.Instant? = nil) {
+        let now = now ?? clock()
+        let awaitingRetention = Duration.seconds(config.confirmationWindowSeconds + config.suppressionSeconds)
+        states = states.compactMapValues { state in
+            var state = state
+            if let until = state.suppressedUntil, now >= until {
+                state.suppressedUntil = nil
             }
-            return false
+            state.awaiting = state.awaiting.filter { $0.value.duration(to: now) <= awaitingRetention }
+            return state.awaiting.isEmpty && state.suppressedUntil == nil ? nil : state
         }
     }
 }

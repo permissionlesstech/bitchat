@@ -11,6 +11,8 @@ extension BLEMeshEngine {
         transferId: String? = nil,
         requiresPrivateMediaAdmission: Bool = false,
         precomputedMessageID: String? = nil,
+        routeReceiptMessageID: String? = nil,
+        completesNoiseHandshake: Bool = false,
         extraExcludedPeerID: PeerID? = nil,
         spoolEnqueuedAt: Date? = nil
     ) {
@@ -32,7 +34,12 @@ extension BLEMeshEngine {
         // Apply route if recipient exists (centralized route application)
         let packetToSend: BitchatPacket
         if let recipientPeerID = PeerID(hexData: packet.recipientID) {
-            packetToSend = applyRouteIfAvailable(packet, to: recipientPeerID)
+            packetToSend = applyRouteIfAvailable(
+                packet,
+                to: recipientPeerID,
+                receiptMessageID: routeReceiptMessageID,
+                completesHandshake: completesNoiseHandshake
+            )
         } else {
             packetToSend = packet
         }

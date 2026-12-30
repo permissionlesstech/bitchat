@@ -223,6 +223,11 @@ extension BLEMeshEngine {
         // authenticated completion may promote the physical ingress link.
         if result.didEstablishAuthenticatedSession {
             markNoiseAuthenticatedIngressLink(for: packet, peerID: peerID)
+            // The peer answered our handshake message, so a route that
+            // carried it works. If this side started the handshake, it has
+            // just written the last message: that one stays unanswered until
+            // the peer sends something under the new session.
+            sourceRouteFailures.stopAwaiting(.handshake, from: peerID.toShort())
         }
         return result.didEstablishAuthenticatedSession
     }
@@ -285,8 +290,8 @@ extension BLEMeshEngine {
                     inReactionTo: self.noiseHandshakeIngress(claimedSender: peerID)
                 )
             },
-            broadcastPacket: { [weak self] packet in
-                self?.broadcastPacket(packet)
+            broadcastPacket: { [weak self] packet, completesHandshake in
+                self?.broadcastPacket(packet, completesNoiseHandshake: completesHandshake)
             },
             updatePeerLastSeen: { [weak self] peerID in
                 self?.updatePeerLastSeen(peerID)
@@ -305,6 +310,10 @@ extension BLEMeshEngine {
                         ) == generation
                     }
                 )
+                // The peer holds the session keys only once it has read the
+                // last handshake message, so a route that carried that
+                // message works.
+                self.sourceRouteFailures.stopAwaiting(.sessionTraffic, from: peerID.toShort())
                 return BLENoiseDecryptionResult(
                     plaintext: result.plaintext,
                     sessionGeneration: result.sessionGeneration
@@ -321,6 +330,16 @@ extension BLEMeshEngine {
                 )
             },
             deliverNoisePayload: { [weak self] peerID, type, payload, timestamp in
+                // A receipt read from the Noise session is the recipient's
+                // own word that the named message arrived. Decryption runs
+                // on the engine, which owns the route health cache.
+                if type == .delivered || type == .readReceipt,
+                   let messageID = String(data: payload, encoding: .utf8) {
+                    self?.sourceRouteFailures.stopAwaiting(
+                        .receipt(messageID: messageID),
+                        from: peerID.toShort()
+                    )
+                }
                 if type == .privateFile {
                     self?.fileTransferHandler.handlePrivatePayload(
                         payload,

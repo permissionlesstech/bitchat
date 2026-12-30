@@ -39,8 +39,11 @@ struct BLENoisePacketHandlerEnvironment {
     let isAwaitingResponderHandshakeCompletion: (PeerID) -> Bool
     /// Initiates a fresh Noise handshake with the peer (crypto + send).
     let initiateHandshake: (PeerID) -> Void
-    /// Broadcasts a packet on the mesh (caller is already on the message queue).
-    let broadcastPacket: (BitchatPacket) -> Void
+    /// Broadcasts a handshake response on the mesh (caller is already on the
+    /// message queue). `completesHandshake` marks the last message of a
+    /// handshake this side started: the session is established here before
+    /// the peer has read that message.
+    let broadcastPacket: (_ packet: BitchatPacket, _ completesHandshake: Bool) -> Void
     /// Updates the registry last-seen timestamp for the peer (async barrier write).
     let updatePeerLastSeen: (PeerID) -> Void
     /// Decrypts an encrypted payload from the peer (crypto).
@@ -156,7 +159,10 @@ final class BLENoisePacketHandler {
                         ttl: env.messageTTL
                     )
                     // We're on messageQueue from delegate callback
-                    env.broadcastPacket(responsePacket)
+                    env.broadcastPacket(
+                        responsePacket,
+                        result.didEstablishAuthenticatedSession
+                    )
                 }
 
                 // The serialized authentication callback installs transport
