@@ -418,6 +418,200 @@ struct GroupRemovedAdminStateTests {
         }
     }
 
+    /// What a device holds of the group.
+    private struct Held: Equatable {
+        let epoch: UInt32
+        let key: Data?
+        let members: Set<String>
+        let admins: Set<String>
+    }
+
+    private func held(on device: Device) -> Held? {
+        device.groupStore.group(withID: groupID).map { group in
+            Held(
+                epoch: group.epoch,
+                key: device.groupStore.key(forGroupID: groupID),
+                members: Set(group.members.map(\.fingerprint)),
+                admins: Set(group.adminFingerprints)
+            )
+        }
+    }
+
+    /// The creator takes the role from the former admin, the co-admin gives
+    /// it back one epoch later, and the former admin then changes the group.
+    private func statesAroundAPromotion() throws -> (invite: Delivery, demotion: Delivery, promotion: Delivery, promoted: Delivery) {
+        let withTheFormerAdmin = [creator, formerAdmin, coAdmin]
+        return (
+            invite: Delivery(sender: creator, payload: try state(
+                epoch: joinedEpoch,
+                key: joinedKey,
+                members: everyone,
+                admins: withTheFormerAdmin,
+                signedBy: creator
+            )),
+            demotion: Delivery(sender: creator, payload: try state(
+                epoch: joinedEpoch + 1,
+                key: creatorKey,
+                members: everyone,
+                admins: [creator, coAdmin],
+                signedBy: creator
+            )),
+            promotion: Delivery(sender: coAdmin, payload: try state(
+                epoch: joinedEpoch + 2,
+                key: Data(repeating: 0x05, count: 32),
+                members: everyone,
+                admins: withTheFormerAdmin,
+                signedBy: coAdmin
+            )),
+            promoted: Delivery(sender: formerAdmin, payload: try state(
+                epoch: joinedEpoch + 3,
+                key: formerAdminKey,
+                members: everyone,
+                admins: withTheFormerAdmin,
+                signedBy: formerAdmin
+            ))
+        )
+    }
+
+    @Test("A promotion that arrives after the promoted admin's state still counts, in every order of arrival")
+    func latePromotionCountsInEveryOrder() throws {
+        let states = try statesAroundAPromotion()
+        let names = [
+            states.invite.payload: "invite",
+            states.demotion.payload: "demotion",
+            states.promotion.payload: "promotion",
+            states.promoted.payload: "promoted admin's state"
+        ]
+        let promotedEpoch = joinedEpoch + 3
+        for order in everyOrder(of: [states.invite, states.demotion, states.promotion, states.promoted]) {
+            // The first state to arrive is the one the device joins with.
+            let (device, coordinator) = try makeJoinedDevice(sendsInvite: false)
+            let orderNames = order.compactMap { names[$0.payload] }.joined(separator: ", ")
+            // A state from an admin that the stored state does not name yet
+            // is refused, and the creator's older state takes back a state
+            // whose signer nothing on the device gives the role yet. Both
+            // are right at that moment, and the sender sends its state
+            // again on every new session. So the states arrive once in
+            // this order, and then again.
+            var heardThePromotion = false
+            var heldBeforeTheLastRound: Held?
+            for round in 1...4 {
+                if round == 4 {
+                    heldBeforeTheLastRound = held(on: device)
+                }
+                for delivery in order {
+                    let before = held(on: device)
+                    coordinator.handleGroupKeyUpdatePayload(from: delivery.sender.peerID, payload: delivery.payload)
+                    // Once the device has received the promotion, the
+                    // creator's older state takes nothing back.
+                    if delivery.payload == states.demotion.payload, heardThePromotion, before?.epoch == promotedEpoch {
+                        #expect(held(on: device) == before, "round \(round) of \(orderNames)")
+                    }
+                    if delivery.payload == states.promotion.payload {
+                        heardThePromotion = true
+                    }
+                }
+            }
+
+            let end = held(on: device)
+            #expect(end == heldBeforeTheLastRound, "\(orderNames)")
+            #expect(end?.epoch == promotedEpoch, "\(orderNames)")
+            #expect(end?.key == formerAdminKey, "\(orderNames)")
+            #expect(end?.admins == Set([creator, coAdmin, formerAdmin].map(\.fingerprint)), "\(orderNames)")
+        }
+    }
+
+    @Test("A late promotion still counts after the app restarts, and a panic wipe leaves nothing of it")
+    func latePromotionStillCountsAfterARestart() throws {
+        let disk = try StoreOnDisk()
+        defer { disk.remove() }
+        let states = try statesAroundAPromotion()
+        do {
+            let (device, coordinator) = try makeJoinedDevice(groupStore: disk.open())
+            deliver([states.promoted, states.promotion], to: coordinator)
+            #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+        }
+
+        // A new store reads what the first one saved.
+        let (device, coordinator) = try makeJoinedDevice(groupStore: disk.open(), sendsInvite: false)
+        deliver([states.demotion], to: coordinator)
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+        #expect(device.groupStore.key(forGroupID: groupID) == formerAdminKey)
+
+        device.groupStore.wipe()
+        #expect(!FileManager.default.fileExists(atPath: disk.fileURL.path))
+        #expect(disk.open().stateLineage(forGroupID: groupID) == nil)
+    }
+
+    @Test("A late state from the removed admin gives no one the role")
+    func lateStateFromTheRemovedAdminGivesNoOneTheRole() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        let withTheNewcomer = [creator, formerAdmin, coAdmin, newcomer]
+        // The former admin names the newcomer far ahead, and the newcomer
+        // signs the state the device ends on.
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
+            epoch: joinedEpoch + 9,
+            key: formerAdminKey,
+            members: everyone + [newcomer],
+            admins: withTheNewcomer,
+            signedBy: formerAdmin
+        ))
+        let newcomerKey = Data(repeating: 0x0D, count: 32)
+        coordinator.handleGroupKeyUpdatePayload(from: newcomer.peerID, payload: try state(
+            epoch: joinedEpoch + 10,
+            key: newcomerKey,
+            members: everyone + [newcomer],
+            admins: withTheNewcomer,
+            signedBy: newcomer
+        ))
+        #expect(device.groupStore.key(forGroupID: groupID) == newcomerKey)
+        // Then the former admin sends states of earlier epochs that name
+        // the newcomer too.
+        for epoch in [joinedEpoch + 2, joinedEpoch + 5] {
+            coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
+                epoch: epoch,
+                key: smallestKey,
+                members: everyone + [newcomer],
+                admins: withTheNewcomer,
+                signedBy: formerAdmin
+            ))
+        }
+        #expect(device.groupStore.key(forGroupID: groupID) == newcomerKey)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
+
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
+    @Test("A co-admin's late copy of a state that the device took from the removed admin adds nothing")
+    func coAdminsLateCopyOfTheRemovedAdminsStateAddsNothing() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        let laterKey = Data(repeating: 0x0B, count: 32)
+        coordinator.handleGroupKeyUpdatePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 2, key: formerAdminKey)
+        )
+        coordinator.handleGroupKeyUpdatePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 3, key: laterKey)
+        )
+        // The co-admin still holds the first of the two and sends it on, as
+        // admins do on every new session: same epoch, same key, own
+        // signature. The device applied that state from the former admin.
+        coordinator.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: try state(
+            epoch: joinedEpoch + 2,
+            key: formerAdminKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            signedBy: coAdmin
+        ))
+        #expect(device.groupStore.key(forGroupID: groupID) == laterKey)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
+
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
     @Test("Many states from an admin that only the removed admin named do not hide where its role comes from")
     func removalOutranksALongRunFromAnAdminNamedOnlyByTheRemovedAdmin() throws {
         let (device, coordinator) = try makeJoinedDevice()
@@ -1300,8 +1494,20 @@ struct GroupRemovedAdminStateTests {
     private struct CompleteRecord {
         var floorEpoch: UInt32
         var steps: [Step] = []
+        /// The states that arrived too late to be applied, as they arrived.
+        var unapplied: [Step] = []
 
         var currentEpoch: UInt32 { steps.last?.epoch ?? floorEpoch }
+
+        /// Keeps a state that arrived too late to be applied, unless the
+        /// device applied a state of that epoch.
+        mutating func recordUnapplied(_ step: Step) -> Bool {
+            guard step.epoch > floorEpoch,
+                  step.epoch < currentEpoch,
+                  !steps.contains(where: { $0.epoch == step.epoch }) else { return false }
+            unapplied.append(step)
+            return true
+        }
 
         mutating func record(_ step: Step) {
             steps.removeAll { $0.epoch == step.epoch }
@@ -1321,7 +1527,22 @@ struct GroupRemovedAdminStateTests {
                 return authorized.contains(stored.signer ?? localSigner)
             }
             var storedSignerHoldsRole = false
+            let late = unapplied.filter { $0.epoch > epoch }.sorted { $0.epoch < $1.epoch }
+            var read = 0
             for step in steps where step.epoch > epoch {
+                // The unapplied states below this step give the role to
+                // the admins they name, epoch by epoch, when their signer
+                // holds it before that epoch.
+                while read < late.count, late[read].epoch < step.epoch {
+                    let lateEpoch = late[read].epoch
+                    let holders = authorized
+                    while read < late.count, late[read].epoch == lateEpoch {
+                        if holders.contains(late[read].signer ?? localSigner) {
+                            authorized.formUnion(late[read].admins)
+                        }
+                        read += 1
+                    }
+                }
                 storedSignerHoldsRole = authorized.contains(step.signer ?? localSigner)
                 if storedSignerHoldsRole {
                     authorized = Set(step.admins)
@@ -1359,6 +1580,19 @@ struct GroupRemovedAdminStateTests {
         mutating func raiseFloor(below epoch: UInt32) {
             kept.raiseFloor(below: epoch)
             complete.raiseFloor(below: epoch)
+        }
+
+        /// Notes a state of an earlier epoch that arrived too late to be
+        /// applied. Returns whether the kept record takes it. The complete
+        /// record then takes it too, so the two are compared on the late
+        /// states that a device keeps.
+        @discardableResult
+        mutating func recordUnapplied(atEpoch epoch: UInt32, signedBy signer: String, naming admins: [String]) -> Bool {
+            let step = Step(epoch: epoch, signer: signer, admins: admins)
+            guard kept.recordUnapplied(step) else { return false }
+            let takenByTheCompleteRecord = complete.recordUnapplied(step)
+            #expect(takenByTheCompleteRecord, "the kept record took a late state at epoch \(epoch), which has an applied state")
+            return true
         }
 
         /// The creator states that the two records answer differently, out
@@ -1577,6 +1811,185 @@ struct GroupRemovedAdminStateTests {
         expectSameAnswers(pair, naming: signers)
     }
 
+    // MARK: - States that arrive too late to be applied
+
+    @Test(
+        "A record answers like the complete one when the promotion arrives after the promoted admin's states, however many those are",
+        arguments: [1, GroupStore.StateLineage.maxSteps - 1, GroupStore.StateLineage.maxSteps + 8]
+    )
+    func recordWithALatePromotionAnswersLikeTheCompleteOne(arrivesAfter: Int) {
+        let named = [creator, coAdmin, newcomer].map(\.fingerprint)
+        let kept = [creator, coAdmin].map(\.fingerprint)
+        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+        // The creator's state is one epoch above the floor and the
+        // promotion one above that. The newcomer's states start after it.
+        for count in 1...(longRun + 8) {
+            pair.record(signedBy: newcomer.fingerprint, naming: named, epochsAhead: count == 1 ? 3 : 1)
+            if count == arrivesAfter {
+                #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: kept, localSigner: me.fingerprint))
+                let taken = pair.recordUnapplied(atEpoch: joinedEpoch + 2, signedBy: coAdmin.fingerprint, naming: named)
+                #expect(taken)
+            }
+            if count >= arrivesAfter {
+                expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
+                #expect(pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: kept, localSigner: me.fingerprint))
+                // The late state gives the role only through its signer.
+                #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [formerAdmin.fingerprint], localSigner: me.fingerprint))
+                // A creator state from after the promotion finds no one
+                // that it names.
+                #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 2, naming: kept, localSigner: me.fingerprint))
+            }
+        }
+    }
+
+    @Test("A late state gives the role and takes it from no one")
+    func lateStateTakesTheRoleFromNoOne() {
+        let withNewcomer = [creator, coAdmin, newcomer].map(\.fingerprint)
+        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+        // The co-admin names the newcomer, and the device then takes the
+        // newcomer's state three epochs later.
+        pair.record(signedBy: coAdmin.fingerprint, naming: withNewcomer, epochsAhead: 2)
+        pair.record(signedBy: newcomer.fingerprint, naming: withNewcomer, epochsAhead: 3)
+        // A state from in between, in which the co-admin no longer names
+        // the newcomer. The device never held it, so the stored state need
+        // not come after it: another state may have named the newcomer
+        // again before it signed.
+        let taken = pair.recordUnapplied(
+            atEpoch: joinedEpoch + 3,
+            signedBy: coAdmin.fingerprint,
+            naming: [creator, coAdmin].map(\.fingerprint)
+        )
+        #expect(taken)
+        #expect(pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [coAdmin.fingerprint], localSigner: me.fingerprint))
+        expectSameAnswers(pair, naming: withNewcomer + [formerAdmin.fingerprint])
+    }
+
+    @Test("Late states leave the same record in every order of arrival")
+    func lateStatesLeaveTheSameRecordInEveryOrder() {
+        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+        let late = [
+            Step(epoch: joinedEpoch + 4, signer: coAdmin.fingerprint, admins: admins),
+            Step(epoch: joinedEpoch + 2, signer: newcomer.fingerprint, admins: Array(admins.reversed())),
+            Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: [creator.fingerprint, coAdmin.fingerprint]),
+            // The same signer and epoch again, naming one more admin.
+            Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: [formerAdmin.fingerprint, creator.fingerprint])
+        ]
+        var records: [GroupStore.StateLineage] = []
+        for order in [late, Array(late.reversed()), [late[2], late[0], late[3], late[1]]] {
+            var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+            record.record(Step(epoch: joinedEpoch + 9, signer: newcomer.fingerprint, admins: admins))
+            for step in order {
+                let taken = record.recordUnapplied(step)
+                // A state that arrives twice changes nothing.
+                let before = record
+                let takenAgain = record.recordUnapplied(step)
+                #expect(taken && takenAgain)
+                #expect(record == before)
+            }
+            records.append(record)
+        }
+        #expect(records[0].unappliedSteps?.count == 3)
+        #expect(records[0] == records[1])
+        #expect(records[0] == records[2])
+    }
+
+    @Test("A late state adds nothing where the device applied a state of its epoch, or where the record has no exact place for it")
+    func lateStateAddsNothingWithoutAnExactPlace() throws {
+        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+        let coAdminFingerprint = coAdmin.fingerprint
+        /// Offers `record` a late state at each of `epochs` and returns the
+        /// epochs of the ones it takes.
+        func taken(_ epochs: [UInt32], by record: inout GroupStore.StateLineage) -> [UInt32] {
+            epochs.filter { record.recordUnapplied(Step(epoch: $0, signer: coAdminFingerprint, admins: admins)) }
+        }
+        // The device takes a state at every second epoch, more of them than
+        // it keeps in full.
+        var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+        let count = UInt32(longRun)
+        for index in 1...count {
+            record.record(Step(epoch: joinedEpoch + 2 * index, signer: newcomer.fingerprint, admins: admins))
+        }
+        let firstKeptInFull = try #require(record.steps.first?.epoch)
+        let lastEarlier = try #require(record.earlierRuns?.last?.signers.last?.lastEpoch)
+        #expect(record.earlierRuns?.first?.firstEpoch == joinedEpoch + 2)
+        #expect(lastEarlier == firstKeptInFull - 2)
+
+        // At or below the floor, and at or above the stored state.
+        let stored = record.currentEpoch
+        #expect(taken([joinedEpoch, stored, stored + 1], by: &record).isEmpty)
+        // At an epoch whose state the device applied.
+        #expect(taken([firstKeptInFull, lastEarlier], by: &record).isEmpty)
+        // Between two steps of an earlier run.
+        #expect(taken([joinedEpoch + 3, lastEarlier - 1], by: &record).isEmpty)
+        #expect(record.unappliedSteps == nil)
+        // Before the first earlier run, after the last one, and between
+        // two steps that are kept in full.
+        let withAPlace = [joinedEpoch + 1, lastEarlier + 1, firstKeptInFull + 1]
+        #expect(taken(withAPlace, by: &record) == withAPlace)
+        #expect(record.unappliedSteps?.map(\.epoch) == withAPlace)
+
+        // A run that was stored before runs kept their first epoch has no
+        // exact place for a late state below its last step.
+        var storedEarlier = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+        for index in 1...count {
+            storedEarlier.record(Step(epoch: joinedEpoch + 2 * index, signer: newcomer.fingerprint, admins: admins))
+        }
+        storedEarlier.earlierRuns?[0].firstEpoch = nil
+        #expect(taken([joinedEpoch + 1, lastEarlier + 1], by: &storedEarlier) == [lastEarlier + 1])
+    }
+
+    @Test("Of more late states than a record keeps, those of the lowest epochs go")
+    func recordKeepsTheLateStatesOfTheHighestEpochs() {
+        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+        let limit = UInt32(GroupStore.StateLineage.maxUnappliedSteps)
+        var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+        record.record(Step(epoch: joinedEpoch + limit + 10, signer: newcomer.fingerprint, admins: admins))
+        func lateState(ahead: UInt32) -> Step {
+            Step(epoch: joinedEpoch + ahead, signer: coAdmin.fingerprint, admins: admins)
+        }
+        // They arrive from the highest epoch down. Once the record is
+        // full, it has no use for a state of a lower epoch.
+        for ahead in (1...(limit + 4)).reversed() {
+            let taken = record.recordUnapplied(lateState(ahead: ahead))
+            #expect(taken == (ahead > 4))
+        }
+        #expect(record.unappliedSteps?.count == Int(limit))
+        #expect(record.unappliedSteps?.first?.epoch == joinedEpoch + 5)
+        #expect(record.unappliedSteps?.last?.epoch == joinedEpoch + limit + 4)
+
+        // One of a higher epoch takes the place of the lowest.
+        let taken = record.recordUnapplied(lateState(ahead: limit + 5))
+        #expect(taken)
+        #expect(record.unappliedSteps?.count == Int(limit))
+        #expect(record.unappliedSteps?.first?.epoch == joinedEpoch + 6)
+        #expect(record.unappliedSteps?.last?.epoch == joinedEpoch + limit + 5)
+    }
+
+    @Test("Late states are stored with the record, and an earlier version reads the record without them")
+    func lateStatesAreStoredWithTheRecord() throws {
+        struct StoredRecord: Codable, Equatable {
+            let floorEpoch: UInt32
+            let steps: [Step]
+        }
+        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+        var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+        record.record(Step(epoch: joinedEpoch + 3, signer: newcomer.fingerprint, admins: admins))
+        let taken = record.recordUnapplied(Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: admins))
+        #expect(taken)
+
+        let saved = try JSONEncoder().encode(record)
+        #expect(try JSONDecoder().decode(GroupStore.StateLineage.self, from: saved) == record)
+        let savedKeys = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any]).keys
+        #expect(Set(savedKeys) == ["floorEpoch", "steps", "unappliedSteps"])
+        #expect(try JSONDecoder().decode(StoredRecord.self, from: saved) == StoredRecord(floorEpoch: joinedEpoch, steps: record.steps))
+
+        // A creator state that the stored state stands against ends their
+        // use, and the record is stored as before.
+        record.raiseFloor(below: joinedEpoch + 2)
+        let savedAfter = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any]).keys
+        #expect(Set(savedAfter) == ["floorEpoch", "steps"])
+    }
+
     /// The same numbers on every run, so that a failing sequence can be run
     /// again.
     private struct SeededNumbers: RandomNumberGenerator {
@@ -1616,6 +2029,18 @@ struct GroupRemovedAdminStateTests {
 
     @Test("A long record answers like the complete one for mixed sequences of states", arguments: [UInt64](1...8))
     func longRecordOfMixedStatesAnswersLikeTheCompleteOne(seed: UInt64) {
+        expectSameAnswersForMixedStates(seed: seed, changes: 110, withLateStates: false)
+    }
+
+    @Test(
+        "A long record answers like the complete one for mixed sequences of states, some of which arrive too late to be applied",
+        arguments: [UInt64](1...5)
+    )
+    func longRecordOfMixedStatesWithLateOnesAnswersLikeTheCompleteOne(seed: UInt64) {
+        expectSameAnswersForMixedStates(seed: seed, changes: 90, withLateStates: true)
+    }
+
+    private func expectSameAnswersForMixedStates(seed: UInt64, changes: Int, withLateStates: Bool) {
         var numbers = SeededNumbers(seed: seed)
         let admins = (1...8).map { "admin \($0)" }
         let local = admins[0]
@@ -1623,7 +2048,8 @@ struct GroupRemovedAdminStateTests {
         // The admins that the stored state names.
         var named = [admins[1], admins[2]]
         var lastSigner: String?
-        for change in 0..<110 {
+        var lateStatesKept = 0
+        for change in 0..<changes {
             switch Int.random(in: 0..<60, using: &numbers) {
             case 0:
                 // A creator state from the older part of the record. When
@@ -1643,7 +2069,9 @@ struct GroupRemovedAdminStateTests {
                 // names, a few from another one, and no admin signs two in
                 // a row when another one can. Some states change the
                 // admins, some take the place of the stored state at its
-                // epoch, and this device makes some of its own.
+                // epoch, and this device makes some of its own. With late
+                // states, some states skip an epoch, which a late state
+                // can then have.
                 let candidates = Int.random(in: 0..<10, using: &numbers) > 0 ? named : admins
                 let signer = candidates.filter { $0 != lastSigner }.randomElement(using: &numbers)
                     ?? candidates.randomElement(using: &numbers)
@@ -1653,15 +2081,32 @@ struct GroupRemovedAdminStateTests {
                     named = renamed(named, from: admins, using: &numbers)
                 }
                 let takesTheStoredEpoch = Int.random(in: 0..<6, using: &numbers) == 0
+                let skipsAnEpoch = withLateStates && Int.random(in: 0..<3, using: &numbers) == 0
                 pair.record(
                     signedBy: signer == local && Bool.random(using: &numbers) ? nil : signer,
                     naming: named,
-                    epochsAhead: takesTheStoredEpoch ? 0 : 1
+                    epochsAhead: takesTheStoredEpoch ? 0 : (skipsAnEpoch ? 2 : 1)
                 )
+            }
+            let hasRoomForLateStates = (pair.kept.unappliedSteps?.count ?? 0) < GroupStore.StateLineage.maxUnappliedSteps
+            if withLateStates, hasRoomForLateStates, change % 2 == 1, pair.complete.currentEpoch > pair.complete.floorEpoch + 1 {
+                // A state of an earlier epoch arrives from another admin,
+                // naming any admins. Mostly it is of a recent epoch.
+                let current = pair.complete.currentEpoch
+                let lowest = Bool.random(using: &numbers) ? max(pair.complete.floorEpoch + 1, current - min(current, 12)) : pair.complete.floorEpoch + 1
+                let epoch = UInt32.random(in: lowest..<current, using: &numbers)
+                let signer = admins.dropFirst().randomElement(using: &numbers) ?? admins[1]
+                let lateNames = renamed(named, from: admins, using: &numbers)
+                if pair.recordUnapplied(atEpoch: epoch, signedBy: signer, naming: lateNames) {
+                    lateStatesKept += 1
+                }
             }
             if change % 10 == 9 {
                 expectSameAnswers(pair, naming: admins)
             }
+        }
+        if withLateStates {
+            #expect(lateStatesKept >= 3, "only \(lateStatesKept) late states were kept")
         }
     }
 }

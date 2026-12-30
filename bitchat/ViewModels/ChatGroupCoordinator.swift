@@ -722,6 +722,19 @@ private extension ChatGroupCoordinator {
             if isCreatorsState, storedStateStands {
                 context.groupStore.noteCreatorState(forGroupID: existing.groupID, atEpoch: state.epoch)
             }
+            // An admin's state that is older than the stored one is not
+            // applied either, but it passed every check above, so it still
+            // shows which admins its signer named at its epoch. A later
+            // state can come from an admin that only it names, and may
+            // have arrived first.
+            if !isCreatorsState, state.epoch < existing.epoch {
+                context.groupStore.noteUnappliedState(
+                    forGroupID: existing.groupID,
+                    atEpoch: state.epoch,
+                    signedBy: state.signerFingerprint,
+                    naming: state.asGroup.adminFingerprints
+                )
+            }
             // Never regress the epoch: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
