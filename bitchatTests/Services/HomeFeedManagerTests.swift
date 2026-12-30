@@ -22,7 +22,7 @@ struct HomeFeedManagerTests {
         var now = Date(timeIntervalSince1970: 1_800_000_000)
         var networkAllowed = false
         var hasIdentity = false
-        var handleEnabled = false
+        var handleEnabled = true
         var sentEvents: [NostrEvent] = []
         var followingHandler: ((NostrEvent) -> Void)?
 
@@ -61,14 +61,15 @@ struct HomeFeedManagerTests {
         #expect(!manager.sendGlobalPost(content: "hello world", nickname: "jack"))
         #expect(manager.errorMessage != nil)
 
-        // Valid post succeeds, sends kind-1, ingests immediately, and marks as own.
         hasIdentity = true
         // The identity exists, but the user has turned the public handle off.
+        handleEnabled = false
         manager.clearError()
         #expect(!manager.sendGlobalPost(content: "hello global", nickname: "jack"))
         #expect(manager.errorMessage != nil)
         #expect(sentEvents.isEmpty)
 
+        // Valid post succeeds, sends kind-1, ingests immediately, and marks as own.
         handleEnabled = true
         #expect(manager.sendGlobalPost(content: "hello global", nickname: "jack"))
         #expect(manager.errorMessage == nil)
