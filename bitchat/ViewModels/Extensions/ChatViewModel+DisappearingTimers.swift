@@ -4,6 +4,7 @@
 //
 
 import BitFoundation
+import BitLogger
 import Foundation
 
 /// Pre-indexed alias-aware lookup over `EncryptedHistoryStore.timers`.
@@ -75,7 +76,7 @@ extension ChatViewModel {
     // MARK: - Encrypted Local History & Disappearing Timers
 
     func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
-        encryptedHistoryStore.timer(for: peerID)
+        effectiveDisappearingTimer(for: peerID)
     }
 
     func makeDisappearingTimerLookup(
@@ -91,10 +92,13 @@ extension ChatViewModel {
     /// Returns `true` when `peerID` (or any authenticated short/stable alias of
     /// the same contact) is configured as RAM-only (`.ephemeral`).
     func isRAMOnlyConversation(for peerID: PeerID) -> Bool {
-        if encryptedHistoryStore.timer(for: peerID) == .ephemeral {
+        guard !encryptedHistoryStore.timers.isEmpty else {
+            return false
+        }
+        if effectiveDisappearingTimer(for: peerID) == .ephemeral {
             return true
         }
-        guard !peerID.isGroup, !peerID.isGeoDM, !encryptedHistoryStore.timers.isEmpty else {
+        guard !peerID.isGroup, !peerID.isGeoDM else {
             return false
         }
         let targetFingerprint = getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint()
@@ -103,8 +107,8 @@ extension ChatViewModel {
 
     /// Returns `true` when durable disappearing timers are still loading or
     /// unavailable (fail closed), when the open private/group/Geo-DM chat (or
-    /// any authenticated short/stable/fingerprint alias) is RAM-only, or when
-    /// any RAM-only conversation holds in-memory messages.
+    /// any authenticated short/stable/fingerprint/linked alias) is RAM-only, or
+    /// when any RAM-only conversation holds in-memory messages.
     func hasActiveRAMOnlyConversation() -> Bool {
         if encryptedHistoryStore.hasPendingTimerLoad {
             return true
@@ -117,7 +121,8 @@ extension ChatViewModel {
             let fp = (selected.isGroup || selected.isGeoDM)
                 ? nil
                 : (getFingerprint(for: selected) ?? selected.noiseKey?.sha256Fingerprint())
-            if lookup.timer(for: selected, fingerprint: fp) == .ephemeral {
+            if lookup.timer(for: selected, fingerprint: fp) == .ephemeral
+                || effectiveDisappearingTimer(for: selected) == .ephemeral {
                 return true
             }
         }
@@ -128,7 +133,8 @@ extension ChatViewModel {
             let fp = (peerID.isGroup || peerID.isGeoDM)
                 ? nil
                 : (getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint())
-            if lookup.timer(for: peerID, fingerprint: fp) == .ephemeral {
+            if lookup.timer(for: peerID, fingerprint: fp) == .ephemeral
+                || effectiveDisappearingTimer(for: peerID) == .ephemeral {
                 return true
             }
         }
@@ -136,26 +142,78 @@ extension ChatViewModel {
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        let linkedAliases = linkedDisappearingTimerAliases(for: peerID)
+        for alias in linkedAliases where alias != peerID {
+            if timer == .off {
+                encryptedHistoryStore.setTimer(.off, for: alias)
+            } else if encryptedHistoryStore.timer(for: alias) != .off
+                        || conversations.conversationsByID[.directPeer(alias)] != nil {
+                encryptedHistoryStore.setTimer(timer, for: alias)
+            }
+        }
         encryptedHistoryStore.setTimer(timer, for: peerID)
         if timer == .ephemeral {
-            let existing = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
-            cleanupLocalBLEMedia(in: existing, forceUnlinkEvenIfInMemory: true)
+            for alias in linkedAliases {
+                let existing = conversations.conversationsByID[.directPeer(alias)]?.messages ?? []
+                cleanupLocalBLEMedia(in: existing, forceUnlinkEvenIfInMemory: true)
+            }
         }
         messageRouter.refreshOutboxPersistence()
         groupOutboxStore?.refreshPersistence()
         PushWakeupService.shared.syncExtensionBridgeIfAvailable()
         pruneExpiredPrivateMessages(for: peerID)
+        pruneAllExpiredPrivateMessages()
         scheduleNextExpirationSweep()
         flushPersistedPrivateHistorySynchronously()
+    }
+
+    private func linkedDisappearingTimerAliases(for peerID: PeerID) -> [PeerID] {
+        guard !peerID.isGroup, !(peerID.isGeoDM && geoDMGeohashByPeerID[peerID] != nil) else {
+            return [peerID]
+        }
+        let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+        var candidates: [PeerID] = [peerID]
+        for candidate in [aliases.noiseKeyPeerID, aliases.noiseKeyPeerID?.toShort(), aliases.nostrPeerID].compactMap({ $0 }) {
+            if !(candidate.isGeoDM && geoDMGeohashByPeerID[candidate] != nil),
+               !candidates.contains(candidate) {
+                candidates.append(candidate)
+            }
+        }
+        if aliases.noiseKeyPeerID == nil,
+           peerID.isGeoDM,
+           let mappedPubkey = nostrKeyMapping[peerID]?.lowercased(),
+           let linkedNoiseKey = favoriteNoiseKey(forNostrPubkey: mappedPubkey)
+               ?? hybridAccountDMConversationKey(forNostrPubkey: mappedPubkey)?.noiseKey {
+            let linkedStable = PeerID(hexData: linkedNoiseKey)
+            if peerIdentityCoordinator.peerUnreadAliases(for: linkedStable).nostrPeerID == peerID {
+                for candidate in [linkedStable, linkedStable.toShort()] where !candidates.contains(candidate) {
+                    candidates.append(candidate)
+                }
+            }
+        }
+        return candidates
+    }
+
+    func effectiveDisappearingTimer(for peerID: PeerID) -> DisappearingTimer {
+        var effective = encryptedHistoryStore.timer(for: peerID)
+        for alias in linkedDisappearingTimerAliases(for: peerID) where alias != peerID {
+            effective = DisappearingTimer.stricter(effective, encryptedHistoryStore.timer(for: alias))
+        }
+        return effective
     }
 
     func cleanupLocalBLEMedia(
         in messages: [BitchatMessage],
         forceUnlinkEvenIfInMemory: Bool = false
     ) {
-        guard !messages.isEmpty else { return }
+        guard !messages.isEmpty || !uncommittedPrivateMediaDeletionIDs.isEmpty else { return }
 
-        var stableIncomingIDs: Set<String> = []
+        // Deletions that an earlier cleanup could not commit go again with
+        // this one. A row that has come back since is left to its own cleanup.
+        uncommittedPrivateMediaDeletionIDs = uncommittedPrivateMediaDeletionIDs.filter {
+            conversations.conversationIDs(forMessageID: $0).isEmpty
+        }
+        var stableIncomingIDs = uncommittedPrivateMediaDeletionIDs
         var legacyIncomingMessages: [BitchatMessage] = []
         for message in messages {
             if !isIncomingPrivateMessage(message) {
@@ -171,7 +229,23 @@ extension ChatViewModel {
             }
         }
         if !stableIncomingIDs.isEmpty {
-            persistDeletedPrivateMedia(messageIDs: Array(stableIncomingIDs).sorted()) { _ in }
+            let batch = stableIncomingIDs
+            let generation = privateChatClearGeneration
+            persistDeletedPrivateMedia(messageIDs: batch.sorted()) { [weak self] committed in
+                // A panic wipe in between has already removed every file.
+                guard let self, self.privateChatClearGeneration == generation else { return }
+                if committed {
+                    self.uncommittedPrivateMediaDeletionIDs.subtract(batch)
+                } else {
+                    // These rows may already be gone, so the receipt ledger is
+                    // the only way left to reach their files. Keep the IDs.
+                    self.uncommittedPrivateMediaDeletionIDs.formUnion(batch)
+                    SecureLogger.error(
+                        "Private media deletion was not committed for \(batch.count) message(s); it stays queued for the next cleanup",
+                        category: .media
+                    )
+                }
+            }
         }
         if !legacyIncomingMessages.isEmpty {
             cleanupLegacyIncomingMediaPayloads(for: legacyIncomingMessages)
@@ -182,7 +256,7 @@ extension ChatViewModel {
         var ephemeralMessages: [BitchatMessage] = []
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id,
-                  encryptedHistoryStore.timer(for: handle.routingPeerID) == .ephemeral else {
+                  effectiveDisappearingTimer(for: handle.routingPeerID) == .ephemeral else {
                 continue
             }
             ephemeralMessages.append(contentsOf: conversation.messages)
@@ -224,7 +298,9 @@ extension ChatViewModel {
     ) {
         var persistingDescriptors: [EncryptedRemoteMediaDescriptor] = []
         var unpersistedCandidates: [EncryptedRemoteMediaDescriptor] = []
-        let targetConversationID = targetPeerID.map { ConversationID.directPeer($0) }
+        let targetConversationIDs = targetPeerID.map {
+            Set(linkedDisappearingTimerAliases(for: $0).map(ConversationID.directPeer))
+        }
 
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
@@ -238,8 +314,8 @@ extension ChatViewModel {
             }
             guard !mediaEntries.isEmpty else { continue }
 
-            let collectUnpersisted = targetConversationID == nil || id == targetConversationID
-            let timer = encryptedHistoryStore.timer(for: handle.routingPeerID)
+            let collectUnpersisted = targetConversationIDs?.contains(id) ?? true
+            let timer = effectiveDisappearingTimer(for: handle.routingPeerID)
             if timer == .ephemeral {
                 if collectUnpersisted {
                     for entry in mediaEntries {
@@ -312,7 +388,8 @@ extension ChatViewModel {
     /// Invalidates cached Blossom media belonging to ephemeral or already-expired
     /// direct chats that will not be persisted across app termination. When
     /// `targetPeerID` is provided, only unpersisted media from that conversation
-    /// is invalidated so live RAM media in other ephemeral chats stays intact.
+    /// (and its linked unconsolidated aliases) is invalidated so live RAM media
+    /// in other ephemeral chats stays intact.
     func invalidateUnpersistedEncryptedRemoteMedia(for targetPeerID: PeerID? = nil, now: Date = Date()) {
         let partition = collectEncryptedRemoteMediaPartition(targetPeerID: targetPeerID, now: now)
         invalidateUnpersistedRemoteMediaCandidates(
@@ -344,7 +421,7 @@ extension ChatViewModel {
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
-            let timer = encryptedHistoryStore.timer(for: peerID)
+            let timer = effectiveDisappearingTimer(for: peerID)
             guard let duration = timer.duration, duration > 0 else { continue }
             let cutoff = now.addingTimeInterval(-duration)
             guard let oldest = conversation.messages.first, oldest.timestamp < cutoff else { continue }
@@ -364,7 +441,7 @@ extension ChatViewModel {
 
 
     func pruneExpiredPrivateMessages(for peerID: PeerID, now: Date = Date()) {
-        let timer = encryptedHistoryStore.timer(for: peerID)
+        let timer = effectiveDisappearingTimer(for: peerID)
         if timer == .ephemeral {
             invalidateUnpersistedEncryptedRemoteMedia(for: peerID, now: now)
             return
@@ -389,7 +466,7 @@ extension ChatViewModel {
         }
         guard case .direct(let handle) = targetID else { return }
         let peerID = handle.routingPeerID
-        let timer = encryptedHistoryStore.timer(for: peerID)
+        let timer = effectiveDisappearingTimer(for: peerID)
         guard let duration = timer.duration, duration > 0 else { return }
         let cutoff = now.addingTimeInterval(-duration)
         guard let conversation = conversations.conversationsByID[targetID],
@@ -415,7 +492,7 @@ extension ChatViewModel {
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id,
                   let oldestMessage = conversation.messages.first else { continue }
-            let timer = encryptedHistoryStore.timer(for: handle.routingPeerID)
+            let timer = effectiveDisappearingTimer(for: handle.routingPeerID)
             guard let duration = timer.duration, duration > 0 else { continue }
             // Conversation messages are maintained in non-decreasing timestamp
             // order, so the first message always has the earliest expiration.

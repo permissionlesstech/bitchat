@@ -33,7 +33,15 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
+    var networkActivationAllowed = true
     var sendReadReceiptsEnabled = true
+    private(set) var pruneExpiredCallCount = 0
+    var onPruneExpired: (() -> Void)?
+
+    func pruneExpiredPrivateMessagesForReadScan() {
+        pruneExpiredCallCount += 1
+        onPruneExpired?()
+    }
     var canSendGeohashReadReceipt = true
     var sentReadReceipts: Set<String> = []
     var nickname = "me"
@@ -122,6 +130,8 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     }
 
     // Peers & sessions
+    var blockedDMRecipients: Set<PeerID> = []
+    func isDMRecipientBlocked(_ peerID: PeerID) -> Bool { blockedDMRecipients.contains(peerID) }
     var nicknamesByPeerID: [PeerID: String] = [:]
     var peersByID: [PeerID: BitchatPeer] = [:]
     var noiseSessionStates: [PeerID: LazyHandshakeState] = [:]
@@ -674,6 +684,46 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(context.routedReadReceipts.isEmpty)
     }
 
+    enum DirectThread: CaseIterable {
+        case location, bluetooth, nostrAccount
+    }
+
+    @Test("Opening a blocked person's chat sends no READ, and an unblock does not send it later", arguments: DirectThread.allCases)
+    @MainActor
+    func markPrivateMessagesAsRead_blockedPeerGetsNoReadReceipt(_ thread: DirectThread) throws {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let pubkey = try NostrIdentity.generate().publicKeyHex
+        let peerID: PeerID
+        switch thread {
+        case .location:
+            peerID = PeerID(nostr_: pubkey)
+            context.nostrKeyMapping[peerID] = pubkey
+            context.geoDMGeohashByPeerID[peerID] = "u4pruy"
+        case .bluetooth:
+            peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        case .nostrAccount:
+            peerID = PeerID(nostr_: pubkey)
+            context.nostrKeyMapping[peerID] = pubkey
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: pubkey)
+        }
+        func sentReads() -> [String] {
+            context.geoReadReceipts.map(\.messageID) + context.routedReadReceipts.map(\.messageID)
+        }
+        context.privateChats[peerID] = [makePrivateMessage(id: "before-block", senderPeerID: peerID)]
+
+        context.blockedDMRecipients = [peerID]
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(sentReads().isEmpty)
+        // The local unread state is still cleared.
+        #expect(context.managerReadMarks == [peerID])
+
+        context.blockedDMRecipients = []
+        context.privateChats[peerID]?.append(makePrivateMessage(id: "after-unblock", senderPeerID: peerID))
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(sentReads() == ["after-unblock"])
+    }
+
     @Test @MainActor
     func handleDidBecomeActive_delayedPassGuardsActiveStateAndSelection() {
         let context = MockChatLifecycleContext()
@@ -785,6 +835,42 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(!context.unreadPrivateMessages.contains(shortPeerID))
         #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
         #expect(!context.sentReadReceipts.contains("plaintext-alias-msg"))
+    }
+
+    @Test @MainActor
+    func markPrivateMessagesAsRead_prunesExpiredBeforeScanningAndGuardsOnNetworkActivationAllowed() {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let peer = PeerID(str: "1122334455667788")
+        let now = Date()
+
+        _ = context.appendPrivateMessage(
+            makePrivateMessage(id: "expired-1", timestamp: now.addingTimeInterval(-90_000), senderPeerID: peer),
+            to: peer
+        )
+        _ = context.appendPrivateMessage(
+            makePrivateMessage(id: "fresh-1", timestamp: now.addingTimeInterval(-10), senderPeerID: peer),
+            to: peer
+        )
+        context.unreadPrivateMessages.insert(peer)
+        context.onPruneExpired = { [weak context] in
+            context?.privateChats[peer]?.removeAll { $0.id == "expired-1" }
+        }
+
+        // While panic-recovery blocks network activation, read passes must neither prune nor emit/withhold receipts.
+        context.networkActivationAllowed = false
+        coordinator.markPrivateMessagesAsRead(from: peer)
+        #expect(context.pruneExpiredCallCount == 0)
+        #expect(context.managerReadMarks.isEmpty)
+        #expect(context.routedReadReceipts.isEmpty)
+        #expect(context.unreadPrivateMessages.contains(peer))
+
+        // Once unblocked, markPrivateMessagesAsRead prunes expired messages before scanning for read receipts.
+        context.networkActivationAllowed = true
+        coordinator.markPrivateMessagesAsRead(from: peer)
+        #expect(context.pruneExpiredCallCount == 1)
+        #expect(context.routedReadReceipts.map(\.messageID) == ["fresh-1"])
+        #expect(!context.sentReadReceipts.contains("expired-1"))
     }
 
 }

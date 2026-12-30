@@ -459,6 +459,9 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     ] = []
     @ObservationIgnored @MainActor var privateChatClearInFlight = false
     @ObservationIgnored @MainActor var privateChatClearGeneration: UInt64 = 0
+    /// Received-media message IDs whose deletion a cleanup could not commit.
+    /// The next cleanup sends them again. In memory only.
+    @ObservationIgnored @MainActor var uncommittedPrivateMediaDeletionIDs: Set<String> = []
     @ObservationIgnored @MainActor var cachedMyFriendInvite: (
         nickname: String,
         noisePublicKey: Data,
@@ -895,7 +898,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+                self?.dropQueuedDMsToBlockedPeers()
             }
             .store(in: &cancellables)
 

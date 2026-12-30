@@ -259,7 +259,7 @@ extension AppInfoView {
                                     Text(String(localized: "identity.sync.title", defaultValue: "Backup & Linked Devices", comment: "Title of the Identity Backup and Mac/iPhone Linking sheet"))
                                         .bitchatFont(size: 13, weight: .semibold)
                                         .foregroundColor(textColor)
-                                    Text(String(localized: "identity.sync.subtitle", defaultValue: "Back up your keys or link your Mac and iPhone.", comment: "Subtitle of the Identity Backup and Linking sheet"))
+                                    Text(String(localized: "identity.sync.subtitle", defaultValue: "Keep your keys, contacts, and groups across devices.", comment: "Subtitle of the Identity Backup and Linking sheet"))
                                         .bitchatFont(size: 11)
                                         .foregroundColor(secondaryTextColor)
                                 }
