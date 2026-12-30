@@ -54,6 +54,8 @@ protocol ChatGroupContext: AnyObject {
     func knownSigningKey(forFingerprint fingerprint: String) -> Data?
     /// Whether the user has blocked the identity with this Noise fingerprint.
     func isFingerprintBlocked(_ fingerprint: String) -> Bool
+    /// Whether an unsolicited invite sent by `fingerprint` counts as locally consented.
+    func isTrustedGroupInviter(_ fingerprint: String) -> Bool
 
     // MARK: Transport
     func isNostrDMRelayConnected() -> Bool
@@ -142,6 +144,7 @@ extension ChatGroupContext {
     var groupOutboxStore: GroupOutboxStore? { nil }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
+    func isTrustedGroupInviter(_ fingerprint: String) -> Bool { false }
     func myNostrPubkeyHex() -> String? { nil }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
@@ -226,14 +229,15 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func meshFingerprint(for peerID: PeerID) -> String? {
-        if let live = meshService.getFingerprint(for: peerID) {
-            return live
-        }
         // Full 64-hex Noise key (used by Nostr-delivered group state and offline favorites)
         if let noiseKey = peerID.noiseKey {
             return noiseKey.sha256Fingerprint()
         }
-        return nil
+        if let sessionKey = meshService.noiseSessionPublicKeyData(for: peerID),
+           sessionKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return sessionKey.sha256Fingerprint()
+        }
+        return meshService.getFingerprint(for: peerID)
     }
 
     /// The persisted, signature-verified identity behind a short mesh peer
@@ -256,17 +260,44 @@ extension ChatViewModel: ChatGroupContext {
         return meshService.isPeerConnected(shortID) ? shortID : nil
     }
 
-    func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
-        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
-           entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey {
-            return PeerID(hexData: entry.noiseKey)
+    private func unblockedContactRecords(
+        forFingerprint fingerprint: String
+    ) -> (
+        favorite: (noiseKey: Data, relationship: FavoritesPersistenceService.FavoriteRelationship)?,
+        route: NostrPeerRouteStore.Route?
+    )? {
+        guard !identityManager.isBlocked(fingerprint: fingerprint) else { return nil }
+        let favorite = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)
+        if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: favorite?.relationship.peerNostrPublicKey),
+           identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
+            return nil
         }
-        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
-           !identityManager.isBlocked(fingerprint: fingerprint),
-           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+        let route = nostrPeerRouteStore.route(forFingerprint: fingerprint)
+        if let route, identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+            return nil
+        }
+        return (favorite, route)
+    }
+
+    func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
+        guard let records = unblockedContactRecords(forFingerprint: fingerprint) else { return nil }
+        if let favorite = records.favorite,
+           favorite.relationship.isMutual,
+           favorite.relationship.hasValidNostrPublicKey {
+            return PeerID(hexData: favorite.noiseKey)
+        }
+        if !isStealthMode, let route = records.route {
             return PeerID(hexData: route.peerNoisePublicKey)
         }
         return nil
+    }
+
+    func isTrustedGroupInviter(_ fingerprint: String) -> Bool {
+        guard let records = unblockedContactRecords(forFingerprint: fingerprint) else { return false }
+        if records.favorite?.relationship.isFavorite == true {
+            return true
+        }
+        return !isStealthMode && records.route != nil
     }
 
     func myNostrPubkeyHex() -> String? {

@@ -393,6 +393,112 @@ struct GroupNoiseBlossomFixTests {
         }
     }
 
+    @Test("nostrReachablePeerID, trusted inviter, and meshFingerprint enforce blocks, Stealth, and live sessions")
+    @MainActor
+    func nostrReachablePeerIDAndMeshFingerprintEnforceBlocksStealthAndSessions() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+            let mutual = MemberFixture(nickname: "mutual")
+            let mutualNostr = try NostrIdentity.generate()
+            let alternateMutualNostr = try NostrIdentity.generate()
+            let bleFav = MemberFixture(nickname: "blefav")
+            let bleFavRouteNostr = try NostrIdentity.generate()
+            let routed = MemberFixture(nickname: "routed")
+            let routedNostr = try NostrIdentity.generate()
+            let oneSidedFavNostr = try NostrIdentity.generate()
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: mutual.noisePublicKey,
+                peerNostrPublicKey: mutualNostr.npub,
+                peerNickname: mutual.nickname
+            )
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: bleFav.noisePublicKey,
+                peerNickname: bleFav.nickname
+            )
+            FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+                peerNoisePublicKey: routed.noisePublicKey,
+                favorited: true,
+                peerNickname: routed.nickname,
+                peerNostrPublicKey: oneSidedFavNostr.npub
+            )
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: mutual.noisePublicKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bleFav.noisePublicKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: routed.noisePublicKey)
+            }
+
+            try #require(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: mutual.noisePublicKey,
+                nostrPubkey: alternateMutualNostr.npub,
+                nickname: mutual.nickname
+            ))
+            try #require(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: bleFav.noisePublicKey,
+                nostrPubkey: bleFavRouteNostr.npub,
+                nickname: bleFav.nickname
+            ))
+            try #require(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: routed.noisePublicKey,
+                nostrPubkey: routedNostr.npub,
+                nickname: routed.nickname
+            ))
+
+            #expect(vm.nostrReachablePeerID(forFingerprint: mutual.fingerprint) != nil)
+            #expect(vm.nostrReachablePeerID(forFingerprint: routed.fingerprint) != nil)
+            #expect(vm.isTrustedGroupInviter(bleFav.fingerprint))
+            #expect(vm.isTrustedGroupInviter(routed.fingerprint))
+
+            // Blocking a BLE-only favorite's separate Nostr route revokes inviter trust.
+            identityManager.setNostrBlocked(bleFavRouteNostr.publicKeyHex, isBlocked: true)
+            #expect(!vm.isTrustedGroupInviter(bleFav.fingerprint))
+            identityManager.setNostrBlocked(bleFavRouteNostr.publicKeyHex, isBlocked: false)
+            #expect(vm.isTrustedGroupInviter(bleFav.fingerprint))
+
+            // Blocking a one-sided incoming favorite's Nostr pubkey revokes an alternate route's trust too.
+            identityManager.setNostrBlocked(oneSidedFavNostr.publicKeyHex, isBlocked: true)
+            #expect(vm.nostrReachablePeerID(forFingerprint: routed.fingerprint) == nil)
+            #expect(!vm.isTrustedGroupInviter(routed.fingerprint))
+            identityManager.setNostrBlocked(oneSidedFavNostr.publicKeyHex, isBlocked: false)
+            #expect(vm.nostrReachablePeerID(forFingerprint: routed.fingerprint) != nil)
+            #expect(vm.isTrustedGroupInviter(routed.fingerprint))
+
+            // Blocking either the Noise fingerprint, favorite pubkey, or alternate route pubkey cuts off mutual.
+            identityManager.setBlocked(mutual.fingerprint, isBlocked: true)
+            #expect(vm.nostrReachablePeerID(forFingerprint: mutual.fingerprint) == nil)
+            #expect(!vm.isTrustedGroupInviter(mutual.fingerprint))
+            identityManager.setBlocked(mutual.fingerprint, isBlocked: false)
+            identityManager.setNostrBlocked(mutualNostr.publicKeyHex, isBlocked: true)
+            #expect(vm.nostrReachablePeerID(forFingerprint: mutual.fingerprint) == nil)
+            #expect(!vm.isTrustedGroupInviter(mutual.fingerprint))
+            identityManager.setNostrBlocked(mutualNostr.publicKeyHex, isBlocked: false)
+            identityManager.setNostrBlocked(alternateMutualNostr.publicKeyHex, isBlocked: true)
+            #expect(vm.nostrReachablePeerID(forFingerprint: mutual.fingerprint) == nil)
+            #expect(!vm.isTrustedGroupInviter(mutual.fingerprint))
+            identityManager.setNostrBlocked(alternateMutualNostr.publicKeyHex, isBlocked: false)
+            #expect(vm.nostrReachablePeerID(forFingerprint: mutual.fingerprint) != nil)
+            #expect(vm.isTrustedGroupInviter(mutual.fingerprint))
+
+            // Stealth Mode suppresses in-memory Nostr contact routes while keeping mutual favorites.
+            PrivacyModeSettings.setMode(.stealth, in: defaults)
+            #expect(vm.nostrReachablePeerID(forFingerprint: routed.fingerprint) == nil)
+            #expect(!vm.isTrustedGroupInviter(routed.fingerprint))
+            #expect(vm.nostrReachablePeerID(forFingerprint: mutual.fingerprint) != nil)
+            #expect(vm.isTrustedGroupInviter(bleFav.fingerprint))
+
+            // Pre-announce Noise sessions still resolve meshFingerprint before BLE announce lands,
+            // while full 64-hex Noise keys resolve to their own fingerprint even on short-ID collision.
+            transport.peerSessionPublicKeys[routed.shortPeerID] = routed.noisePublicKey
+            #expect(vm.meshFingerprint(for: routed.shortPeerID) == routed.fingerprint)
+            let collidingFullPeer = PeerID(hexData: mutual.noisePublicKey)
+            transport.peerSessionPublicKeys[collidingFullPeer.toShort()] = routed.noisePublicKey
+            #expect(vm.meshFingerprint(for: collidingFullPeer) == mutual.fingerprint)
+        }
+    }
+
     // MARK: - M4 (#27-C-M1): Stealth/Ephemeral Media & Encrypted GroupStore
 
     @Test("M4: BlossomMediaService never writes decrypted plaintext to disk in Stealth Mode or ephemeral chats")

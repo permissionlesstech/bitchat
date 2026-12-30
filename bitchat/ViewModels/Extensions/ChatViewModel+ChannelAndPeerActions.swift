@@ -439,12 +439,8 @@ extension ChatViewModel {
         return groupStore.groups.contains { group in
             guard group.members.count > 1 else { return false }
             return groupStore.hasLocalConsent(groupID: group.groupID) { inviter in
-                guard !identityManager.isBlocked(fingerprint: inviter),
-                      !identityManager.isBlocked(fingerprint: group.creatorFingerprint) else { return false }
-                if FavoritesPersistenceService.shared.favorite(forFingerprint: inviter)?.relationship.isFavorite == true {
-                    return true
-                }
-                return !isStealthMode && nostrPeerRouteStore.route(forFingerprint: inviter) != nil
+                !identityManager.isBlocked(fingerprint: group.creatorFingerprint)
+                    && isTrustedGroupInviter(inviter)
             }
         }
     }

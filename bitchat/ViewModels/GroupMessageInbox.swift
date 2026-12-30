@@ -12,6 +12,7 @@ final class GroupMessageInbox {
     }
 
     static let keySyncRequestCooldownSeconds: TimeInterval = 10
+    static let maxNostrKeySyncAdminsPerWindow = 2
 
     private weak var context: (any ChatGroupContext)?
     private let now: () -> Date
@@ -19,6 +20,7 @@ final class GroupMessageInbox {
     private let onRouteLearned: @MainActor () -> Void
     private var buffer = GroupMessageBuffer()
     private var lastKeySyncRequestAt: [SyncTarget: Date] = [:]
+    private var lastNostrKeySyncAt: [Data: (sentAt: Date, nextOffset: Int)] = [:]
     private var isDrainingBufferedMessages = false
 
     init(
@@ -36,6 +38,7 @@ final class GroupMessageInbox {
     func resetForPanic() {
         buffer = GroupMessageBuffer()
         lastKeySyncRequestAt.removeAll()
+        lastNostrKeySyncAt.removeAll()
         isDrainingBufferedMessages = false
         GroupCrypto.clearVerifiedBindingCacheForPanic()
     }
@@ -47,6 +50,7 @@ final class GroupMessageInbox {
 
     func resetKeySyncCooldown(forGroupID groupID: Data) {
         lastKeySyncRequestAt = lastKeySyncRequestAt.filter { $0.key.groupID != groupID }
+        lastNostrKeySyncAt.removeValue(forKey: groupID)
     }
 
     // MARK: - Receiving
@@ -64,6 +68,13 @@ final class GroupMessageInbox {
         buffer.removeExpired(at: currentNow)
 
         guard let envelope = GroupMessageEnvelope.decode(payload) else { return true }
+        // Valid ChaCha20-Poly1305 payloads exceed the 16-byte tag and use 1...maxEpoch.
+        guard envelope.ciphertext.count > 16,
+              envelope.epoch >= 1,
+              envelope.epoch <= BitchatGroup.maxEpoch else {
+            SecureLogger.debug("Dropping malformed group envelope at epoch \(envelope.epoch)", category: .security)
+            return true
+        }
         let entry = GroupMessageBuffer.Entry(
             groupID: envelope.groupID,
             payload: payload,
@@ -83,6 +94,10 @@ final class GroupMessageInbox {
             return true
         }
         if envelope.epoch > group.epoch {
+            guard envelope.epoch - group.epoch <= BitchatGroup.maxEpochStep else {
+                SecureLogger.debug("Dropping far-future group epoch \(envelope.epoch)", category: .security)
+                return true
+            }
             if !isDrainingBufferedMessages {
                 SecureLogger.info(
                     "Buffering group message for newer epoch \(envelope.epoch) (local \(group.epoch)); requesting key sync",
@@ -263,13 +278,18 @@ final class GroupMessageInbox {
     }
 
     /// True when we hold buffered newer-epoch/undecryptable group messages for a
-    /// group in which `fingerprint` is an authorized admin.
+    /// locally consented group in which `fingerprint` is an unblocked admin.
     func hasBufferedGroupMessagesAwaitingAdmin(fingerprint: String) -> Bool {
-        guard let context, !fingerprint.isEmpty else { return false }
+        guard let context,
+              !fingerprint.isEmpty,
+              !context.isFingerprintBlocked(fingerprint) else {
+            return false
+        }
         let currentNow = now()
         buffer.removeExpired(at: currentNow)
         for groupID in buffer.groupsAwaitingKeys {
             if let group = context.groupStore.group(withID: groupID),
+               hasKeySyncConsent(forGroupID: groupID, context: context),
                group.isAdmin(fingerprint: fingerprint) {
                 return true
             }
@@ -277,8 +297,8 @@ final class GroupMessageInbox {
         return false
     }
 
-    /// Returns any admin fingerprints for groups with buffered undecryptable
-    /// messages whose 16-hex short peer ID matches `peerID`.
+    /// Returns any unblocked admin fingerprints for locally consented groups with
+    /// buffered undecryptable messages whose 16-hex short peer ID matches `peerID`.
     func adminFingerprintsAwaitingKeySync(matchingShortPeerID peerID: PeerID) -> [String] {
         let prefix = peerID.bare.lowercased()
         guard let context, prefix.count == 16 else { return [] }
@@ -288,9 +308,15 @@ final class GroupMessageInbox {
         var matches: [String] = []
         let myFP = context.myNoiseFingerprint()
         for groupID in buffer.groupsAwaitingKeys {
-            guard let group = context.groupStore.group(withID: groupID) else { continue }
-            for adminFP in ([group.creatorFingerprint] + group.adminFingerprints)
-            where adminFP != myFP && adminFP.lowercased().hasPrefix(prefix) && seen.insert(adminFP).inserted {
+            guard let group = context.groupStore.group(withID: groupID),
+                  hasKeySyncConsent(forGroupID: groupID, context: context) else {
+                continue
+            }
+            for adminFP in group.adminFingerprints
+            where adminFP != myFP
+                && !context.isFingerprintBlocked(adminFP)
+                && adminFP.lowercased().hasPrefix(prefix)
+                && seen.insert(adminFP).inserted {
                 matches.append(adminFP)
             }
         }
@@ -301,13 +327,15 @@ final class GroupMessageInbox {
         guard let context else { return }
         let myFingerprint = context.myNoiseFingerprint()
         // Pull side: if this authenticated peer is an admin of a group where we
-        // buffered newer-epoch messages while offline, request key sync immediately.
+        // buffered newer-epoch messages while offline, request key sync over BLE only.
         let currentNow = now()
         buffer.removeExpired(at: currentNow)
         for groupID in buffer.groupsAwaitingKeys {
             guard let group = context.groupStore.group(withID: groupID),
                   group.isAdmin(fingerprint: fingerprint),
-                  fingerprint != myFingerprint else {
+                  fingerprint != myFingerprint,
+                  hasKeySyncConsent(forGroupID: groupID, context: context)
+                      || context.groupStore.inviterFingerprint(forGroupID: groupID) == fingerprint else {
                 continue
             }
             let maxObservedEpoch = buffer.newestEpoch(for: groupID) ?? group.epoch
@@ -316,6 +344,8 @@ final class GroupMessageInbox {
                 observedEpoch: maxObservedEpoch,
                 toAdminFingerprint: fingerprint,
                 meshPeerID: peerID,
+                allowNostr: false,
+                allowBLEHandshake: false,
                 at: currentNow,
                 bypassCooldown: true
             )
@@ -324,56 +354,106 @@ final class GroupMessageInbox {
 }
 
 private extension GroupMessageInbox {
-    func requestGroupKeySyncIfPossible(for group: BitchatGroup, observedEpoch: UInt32, at currentNow: Date) {
-        guard let context else { return }
-        let myFingerprint = context.myNoiseFingerprint()
-        var seenAdmins = Set<String>()
-        for adminFP in ([group.creatorFingerprint] + group.adminFingerprints)
-        where adminFP != myFingerprint && seenAdmins.insert(adminFP).inserted {
-            let meshPeerID = context.connectedPeerID(forFingerprint: adminFP)
-            sendKeySyncRequest(
-                for: group,
-                observedEpoch: observedEpoch,
-                toAdminFingerprint: adminFP,
-                meshPeerID: meshPeerID,
-                at: currentNow,
-                bypassCooldown: false
-            )
+    func hasKeySyncConsent(forGroupID groupID: Data, context: any ChatGroupContext) -> Bool {
+        context.groupStore.hasLocalConsent(groupID: groupID) { inviter in
+            context.isTrustedGroupInviter(inviter)
         }
     }
 
+    func requestGroupKeySyncIfPossible(for group: BitchatGroup, observedEpoch: UInt32, at currentNow: Date) {
+        guard let context else { return }
+        let myFingerprint = context.myNoiseFingerprint()
+        let admins = group.adminFingerprints.filter { $0 != myFingerprint }
+        guard !admins.isEmpty else { return }
+
+        let isConsented = hasKeySyncConsent(forGroupID: group.groupID, context: context)
+        let inviterFP = isConsented ? nil : context.groupStore.inviterFingerprint(forGroupID: group.groupID)
+        let lastNostr = lastNostrKeySyncAt[group.groupID]
+        let nostrCooldownElapsed = lastNostr
+            .map { currentNow.timeIntervalSince($0.sentAt) >= Self.keySyncRequestCooldownSeconds } ?? true
+        var remainingNostrBudget = (isConsented && context.isNostrDMRelayConnected() && nostrCooldownElapsed)
+            ? Self.maxNostrKeySyncAdminsPerWindow
+            : 0
+        let startOffset = (lastNostr?.nextOffset ?? 0) % admins.count
+        var lastNostrIndex: Int?
+
+        for step in 0..<admins.count {
+            let idx = (startOffset + step) % admins.count
+            let adminFP = admins[idx]
+            guard isConsented || adminFP == inviterFP else { continue }
+            if sendKeySyncRequest(
+                for: group,
+                observedEpoch: observedEpoch,
+                toAdminFingerprint: adminFP,
+                meshPeerID: nil,
+                allowNostr: remainingNostrBudget > 0,
+                allowBLEHandshake: isConsented,
+                at: currentNow,
+                bypassCooldown: false
+            ) {
+                lastNostrIndex = idx
+                remainingNostrBudget -= 1
+            }
+        }
+        if let lastNostrIndex {
+            lastNostrKeySyncAt[group.groupID] = (sentAt: currentNow, nextOffset: (lastNostrIndex + 1) % admins.count)
+        }
+    }
+
+    /// Sends a BLE and/or Nostr key-sync request when permitted. Returns true if sent over Nostr.
+    @discardableResult
     func sendKeySyncRequest(
         for group: BitchatGroup,
         observedEpoch: UInt32,
         toAdminFingerprint adminFP: String,
         meshPeerID: PeerID?,
+        allowNostr: Bool,
+        allowBLEHandshake: Bool,
         at currentNow: Date,
         bypassCooldown: Bool
-    ) {
-        guard let context else { return }
+    ) -> Bool {
+        guard let context else { return false }
         let myFingerprint = context.myNoiseFingerprint()
         let target = SyncTarget(groupID: group.groupID, adminFingerprint: adminFP)
         guard !myFingerprint.isEmpty,
               !context.isFingerprintBlocked(target.adminFingerprint) else {
-            return
+            return false
         }
         if !bypassCooldown,
            let lastSent = lastKeySyncRequestAt[target],
            currentNow.timeIntervalSince(lastSent) < Self.keySyncRequestCooldownSeconds {
-            return
+            return false
         }
 
-        let nostrPeerID = context.nostrReachablePeerID(forFingerprint: target.adminFingerprint)
-        let nostrPubkeyHex = group.members.first(where: { $0.fingerprint == target.adminFingerprint })
-            .flatMap { context.resolvedNostrPubkeyHex(for: $0) }
-        let canSendNostr = (nostrPeerID != nil || nostrPubkeyHex != nil) && context.isNostrDMRelayConnected()
-
-        // Even if the admin's BLE peer hasn't completed Noise authentication yet,
-        // `sendGroupKeyUpdatePayload` queues behind a lazy Noise handshake (or we
-        // trigger the handshake explicitly via `ChatGroupNoiseSessionProviding`).
         let shortAdminPeerID = meshPeerID ?? PeerID(str: String(target.adminFingerprint.prefix(16)))
-        let isMeshConnected = meshPeerID != nil || context.isPeerConnected(shortAdminPeerID)
-        guard isMeshConnected || canSendNostr else { return }
+        let sessionProvider = context as? any ChatGroupNoiseSessionProviding
+        let isMeshConnected = meshPeerID == nil && context.isPeerConnected(shortAdminPeerID)
+        let hasMeshLink = meshPeerID != nil || isMeshConnected
+        let hasSession = hasMeshLink
+            && sessionProvider?.hasEstablishedNoiseSession(with: shortAdminPeerID) == true
+        let liveFP = hasMeshLink ? context.meshFingerprint(for: shortAdminPeerID) : nil
+        let isAuthenticatedMeshReady = hasSession && liveFP == target.adminFingerprint
+        let canTriggerHandshake = allowBLEHandshake
+            && isMeshConnected
+            && sessionProvider != nil
+            && !hasSession
+            && (liveFP == nil || liveFP == target.adminFingerprint)
+        let nostrPubkeyHex: String?
+        if allowNostr,
+           !isAuthenticatedMeshReady,
+           context.nostrReachablePeerID(forFingerprint: target.adminFingerprint) != nil {
+            nostrPubkeyHex = context.nostrPubkeyHex(forFingerprint: target.adminFingerprint)
+        } else {
+            nostrPubkeyHex = nil
+        }
+
+        if canTriggerHandshake {
+            sessionProvider?.triggerHandshake(with: shortAdminPeerID)
+            lastKeySyncRequestAt[target] = currentNow
+        }
+        guard isAuthenticatedMeshReady || nostrPubkeyHex != nil else {
+            return false
+        }
 
         let timestampMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
         guard let request = GroupKeySyncRequestPayload.makeSigned(
@@ -384,23 +464,17 @@ private extension GroupMessageInbox {
             timestampMs: timestampMs,
             sign: { [weak context] data in context?.signWithNoiseKey(data) }
         ), let encoded = request.encode() else {
-            return
+            return false
         }
 
         lastKeySyncRequestAt[target] = currentNow
-        if isMeshConnected {
-            if let sessionProvider = context as? any ChatGroupNoiseSessionProviding,
-               !sessionProvider.hasEstablishedNoiseSession(with: shortAdminPeerID) {
-                sessionProvider.triggerHandshake(with: shortAdminPeerID)
-            }
+        if isAuthenticatedMeshReady {
             context.sendGroupKeyUpdatePayload(encoded, to: shortAdminPeerID)
         }
-        if canSendNostr {
-            if let nostrPeerID {
-                context.sendGroupKeyUpdateViaNostr(encoded, to: nostrPeerID)
-            } else if let nostrPubkeyHex {
-                context.sendGroupKeyUpdateViaNostr(encoded, toPubkeyHex: nostrPubkeyHex)
-            }
+        if let nostrPubkeyHex {
+            context.sendGroupKeyUpdateViaNostr(encoded, toPubkeyHex: nostrPubkeyHex)
+            return true
         }
+        return false
     }
 }
