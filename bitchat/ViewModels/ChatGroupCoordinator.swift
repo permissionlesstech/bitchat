@@ -747,7 +747,8 @@ private extension ChatGroupCoordinator {
             // applied either, but it passed every check above, so it still
             // shows which admins its signer named at its epoch. A later
             // state can come from an admin that only it names, and may
-            // have arrived first.
+            // have arrived first. The same goes below for a state of the
+            // stored epoch that the stored one stands against.
             if !isCreatorsState, state.epoch < existing.epoch {
                 context.groupStore.noteUnappliedState(state.asGroup, signedBy: state.signerFingerprint)
             }
@@ -770,6 +771,9 @@ private extension ChatGroupCoordinator {
                let existingKey = context.groupStore.key(forGroupID: existing.groupID),
                state.key != existingKey,
                !state.key.lexicographicallyPrecedes(existingKey) {
+                if !isCreatorsState {
+                    context.groupStore.noteUnappliedState(state.asGroup, signedBy: state.signerFingerprint)
+                }
                 SecureLogger.info(
                     "Dropping losing concurrent group rotation at epoch \(state.epoch) (deterministic tie-breaker)",
                     category: .security
@@ -808,6 +812,7 @@ private extension ChatGroupCoordinator {
                         .contains(storedStep?.signer ?? myAdminID)
                     guard !creatorSignedStoredState,
                           !namesStoredSigner || said.lexicographicallyPrecedes(stored) else {
+                        context.groupStore.noteUnappliedState(incoming, signedBy: state.signerFingerprint)
                         SecureLogger.info(
                             "Dropping group state that names other admins or members at the stored epoch \(state.epoch) and key: the stored state stands",
                             category: .security

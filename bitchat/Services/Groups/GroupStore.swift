@@ -141,14 +141,15 @@ final class GroupStore {
         /// record no longer shows who held the role before that epoch, so
         /// the stored state stands against no creator state below it.
         var incompleteBelowEpoch: UInt32?
-        /// States from admins that arrived after this device already held
-        /// a newer one, lowest epoch first, or nil when there are none.
-        /// They were checked like any other state and then not applied:
-        /// their key and roster are not kept. What stays is that their
-        /// signer named these admins at that epoch. A later state can come
-        /// from an admin that only such a state names, and whether the
-        /// stored state stands must not depend on which of the two arrived
-        /// first.
+        /// States from admins that this device does not hold, lowest epoch
+        /// first, or nil when there are none: states that arrived after
+        /// it already held a newer one, and states of an epoch at which
+        /// it holds another one. They were checked like any other state:
+        /// their key and roster are not kept. What stays of each is that
+        /// its signer named these admins at that epoch. A later state can
+        /// come from an admin that only such a state names, and whether
+        /// the stored state stands must not depend on which of the two
+        /// arrived first. A signer of nil is this device.
         var unappliedSteps: [Step]?
 
         /// The epoch of the stored state this record describes.
@@ -156,9 +157,15 @@ final class GroupStore {
 
         mutating func record(_ step: Step) {
             // Two admins can sign the same epoch. The state that wins the key
-            // order replaces the other one, so only its step counts.
+            // order replaces the other one as the state this device holds.
+            // The other one still shows that its signer named its admins at
+            // that epoch, as it does on a device that it reached second.
+            let replaced = steps.filter { $0.epoch == step.epoch }
             steps.removeAll { $0.epoch == step.epoch }
             steps.append(step)
+            for other in replaced where other.epoch > floorEpoch && Set(other.admins) != Set(step.admins) {
+                keepAsUnapplied(other)
+            }
             if steps.count > Self.maxSteps {
                 moveToEarlierRuns(steps.removeFirst())
             }
@@ -185,51 +192,67 @@ final class GroupStore {
             keepUnapplied { $0.epoch > epoch }
         }
 
-        /// Keeps what a state shows that arrived too late to be applied:
-        /// `step.signer` named `step.admins` at `step.epoch`. Returns false
-        /// when the record takes nothing from it. That is so at an epoch
-        /// whose state this device applied: the late state is then a copy
-        /// of that one, which says nothing new about where it comes from,
-        /// or another state of that epoch, and the record keeps one signer
-        /// for each epoch. It is also so where the record no longer has an
-        /// exact place for it: between the steps of an earlier run, or
-        /// below the epoch from which the record is complete. And it is so
-        /// when the record is full of late states of higher epochs.
+        /// Keeps what a state shows that was not applied, because it
+        /// arrived too late or because the state this device holds at
+        /// that epoch stands against it: `step.signer` named `step.admins`
+        /// at `step.epoch`. Returns false when the record takes nothing
+        /// from it.
+        ///
+        /// That is so for a copy. An admin sends the state it holds again
+        /// under its own signature, and nothing in such a copy tells it
+        /// from a state of its own with the same admins. So at an epoch
+        /// whose state this device holds, a state adds nothing when it
+        /// names the admins of that state, or the admins that the record
+        /// already has from another signer at that epoch: the device
+        /// heard them there before, and a second signature says nothing
+        /// new about where they come from. A state that names other
+        /// admins is another state of that epoch, and it counts next to
+        /// the applied one.
+        ///
+        /// The record also takes nothing where it no longer has an exact
+        /// place for the state: within an earlier run, or below the epoch
+        /// from which the record is complete. And it takes nothing when
+        /// it is full of such states of higher epochs.
         @discardableResult
         mutating func recordUnapplied(_ step: Step) -> Bool {
             guard step.signer != nil,
                   step.epoch > floorEpoch,
-                  step.epoch < currentEpoch,
+                  step.epoch <= currentEpoch,
                   step.epoch > incompleteBelowEpoch ?? 0,
-                  !steps.contains(where: { $0.epoch == step.epoch }),
                   !(earlierRuns ?? []).contains(where: { $0.covers(step.epoch) }) else {
                 return false
             }
-            var unapplied = unappliedSteps ?? []
-            // One signer can send several states of one epoch, such as its
-            // own and then its copy of the one that won that epoch. Each
-            // names admins, so the entry names all of them, up to as many
-            // as one state can name. The order of the entries and of their
-            // admins is fixed, so that the record is the same in every
-            // order of arrival.
-            func named(_ admins: Set<String>) -> [String] {
-                Array(admins.sorted().prefix(BitchatGroup.maxMembers))
-            }
-            if let index = unapplied.firstIndex(where: { $0.epoch == step.epoch && $0.signer == step.signer }) {
-                let admins = named(Set(unapplied[index].admins).union(step.admins))
-                unapplied[index] = Step(epoch: step.epoch, signer: step.signer, admins: admins)
-            } else {
-                let index = unapplied.firstIndex {
-                    ($0.epoch, $0.signer ?? "") > (step.epoch, step.signer ?? "")
-                } ?? unapplied.endIndex
-                // With no room left, the state of the lowest epoch goes,
-                // which can be this one. The record then answers as it
-                // did before that state arrived.
-                guard unapplied.count < Self.maxUnappliedSteps || index > 0 else { return false }
-                unapplied.insert(Step(epoch: step.epoch, signer: step.signer, admins: named(Set(step.admins))), at: index)
-                if unapplied.count > Self.maxUnappliedSteps {
-                    unapplied.removeFirst()
+            if let applied = steps.first(where: { $0.epoch == step.epoch }) {
+                let named = Set(step.admins)
+                let heardFromAnotherSigner = (unappliedSteps ?? []).contains {
+                    $0.epoch == step.epoch && $0.signer != step.signer && Set($0.admins) == named
                 }
+                guard Set(applied.admins) != named, !heardFromAnotherSigner else { return false }
+            }
+            return keepAsUnapplied(step)
+        }
+
+        @discardableResult
+        private mutating func keepAsUnapplied(_ step: Step) -> Bool {
+            var unapplied = unappliedSteps ?? []
+            // Each state has an entry of its own, so that a later state
+            // can be compared with what each one names. The admins of an
+            // entry and the order of the entries are fixed: the same
+            // entries make the same record, however they arrived.
+            let admins = Array(Set(step.admins).sorted().prefix(BitchatGroup.maxMembers))
+            let entry = Step(epoch: step.epoch, signer: step.signer, admins: admins)
+            guard !unapplied.contains(entry) else { return true }
+            func place(_ entry: Step) -> (UInt32, String, String) {
+                (entry.epoch, entry.signer ?? "", entry.admins.joined(separator: ","))
+            }
+            let index = unapplied.firstIndex { place($0) > place(entry) } ?? unapplied.endIndex
+            // With no room left, the state of the lowest epoch goes,
+            // which can be this one. The record then answers as it
+            // did before that state arrived.
+            guard unapplied.count < Self.maxUnappliedSteps || index > 0 else { return false }
+            unapplied.insert(entry, at: index)
+            if unapplied.count > Self.maxUnappliedSteps {
+                unapplied.removeFirst()
             }
             unappliedSteps = unapplied
             return true
@@ -245,14 +268,17 @@ final class GroupStore {
         /// last step never moves, because another state can still replace
         /// it at its epoch. A step also starts a new run when an unapplied
         /// state lies between it and the last run, so that this state
-        /// keeps its place between two runs. When `earlierRuns` is full,
-        /// its oldest run goes and `incompleteBelowEpoch` notes up to
-        /// where.
+        /// keeps its place between two runs. An unapplied state of the
+        /// step's own epoch, or of the epoch of the last run's last step,
+        /// does the same: the step it belongs to is then a run of its own,
+        /// and the state is read with that step. When `earlierRuns` is
+        /// full, its oldest run goes and `incompleteBelowEpoch` notes up
+        /// to where.
         private mutating func moveToEarlierRuns(_ step: Step) {
             var runs = earlierRuns ?? []
             let signer = Run.Signer(admin: step.signer, lastEpoch: step.epoch)
             let lastFoldedEpoch = runs.last?.signers.last?.lastEpoch ?? 0
-            let unappliedBetween = (unappliedSteps ?? []).contains { $0.epoch > lastFoldedEpoch && $0.epoch < step.epoch }
+            let unappliedBetween = (unappliedSteps ?? []).contains { $0.epoch >= lastFoldedEpoch && $0.epoch <= step.epoch }
             if let last = runs.indices.last, !unappliedBetween, runs[last].continues(with: step) {
                 runs[last].signers.removeAll { $0.admin == step.signer }
                 runs[last].signers.append(signer)
@@ -290,10 +316,13 @@ final class GroupStore {
         /// give, so the answer does not depend on how many steps there were.
         /// An unapplied state above `epoch` gives the role to the admins it
         /// names when its signer holds the role at that point, for the
-        /// steps above its own epoch. It takes the role from no one: this
-        /// device never held that state, so the stored one need not come
-        /// after it. `admins` and `localSigner`, this device, are values
-        /// as `adminID` gives them.
+        /// steps above its own epoch. It takes the role from no one: the
+        /// stored state need not come after a state that this device does
+        /// not hold. The states of one epoch are read together, the
+        /// applied one and the others: each counts when its signer held
+        /// the role before that epoch, and none gives its signer's role to
+        /// the signer of another one. `admins` and `localSigner`, this
+        /// device, are values as `adminID` gives them.
         func stands(
             againstCreatorStateAt epoch: UInt32,
             naming admins: [String],
@@ -308,37 +337,45 @@ final class GroupStore {
                 return false
             }
             var unapplied = (unappliedSteps ?? []).filter { $0.epoch > epoch }[...]
-            // Reads the unapplied states below `limit`. The states of one
-            // epoch are read together: none of them gives its signer's
-            // role to the signer of another one.
+            // Reads the unapplied states of `stateEpoch`. `holders` held
+            // the role before that epoch.
+            func readUnapplied(atEpoch stateEpoch: UInt32, heldBy holders: Set<String>) {
+                while let state = unapplied.first, state.epoch == stateEpoch {
+                    unapplied.removeFirst()
+                    if holders.contains(state.signer ?? localSigner) {
+                        authorized.formUnion(state.admins)
+                    }
+                }
+            }
             func readUnapplied(below limit: UInt32) {
                 while let first = unapplied.first, first.epoch < limit {
-                    let holders = authorized
-                    while let state = unapplied.first, state.epoch == first.epoch {
-                        unapplied.removeFirst()
-                        if let signer = state.signer, holders.contains(signer) {
-                            authorized.formUnion(state.admins)
-                        }
-                    }
+                    readUnapplied(atEpoch: first.epoch, heldBy: authorized)
                 }
             }
             for run in earlierRuns ?? [] {
                 // No unapplied state lies between the steps of a run.
                 readUnapplied(below: run.firstEpoch ?? 0)
+                let holders = authorized
                 let signerHoldsRole = run.signers.contains {
-                    $0.lastEpoch > epoch && authorized.contains($0.admin ?? localSigner)
+                    $0.lastEpoch > epoch && holders.contains($0.admin ?? localSigner)
                 }
                 if signerHoldsRole {
                     authorized = Set(run.admins)
+                }
+                // A run of one step can have unapplied states of its epoch.
+                if let firstEpoch = run.firstEpoch, run.signers.last?.lastEpoch == firstEpoch {
+                    readUnapplied(atEpoch: firstEpoch, heldBy: holders)
                 }
             }
             var storedSignerHoldsRole = false
             for step in steps where step.epoch > epoch {
                 readUnapplied(below: step.epoch)
-                storedSignerHoldsRole = authorized.contains(step.signer ?? localSigner)
+                let holders = authorized
+                storedSignerHoldsRole = holders.contains(step.signer ?? localSigner)
                 if storedSignerHoldsRole {
                     authorized = Set(step.admins)
                 }
+                readUnapplied(atEpoch: step.epoch, heldBy: holders)
             }
             return storedSignerHoldsRole
         }
@@ -700,9 +737,10 @@ final class GroupStore {
     }
 
     /// Records what `state`, a state from an admin, shows that passed every
-    /// check and was not applied, because the stored state is newer: the
-    /// admin with the fingerprint `signer` named its admins at its epoch,
-    /// each under the signing key that `state` gives for it.
+    /// check and was not applied, because the stored state is newer or
+    /// stands against it at its epoch: the admin with the fingerprint
+    /// `signer` named its admins at its epoch, each under the signing key
+    /// that `state` gives for it.
     func noteUnappliedState(_ state: BitchatGroup, signedBy signer: String) {
         guard let current = stateLineage(forGroupID: state.groupID) else { return }
         var updated = current
