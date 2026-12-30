@@ -490,6 +490,7 @@ struct ContentView: View {
             ZStack {
                 GeometryReader { proxy in
                     let isRTL = layoutDirection == .rightToLeft
+                    let isPad = UIDevice.current.userInterfaceIdiom == .pad
                     let splitLayout = ContentSplitLayout.resolve(
                         isRegularWidth: horizontalSizeClass == .regular,
                         width: proxy.size.width,
@@ -497,7 +498,7 @@ struct ContentView: View {
                         leadingInset: proxy.safeAreaInsets.leading,
                         trailingInset: proxy.safeAreaInsets.trailing,
                         isRightToLeft: isRTL,
-                        isPad: UIDevice.current.userInterfaceIdiom == .pad,
+                        isPad: isPad,
                         division: ContentSplitLayout.division(in: proxy)
                     )
                     let flexLayout: ContentFlexLayout? = splitLayout == nil
@@ -523,7 +524,7 @@ struct ContentView: View {
                         cornerClearance: cornerClearance
                     )
                     .environment(\.isSplitLayout, splitLayout != nil)
-                    .environment(\.usesWideNavStrip, splitLayout != nil && railLayout == nil)
+                    .environment(\.usesWideNavStrip, (splitLayout != nil || (isPad && proxy.size.width >= 560)) && railLayout == nil)
                     .environment(\.usesVerticalChromeRail, railLayout != nil)
                     .environment(\.contentFlexLayout, flexLayout)
                     .environment(\.topCornerClearance, cornerClearance)
