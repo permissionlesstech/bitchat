@@ -167,6 +167,11 @@ struct MessageFormattingEngineTests {
         #expect(parsed.body == "on my way")
         let crOnly = try #require(MessageInteractionCodec.parseReply(from: "> @alice: see you there\ron my way"))
         #expect(crOnly.body == "on my way")
+        let unicode = try #require(
+            MessageInteractionCodec.parseReply(from: "> @alice: left\u{2028}right\nactual reply")
+        )
+        #expect(unicode.quotedSnippet == "left\u{2028}right")
+        #expect(unicode.body == "actual reply")
     }
 
     @Test func search_doesNotMatchARawMediaMarkerAfterLeadingWhitespace() {

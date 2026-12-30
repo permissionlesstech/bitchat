@@ -233,9 +233,8 @@ enum MessageInteractionCodec {
     /// on older iOS/Android clients (`> @sender: snippet\nbody`).
     static func encodeReply(to target: MessageReplyTarget, body: String) -> String {
         var cleanSender = target.sender
-            .replacingOccurrences(of: "\r\n", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
+            .components(separatedBy: .newlines)
+            .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         while cleanSender.contains(": ") {
             cleanSender = cleanSender.replacingOccurrences(of: ": ", with: " ")
@@ -255,7 +254,7 @@ enum MessageInteractionCodec {
     /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
     static func parseReply(from content: String) -> ParsedReplyContent? {
         guard content.hasPrefix("> @"),
-              let newlineIndex = content.firstIndex(where: \.isNewline) else {
+              let newlineIndex = content.firstIndex(where: { $0 == "\n" || $0 == "\r" }) else {
             return nil
         }
         let header = content[content.index(content.startIndex, offsetBy: 3)..<newlineIndex]
@@ -264,7 +263,11 @@ enum MessageInteractionCodec {
         }
         let sender = String(header[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         let snippet = String(header[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-        let body = String(content[content.index(after: newlineIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var bodyStart = content.index(after: newlineIndex)
+        if content[newlineIndex] == "\r", bodyStart < content.endIndex, content[bodyStart] == "\n" {
+            bodyStart = content.index(after: bodyStart)
+        }
+        let body = String(content[bodyStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sender.isEmpty, !snippet.isEmpty, !body.isEmpty else {
             return nil
         }
