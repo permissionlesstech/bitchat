@@ -143,6 +143,7 @@ extension ChatViewModel {
             removeDeliveredNotifications(forConversations: [peerID])
         }
         messageRouter.refreshOutboxPersistence()
+        groupOutboxStore?.refreshPersistence()
         PushWakeupService.shared.syncExtensionBridgeIfAvailable()
         pruneExpiredPrivateMessages(for: peerID)
         scheduleNextExpirationSweep()
