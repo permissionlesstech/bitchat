@@ -147383,7 +147383,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "এটি অবিলম্বে #%@ -এর সবার কাছে জরুরি SOS সতর্কতা পাঠাবে; লোকেশন শেয়ারিং চালু থাকলে আপনার GPS পিনও যাবে।"
+            "value": "এটি অবিলম্বে #%@-এর সবার কাছে জরুরি SOS সতর্কতা পাঠাবে; লোকেশন শেয়ারিং চালু থাকলে আপনার GPS পিনও যাবে।"
           }
         },
         "ckb": {
@@ -147473,7 +147473,7 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "הפעולה תשדר מיד התרעת חירום SOS לכל מי שנמצא ב־ #%@, כולל מיקום ה־GPS שלך אם שיתוף המיקום מופעל."
+            "value": "הפעולה תשדר מיד התרעת חירום SOS לכל מי שנמצא ב־#%@, כולל מיקום ה־GPS שלך אם שיתוף המיקום מופעל."
           }
         },
         "hi": {
@@ -147491,7 +147491,7 @@
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ez azonnal SOS vészjelzést küld mindenkinek itt: #%@ . Ha a helymegosztás be van kapcsolva, a GPS-pozíciódat is tartalmazza."
+            "value": "Ez azonnal SOS vészjelzést küld mindenkinek itt: #%@. Ha a helymegosztás be van kapcsolva, a GPS-pozíciódat is tartalmazza."
           }
         },
         "id": {
