@@ -1185,7 +1185,10 @@ final class UWBRangingService {
             }
         ) else {
             // The backend already replaced the old handle, so its state is stale.
-            stopSession(for: peerID, notifyPeer: false)
+            // A restart already tore down the live NISession; tell the peer unless
+            // Stealth is on, otherwise they keep a half-open session.
+            let notify = PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+            stopSession(for: peerID, notifyPeer: notify)
             return nil
         }
 
@@ -1208,7 +1211,8 @@ final class UWBRangingService {
             groupID: groupID,
             timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
         ) else {
-            stopSession(for: peerID, notifyPeer: false)
+            let notify = PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+            stopSession(for: peerID, notifyPeer: notify)
             return nil
         }
 
