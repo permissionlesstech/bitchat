@@ -57,6 +57,7 @@ struct DeliveredAlertRemovalTests {
     private struct Harness {
         let viewModel: ChatViewModel
         let removals: Removals
+        let transport: MockTransport
         let cleanUp: () -> Void
     }
 
@@ -84,11 +85,12 @@ struct DeliveredAlertRemovalTests {
             fileURL: historyURL,
             persistenceEnabledProvider: { true }
         ))
+        let transport = MockTransport()
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: keychain),
             identityManager: identityManager,
-            transport: MockTransport(),
+            transport: transport,
             locationManager: LocationChannelManager(storage: defaults),
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
@@ -99,7 +101,7 @@ struct DeliveredAlertRemovalTests {
             ),
             notificationService: removals.makeService()
         )
-        return Harness(viewModel: viewModel, removals: removals) {
+        return Harness(viewModel: viewModel, removals: removals, transport: transport) {
             try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
             defaults.removePersistentDomain(forName: suiteName)
         }
@@ -218,6 +220,67 @@ struct DeliveredAlertRemovalTests {
 
             viewModel.setDisappearingTimer(.ephemeral, for: peer)
             #expect(harness.removals.removedThreads.contains(extensionThread))
+        }
+    }
+
+    /// A mesh chat has the short peer ID while the contact is connected and
+    /// the full Noise key while the contact is out of range. It moves from
+    /// one to the other, with its timer, when the contact's next message
+    /// arrives. An alert with hidden previews keeps the ID that the chat had
+    /// when the alert was posted.
+    @Test(
+        "The alerts of a chat that moved between the short ID and the full Noise key are removed under both",
+        arguments: [false, true]
+    )
+    func alertsPostedUnderEarlierIDAreRemovedWithChatThatMoved(contactIsConnected: Bool) async throws {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let removals = harness.removals
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let short = PeerID(publicKey: noiseKey)
+        let full = PeerID(hexData: noiseKey)
+        // The chat moves to the short ID of a connected contact, and to the
+        // full Noise key otherwise.
+        let (earlier, chat) = contactIsConnected ? (full, short) : (short, full)
+        if contactIsConnected {
+            try await connect(short, noiseKey: noiseKey, in: harness)
+        }
+        let now = Date()
+        _ = viewModel.conversations.append(message("m1", from: earlier, at: now), to: .directPeer(earlier))
+        viewModel.encryptedHistoryStore.setTimer(.hours24, for: earlier)
+        let posted = try Self.hiddenPreviewAlerts(forChat: earlier)
+        let strangers = try Self.hiddenPreviewAlerts(
+            forChat: PeerID(publicKey: TestHelpers.generateRandomData(length: 32))
+        )
+
+        #expect(viewModel.privateConversationCoordinator.consolidateAccountConversationAliases(for: full) == chat)
+        #expect(viewModel.conversations.conversationsByID[.directPeer(earlier)] == nil)
+        #expect(viewModel.encryptedHistoryStore.timers == [chat: .hours24])
+        removals.threads.removeAll()
+
+        // Every way to clear the chat. A timer covers messages, so the two
+        // timer clears leave a verification alert.
+        var cleared = [(clear: "open", threads: viewModel.notificationThreadIdentifiers(forConversations: [chat]), isTimer: false)]
+        viewModel.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
+        #expect(viewModel.conversations.conversationsByID[.directPeer(chat)]?.messages.isEmpty ?? true)
+        cleared.append(("timer pass", removals.latestPastTimerThreads, true))
+        cleared.append(("emptied by its timer", removals.removedThreads, true))
+        removals.threads.removeAll()
+        viewModel.setDisappearingTimer(.ephemeral, for: chat)
+        cleared.append(("RAM-only", removals.removedThreads, false))
+        removals.threads.removeAll()
+        viewModel.removePrivateChat(chat)
+        cleared.append(("remove", removals.removedThreads, false))
+        removals.threads.removeAll()
+        viewModel.deleteInboxConversation(peerID: chat, pinKey: chat.id, isGroup: false)
+        cleared.append(("delete", removals.removedThreads, false))
+
+        for (clear, threads, isTimer) in cleared {
+            #expect(Self.clearRemoves(posted.message, threads: threads, accountKey: nil), "\(clear)")
+            #expect(Self.clearRemoves(posted.verification, threads: threads, accountKey: nil) != isTimer, "\(clear)")
+            #expect(!Self.clearRemoves(strangers.message, threads: threads, accountKey: nil), "\(clear)")
+            #expect(!Self.clearRemoves(strangers.verification, threads: threads, accountKey: nil), "\(clear)")
         }
     }
 
@@ -421,23 +484,7 @@ struct DeliveredAlertRemovalTests {
             case .learnedRoute:
                 viewModel.nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrKey, nickname: "Alice")
             case .verifiedGroupMember:
-                let signingKey = TestHelpers.generateRandomData(length: 32)
-                let member = GroupMember(fingerprint: noiseKey.sha256Fingerprint(), signingKey: signingKey, nickname: "Alice")
-                viewModel.identityManager.upsertCryptographicIdentity(
-                    fingerprint: member.fingerprint,
-                    noisePublicKey: noiseKey,
-                    signingPublicKey: signingKey,
-                    claimedNickname: "Alice"
-                )
-                let group = try #require(viewModel.groupStore.createGroup(named: "crew", creator: member))
-                #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
-                    groupID: group.groupID,
-                    memberFingerprint: member.fingerprint,
-                    signingKey: signingKey,
-                    nostrPubkeyHex: nostrKey
-                ))
-                // An account message of this sender is filed under the Noise key.
-                #expect(viewModel.hybridAccountDMConversationKey(forNostrPubkey: nostrKey) == PeerID(hexData: noiseKey))
+                try addVerifiedGroupMember(noiseKey: noiseKey, nostrKey: nostrKey, to: viewModel)
                 // The member is found by the Noise key. A short ID does not hold
                 // it; here Favorites does, with no Nostr key of its own.
                 if !chatHasFullNoiseKey {
@@ -455,6 +502,75 @@ struct DeliveredAlertRemovalTests {
 
             viewModel.setDisappearingTimer(.ephemeral, for: peer)
             #expect(harness.removals.removedThreads.contains(extensionThread))
+        }
+    }
+
+    /// A group member that is no favorite and has sent no route is known by
+    /// the keys that the group verified, and those are found by the member's
+    /// Noise key. A mesh chat with the member has the short peer ID, which
+    /// does not hold that key. The app has it from the member's announce
+    /// while the member is connected, and from the stored identity afterwards.
+    @Test(
+        "The push alerts of a verified group member are removed with the member's short-ID chat",
+        arguments: [false, true]
+    )
+    func groupMemberPushAlertsAreRemovedWithShortIDChat(memberIsConnected: Bool) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeHarness(keepsIdentities: true)
+            defer { harness.cleanUp() }
+            let viewModel = harness.viewModel
+            let removals = harness.removals
+            let member = try NostrIdentity.generate()
+            let stranger = try NostrIdentity.generate()
+            let me = try NostrIdentity.generate()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peer = PeerID(publicKey: noiseKey)
+            try addVerifiedGroupMember(noiseKey: noiseKey, nostrKey: member.publicKeyHex, to: viewModel)
+            #expect(viewModel.favoriteRelationship(forPeerID: peer) == nil)
+            #expect(viewModel.nostrPeerRouteStore.route(forPeerID: peer) == nil)
+            if memberIsConnected {
+                try await connect(peer, noiseKey: noiseKey, in: harness)
+            }
+
+            // The member's push alerts, with previews hidden and shown.
+            let hiddenPush = try Self.redactedPushAlert(from: member, to: me)
+            let shownPush = UNMutableNotificationContent()
+            shownPush.threadIdentifier = NotificationService.pushThreadID(forNostrPubkey: member.publicKeyHex)
+            // The alerts of other conversations: a push alert of another
+            // sender, and the alert of a location chat with the member.
+            let strangerPush = try Self.redactedPushAlert(from: stranger, to: me)
+            let geohash = "u4pruydq"
+            let location = PeerID(nostr_: member.publicKeyHex, geohash: geohash)
+            viewModel.registerNostrKeyMapping(member.publicKeyHex, for: location, syncRoutes: false)
+            viewModel.registerGeoDMGeohash(geohash, for: location, syncRoutes: false)
+            let locationLocal = try Self.hiddenPreviewAlerts(forChat: location).message
+
+            let now = Date()
+            _ = viewModel.conversations.append(message("m1", from: peer, at: now), to: .directPeer(peer))
+            viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+
+            // Every way to clear the chat.
+            var cleared = [("open", viewModel.notificationThreadIdentifiers(forConversations: [peer]))]
+            viewModel.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
+            #expect(viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.isEmpty ?? true)
+            cleared.append(("timer pass", removals.latestPastTimerThreads))
+            cleared.append(("emptied by its timer", removals.removedThreads))
+            removals.threads.removeAll()
+            viewModel.setDisappearingTimer(.ephemeral, for: peer)
+            cleared.append(("RAM-only", removals.removedThreads))
+            removals.threads.removeAll()
+            viewModel.removePrivateChat(peer)
+            cleared.append(("remove", removals.removedThreads))
+            removals.threads.removeAll()
+            viewModel.deleteInboxConversation(peerID: peer, pinKey: peer.id, isGroup: false)
+            cleared.append(("delete", removals.removedThreads))
+
+            for (clear, threads) in cleared {
+                #expect(Self.clearRemoves(hiddenPush, threads: threads, accountKey: me.privateKey), "\(clear)")
+                #expect(Self.clearRemoves(shownPush, threads: threads, accountKey: me.privateKey), "\(clear)")
+                #expect(!Self.clearRemoves(strangerPush, threads: threads, accountKey: me.privateKey), "\(clear)")
+                #expect(!Self.clearRemoves(locationLocal, threads: threads, accountKey: me.privateKey), "\(clear)")
+            }
         }
     }
 
@@ -594,6 +710,66 @@ struct DeliveredAlertRemovalTests {
         await olderDelivery.value
 
         #expect(center.deliveredBody(for: Self.catchUpIdentifier(thread: thread)) == "newer")
+    }
+
+    /// Makes the owner of `noiseKey` a member of a group that has verified the
+    /// member's Nostr key. The member is no favorite and has sent no route.
+    private func addVerifiedGroupMember(noiseKey: Data, nostrKey: String, to viewModel: ChatViewModel) throws {
+        let signingKey = TestHelpers.generateRandomData(length: 32)
+        let member = GroupMember(fingerprint: noiseKey.sha256Fingerprint(), signingKey: signingKey, nickname: "Alice")
+        viewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: member.fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: signingKey,
+            claimedNickname: "Alice"
+        )
+        let group = try #require(viewModel.groupStore.createGroup(named: "crew", creator: member))
+        #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+            groupID: group.groupID,
+            memberFingerprint: member.fingerprint,
+            signingKey: signingKey,
+            nostrPubkeyHex: nostrKey
+        ))
+        // An account message of this sender is filed under the Noise key.
+        #expect(viewModel.hybridAccountDMConversationKey(forNostrPubkey: nostrKey) == PeerID(hexData: noiseKey))
+    }
+
+    /// Connects the mesh peer `peer`, whose announce gave `noiseKey`, and
+    /// returns when the app lists the peer with that key.
+    private func connect(_ peer: PeerID, noiseKey: Data, in harness: Harness) async throws {
+        harness.transport.connectedPeers = [peer]
+        harness.transport.updatePeerSnapshots([TransportPeerSnapshot(
+            peerID: peer,
+            nickname: "Alice",
+            isConnected: true,
+            noisePublicKey: noiseKey,
+            lastSeen: Date()
+        )])
+        let viewModel = harness.viewModel
+        let listed = await TestHelpers.waitUntil(
+            { viewModel.unifiedPeerService.getPeer(by: peer)?.noisePublicKey == noiseKey },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(listed)
+    }
+
+    /// The alerts that the app posts for the chat `peer` when previews are
+    /// hidden: one for a message and one for a verification.
+    private static func hiddenPreviewAlerts(
+        forChat peer: PeerID
+    ) throws -> (message: UNNotificationContent, verification: UNNotificationContent) {
+        var posted: [UNNotificationRequest] = []
+        var dependencies = NotificationService.Dependencies.noop
+        dependencies.deliver = { posted.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: dependencies,
+            hidePreviewsProvider: { true }
+        )
+        service.sendPrivateMessageNotification(from: "Alice", message: "text", peerID: peer)
+        service.sendVerificationNotification(title: "Verified", body: "text", identifier: "verify-1", peerID: peer)
+        try #require(posted.count == 2)
+        return (posted[0].content, posted[1].content)
     }
 
     /// Catch-up posts of one conversation share a request identifier.

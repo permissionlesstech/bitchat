@@ -421,7 +421,11 @@ extension ChatViewModel {
         includingVerification: Bool = true
     ) -> Set<String> {
         var threads = Set<String>()
-        for peerID in peerIDs {
+        // An alert keeps the ID that its chat had when it was posted. Since
+        // then the chat can have moved to another ID of the same contact: the
+        // short ID, the full Noise key or the account's Nostr ID. These are
+        // the IDs that share the chat's timer.
+        for peerID in Set(peerIDs.flatMap { linkedDisappearingTimerAliases(for: $0) }) {
             threads.insert(NotificationService.directThreadID(for: peerID.id))
             if includingVerification {
                 threads.insert(NotificationService.verificationThreadID(for: peerID))
@@ -449,7 +453,8 @@ extension ChatViewModel {
                     nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex,
                     // An account message of a verified group member is filed
                     // under the member's Noise key, which finds the binding.
-                    // A short ID does not hold that key; a favorite has it.
+                    // A short ID does not hold that key. Its full-key alias
+                    // does, and so does a favorite.
                     (peerID.noiseKey ?? favorite?.peerNoisePublicKey).flatMap {
                         verifiedGroupMemberNostrPubkeyHex(forNoiseKey: $0)
                     }
