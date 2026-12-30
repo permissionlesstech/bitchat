@@ -381,10 +381,7 @@ struct PlaceThreadSheet: View {
                     .foregroundColor(palette.accent)
                 }
 
-                Text(reply.content)
-                    .bitchatFont(size: 14)
-                    .foregroundColor(palette.primary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CollapsiblePostText(content: reply.content, fontSize: 14)
 
                 if !reply.attachments.isEmpty {
                     VStack(spacing: 8) {
