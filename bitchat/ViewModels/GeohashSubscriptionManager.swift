@@ -466,7 +466,8 @@ final class GeohashSubscriptionManager {
             relayManager.sendEvent(
                 event,
                 to: targetRelays,
-                isolationContext: .nostrGeo(canonicalGeohash)
+                isolationContext: .nostrGeo(canonicalGeohash),
+                routingGeohash: canonicalGeohash
             )
         }
 

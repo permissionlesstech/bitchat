@@ -502,12 +502,12 @@ struct LocationNotesManagerTests {
         #expect(manager.state == .connecting)
 
         // Relay still down: no retry.
-        manager.retryIfRelaysAvailable(relays: ["wss://relay.one"])
+        manager.retryIfRelaysAvailable()
         #expect(subscribeCount == 1)
 
         // Relay up: re-subscribes for a fresh initial fetch.
         relayUp = true
-        manager.retryIfRelaysAvailable(relays: ["wss://relay.one"])
+        manager.retryIfRelaysAvailable()
         #expect(subscribeCount == 2)
         #expect(manager.state == .loading)
     }
@@ -647,18 +647,25 @@ struct LocationNotesManagerTests {
     @Test
     func localDelete_survivesRefreshAndTagsNoteGeohash() throws {
         var storedHandler: ((NostrEvent) -> Void)?
-        var sentEvents: [NostrEvent] = []
+        var sentDeliveries: [(event: NostrEvent, relays: [String], geohash: String)] = []
         let identity = try NostrIdentity.generate()
         let neighbor = try #require(Geohash.neighbors(of: "u4pruydq").first)
         var deps = LocationNotesDependencies(
-            relayLookup: { _, _ in ["wss://relay.one"] },
+            relayLookup: { requestedGeohash, _ in
+                requestedGeohash == neighbor ? ["wss://neighbor.example"] : ["wss://center.example"]
+            },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
+            sendEvent: { event, relays in
+                sentDeliveries.append((event: event, relays: relays, geohash: ""))
+            },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
         deps.publicIdentity = { identity }
+        deps.sendGeoEvent = { event, relays, targetGeohash in
+            sentDeliveries.append((event: event, relays: relays, geohash: targetGeohash))
+        }
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
         let noteEvent = try NostrProtocol.createGeohashTextNote(
@@ -672,9 +679,13 @@ struct LocationNotesManagerTests {
         #expect(manager.delete(note: note))
         #expect(manager.notes.isEmpty)
 
-        // Deletion event must tag the note's own geohash (neighbor).
-        let deletion = try #require(sentEvents.first { $0.kind == NostrProtocol.EventKind.deletion.rawValue })
-        #expect(deletion.tags.contains(["g", neighbor]))
+        // Deletion event must target the note's own geohash relays and tag `neighbor`.
+        let delivery = try #require(sentDeliveries.first {
+            $0.event.kind == NostrProtocol.EventKind.deletion.rawValue
+        })
+        #expect(delivery.event.tags.contains(["g", neighbor]))
+        #expect(delivery.relays == ["wss://neighbor.example"])
+        #expect(delivery.geohash == neighbor)
 
         // Refreshing and replaying the deleted event must not resurrect it.
         manager.refresh()

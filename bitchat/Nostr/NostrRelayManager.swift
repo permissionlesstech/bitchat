@@ -178,6 +178,7 @@ final class NostrRelayManager {
         var relayURLs: Set<String>
         let usesDefaultRelays: Bool
         let isolationContext: TorURLSession.IsolationContext
+        var routingGeohash: String? = nil
     }
     @ObservationIgnored var subscriptionRequestState: [String: SubscriptionRequestState] = [:]
 
@@ -218,10 +219,13 @@ final class NostrRelayManager {
     struct PendingSend {
         var event: NostrEvent
         var pendingPools: Set<RelayPoolKey>
+        var isolationContext: TorURLSession.IsolationContext
         var encodedMessage: String? = nil
         var requiresLocationAuthorization: Bool
         var enqueuedAt: Date
         var retryCountByPool: [RelayPoolKey: Int] = [:]
+        var routingGeohash: String? = nil
+        var deliveredPools = Set<RelayPoolKey>()
     }
     @ObservationIgnored var messageQueue: [PendingSend] = []
 
@@ -248,6 +252,8 @@ final class NostrRelayManager {
         let requiresLocationAuthorization: Bool
         let enqueuedAt: Date
         let retryCount: Int
+        var routingGeohash: String? = nil
+        var deliveredPools = Set<RelayPoolKey>()
     }
     @ObservationIgnored var inFlightFireAndForgetWrites: [FireAndForgetWriteKey: InFlightFireAndForgetWrite] = [:]
 
@@ -424,6 +430,13 @@ final class NostrRelayManager {
                 self.applyDefaultRelayPolicy(force: true)
             }
             .store(in: &cancellables)
+        dependencies.notificationCenter
+            .publisher(for: .geoRelayDirectoryDidRefresh)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.reconcileGeoRelayDirectory()
+            }
+            .store(in: &cancellables)
         // Tear down sockets routed through the restarting Tor instance so relays
         // neither hold half-open SOCKS tasks across arti_stop() nor accrue
         // false reconnect-attempt penalties when those sockets close. Handle
@@ -559,11 +572,53 @@ final class NostrRelayManager {
         }
     }
 
+    /// Whether a disconnected pool retains active subscription or outbound send
+    /// ownership.
+    func hasActivePoolIntent(_ poolKey: RelayPoolKey) -> Bool {
+        if subscriptionRequestState.values.contains(where: {
+            $0.isolationContext == poolKey.context && $0.relayURLs.contains(poolKey.url)
+        }) {
+            return true
+        }
+        let now = dependencies.now()
+        if messageQueue.contains(where: {
+            $0.pendingPools.contains(poolKey)
+                && !isPendingSendExpired(enqueuedAt: $0.enqueuedAt, now: now)
+        }) {
+            return true
+        }
+        if inFlightFireAndForgetWrites.keys.contains(where: { $0.poolKey == poolKey }) {
+            return true
+        }
+        if confirmedSends.values.contains(where: {
+            $0.awaitingPools.contains(poolKey) || $0.awaitingConnectPools.contains(poolKey)
+        }) {
+            return true
+        }
+        return false
+    }
+
+    /// Pools that should automatically schedule cooldown recovery after DNS or
+    /// max-attempt failure: standing DM/feed pools (when default relays are
+    /// allowed) plus any geographic pool with active subscription or send intent.
+    func shouldScheduleCooldownRecovery(for poolKey: RelayPoolKey) -> Bool {
+        if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
+            return true
+        }
+        guard poolKey.context.isDynamicGeohash, !poolKey.context.isGiftWrapSend else { return false }
+        return hasActivePoolIntent(poolKey)
+    }
+
     func resolveIsolationContext(
         explicit: TorURLSession.IsolationContext?,
-        forEvent event: NostrEvent
+        forEvent event: NostrEvent,
+        routingGeohash: String? = nil
     ) -> TorURLSession.IsolationContext {
-        let context = inboxSideIsolationContext(explicit: explicit, forEvent: event)
+        let context = inboxSideIsolationContext(
+            explicit: explicit,
+            forEvent: event,
+            routingGeohash: routingGeohash
+        )
         // A gift wrap never travels on a connection that reads an inbox, also
         // when the caller names that context: see `giftWrapSend`.
         if event.kind == NostrProtocol.EventKind.giftWrap.rawValue {
@@ -574,11 +629,20 @@ final class NostrRelayManager {
 
     private func inboxSideIsolationContext(
         explicit: TorURLSession.IsolationContext?,
-        forEvent event: NostrEvent
+        forEvent event: NostrEvent,
+        routingGeohash: String? = nil
     ) -> TorURLSession.IsolationContext {
         if let explicit { return explicit }
         if event.kind == NostrProtocol.EventKind.courierDrop.rawValue {
             return .nostrCourier
+        }
+        if let routingGeohash, !routingGeohash.isEmpty {
+            let hasGTag = event.tags.contains { $0.count >= 2 && $0[0].lowercased() == "g" && !$0[1].isEmpty }
+            let hasRTag = event.tags.contains { $0.count >= 2 && $0[0].lowercased() == "r" && !$0[1].isEmpty }
+            if hasRTag && !hasGTag {
+                return .nostrGeo("bridge-\(routingGeohash)")
+            }
+            return .nostrGeo(routingGeohash)
         }
         if let gTag = event.tags.first(where: { $0.count >= 2 && $0[0].lowercased() == "g" && !$0[1].isEmpty }) {
             return .nostrGeo(gTag[1])
@@ -651,6 +715,11 @@ final class NostrRelayManager {
         for state in subscriptionRequestState.values {
             for url in allowedRelayList(from: Array(state.relayURLs)) {
                 appendRelayIfMissing(RelayPoolKey(url: url, context: state.isolationContext))
+            }
+        }
+        for item in messageQueue {
+            for poolKey in item.pendingPools where !allowedRelayList(from: [poolKey.url]).isEmpty {
+                appendRelayIfMissing(poolKey)
             }
         }
         connect()
@@ -815,6 +884,12 @@ final class NostrRelayManager {
                 if let tracker = eoseTrackers.removeValue(forKey: id) {
                     unblockedCallbacks.append(tracker.callback)
                 }
+            }
+            // Clear queued and in-flight writes scoped to this context.
+            messageQueue.removeAll { $0.isolationContext == context }
+            let droppedInFlight = inFlightFireAndForgetWrites.keys.filter { $0.poolKey.context == context }
+            for key in droppedInFlight {
+                inFlightFireAndForgetWrites.removeValue(forKey: key)
             }
         }
         if !matchingKeys.isEmpty {

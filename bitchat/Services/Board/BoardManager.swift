@@ -223,7 +223,7 @@ final class BoardManager {
                 expiresAt: Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000),
                 urgent: urgent
             )
-            NostrRelayManager.shared.sendEvent(event, to: relays)
+            NostrRelayManager.shared.sendEvent(event, to: relays, routingGeohash: geohash)
             return event.id
         } catch {
             SecureLogger.error("Board: failed to bridge post to Nostr: \(error)", category: .session)
@@ -244,7 +244,7 @@ final class BoardManager {
                 senderIdentity: identity,
                 geohash: geohash
             )
-            NostrRelayManager.shared.sendEvent(deletion, to: relays)
+            NostrRelayManager.shared.sendEvent(deletion, to: relays, routingGeohash: geohash)
         } catch {
             SecureLogger.error("Board: failed to delete bridged Nostr note: \(error)", category: .session)
         }

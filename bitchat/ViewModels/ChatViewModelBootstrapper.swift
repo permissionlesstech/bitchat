@@ -567,7 +567,8 @@ extension ChatViewModelBootstrapper {
             event,
             to: relays,
             queueIfDisconnected: queueIfDisconnected,
-            requiresLocationAuthorization: requiresLocationAuthorization
+            requiresLocationAuthorization: requiresLocationAuthorization,
+            routingGeohash: geohash
         )
     }
 

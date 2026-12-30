@@ -451,6 +451,11 @@ extension NostrRelayManager {
                 self.invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
                 self.relayStates[index].nextReconnectTime = nil
                 self.relayStates[index].lastError = nil
+                if poolKey.context.isDynamicGeohash,
+                   !poolKey.context.isGiftWrapSend,
+                   !self.hasActivePoolIntent(poolKey) {
+                    return
+                }
                 self.connectToRelayPool(poolKey)
             }
         }
