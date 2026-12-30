@@ -18,7 +18,7 @@ import Testing
 @MainActor
 struct AccountThreadIdentityTests {
 
-    private func makeViewModel() -> (ChatViewModel, cleanup: () -> Void) {
+    private func makeViewModel(transport: MockTransport = MockTransport()) -> (ChatViewModel, cleanup: () -> Void) {
         let suiteName = "account-thread-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let folder = FileManager.default.temporaryDirectory
@@ -28,7 +28,7 @@ struct AccountThreadIdentityTests {
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: keychain),
             identityManager: MockIdentityManager(keychain),
-            transport: MockTransport(),
+            transport: transport,
             locationManager: LocationChannelManager(storage: defaults),
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
@@ -112,6 +112,47 @@ struct AccountThreadIdentityTests {
         #expect(vm.nostrKeyMapping[locationThread] == pubkey)
         #expect(vm.geohashForGeoDM(locationThread) == "u4pruy")
         #expect(vm.nostrKeyMapping[PeerID(nostr_: pubkey)] == nil)
+    }
+
+    @Test
+    func locationLookupStaysIsolatedFromMeshAndRespectsBlocks() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let (vm, cleanup) = makeViewModel(transport: transport)
+            defer { cleanup() }
+            let meshBob = PeerID(str: "1122334455667788")
+            transport.simulateConnect(meshBob, nickname: "bob")
+            let didSync = await TestHelpers.waitUntil(
+                { vm.unifiedPeerID(forNickname: "bob") == meshBob },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(didSync)
+
+            let aliceA = "111111111111111111111111111111111111111111111111111111111111aaaa"
+            let locationAlice = PeerID(nostr_: aliceA, geohash: "u4pruy")
+            vm.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+            vm.geoNicknames = [aliceA: "Alice"]
+
+            #expect(vm.getPeerIDForNickname("bob") == nil)
+            #expect(vm.getPeerIDForNickname("alice#bbbb") == nil)
+            #expect(vm.getPeerIDForNickname("alice#aaaa") == locationAlice)
+            #expect(vm.getPeerIDForNickname("Alice#AAAA") == locationAlice)
+            if case .error(let msg) = vm.commandProcessor.process("/msg @bob hello") {
+                #expect(msg.contains("bob"))
+            } else {
+                Issue.record("Expected /msg @bob in location channel to fail")
+            }
+            if case .error(let msg) = vm.commandProcessor.process("/msg @alice#bbbb hello") {
+                #expect(msg.contains("alice#bbbb"))
+            } else {
+                Issue.record("Expected /msg @alice#bbbb in location channel to fail")
+            }
+            #expect(transport.sentPrivateMessages.isEmpty)
+
+            vm.setNostrBlocked(aliceA, isBlocked: true)
+            #expect(vm.getPeerIDForNickname("alice") == nil)
+            #expect(vm.getPeerIDForNickname("alice#aaaa") == nil)
+        }
     }
 
     // MARK: - End to end
