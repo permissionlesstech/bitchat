@@ -1997,53 +1997,70 @@ struct TorManagerDiagnosticsTests {
     @Test("Manual retryBootstrap does not re-wipe guards after auto-recovery allowance is spent and honors cooldown")
     @MainActor
     func retryBootstrapDoesNotReWipeGuardsAndHonorsCooldown() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tor-diag-retry-guard-preserve-\(UUID().uuidString)", isDirectory: true)
-        let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
-        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
-        let guardsFile = stateDir.appendingPathComponent("guards.json")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        // The cooldown starts at the automatic restart and runs on the wall
+        // clock, so a busy machine can use up any short cooldown before this
+        // test makes its next call. Each half therefore has its own manager:
+        // one whose cooldown cannot end during the test, and one whose cooldown
+        // is over however late the test runs.
+        func makeManagerWithSpentRecovery(
+            restartCooldown: TimeInterval
+        ) async throws -> (manager: TorManager, mock: MockArtiRuntimeState, tempDir: URL, guardsFile: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tor-diag-retry-guard-preserve-\(UUID().uuidString)", isDirectory: true)
+            let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+            let guardsFile = stateDir.appendingPathComponent("guards.json")
 
-        let (manager, mock, _) = makeDiagnosticsHarness(
-            tempDir: tempDir,
-            restartCooldown: 0.25
-        ) { attempt, path, state in
-            let root = URL(fileURLWithPath: path, isDirectory: true)
-            let statePath = root.appendingPathComponent("state", isDirectory: true)
-            try? FileManager.default.createDirectory(at: statePath, withIntermediateDirectories: true)
-            let gFile = statePath.appendingPathComponent("guards.json")
-            if !FileManager.default.fileExists(atPath: gFile.path) {
-                try? Data("attempt-\(attempt)".utf8).write(to: gFile)
+            let (manager, mock, _) = makeDiagnosticsHarness(
+                tempDir: tempDir,
+                restartCooldown: restartCooldown
+            ) { attempt, path, state in
+                let root = URL(fileURLWithPath: path, isDirectory: true)
+                let statePath = root.appendingPathComponent("state", isDirectory: true)
+                try? FileManager.default.createDirectory(at: statePath, withIntermediateDirectories: true)
+                let gFile = statePath.appendingPathComponent("guards.json")
+                if !FileManager.default.fileExists(atPath: gFile.path) {
+                    try? Data("attempt-\(attempt)".utf8).write(to: gFile)
+                }
+                state.set(
+                    running: false,
+                    progress: 0,
+                    summary: "Error [PersistentStateCorrupted]: invalid json",
+                    socksReachable: false
+                )
+                return 0
             }
-            state.set(
-                running: false,
-                progress: 0,
-                summary: "Error [PersistentStateCorrupted]: invalid json",
-                socksReachable: false
-            )
-            return 0
+
+            try Data("attempt-0".utf8).write(to: guardsFile)
+            manager.startIfNeeded()
+
+            #expect(await waitForCondition {
+                manager.bootstrapDidStall && !manager.isReadyOrStarting && mock.snapshot().startCalls == 2
+            })
+            // Attempt 2 wrote fresh guards after the single allowed auto-wipe.
+            #expect((try? String(contentsOf: guardsFile, encoding: .utf8)) == "attempt-2")
+            return (manager, mock, tempDir, guardsFile)
         }
 
-        try Data("attempt-0".utf8).write(to: guardsFile)
-        manager.startIfNeeded()
+        // Manual retry within the cooldown is throttled. An accepted retry sets
+        // `restarting` before it returns, but calls Arti only later, so the
+        // start count alone would not show that the retry was accepted.
+        let cooling = try await makeManagerWithSpentRecovery(restartCooldown: TestConstants.unlosableInterval)
+        defer { try? FileManager.default.removeItem(at: cooling.tempDir) }
+        cooling.manager.retryBootstrap()
+        #expect(!cooling.manager.restarting)
+        #expect(cooling.mock.snapshot().startCalls == 2)
 
+        // Manual retry after the cooldown restarts Arti WITHOUT wiping `attempt-2` guards again.
+        let cooled = try await makeManagerWithSpentRecovery(restartCooldown: 0.01)
+        defer { try? FileManager.default.removeItem(at: cooled.tempDir) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        cooled.manager.retryBootstrap()
+        #expect(cooled.manager.restarting)
         #expect(await waitForCondition {
-            manager.bootstrapDidStall && !manager.isReadyOrStarting && mock.snapshot().startCalls == 2
+            cooled.mock.snapshot().startCalls == 3 && !cooled.manager.isReadyOrStarting
         })
-        // Attempt 2 wrote fresh guards after the single allowed auto-wipe.
-        #expect((try? String(contentsOf: guardsFile, encoding: .utf8)) == "attempt-2")
-
-        // Immediate manual retry within cooldown is throttled.
-        manager.retryBootstrap()
-        #expect(mock.snapshot().startCalls == 2)
-
-        try? await Task.sleep(nanoseconds: 280_000_000)
-        // Manual retry after cooldown restarts Arti WITHOUT wiping `attempt-2` guards again.
-        manager.retryBootstrap()
-        #expect(await waitForCondition {
-            mock.snapshot().startCalls == 3 && !manager.isReadyOrStarting
-        })
-        #expect((try? String(contentsOf: guardsFile, encoding: .utf8)) == "attempt-2")
+        #expect((try? String(contentsOf: cooled.guardsFile, encoding: .utf8)) == "attempt-2")
     }
 
     @Test("shutdownCompletely resets bootstrapDidStall; nil dataDirectoryURL and aborted auto-recovery do not strand didStart")
