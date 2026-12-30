@@ -352,6 +352,21 @@ struct ChessEngineTests {
         #expect(manager.matches["gamebbbb"]?.peerKey == "ble-a")
     }
 
+    @Test("Migrating a conversation alias keeps an active match owned by the new peer key")
+    @MainActor
+    func migratePeerKeyKeepsActiveMatchOnTheNewAlias() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.migrate-active.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let invite = ChessWireMessage(t: .invite, g: "gamecccc", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(invite, messageID: "invite-c", fromPeer: "noise-c", senderName: "alice"))
+        manager.acceptInvite(gameId: "gamecccc")
+        manager.migratePeerKey(from: "noise-c", to: "ble-c")
+        let move = ChessWireMessage(t: .move, g: "gamecccc", ply: 1, u: "e2e4").encode()!
+        #expect(manager.handleIncomingMessage(move, messageID: "move-c", fromPeer: "ble-c", senderName: "alice"))
+        #expect(manager.matches["gamecccc"]?.peerKey == "ble-c")
+        #expect(manager.matches["gamecccc"]?.state.moveHistory.count == 1)
+    }
+
     @Test("Local computer games prune finished history at the retention cap")
     @MainActor
     func localComputerGamesPruneAtRetentionCap() {
