@@ -20,8 +20,8 @@ final class ConversationUIModel {
     /// Peer talking live in a direct message right now, if any.
     private(set) var activeDirectLiveVoiceTalker: LiveVoiceTalker?
     /// Tracks `PeerIdentityStore.verifiedFingerprintsRevision` directly under
-    /// `@Observable` so message rows reading `formatMessage`/`formatMessageHeader`
-    /// re-render their inline verified seal without Combine bridging or
+    /// `@Observable` so message rows reading `showsVerifiedSeal`
+    /// re-render their verified seal without Combine bridging or
     /// invalidating composers or headers.
     var verifiedRenderRevision: UInt64 {
         chatViewModel.peerIdentityStore.verifiedFingerprintsRevision
@@ -153,10 +153,9 @@ final class ConversationUIModel {
         return chatViewModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme)
     }
 
-    /// Tracked inputs of a formatted row: the verified seal, and my nickname,
-    /// which decides the mention highlight.
+    /// Tracked input of a formatted row: my nickname, which decides the
+    /// mention highlight.
     private func readFormattedRowInputs() {
-        _ = verifiedRenderRevision
         _ = currentNickname
     }
 
@@ -216,17 +215,25 @@ final class ConversationUIModel {
         return true
     }
 
-    /// Whether a row shows the verified seal before the sender name. Only
-    /// group chats show it: a group holds many senders, so its header cannot
-    /// say who is verified. A 1:1 chat shows verification in its header, and
-    /// a public row gets the formatter's inline ✓.
+    /// Whether a row shows the verified seal before the sender name. Public
+    /// and group rows show it: both hold many senders, so a header cannot say
+    /// who is verified. A 1:1 chat shows verification in its header. The
+    /// seal is an image, never text in the name: a nickname is text a
+    /// stranger chose, so it could spell a text mark out.
     func showsVerifiedSeal(for message: BitchatMessage, in privatePeer: PeerID?) -> Bool {
         _ = verifiedRenderRevision
-        guard let privatePeer, privatePeer.isGroup,
-              message.sender != "system",
+        guard message.sender != "system",
               !isSentByCurrentUser(message),
-              let peerID = message.senderPeerID,
-              let fingerprint = groupMemberFingerprint(for: peerID, in: privatePeer) else { return false }
+              let peerID = message.senderPeerID else { return false }
+        let fingerprint: String?
+        if let privatePeer {
+            guard privatePeer.isGroup else { return false }
+            fingerprint = groupMemberFingerprint(for: peerID, in: privatePeer)
+        } else {
+            guard !message.isPrivate else { return false }
+            fingerprint = chatViewModel.getFingerprint(for: peerID)
+        }
+        guard let fingerprint else { return false }
         return chatViewModel.peerIdentityStore.isVerified(fingerprint)
     }
 
