@@ -247,7 +247,7 @@ struct ChessEngineTests {
                 peerKey: "peer-a",
                 senderName: "alice",
                 isLocal: false
-            ),
+            )
         ]
         manager.restoreHistoricalPackets(packets)
         #expect(manager.matches["gameaaaa"] == nil)
