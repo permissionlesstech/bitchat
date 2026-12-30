@@ -53,6 +53,10 @@ public final class ChessSessionManager {
     private let ratingStore: FideRatingStore
     private var clockTask: Task<Void, Never>?
     private var processedMessageIDs: Set<String> = []
+
+    private func processedMessageKey(peerKey: String, messageID: String) -> String {
+        "\(peerKey)\u{1f}\(messageID)"
+    }
     private var pendingEarlyMoveByGameID: [String: ChessWireMessage] = [:]
     private var pendingDrawOfferByGameID: [String: Int] = [:]
     private var pendingResignByGameID: [String: Int] = [:]
@@ -135,6 +139,13 @@ public final class ChessSessionManager {
         for (id, var session) in restoredSourceByGameID where session.peerKey == oldPeerKey {
             session.peerKey = newPeerKey
             restoredSourceByGameID[id] = session
+        }
+        let oldPrefix = "\(oldPeerKey)\u{1f}"
+        let migrated = processedMessageIDs.filter { $0.hasPrefix(oldPrefix) }
+        for key in migrated {
+            processedMessageIDs.remove(key)
+            let messageID = String(key.dropFirst(oldPrefix.count))
+            processedMessageIDs.insert(processedMessageKey(peerKey: newPeerKey, messageID: messageID))
         }
     }
 
@@ -433,7 +444,7 @@ public final class ChessSessionManager {
         fromPeer peerKey: String,
         senderName: String
     ) -> Bool {
-        if let messageID, !processedMessageIDs.insert(messageID).inserted {
+        if let messageID, !processedMessageIDs.insert(processedMessageKey(peerKey: peerKey, messageID: messageID)).inserted {
             return false
         }
         guard let wire = ChessWireMessage.decode(raw) else { return false }

@@ -424,4 +424,20 @@ struct ChessEngineTests {
         #expect(manager.handleIncomingMessage(delayedAccept, messageID: "accept-resign", fromPeer: "peer-b", senderName: "bob"))
         #expect(manager.matches["resign01"]?.state.outcome == .draw(reason: .drawAgreement))
     }
+
+    @Test("The same chess message ID from two peers is accepted for each peer")
+    @MainActor
+    func duplicateMessageIDsAreScopedToThePeer() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.dedup.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let alice = ChessWireMessage(t: .invite, g: "alice001", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        let bob = ChessWireMessage(t: .invite, g: "bob00001", tc: 600, inc: 0, col: "b", elo: 1500).encode()!
+        #expect(manager.handleIncomingMessage(alice, messageID: "shared-id", fromPeer: "peer-a", senderName: "alice"))
+        #expect(manager.handleIncomingMessage(bob, messageID: "shared-id", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches["alice001"]?.status == .incomingInvite)
+        #expect(manager.matches["bob00001"]?.status == .incomingInvite)
+        #expect(!manager.handleIncomingMessage(alice, messageID: "shared-id", fromPeer: "peer-a", senderName: "alice"))
+        manager.migratePeerKey(from: "peer-a", to: "ble-a")
+        #expect(!manager.handleIncomingMessage(alice, messageID: "shared-id", fromPeer: "ble-a", senderName: "alice"))
+    }
 }
