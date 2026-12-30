@@ -52,6 +52,26 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertTrue(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
     }
 
+    /// "Get Started" in onboarding confirms the mode that is already active.
+    func test_confirmingEverydayModeKeepsRamOnlyHistoryAfterUpgrade() throws {
+        let suiteName = "privacy-mode-confirm-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let center = NotificationCenter()
+
+        // A 1.x user who turned Tor off starts in Everyday Mode with RAM-only history.
+        defaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
+        XCTAssertTrue(PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: defaults, notificationCenter: center))
+        XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .everyday)
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+
+        // Leaving Stealth Mode is a choice for Everyday Mode with its history.
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertTrue(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+    }
+
     func test_migrateLegacyInstall_preservesImplicitTorOnAndRamOnlyHistory() {
         let defaults = makeDefaults()
         // Simulate a 1.x user who relied on the old Tor-on default (never
