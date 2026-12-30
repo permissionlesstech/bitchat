@@ -585,7 +585,10 @@ extension WalkieTalkieSheetView {
                 WalkieFeedback.detent()
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: systemPTT.isActive ? "lock.open.display" : "iphone.radiowaves.left.and.right")
+                    let idleSymbol = UIDevice.current.userInterfaceIdiom == .pad
+                        ? "dot.radiowaves.left.and.right"
+                        : "iphone.radiowaves.left.and.right"
+                    Image(systemName: systemPTT.isActive ? "lock.open.display" : idleSymbol)
                         .font(.bitchatSystem(size: 13, weight: .semibold))
                     Text(
                         systemPTT.isActive

@@ -332,10 +332,10 @@ struct VerificationAuditHardeningTests {
         #expect(backend.runCount == 0)
 
         let verifyPayload = try #require(UWBHandshakePayload(
-            purpose: .proximityVerify,
-            discoveryTokenData: Data("remote-uwb-token-123456".utf8),
-            challengeNonce: Data(repeating: 0x77, count: 16),
-            groupID: nil
+            proximityVerify: .commit(
+                nonceCommitment: Data(repeating: 0x77, count: UWBHandshakePayload.nonceCommitmentBytes)
+            ),
+            discoveryTokenData: Data("remote-uwb-token-123456".utf8)
         ))
         service.handleInboundHandshakePayload(verifyPayload.encode(), from: stranger)
         #expect(backend.createCount == 0)
@@ -382,7 +382,7 @@ struct VerificationAuditHardeningTests {
         PrivacyModeSettings.setMode(.stealth, in: defaults)
         store.save([peerID: [msg]])
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
-        if case .itemNotFound = keychain.loadWithResult(key: "messageOutboxKey", service: "chat.bitchat.outbox") {
+        if case .itemNotFound = keychain.loadWithResult(key: "outbox-encryption-key", service: "chat.bitchat.outbox") {
             // Expected: key deleted.
         } else {
             Issue.record("Expected outbox Keychain key to be deleted in Stealth mode")

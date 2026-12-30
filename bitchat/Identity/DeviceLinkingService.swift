@@ -21,6 +21,9 @@ import CryptoKit
 import Foundation
 import Observation
 import Security
+#if os(iOS)
+import UIKit
+#endif
 
 struct LinkedDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     let id: String
@@ -467,7 +470,7 @@ final class DeviceLinkingService {
         #if os(macOS)
         return Host.current().localizedName ?? "Mac"
         #else
-        return "iPhone"
+        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         #endif
     }
 

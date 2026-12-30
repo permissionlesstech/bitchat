@@ -1,11 +1,12 @@
-# App Store Review Notes — bitchat 2.2.5
+# App Store Review Notes — bitchat 2.2.6
 
-Technical context for capabilities, permissions, and privacy controls in **bitchat 2.2.5** (iOS 18+ / macOS 15+).
+Technical context for capabilities, permissions, and privacy controls in **bitchat 2.2.6** (iOS 18+ / iPadOS 18+ / macOS 15+).
 
 ## 1. Account-Free Usage & Testing Without Credentials
 - **No sign-in or demo account required.** Keys are generated locally on first launch.
 - Tap **Get Started**, pick **Everyday Mode** (default) or **Stealth Mode**, and enter any nickname to test immediately.
 - Test BLE mesh messaging between two physical devices with Bluetooth on, or test **Places** channels on one device over Nostr relays (routed through bundled Tor/Arti by default).
+- On **iPad**, the app natively supports all four orientations, Split View, Slide Over, Stage Manager, two-column adaptive layouts, and hardware keyboard navigation (`⌘1`–`⌘4`, `⌘,`).
 
 ## 2. Decentralized Content Controls
 - bitchat is a decentralized peer-to-peer mesh and Nostr client with no central content server operated by Permissionless Tech.
