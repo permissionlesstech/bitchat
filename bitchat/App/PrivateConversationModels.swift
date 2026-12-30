@@ -203,7 +203,7 @@ final class PrivateConversationModel {
         self.conversations = conversations
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
-        self.favoritesService = favoritesService ?? .shared
+        self.favoritesService = favoritesService ?? chatViewModel.favoritesService
         self.pttPreferences = pttPreferences ?? .shared
         self.pushWakeupService = pushWakeupService ?? .shared
         self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
