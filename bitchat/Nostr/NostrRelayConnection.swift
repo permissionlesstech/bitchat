@@ -24,6 +24,10 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
 
     init(base: URLSessionWebSocketTask) {
         self.base = base
+        // Refuse all HTTP redirects during the WebSocket upgrade handshake so a
+        // relay, or a proxy in front of it, cannot steer the connection off the
+        // validated NostrRelayURL target (e.g. to cleartext, loopback, or another host).
+        base.delegate = WebSocketRedirectBlocker.shared
     }
 
     func resume() {
@@ -90,7 +94,28 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
     }
 }
 
-private struct TorURLSessionAdapter: NostrRelaySessionProtocol {
+private final class WebSocketRedirectBlocker: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = WebSocketRedirectBlocker()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        _ = session
+        _ = request
+        let host = task.originalRequest?.url?.host ?? "unknown"
+        SecureLogger.warning(
+            "Blocked HTTP redirect (status=\(response.statusCode), host=\(host)) on Nostr relay WebSocket",
+            category: .nostr
+        )
+        completionHandler(nil)
+    }
+}
+
+struct TorURLSessionAdapter: NostrRelaySessionProtocol {
     let torURLSession: TorURLSession
     let context: TorURLSession.IsolationContext
 
