@@ -681,6 +681,12 @@ private extension ChatGroupCoordinator {
         }
 
         let myFingerprint = context.myNoiseFingerprint()
+        // This device as the record of signers names an admin: under its own
+        // signing key, whatever key a state gives for its fingerprint.
+        let myAdminID = GroupStore.StateLineage.adminID(
+            fingerprint: myFingerprint,
+            signingKey: context.mySigningPublicKey()
+        )
         var replacesFormerAdminState = false
         var saysWhatTheStoredStateSays = true
 
@@ -704,14 +710,18 @@ private extension ChatGroupCoordinator {
             // signer that the creator's state does not name as an admin. An
             // admin the creator removed or demoted can therefore not keep
             // members on a state of its own by signing far ahead or by
-            // choosing its key. Every other state keeps the order below,
-            // which deployed versions share.
+            // choosing its key. Nor by signing as an admin the creator
+            // keeps, under a signing key that it gave that admin's
+            // fingerprint in a state of its own: the creator's state names
+            // its admins under the signing keys it gives for them. Every
+            // other state keeps the order below, which deployed versions
+            // share.
             let isCreatorsState = state.signerFingerprint == existing.creatorFingerprint
             let storedStateStands = !isCreatorsState
                 || context.groupStore.stateLineage(forGroupID: existing.groupID)?.stands(
                     againstCreatorStateAt: state.epoch,
-                    naming: state.adminFingerprints,
-                    localSigner: myFingerprint
+                    naming: GroupStore.StateLineage.adminIDs(namedBy: state.asGroup),
+                    localSigner: myAdminID
                 ) != false
             // Replacing it takes proof that the creator sent the state: a
             // sender this device knows by itself, or the creator's own Nostr
@@ -739,12 +749,7 @@ private extension ChatGroupCoordinator {
             // state can come from an admin that only it names, and may
             // have arrived first.
             if !isCreatorsState, state.epoch < existing.epoch {
-                context.groupStore.noteUnappliedState(
-                    forGroupID: existing.groupID,
-                    atEpoch: state.epoch,
-                    signedBy: state.signerFingerprint,
-                    naming: state.asGroup.adminFingerprints
-                )
+                context.groupStore.noteUnappliedState(state.asGroup, signedBy: state.signerFingerprint)
             }
             // Never regress the epoch: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
@@ -778,11 +783,12 @@ private extension ChatGroupCoordinator {
             // must not depend on which arrived first. The creator's state
             // stands. Otherwise the one that no longer names the other's
             // signer as an admin stands: had it arrived first, that
-            // signer's state would have been refused. When each names the
-            // other's signer, a fixed order of what they say decides, as
-            // the order of the keys does above. Messages sealed under the
-            // state that gives way stay valid, because epoch and key are
-            // the same.
+            // signer's state would have been refused. A state that gives
+            // the other's signer another signing key does not name it
+            // either. When each names the other's signer, a fixed order of
+            // what they say decides, as the order of the keys does above.
+            // Messages sealed under the state that gives way stay valid,
+            // because epoch and key are the same.
             if state.epoch == existing.epoch,
                !replacesFormerAdminState,
                !isCreatorsState,
@@ -794,11 +800,14 @@ private extension ChatGroupCoordinator {
                 if !saysWhatTheStoredStateSays {
                     // No step at the stored epoch: the creator signed the
                     // stored state, or it was stored before signers were
-                    // kept.
-                    let storedSigner = context.groupStore.stateLineage(forGroupID: existing.groupID)?.steps.last
-                        .map { $0.signer ?? myFingerprint } ?? existing.creatorFingerprint
-                    guard storedSigner != existing.creatorFingerprint,
-                          !incoming.isAdmin(fingerprint: storedSigner) || said.lexicographicallyPrecedes(stored) else {
+                    // kept. A step without a signer is this device's own.
+                    let storedStep = context.groupStore.stateLineage(forGroupID: existing.groupID)?.steps.last
+                    let creatorSignedStoredState = storedStep
+                        .map { $0.signer == nil && myFingerprint == existing.creatorFingerprint } ?? true
+                    let namesStoredSigner = GroupStore.StateLineage.adminIDs(namedBy: incoming)
+                        .contains(storedStep?.signer ?? myAdminID)
+                    guard !creatorSignedStoredState,
+                          !namesStoredSigner || said.lexicographicallyPrecedes(stored) else {
                         SecureLogger.info(
                             "Dropping group state that names other admins or members at the stored epoch \(state.epoch) and key: the stored state stands",
                             category: .security

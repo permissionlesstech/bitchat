@@ -37,10 +37,10 @@ final class GroupStore {
         /// A state that an admin other than the creator signed.
         struct Step: Codable, Equatable, Sendable {
             let epoch: UInt32
-            /// Fingerprint of the admin who signed the state, or nil when
-            /// this device made the change.
+            /// The admin who signed the state, as `adminID` gives it, or nil
+            /// when this device made the change.
             let signer: String?
-            /// The admins the state names.
+            /// The admins the state names, as `adminID` gives them.
             let admins: [String]
         }
 
@@ -54,7 +54,7 @@ final class GroupStore {
             /// An admin that signed in the run, or nil for this device, and
             /// the epoch of the last step it signed there.
             struct Signer: Codable, Equatable, Sendable {
-                let fingerprint: String?
+                let admin: String?
                 let lastEpoch: UInt32
             }
 
@@ -74,9 +74,9 @@ final class GroupStore {
                 return (firstEpoch ?? 0) <= epoch && epoch <= lastEpoch
             }
 
-            /// Whether `step`, the one after this run, belongs to it. This
-            /// device does not know its own fingerprint here, so a step of
-            /// its own belongs only when it names the same admins.
+            /// Whether `step`, the one after this run, belongs to it. A
+            /// step of this device has no signer on record, so it belongs
+            /// only when it names the same admins.
             func continues(with step: Step) -> Bool {
                 let namesSigner = step.signer.map { admins.contains($0) } ?? false
                 return namesSigner || Set(step.admins) == Set(admins)
@@ -84,12 +84,46 @@ final class GroupStore {
         }
 
         static let maxSteps = 32
-        /// The most fingerprints that `earlierRuns` holds, signers and
-        /// admins together: as many as `maxSteps` steps of a full group
-        /// name.
-        static let maxEarlierFingerprints = maxSteps * BitchatGroup.maxMembers
+        /// The most admins that `earlierRuns` holds, the signers and the
+        /// admins they name together: as many as `maxSteps` steps of a
+        /// full group name.
+        static let maxEarlierAdmins = maxSteps * BitchatGroup.maxMembers
         /// The most states that `unappliedSteps` holds.
         static let maxUnappliedSteps = maxSteps
+
+        /// How this record tells one admin from another: the fingerprint
+        /// and the signing key that a state gives for it, as one value. A
+        /// state carries the signing key of every member, and an admin
+        /// writes those of all members but the creator. A later state then
+        /// passes as signed by a member under the key that the stored
+        /// state gives for it. So the fingerprint alone does not say who
+        /// signed: an admin can give the fingerprint of another admin a
+        /// key of its own and sign as that admin. With the key in the
+        /// value, a state signed that way comes from an admin that only
+        /// the first admin's states name. The creator's state gives the
+        /// other admin its own key, so it does not name that one.
+        static func adminID(fingerprint: String, signingKey: Data) -> String {
+            (Data(fingerprint.utf8) + signingKey).sha256Hex()
+        }
+
+        /// The value for `fingerprint` under the signing key that `group`
+        /// gives for it. A fingerprint that `group` has no member for has
+        /// no key to sign under, so its value is the one of no signer.
+        static func adminID(of fingerprint: String, in group: BitchatGroup) -> String {
+            let signingKey = group.members.first { $0.fingerprint == fingerprint }?.signingKey
+            return adminID(fingerprint: fingerprint, signingKey: signingKey ?? Data())
+        }
+
+        /// The values for the admins that `group` names.
+        static func adminIDs(namedBy group: BitchatGroup) -> [String] {
+            let signingKeys = Dictionary(
+                group.members.map { ($0.fingerprint, $0.signingKey) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            return group.adminFingerprints.map {
+                adminID(fingerprint: $0, signingKey: signingKeys[$0] ?? Data())
+            }
+        }
 
         /// No state from the creator at or below this epoch replaces the
         /// stored one. It is the epoch this device joined at or first kept
@@ -216,17 +250,17 @@ final class GroupStore {
         /// where.
         private mutating func moveToEarlierRuns(_ step: Step) {
             var runs = earlierRuns ?? []
-            let signer = Run.Signer(fingerprint: step.signer, lastEpoch: step.epoch)
+            let signer = Run.Signer(admin: step.signer, lastEpoch: step.epoch)
             let lastFoldedEpoch = runs.last?.signers.last?.lastEpoch ?? 0
             let unappliedBetween = (unappliedSteps ?? []).contains { $0.epoch > lastFoldedEpoch && $0.epoch < step.epoch }
             if let last = runs.indices.last, !unappliedBetween, runs[last].continues(with: step) {
-                runs[last].signers.removeAll { $0.fingerprint == step.signer }
+                runs[last].signers.removeAll { $0.admin == step.signer }
                 runs[last].signers.append(signer)
                 runs[last].admins = step.admins
             } else {
                 runs.append(Run(signers: [signer], admins: step.admins, firstEpoch: step.epoch))
             }
-            while runs.reduce(0, { $0 + $1.signers.count + $1.admins.count }) > Self.maxEarlierFingerprints {
+            while runs.reduce(0, { $0 + $1.signers.count + $1.admins.count }) > Self.maxEarlierAdmins {
                 if let lastSigner = runs.removeFirst().signers.last {
                     incompleteBelowEpoch = lastSigner.lastEpoch
                 }
@@ -258,7 +292,8 @@ final class GroupStore {
         /// names when its signer holds the role at that point, for the
         /// steps above its own epoch. It takes the role from no one: this
         /// device never held that state, so the stored one need not come
-        /// after it.
+        /// after it. `admins` and `localSigner`, this device, are values
+        /// as `adminID` gives them.
         func stands(
             againstCreatorStateAt epoch: UInt32,
             naming admins: [String],
@@ -291,7 +326,7 @@ final class GroupStore {
                 // No unapplied state lies between the steps of a run.
                 readUnapplied(below: run.firstEpoch ?? 0)
                 let signerHoldsRole = run.signers.contains {
-                    $0.lastEpoch > epoch && authorized.contains($0.fingerprint ?? localSigner)
+                    $0.lastEpoch > epoch && authorized.contains($0.admin ?? localSigner)
                 }
                 if signerHoldsRole {
                     authorized = Set(run.admins)
@@ -630,30 +665,41 @@ final class GroupStore {
     }
 
     /// Records who signed the state just stored for `group`: an admin's
-    /// fingerprint, or nil when this device made the change. `previousEpoch`
-    /// is the epoch of the state it replaced, or nil for a new group.
+    /// fingerprint, or nil when this device made the change. The record
+    /// keeps the signer and the admins that `group` names under the signing
+    /// keys that `group` gives for them, see `StateLineage.adminID`.
+    /// `previousEpoch` is the epoch of the state it replaced, or nil for a
+    /// new group.
     func noteAppliedState(of group: BitchatGroup, signedBy signer: String?, replacingEpoch previousEpoch: UInt32?) {
         guard groups.contains(where: { $0.groupID == group.groupID }) else { return }
         var updated = lineage(forGroupID: group.groupID, atEpoch: previousEpoch ?? group.epoch)
         if signer == group.creatorFingerprint {
             updated = StateLineage(floorEpoch: group.epoch)
         } else {
-            updated.record(StateLineage.Step(epoch: group.epoch, signer: signer, admins: group.adminFingerprints))
+            updated.record(StateLineage.Step(
+                epoch: group.epoch,
+                signer: signer.map { StateLineage.adminID(of: $0, in: group) },
+                admins: StateLineage.adminIDs(namedBy: group)
+            ))
         }
         guard stateLineagesByGroupID[group.groupID] != updated else { return }
         stateLineagesByGroupID[group.groupID] = updated
         persist()
     }
 
-    /// Records what a state from an admin shows that passed every check and
-    /// was not applied, because the stored state is newer: `signer` named
-    /// `admins` at `epoch`.
-    func noteUnappliedState(forGroupID groupID: Data, atEpoch epoch: UInt32, signedBy signer: String, naming admins: [String]) {
-        guard let current = stateLineage(forGroupID: groupID) else { return }
+    /// Records what `state`, a state from an admin, shows that passed every
+    /// check and was not applied, because the stored state is newer: the
+    /// admin with the fingerprint `signer` named its admins at its epoch,
+    /// each under the signing key that `state` gives for it.
+    func noteUnappliedState(_ state: BitchatGroup, signedBy signer: String) {
+        guard let current = stateLineage(forGroupID: state.groupID) else { return }
         var updated = current
-        guard updated.recordUnapplied(StateLineage.Step(epoch: epoch, signer: signer, admins: admins)),
-              updated != current else { return }
-        stateLineagesByGroupID[groupID] = updated
+        guard updated.recordUnapplied(StateLineage.Step(
+            epoch: state.epoch,
+            signer: StateLineage.adminID(of: signer, in: state),
+            admins: StateLineage.adminIDs(namedBy: state)
+        )), updated != current else { return }
+        stateLineagesByGroupID[state.groupID] = updated
         persist()
     }
 
