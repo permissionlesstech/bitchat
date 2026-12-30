@@ -110,6 +110,64 @@ final class VerificationServiceTests: XCTestCase {
         )
     }
 
+    func test_concurrentConfigureBuildAndVerify_isThreadSafe() throws {
+        let transportA = MockTransport()
+        let transportB = MockTransport()
+        let service = VerificationService()
+        service.configure(with: transportA)
+
+        let seedQR = try XCTUnwrap(service.buildMyQRString(nickname: "seed", npub: "npub1seed"))
+        let noiseKeyHexA = transportA.noiseStaticPublicKeyData().hexEncodedString()
+        let noiseKeyHexB = transportB.noiseStaticPublicKeyData().hexEncodedString()
+
+        final class TransportPair: @unchecked Sendable {
+            let a: MockTransport
+            let b: MockTransport
+            init(_ a: MockTransport, _ b: MockTransport) {
+                self.a = a
+                self.b = b
+            }
+        }
+        final class FailureCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let transports = TransportPair(transportA, transportB)
+        let failures = FailureCounter()
+
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            let transport = index.isMultiple(of: 2) ? transports.a : transports.b
+            service.configure(with: transport)
+            if let built = service.buildMyQRString(nickname: "peer-\(index % 4)", npub: "npub1concurrent") {
+                if service.verifyScannedQR(built) == nil {
+                    failures.increment()
+                }
+            } else {
+                failures.increment()
+            }
+            if service.verifyScannedQR(seedQR) == nil {
+                failures.increment()
+            }
+            if index.isMultiple(of: 7) {
+                service.resetForPanic()
+            }
+        }
+
+        XCTAssertEqual(failures.count, 0)
+
+        // Switching transport must invalidate cached QR from the prior transport.
+        service.configure(with: transportA)
+        let qrA = try XCTUnwrap(service.buildMyQRString(nickname: "alice", npub: nil))
+        XCTAssertEqual(service.verifyScannedQR(qrA)?.noiseKeyHex, noiseKeyHexA)
+
+        service.configure(with: transportB)
+        let qrB = try XCTUnwrap(service.buildMyQRString(nickname: "alice", npub: nil))
+        XCTAssertEqual(service.verifyScannedQR(qrB)?.noiseKeyHex, noiseKeyHexB)
+        XCTAssertNotEqual(qrA, qrB)
+    }
+
     private func makeService() -> (VerificationService, NoiseEncryptionService) {
         // The service consumes Noise identity operations through the
         // Transport's narrow noise* wrappers; the mock transport's backing

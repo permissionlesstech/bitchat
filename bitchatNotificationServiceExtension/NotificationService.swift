@@ -32,6 +32,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let requestID = request.identifier
         let fallback = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         NotificationServiceProcessor.sanitizeUntrustedContent(fallback)
+        NotificationServiceProcessor.applyQuietUnverifiedDelivery(to: fallback)
         deliveryRegistry.register(
             requestID: requestID,
             fallbackContent: fallback,

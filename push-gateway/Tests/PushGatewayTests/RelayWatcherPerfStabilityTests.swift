@@ -409,7 +409,10 @@ struct RelayWatcherPerfStabilityTests {
             now: { clock.value }
         )
         #expect(reloaded.syncDigests(now: clock.value) == reloaded.recomputedSyncDigestsForTesting(now: clock.value))
-        #expect(reloaded.syncDigests(now: clock.value) == store.syncDigests(now: clock.value))
+        #expect(reloaded.syncDigests(now: clock.value).devices == store.syncDigests(now: clock.value).devices)
+        #expect(reloaded.syncDigests(now: clock.value).tombstones == store.syncDigests(now: clock.value).tombstones)
+        #expect(reloaded.hasDelivered(eventID: "evt-1", deviceToken: tok2, now: clock.value))
+        #expect(reloaded.hasSeenEvent("evt-2", now: clock.value))
 
         // Prune partial and full TTL expiry.
         clock.value = baseDate.addingTimeInterval(130)
@@ -700,11 +703,13 @@ struct RelayWatcherPerfStabilityTests {
         watcher.handleRelayMessage(#"["EOSE","gw-sub-3"]"#, fromRelay: relayKey)
         #expect(Array(sent.snapshot.dropFirst(beforeIncEOSE)) == [#"["CLOSE","gw-sub-2"]"#])
 
-        // 3. Append-only WAL persists deltas with 0600 permissions, replays on reload, and compacts cleanly on unregister/flush.
+        // 3. SQLite WAL persists incremental deltas with 0600 permissions, survives reload without flush(),
+        //    and scrubs deleted pubkeys/tokens cleanly on unregister.
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("push-gateway-g7-wal-\(UUID().uuidString)", isDirectory: true)
         let persistURL = tempDir.appendingPathComponent("registrations.json")
-        let walURL = tempDir.appendingPathComponent("registrations.json.wal")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        let sqliteWALURL = URL(fileURLWithPath: dbURL.path + "-wal")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let walStore = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.05, now: { baseDate })
@@ -714,40 +719,50 @@ struct RelayWatcherPerfStabilityTests {
         let wTok2 = String(format: "b%063x", 2)
         _ = walStore.register(pubkeyHex: wPK1, device: makeDevice(wTok1, updatedAt: baseDate), now: baseDate)
         walStore.flush()
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
-        #expect(!FileManager.default.fileExists(atPath: walURL.path))
+        #expect(!FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
 
-        // Additive mutations after base snapshot write to `.wal` with 0600 permissions.
+        // Additive incremental mutations commit through SQLite WAL with 0600 permissions.
         _ = walStore.register(pubkeyHex: wPK2, device: makeDevice(wTok2, updatedAt: baseDate.addingTimeInterval(1)), now: baseDate.addingTimeInterval(1))
         walStore.markDelivered(eventID: "wal-evt-1", deviceToken: wTok2, now: baseDate.addingTimeInterval(1))
         try await waitUntil(timeout: 2.0) { walStore.diskWriteCount >= 2 }
-        #expect(FileManager.default.fileExists(atPath: walURL.path))
-        let walAttrs = try FileManager.default.attributesOfItem(atPath: walURL.path)
-        let walPerms = try #require((walAttrs[.posixPermissions] as? NSNumber)?.intValue)
-        #expect((walPerms & 0o777) == 0o600)
+        let dbAttrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
+        let dbPerms = try #require((dbAttrs[.posixPermissions] as? NSNumber)?.intValue)
+        #expect((dbPerms & 0o777) == 0o600)
+        if FileManager.default.fileExists(atPath: sqliteWALURL.path) {
+            let walAttrs = try FileManager.default.attributesOfItem(atPath: sqliteWALURL.path)
+            let walPerms = try #require((walAttrs[.posixPermissions] as? NSNumber)?.intValue)
+            #expect((walPerms & 0o777) == 0o600)
+        }
 
-        // Reload without calling flush() replays `.wal` completely.
+        // Reload without calling flush() sees all committed SQLite WAL rows completely.
         let reloadedFromWAL = RegistrationStore(persistenceURL: persistURL, now: { baseDate.addingTimeInterval(2) })
         #expect(reloadedFromWAL.pubkeyCount == 2)
         #expect(reloadedFromWAL.hasDelivered(eventID: "wal-evt-1", deviceToken: wTok2, now: baseDate.addingTimeInterval(2)))
-        #expect(reloadedFromWAL.syncDigests(now: baseDate.addingTimeInterval(2)) == walStore.syncDigests(now: baseDate.addingTimeInterval(2)))
+        #expect(reloadedFromWAL.syncDigests(now: baseDate.addingTimeInterval(2)).devices == walStore.syncDigests(now: baseDate.addingTimeInterval(2)).devices)
+        #expect(reloadedFromWAL.syncDigests(now: baseDate.addingTimeInterval(2)).tombstones == walStore.syncDigests(now: baseDate.addingTimeInterval(2)).tombstones)
 
-        // Unregister forces full snapshot compaction and removes `.wal` so removed tokens never linger on disk.
+        // Unregister deletes the row with secure_delete=ON and truncates WAL so removed tokens never linger on disk.
         _ = walStore.unregister(pubkeyHex: wPK2, token: wTok2, now: baseDate.addingTimeInterval(3))
         walStore.flush()
-        #expect(!FileManager.default.fileExists(atPath: walURL.path))
-        let compactedText = try String(contentsOf: persistURL, encoding: .utf8)
-        #expect(!compactedText.contains(wPK2))
-        #expect(!compactedText.contains(wTok2))
+        var diskBytes = try Data(contentsOf: dbURL)
+        if let walBytes = try? Data(contentsOf: sqliteWALURL) {
+            diskBytes.append(walBytes)
+        }
+        #expect(diskBytes.range(of: Data(wPK2.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(wTok2.utf8)) == nil)
+        #expect(diskBytes.range(of: Data("wal-evt-1".utf8)) == nil)
     }
 
-    @Test("G7: Corrupt or unterminated WAL tail is repaired before accepting further appends")
+    @Test("G7: Corrupt or unterminated legacy WAL tail migrates cleanly into SQLite")
     func g7TruncatedWALRepairBeforeFurtherAppends() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("push-gateway-g7-wal-repair-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let persistURL = tempDir.appendingPathComponent("registrations.json")
-        let walURL = tempDir.appendingPathComponent("registrations.json.wal")
+        let legacyWALURL = tempDir.appendingPathComponent("registrations.json.wal")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let pk1 = String(format: "1%063x", 1)
@@ -757,25 +772,27 @@ struct RelayWatcherPerfStabilityTests {
         let pk3 = String(format: "3%063x", 3)
         let tok3 = String(format: "c%063x", 3)
 
-        // 1. Seed base snapshot + 1 valid WAL record.
-        let store1 = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.02, now: { baseDate })
-        _ = store1.register(pubkeyHex: pk1, device: makeDevice(tok1, updatedAt: baseDate), now: baseDate)
-        store1.flush()
-        _ = store1.register(pubkeyHex: pk2, device: makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1)), now: baseDate.addingTimeInterval(1))
-        store1.markDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(1))
-        try await waitUntil(timeout: 2.0) { store1.diskWriteCount >= 2 }
-        let validWALSize = try Data(contentsOf: walURL).count
-        #expect(validWALSize > 0)
+        // 1. Seed a legacy JSON base snapshot + a legacy WAL with valid records AND a partial corrupt tail.
+        let baseSnapshot = RegistrationSnapshot(
+            devicesByPubkey: [pk1: [makeDevice(tok1, updatedAt: baseDate)]],
+            tombstones: [:],
+            seenEventIDs: [:]
+        )
+        try JSONEncoder().encode(baseSnapshot).write(to: persistURL)
 
-        // 2. Simulate a crash mid-write leaving a partial corrupt trailing WAL record.
-        let corruptTail = Data(#"{"upsertDevice":{"pubkey":"deadbeef"#.utf8)
-        let handle = try FileHandle(forWritingTo: walURL)
-        try handle.seekToEnd()
-        try handle.write(contentsOf: corruptTail)
-        try handle.close()
-        #expect(try Data(contentsOf: walURL).count == validWALSize + corruptTail.count)
+        let dev2JSON = try #require(
+            String(
+                bytes: JSONEncoder().encode(makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1))),
+                encoding: .utf8
+            )
+        )
+        let seenTS = baseDate.addingTimeInterval(1).timeIntervalSinceReferenceDate
+        let walLine1 = #"{"upsertDevice":{"pubkey":"\#(pk2)","device":\#(dev2JSON)}}"#
+        let walLine2 = #"{"seenEvent":{"key":"\#(RegistrationStore.deliveryKey(eventID: "wal-valid-1", deviceToken: tok2))","seenAt":\#(seenTS)}}"#
+        let corruptTail = #"{"upsertDevice":{"pubkey":"deadbeef"#
+        try Data((walLine1 + "\n" + walLine2 + "\n" + corruptTail).utf8).write(to: legacyWALURL)
 
-        // 3. Reloading truncates the WAL back to the last valid record boundary before accepting appends.
+        // 2. Startup migrates all valid records into SQLite and removes legacy JSON + WAL.
         let recovered = RegistrationStore(
             persistenceURL: persistURL,
             persistDebounceInterval: 0.02,
@@ -783,9 +800,11 @@ struct RelayWatcherPerfStabilityTests {
         )
         #expect(recovered.pubkeyCount == 2)
         #expect(recovered.hasDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(2)))
-        #expect(try Data(contentsOf: walURL).count == validWALSize)
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        #expect(!FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(!FileManager.default.fileExists(atPath: legacyWALURL.path))
 
-        // 4. Subsequent append-only writes after recovery survive another unclean restart (no flush()).
+        // 3. Subsequent incremental SQLite writes survive another restart without flush().
         _ = recovered.register(
             pubkeyHex: pk3,
             device: makeDevice(tok3, updatedAt: baseDate.addingTimeInterval(3)),
@@ -793,7 +812,6 @@ struct RelayWatcherPerfStabilityTests {
         )
         recovered.markDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(3))
         try await waitUntil(timeout: 2.0) { recovered.diskWriteCount >= 1 }
-        #expect(FileManager.default.fileExists(atPath: walURL.path))
 
         let reloadedAfterAppend = RegistrationStore(
             persistenceURL: persistURL,
@@ -803,24 +821,30 @@ struct RelayWatcherPerfStabilityTests {
         #expect(reloadedAfterAppend.hasDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(4)))
         #expect(reloadedAfterAppend.hasDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(4)))
 
-        // 5. A valid final WAL line lacking its trailing newline forces full snapshot compaction before appends.
-        var walBytes = try Data(contentsOf: walURL)
-        if walBytes.last == 0x0A {
-            walBytes.removeLast()
-            try walBytes.write(to: walURL)
-        }
+        // 4. A legacy WAL whose final valid record lacks a trailing newline also migrates cleanly into SQLite.
+        let tempDir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-g7-wal-unterminated-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir2, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir2) }
+        let persistURL2 = tempDir2.appendingPathComponent("registrations.json")
+        let legacyWALURL2 = tempDir2.appendingPathComponent("registrations.json.wal")
+        try JSONEncoder().encode(baseSnapshot).write(to: persistURL2)
+        try Data((walLine1 + "\n" + walLine2).utf8).write(to: legacyWALURL2) // intentionally no trailing '\n'
+
         let unterminatedRecovered = RegistrationStore(
-            persistenceURL: persistURL,
+            persistenceURL: persistURL2,
             persistDebounceInterval: 0.02,
             now: { baseDate.addingTimeInterval(5) }
         )
-        try await waitUntil(timeout: 2.0) { unterminatedRecovered.diskWriteCount >= 1 }
-        #expect(!FileManager.default.fileExists(atPath: walURL.path))
-        let afterCompactReload = RegistrationStore(
-            persistenceURL: persistURL,
+        #expect(unterminatedRecovered.pubkeyCount == 2)
+        #expect(unterminatedRecovered.hasDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(5)))
+        #expect(!FileManager.default.fileExists(atPath: persistURL2.path))
+        #expect(!FileManager.default.fileExists(atPath: legacyWALURL2.path))
+        let afterReload = RegistrationStore(
+            persistenceURL: persistURL2,
             now: { baseDate.addingTimeInterval(6) }
         )
-        #expect(afterCompactReload.pubkeyCount == 3)
-        #expect(afterCompactReload.hasDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(6)))
+        #expect(afterReload.pubkeyCount == 2)
+        #expect(afterReload.hasDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(6)))
     }
 }

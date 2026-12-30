@@ -18,9 +18,15 @@ import BitLogger
 import BitSecp256k1
 import CryptoKit
 import Foundation
+import Synchronization
 import Tor
 
 struct CashuKeysetInfo: Codable, Equatable, Sendable {
+    /// Upper bound on NUT-02 `input_fee_ppk` (parts per thousand per input proof:
+    /// 1_000_000 ppk = 1_000 base units per proof). Rejects malicious mints that
+    /// advertise absurd fee rates (e.g. `Int.max`) to trigger overflow traps.
+    static let maxInputFeePPK = 1_000_000
+
     let id: String
     let unit: String
     let active: Bool
@@ -36,7 +42,7 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         self.id = id
         self.unit = unit
         self.active = active
-        self.inputFeePPK = max(0, inputFeePPK)
+        self.inputFeePPK = min(Self.maxInputFeePPK, max(0, inputFeePPK))
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +51,13 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         unit = try c.decode(String.self, forKey: .unit)
         active = try c.decode(Bool.self, forKey: .active)
         let rawFee = try c.decodeIfPresent(Int.self, forKey: .inputFeePPK) ?? 0
+        guard rawFee <= Self.maxInputFeePPK else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .inputFeePPK,
+                in: c,
+                debugDescription: "input_fee_ppk exceeds maximum allowed bound (\(Self.maxInputFeePPK))"
+            )
+        }
         inputFeePPK = max(0, rawFee)
     }
 }
@@ -91,7 +104,7 @@ extension CashuMintClientProtocol {
     }
 }
 
-final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
+final class CashuMintClient: CashuMintClientProtocol, Sendable {
     struct Dependencies: Sendable {
         var isNetworkActivationAllowed: @Sendable () async -> Bool
         var isTorEnabled: @Sendable () -> Bool
@@ -109,11 +122,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 await TorManager.shared.awaitReady()
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .cashu)
                 do {
                     return try await BoundedHTTPDataReader.fetchResponse(
                         request: request,
-                        using: session,
+                        using: TorURLSession.shared,
+                        context: .cashu,
                         maximumBytes: CashuMintClient.maxResponseBytes
                     )
                 } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
@@ -129,8 +142,7 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     static let maxResponseBytes = 256 * 1024
 
     private let dependencies: Dependencies
-    private let panicGenerationLock = NSLock()
-    private var panicGeneration: UInt64 = 0
+    private let panicGeneration = Mutex<UInt64>(0)
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
@@ -140,15 +152,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     /// panic wipe so it cannot proceed to `performRequest` if Tor later
     /// becomes ready (including under a temporary post-panic Tor lease).
     func resetForPanic() {
-        panicGenerationLock.lock()
-        panicGeneration &+= 1
-        panicGenerationLock.unlock()
+        panicGeneration.withLock { $0 &+= 1 }
     }
 
     private func currentPanicGeneration() -> UInt64 {
-        panicGenerationLock.lock()
-        defer { panicGenerationLock.unlock() }
-        return panicGeneration
+        panicGeneration.withLock { $0 }
     }
 
     static func validatedMintBaseURL(_ raw: String, allowOnion: Bool) -> URL? {
@@ -226,7 +234,9 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
 
     /// Computes the Cashu NUT-02 v1 keyset ID (`"00"` + first 7 bytes of SHA-256 over
     /// the concatenation of 33-byte compressed public keys sorted ascending by numeric amount).
-    nonisolated static func deriveNUT02V1KeysetID(from keys: [Int: String]) -> String? {
+    /// The amount type is generic because the ID covers every key of the keyset, and a
+    /// standard 64-key keyset includes 2^63, which does not fit `Int`.
+    nonisolated static func deriveNUT02V1KeysetID<Amount: BinaryInteger>(from keys: [Amount: String]) -> String? {
         guard !keys.isEmpty else { return nil }
         let sorted = keys.sorted { $0.key < $1.key }
         var preimage = Data()
@@ -248,8 +258,8 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
 
     /// Computes the Cashu NUT-02 v2 keyset ID (`"01"` + 32-byte SHA-256 over
     /// `"amount:pubkey_hex,..."` + `"|unit:<unit>"` [+ `"|input_fee_ppk:<fee>"`] [+ `"|final_expiry:<exp>"`]).
-    nonisolated static func deriveNUT02V2KeysetID(
-        from keys: [Int: String],
+    nonisolated static func deriveNUT02V2KeysetID<Amount: BinaryInteger>(
+        from keys: [Amount: String],
         unit: String,
         inputFeePPK: Int?,
         finalExpiry: Int?
@@ -311,13 +321,21 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
             throw CashuMintError.invalidResponse
         }
         var result: [Int: String] = [:]
+        // Every valid key the mint returned. The keyset ID commits to all of them, so the
+        // check below must hash this set, not `result`: a standard 64-key keyset includes
+        // 2^63, which does not fit `Int` and so can never be a proof amount here.
+        var committedKeys: [UInt64: String] = [:]
         for (amountStr, pubHex) in entry.keys {
-            if let amount = Int(amountStr),
+            if let amount = UInt64(amountStr),
                amount > 0,
                let pubData = Data(hexString: pubHex),
                pubData.count == 33,
                BitSecp256k1.isValidCompressedPublicKey(pubData) {
-                result[amount] = pubHex.lowercased()
+                let normalizedPub = pubHex.lowercased()
+                committedKeys[amount] = normalizedPub
+                if let usableAmount = Int(exactly: amount) {
+                    result[usableAmount] = normalizedPub
+                }
             }
         }
         guard !result.isEmpty else {
@@ -328,14 +346,17 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         // user-tagging pubkeys under a shared keyset ID.
         if normalizedID.hasPrefix("00") {
             guard normalizedID.count == 16,
-                  Self.deriveNUT02V1KeysetID(from: result) == normalizedID else {
+                  Self.deriveNUT02V1KeysetID(from: committedKeys) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
         } else if normalizedID.hasPrefix("01") {
+            if let fee = entry.inputFeePPK, fee > CashuKeysetInfo.maxInputFeePPK {
+                throw CashuMintError.invalidResponse
+            }
             guard normalizedID.count == 66,
                   let unit = entry.unit,
                   Self.deriveNUT02V2KeysetID(
-                      from: result,
+                      from: committedKeys,
                       unit: unit,
                       inputFeePPK: entry.inputFeePPK,
                       finalExpiry: entry.finalExpiry

@@ -1,5 +1,4 @@
 import BitFoundation
-import Combine
 import Observation
 import SwiftUI
 #if os(iOS)
@@ -20,16 +19,18 @@ final class ConversationUIModel {
     private(set) var activeLiveVoiceTalker: String?
     /// Peer talking live in a direct message right now, if any.
     private(set) var activeDirectLiveVoiceTalker: LiveVoiceTalker?
-    /// Bumped when verified fingerprints change so message rows reading
-    /// `formatMessage`/`formatMessageHeader` re-render their inline verified
-    /// seal without invalidating composers or headers.
-    private(set) var verifiedRenderRevision: UInt64 = 0
+    /// Tracks `PeerIdentityStore.verifiedFingerprintsRevision` directly under
+    /// `@Observable` so message rows reading `formatMessage`/`formatMessageHeader`
+    /// re-render their inline verified seal without Combine bridging or
+    /// invalidating composers or headers.
+    var verifiedRenderRevision: UInt64 {
+        chatViewModel.peerIdentityStore.verifiedFingerprintsRevision
+    }
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let conversations: ConversationStore
-    private var activeChannel: ChannelID
-    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
     /// My geochat sender ID for the location channel on screen, kept with the
     /// public key it was built from. `publicKeyHex` hex-encodes on every
     /// access, too slow to repeat per row render; keying on the key itself
@@ -48,10 +49,9 @@ final class ConversationUIModel {
         self.chatViewModel = chatViewModel
         self.privateConversationModel = privateConversationModel
         self.conversations = conversations
-        self.activeChannel = conversations.activeChannel
         self.currentNickname = chatViewModel.nickname
         let capabilities = Self.sendCapabilities(
-            selectedPeerID: privateConversationModel.selectedPeerID,
+            selectedPeerID: conversations.selectedPrivatePeerID,
             activeChannel: conversations.activeChannel,
             isActiveGroup: { chatViewModel.isActiveGroup($0) }
         )
@@ -243,8 +243,6 @@ final class ConversationUIModel {
     /// My geochat sender ID in the location channel on screen (nil on #mesh),
     /// memoized in `ownGeoChatSender`.
     private func ownGeoChatPeerID() -> PeerID? {
-        // The store's channel, not the mirrored `activeChannel`, which trails
-        // a switch by a runloop turn.
         guard case .location(let channel) = conversations.activeChannel,
               let identity = chatViewModel.geohashIdentity(for: channel.geohash)
         else { return nil }
@@ -303,7 +301,7 @@ final class ConversationUIModel {
 
     /// Availability of live push-to-talk for the currently active conversation.
     func currentLiveVoiceAvailability() -> ChatViewModel.LiveVoiceAvailability {
-        _ = activeChannel
+        _ = conversations.activeChannel
         _ = privateConversationModel.selectedPeerID
         _ = privateConversationModel.selectedHeaderState
         return chatViewModel.currentLiveVoiceAvailability()
@@ -332,7 +330,7 @@ final class ConversationUIModel {
             }
             return direct.nickname
         }
-        guard activeChannel == .mesh else { return nil }
+        guard conversations.activeChannel == .mesh else { return nil }
         return activeLiveVoiceTalker
     }
 
@@ -352,84 +350,50 @@ final class ConversationUIModel {
     private func bind() {
         // Every message row observes this model, so each republish re-renders
         // all of them: forward only real changes, never a re-sent equal value.
-        chatViewModel.nicknamePublisher
-            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
-                self.currentNickname = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.nickname
+            _ = self.chatViewModel.nicknameRevision
+        } onChange: { [weak self] in
+            guard let self else { return }
+            let value = self.chatViewModel.nickname
+            guard !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
+            self.currentNickname = value
+        }
+        .store(in: &observations)
 
-        chatViewModel.$activePublicVoiceTalker
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.activeLiveVoiceTalker != value else { return }
-                self.activeLiveVoiceTalker = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.chatViewModel.activePublicVoiceTalker
+        }) { [weak self] value in
+            guard let self, self.activeLiveVoiceTalker != value else { return }
+            self.activeLiveVoiceTalker = value
+        }
+        .store(in: &observations)
 
-        chatViewModel.$activeDirectVoiceTalker
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.activeDirectLiveVoiceTalker != value else { return }
-                self.activeDirectLiveVoiceTalker = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.chatViewModel.activeDirectVoiceTalker
+        }) { [weak self] value in
+            guard let self, self.activeDirectLiveVoiceTalker != value else { return }
+            self.activeDirectLiveVoiceTalker = value
+        }
+        .store(in: &observations)
 
-        chatViewModel.$legacyPrivateMediaConsentRequest
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.legacyPrivateMediaConsentRequest != value else { return }
-                self.legacyPrivateMediaConsentRequest = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.chatViewModel.legacyPrivateMediaConsentRequest
+        }) { [weak self] value in
+            guard let self, self.legacyPrivateMediaConsentRequest != value else { return }
+            self.legacyPrivateMediaConsentRequest = value
+        }
+        .store(in: &observations)
 
-        conversations.$activeChannel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channel in
-                self?.activeChannel = channel
-                if channel == .mesh {
-                    self?.ownGeoChatSender = nil
-                }
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
+        observeConversationContext()
 
-        conversations.$selectedPrivatePeerID
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
-
-        chatViewModel.groupStore.$groups
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
-
-        // Verify/unverify while a public timeline is open must repaint
-        // existing rows so the inline verified checkmark updates immediately.
-        chatViewModel.peerIdentityStore.$verifiedFingerprints
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.verifiedRenderRevision &+= 1
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            _ = self?.chatViewModel.groupStore.groups
+        } onChange: { [weak self] in
+            self?.refreshComputedState()
+        }
+        .store(in: &observations)
     }
 
     private static func sendCapabilities(
@@ -454,10 +418,25 @@ final class ConversationUIModel {
         }
     }
 
+    private func observeConversationContext() {
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.conversations.activeChannel
+            _ = self.conversations.selectedPrivatePeerID
+        } onChange: { [weak self] in
+            guard let self else { return }
+            if self.conversations.activeChannel == .mesh {
+                self.ownGeoChatSender = nil
+            }
+            self.refreshComputedState()
+        }
+        .store(in: &observations)
+    }
+
     private func refreshComputedState() {
         let capabilities = Self.sendCapabilities(
-            selectedPeerID: privateConversationModel.selectedPeerID,
-            activeChannel: activeChannel,
+            selectedPeerID: conversations.selectedPrivatePeerID,
+            activeChannel: conversations.activeChannel,
             isActiveGroup: { chatViewModel.isActiveGroup($0) }
         )
         // Every write republishes to every message row, and most triggers

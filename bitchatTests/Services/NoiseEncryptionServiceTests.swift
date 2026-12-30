@@ -821,7 +821,7 @@ struct NoiseEncryptionServiceTests {
         #expect(timedOut)
     }
 
-    @Test("Lost reconnect message three restores then retries once")
+    @Test("Lost reconnect message three restores, retries, and keeps the session while the retry gets no answer")
     func lostReconnectCompletionGetsOneLocalRetry() async throws {
         let alice = makeNoiseService()
         let bob = makeNoiseService()
@@ -861,13 +861,14 @@ struct NoiseEncryptionServiceTests {
             timeout: TestConstants.settleTimeout
         )
         try #require(retryPrepared)
-        // "Once": a request is recorded before its callback is dispatched;
-        // with nothing left to answer it, one minted by the expiring retry
-        // would stay on record.
+        // The retry expires without an answer. Nothing told Bob which keys
+        // Alice holds, so he goes back to the session he kept, and the next
+        // attempt waits out the rollback cooldown: it is on record and not
+        // yet delivered.
         bob.onHandshakeRecoveryRequired = nil
         #expect(bob._test_fireOrdinaryInitiatorTimeout(for: alicePeerID))
-        #expect(!bob.hasSession(with: alicePeerID))
-        #expect(!bob._test_hasPendingHandshakeRecovery(for: alicePeerID))
+        #expect(bob.hasEstablishedSession(with: alicePeerID))
+        #expect(bob._test_hasPendingHandshakeRecovery(for: alicePeerID))
         #expect(recovery.timeoutCount == 1)
         #expect(recovery.errorCount == 0)
     }
@@ -937,15 +938,17 @@ struct NoiseEncryptionServiceTests {
         } catch {
             Issue.record("Unexpected managed failure: \(error)")
         }
-        do {
-            _ = try legacy.processHandshakeMessage(
+        // A released peer tore its responder down on this crossed message.
+        // This build keeps waiting for message 3 instead, so clearing the
+        // session reproduces the released behaviour without changing wire
+        // bytes. This side did not own retry intent.
+        #expect(
+            try legacy.processHandshakeMessage(
                 from: endpoints.higherPeerID,
                 message: modernMessage2
-            )
-            Issue.record("Expected the legacy responder message to fail")
-        } catch {
-            // Expected; this side did not own retry intent.
-        }
+            ) == nil
+        )
+        legacy.clearSession(for: endpoints.higherPeerID)
 
         let recoveryRequested = await TestHelpers.waitUntil(
             { recovery.requests.count == 1 },
@@ -1353,8 +1356,9 @@ struct NoiseEncryptionServiceTests {
         let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
 
         try establishSessions(alice: alice, bob: bob)
-        // The initiator exchange consumed two authorizations for this peer.
-        for _ in 2..<NoiseSecurityConstants.maxHandshakesPerMinute {
+        // Starting the exchange consumed one local authorization for this
+        // peer. Reading its answer is not charged to that budget.
+        for _ in 1..<NoiseSecurityConstants.maxHandshakesPerMinute {
             do {
                 _ = try alice.initiateHandshake(with: bobPeerID)
                 Issue.record("Expected the established-session guard")
@@ -1512,6 +1516,117 @@ struct NoiseEncryptionServiceTests {
             establishedGenerationIsReady: { _ in true }
         )
         #expect(decrypted.plaintext == plaintext)
+    }
+
+    @Test("64-hex Noise key alias reuses established 16-hex session without duplicate initiation")
+    func full64HexAliasReusesEstablished16HexSession() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let aliceShortID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let bobShortID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let aliceFull64Hex = PeerID(hexData: alice.getStaticPublicKeyData())
+        let bobFull64Hex = PeerID(hexData: bob.getStaticPublicKeyData())
+
+        try establishSessions(alice: alice, bob: bob)
+
+        #expect(alice.hasEstablishedSession(with: bobShortID))
+        #expect(alice.hasEstablishedSession(with: bobFull64Hex))
+        #expect(alice.hasSession(with: bobFull64Hex))
+        #expect(bob.hasEstablishedSession(with: aliceShortID))
+        #expect(bob.hasEstablishedSession(with: aliceFull64Hex))
+        #expect(alice.getPeerPublicKeyData(bobFull64Hex) == bob.getStaticPublicKeyData())
+        #expect(alice.getPeerFingerprint(bobFull64Hex) == alice.getPeerFingerprint(bobShortID))
+        #expect(alice.sessionGeneration(for: bobFull64Hex) == alice.sessionGeneration(for: bobShortID))
+
+        // Querying/initiating with 64-hex must reuse the existing 16-hex session.
+        #expect(try alice.initiateHandshakeIfNeeded(with: bobFull64Hex) == nil)
+        #expect(throws: NoiseSessionError.alreadyEstablished) {
+            try alice.initiateHandshake(with: bobFull64Hex)
+        }
+
+        // Encryption/decryption across 64-hex and 16-hex aliases uses the same transport session.
+        let plaintext = Data("alias-normalized".utf8)
+        let ciphertext = try alice.encrypt(plaintext, for: bobFull64Hex)
+        #expect(try bob.decrypt(ciphertext, from: aliceFull64Hex) == plaintext)
+
+        // Clearing via 64-hex clears the 16-hex session and fingerprint cleanly.
+        alice.clearSession(for: bobFull64Hex)
+        #expect(!alice.hasSession(with: bobShortID))
+        #expect(alice.getPeerFingerprint(bobShortID) == nil)
+
+        // A forged 64-hex peer ID that does not match the remote static key still fails closed.
+        let mallory = makeNoiseService()
+        let forgedMsg1 = try mallory.initiateHandshake(with: bobShortID)
+        let forgedMsg2 = try #require(
+            try bob.processHandshakeMessage(from: aliceFull64Hex, message: forgedMsg1)
+        )
+        let forgedMsg3 = try #require(
+            try mallory.processHandshakeMessage(from: bobShortID, message: forgedMsg2)
+        )
+        #expect(throws: NoiseSessionError.peerIdentityMismatch) {
+            _ = try bob.processHandshakeMessage(from: aliceFull64Hex, message: forgedMsg3)
+        }
+    }
+
+    @Test("Concurrent callback registration and invocation are thread-safe")
+    func concurrentCallbackRegistrationAndInvocation() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let unestablishedPeerID = PeerID(str: "0123456789abcdef")
+
+        try establishSessions(alice: alice, bob: bob)
+
+        final class InvocationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var handshakeRequests = 0
+            private var rekeyReadyCount = 0
+            func recordHandshake() { lock.withLock { handshakeRequests += 1 } }
+            func recordRekey() { lock.withLock { rekeyReadyCount += 1 } }
+            var total: Int { lock.withLock { handshakeRequests + rekeyReadyCount } }
+        }
+        let counter = InvocationCounter()
+
+        DispatchQueue.concurrentPerform(iterations: 80) { index in
+            switch index % 4 {
+            case 0:
+                alice.onHandshakeRequired = { _ in
+                    counter.recordHandshake()
+                }
+                alice.onRekeyHandshakeReady = { _, _ in
+                    counter.recordRekey()
+                }
+                alice.onHandshakeRecoveryRequired = { _ in }
+                alice.onSessionRestoredWithGeneration = { _, _, _ in }
+            case 1:
+                alice.onHandshakeRequired = nil
+                alice.onRekeyHandshakeReady = nil
+                alice.onHandshakeRecoveryRequired = nil
+                alice.onSessionRestoredWithGeneration = nil
+            case 2:
+                _ = try? alice.encrypt(Data("probe".utf8), for: unestablishedPeerID)
+            default:
+                _ = alice.onHandshakeRequired
+                _ = alice.onRekeyHandshakeReady
+                _ = alice.onHandshakeRecoveryRequired
+                _ = alice.onSessionRestoredWithGeneration
+            }
+        }
+
+        // After concurrent churn settles, registering a callback works deterministically.
+        var finalHandshakePeer: PeerID?
+        var finalRekeyPeer: PeerID?
+        alice.onHandshakeRequired = { finalHandshakePeer = $0 }
+        alice.onRekeyHandshakeReady = { peerID, _ in finalRekeyPeer = peerID }
+
+        #expect(throws: NoiseEncryptionError.handshakeRequired) {
+            _ = try alice.encrypt(Data("final".utf8), for: unestablishedPeerID)
+        }
+        #expect(finalHandshakePeer == unestablishedPeerID)
+
+        try alice._test_initiateAutomaticRekey(for: bobPeerID)
+        #expect(finalRekeyPeer == bobPeerID)
+        _ = counter.total
     }
 
     private func establishSessions(

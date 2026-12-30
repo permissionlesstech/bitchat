@@ -1,32 +1,41 @@
-import Combine
 import Foundation
+import Observation
 
+@Observable
 @MainActor
-final class LocationPresenceStore: ObservableObject {
-    @Published private(set) var currentGeohash: String?
-    /// Monotonic revision counters replace `@Published` value-copying of the full
-    /// `geoNicknames` dictionary / `teleportedGeo` set on every participant arrival.
-    @Published private(set) var geoNicknamesRevision: UInt64 = 0
-    @Published private(set) var teleportedGeoRevision: UInt64 = 0
+final class LocationPresenceStore {
+    private(set) var currentGeohash: String?
+    /// Monotonic revision counters avoid copying the full `geoNicknames`
+    /// dictionary or `teleportedGeo` set on every participant arrival while
+    /// keeping per-property `@Observable` tracking isolated.
+    private(set) var geoNicknamesRevision: UInt64 = 0
+    private(set) var teleportedGeoRevision: UInt64 = 0
 
-    private var geoNicknamesStorage: [String: String] = [:]
-    private var teleportedGeoStorage: Set<String> = []
+    @ObservationIgnored private var geoNicknamesStorage: [String: String] = [:]
+    @ObservationIgnored private var teleportedGeoStorage: Set<String> = []
 
-    var geoNicknames: [String: String] { geoNicknamesStorage }
-    var teleportedGeo: Set<String> { teleportedGeoStorage }
+    var geoNicknames: [String: String] {
+        _ = geoNicknamesRevision
+        return geoNicknamesStorage
+    }
+
+    var teleportedGeo: Set<String> {
+        _ = teleportedGeoRevision
+        return teleportedGeoStorage
+    }
 
     /// Incremental normalized-nickname lookup indexes maintained in O(1) per
     /// insert/evict so `@mention` parsing never rescans all geohash participants.
-    private var normalizedNicknameByPubkey: [String: String] = [:]
-    private var normalizedBaseNameCounts: [String: Int] = [:]
-    private var normalizedSuffixedCounts: [String: Int] = [:]
+    @ObservationIgnored private var normalizedNicknameByPubkey: [String: String] = [:]
+    @ObservationIgnored private var normalizedBaseNameCounts: [String: Int] = [:]
+    @ObservationIgnored private var normalizedSuffixedCounts: [String: Int] = [:]
 
-    private let teleportedGeoCapacity: Int
-    private var teleportedGeoOrder: [String] = []
-    private var teleportedGeoOrderHead = 0
-    private let geoNicknameCapacity: Int
-    private var geoNicknameOrder: [String] = []
-    private var geoNicknameOrderHead = 0
+    @ObservationIgnored private let teleportedGeoCapacity: Int
+    @ObservationIgnored private var teleportedGeoOrder: [String] = []
+    @ObservationIgnored private var teleportedGeoOrderHead = 0
+    @ObservationIgnored private let geoNicknameCapacity: Int
+    @ObservationIgnored private var geoNicknameOrder: [String] = []
+    @ObservationIgnored private var geoNicknameOrderHead = 0
 
     init(
         teleportedGeoCapacity: Int = TransportConfig.geoTeleportedParticipantsCap,

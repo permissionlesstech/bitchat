@@ -89,7 +89,7 @@ extension AppInfoView {
                         Link(destination: policyURL) {
                             HStack(alignment: .top, spacing: 12) {
                                 Image(systemName: "doc.text.fill")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.bitchatSystem(size: 15, weight: .semibold))
                                     .foregroundColor(palette.accentBlue)
                                     .frame(width: 30, height: 30)
                                     .background(palette.accentBlue.opacity(0.12))
@@ -109,7 +109,7 @@ extension AppInfoView {
                                 Spacer()
 
                                 Image(systemName: "arrow.up.right.square")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.bitchatSystem(size: 13, weight: .semibold))
                                     .foregroundColor(secondaryTextColor)
                                     .padding(.top, 2)
                             }
@@ -136,7 +136,7 @@ extension AppInfoView {
                         ForEach(Strings.Legend.items, id: \.icon) { item in
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: item.icon)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.bitchatSystem(size: 13, weight: .semibold))
                                     .foregroundColor(item.color ?? palette.accent)
                                     .frame(width: 20, alignment: .center)
 
@@ -162,7 +162,7 @@ extension AppInfoView {
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.bitchatSystem(size: 15, weight: .semibold))
                 .foregroundColor(tint)
                 .frame(width: 30, height: 30)
                 .background(tint.opacity(0.12))

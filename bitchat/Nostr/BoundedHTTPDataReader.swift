@@ -1,4 +1,6 @@
 import Foundation
+import Synchronization
+import Tor
 
 /// Chunked, strictly byte-bounded HTTP body reader.
 /// Avoids byte-by-byte `AsyncBytes` suspensions while enforcing `maximumBytes`
@@ -8,18 +10,21 @@ import Foundation
 final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private static let maxValidatedRedirects = 3
 
-    private var expectedURL: URL?
+    private struct State: @unchecked Sendable {
+        var expectedURL: URL?
+        var redirectCount = 0
+        var buffer = Data()
+        var httpResponse: HTTPURLResponse?
+        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var settled = false
+        weak var task: URLSessionDataTask?
+    }
+
     private let maximumBytes: Int
     private let requireSuccessStatus: Bool
     private let allowValidatedHTTPSRedirects: Bool
     private let originalMethod: String
-    private let lock = NSLock()
-    private var redirectCount = 0
-    private var buffer = Data()
-    private var httpResponse: HTTPURLResponse?
-    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
-    private var settled = false
-    private weak var task: URLSessionDataTask?
+    private let state: Mutex<State>
 
     private init(
         expectedURL: URL?,
@@ -28,7 +33,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         allowValidatedHTTPSRedirects: Bool,
         originalMethod: String
     ) {
-        self.expectedURL = expectedURL
+        self.state = Mutex(State(expectedURL: expectedURL))
         self.maximumBytes = maximumBytes
         self.requireSuccessStatus = requireSuccessStatus
         self.allowValidatedHTTPSRedirects = allowValidatedHTTPSRedirects
@@ -42,10 +47,32 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     ) async throws -> Data {
         let (data, _) = try await fetchInternal(
             request: request,
-            using: session,
             maximumBytes: maximumBytes,
             requireSuccessStatus: true,
-            allowValidatedHTTPSRedirects: false
+            allowValidatedHTTPSRedirects: false,
+            makeTask: { request, delegate in
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                return task
+            }
+        )
+        return data
+    }
+
+    static func fetch(
+        request: URLRequest,
+        using torURLSession: TorURLSession,
+        context: TorURLSession.IsolationContext,
+        maximumBytes: Int
+    ) async throws -> Data {
+        let (data, _) = try await fetchInternal(
+            request: request,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: true,
+            allowValidatedHTTPSRedirects: false,
+            makeTask: { request, delegate in
+                torURLSession.dataTask(for: context, with: request, delegate: delegate)
+            }
         )
         return data
     }
@@ -69,19 +96,56 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     ) async throws -> (Data, HTTPURLResponse) {
         try await fetchInternal(
             request: request,
-            using: session,
             maximumBytes: maximumBytes,
             requireSuccessStatus: false,
-            allowValidatedHTTPSRedirects: allowValidatedHTTPSRedirects
+            allowValidatedHTTPSRedirects: allowValidatedHTTPSRedirects,
+            makeTask: { request, delegate in
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                return task
+            }
+        )
+    }
+
+    /// Executes `request` atomically through `torURLSession` for `context`,
+    /// creating the `URLSessionDataTask` and attaching its delegate under
+    /// `TorURLSession`'s lock so concurrent `rebuild()` / `rotateSession(for:)`
+    /// calls cannot invalidate the session before task creation.
+    static func fetchResponse(
+        request: URLRequest,
+        using torURLSession: TorURLSession,
+        context: TorURLSession.IsolationContext,
+        maximumBytes: Int,
+        allowValidatedHTTPSRedirects: Bool = false,
+        requireTorProxy: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await fetchInternal(
+            request: request,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: false,
+            allowValidatedHTTPSRedirects: allowValidatedHTTPSRedirects,
+            makeTask: { request, delegate in
+                if requireTorProxy {
+                    guard let task = torURLSession.torOnlyDataTask(
+                        for: context,
+                        with: request,
+                        delegate: delegate
+                    ) else {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    return task
+                }
+                return torURLSession.dataTask(for: context, with: request, delegate: delegate)
+            }
         )
     }
 
     private static func fetchInternal(
         request: URLRequest,
-        using session: URLSession,
         maximumBytes: Int,
         requireSuccessStatus: Bool,
-        allowValidatedHTTPSRedirects: Bool
+        allowValidatedHTTPSRedirects: Bool,
+        makeTask: @escaping @Sendable (URLRequest, BoundedHTTPDataReader) throws -> URLSessionDataTask
     ) async throws -> (Data, HTTPURLResponse) {
         let method = (request.httpMethod ?? "GET").uppercased()
         let hasAuthHeader = request.value(forHTTPHeaderField: "Authorization") != nil
@@ -94,8 +158,9 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let dataTask = session.dataTask(with: request)
-                reader.start(task: dataTask, continuation: continuation)
+                reader.start(continuation: continuation) {
+                    try makeTask(request, reader)
+                }
             }
         } onCancel: {
             reader.cancel()
@@ -103,53 +168,68 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     private func start(
-        task: URLSessionDataTask,
-        continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
+        continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>,
+        makeTask: () throws -> URLSessionDataTask
     ) {
-        lock.lock()
-        if settled {
-            lock.unlock()
-            task.cancel()
+        let alreadySettled = state.withLock { state -> Bool in
+            if state.settled {
+                return true
+            }
+            state.continuation = continuation
+            return false
+        }
+        if alreadySettled {
             continuation.resume(throwing: CancellationError())
             return
         }
-        self.task = task
-        self.continuation = continuation
-        lock.unlock()
 
-        task.delegate = self
-        task.resume()
+        let createdTask: URLSessionDataTask
+        do {
+            createdTask = try makeTask()
+        } catch {
+            finish(with: .failure(error))
+            return
+        }
+
+        let cancelledBeforeStart = state.withLock { state -> Bool in
+            if state.settled {
+                return true
+            }
+            state.task = createdTask
+            return false
+        }
+        if cancelledBeforeStart {
+            createdTask.cancel()
+            return
+        }
+
+        createdTask.resume()
     }
 
     private func cancel() {
-        let activeTask: URLSessionDataTask?
-        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
-        lock.lock()
-        activeTask = task
-        if !settled {
-            settled = true
-            pendingContinuation = continuation
-            continuation = nil
-        } else {
-            pendingContinuation = nil
+        let (activeTask, pendingContinuation) = state.withLock { state -> (URLSessionDataTask?, CheckedContinuation<(Data, HTTPURLResponse), Error>?) in
+            let task = state.task
+            if !state.settled {
+                state.settled = true
+                let cont = state.continuation
+                state.continuation = nil
+                return (task, cont)
+            }
+            return (task, nil)
         }
-        lock.unlock()
 
         activeTask?.cancel()
         pendingContinuation?.resume(throwing: CancellationError())
     }
 
     private func finish(with result: Result<(Data, HTTPURLResponse), Error>) {
-        let pendingContinuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
-        lock.lock()
-        guard !settled else {
-            lock.unlock()
-            return
+        let pendingContinuation = state.withLock { state -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
+            guard !state.settled else { return nil }
+            state.settled = true
+            let cont = state.continuation
+            state.continuation = nil
+            return cont
         }
-        settled = true
-        pendingContinuation = continuation
-        continuation = nil
-        lock.unlock()
 
         pendingContinuation?.resume(with: result)
     }
@@ -172,15 +252,18 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
             return
         }
 
-        lock.lock()
-        guard redirectCount < Self.maxValidatedRedirects else {
-            lock.unlock()
+        let allowed = state.withLock { state -> Bool in
+            guard state.redirectCount < Self.maxValidatedRedirects else {
+                return false
+            }
+            state.redirectCount += 1
+            state.expectedURL = targetURL
+            return true
+        }
+        guard allowed else {
             completionHandler(nil)
             return
         }
-        redirectCount += 1
-        expectedURL = targetURL
-        lock.unlock()
 
         var sanitized = URLRequest(url: targetURL)
         sanitized.httpMethod = "GET"
@@ -207,9 +290,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
             finish(with: .failure(URLError(.badServerResponse)))
             return
         }
-        lock.lock()
-        let currentExpectedURL = expectedURL
-        lock.unlock()
+        let currentExpectedURL = state.withLock { $0.expectedURL }
         guard http.url == currentExpectedURL else {
             completionHandler(.cancel)
             finish(with: .failure(URLError(.badServerResponse)))
@@ -225,34 +306,33 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
             finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
             return
         }
-        lock.lock()
-        httpResponse = http
-        if http.expectedContentLength > 0 {
-            // Cap initial pre-allocation so an untrusted server advertising a
-            // large Content-Length and stalling cannot force multi-MiB heap
-            // allocation before sending payload bytes.
-            let initialReserve = min(Int(http.expectedContentLength), 64 * 1024)
-            buffer.reserveCapacity(initialReserve)
+        state.withLock { state in
+            state.httpResponse = http
+            if http.expectedContentLength > 0 {
+                // Cap initial pre-allocation so an untrusted server advertising a
+                // large Content-Length and stalling cannot force multi-MiB heap
+                // allocation before sending payload bytes.
+                let initialReserve = min(Int(http.expectedContentLength), 64 * 1024)
+                state.buffer.reserveCapacity(initialReserve)
+            }
         }
-        lock.unlock()
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         _ = session
-        lock.lock()
-        guard !settled else {
-            lock.unlock()
-            return
+        let exceeded = state.withLock { state -> Bool in
+            guard !state.settled else { return false }
+            if state.buffer.count + data.count > maximumBytes {
+                return true
+            }
+            state.buffer.append(data)
+            return false
         }
-        if buffer.count + data.count > maximumBytes {
-            lock.unlock()
+        if exceeded {
             dataTask.cancel()
             finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
-            return
         }
-        buffer.append(data)
-        lock.unlock()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -262,10 +342,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
             finish(with: .failure(error))
             return
         }
-        lock.lock()
-        let resultData = buffer
-        let response = httpResponse
-        lock.unlock()
+        let (resultData, response) = state.withLock { ($0.buffer, $0.httpResponse) }
         guard let response else {
             finish(with: .failure(URLError(.badServerResponse)))
             return

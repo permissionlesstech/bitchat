@@ -234,12 +234,24 @@ struct PrivateMessagePacket {
         content.utf8.count <= maxContentUTF8Bytes
     }
 
-    /// Returns `true` when `content` is a standalone `[bitchat-media:v1:...]`
-    /// encrypted remote media marker eligible for `0x02` encoding over Nostr
-    /// (`bitchat1:`). Plain text DMs stay on legacy `0x01` (255 bytes) so older
-    /// clients never silently drop long text messages.
+    /// Returns `true` when `content` is a structured Nostr-only payload eligible
+    /// for `0x02` extended TLV encoding over Nostr (`bitchat1:`):
+    /// - standalone `[bitchat-media:v1:...]` encrypted remote media markers, or
+    /// - cryptographically verified Ed25519-co-signed `[FAVORITED]:...:ed25519=...`
+    ///   invite acceptance payloads (which exceed 255 bytes by ~90 bytes).
+    /// Plain text DMs stay on legacy `0x01` (255 bytes) so older clients never
+    /// silently drop long text messages.
     static func allowsExtendedEncodingOverNostr(_ content: String) -> Bool {
-        EncryptedRemoteMedia.parseMarker(from: content) != nil
+        if EncryptedRemoteMedia.parseMarker(from: content) != nil {
+            return true
+        }
+        return content.hasPrefix("[FAVORITED]:")
+            && content.contains(":ed25519=")
+            && FriendInvite.parseFavoriteAcceptancePayload(
+                content,
+                expectedSenderPubkeyHex: nil,
+                nickname: ""
+            ) != nil
     }
 
     /// Returns `true` when `content` can be encoded for Nostr (`bitchat1:`):
@@ -326,9 +338,12 @@ struct PrivateMessagePacket {
 
             switch type {
             case .messageID:
+                // A private-media ID is derived by each device from the file
+                // it received. No client sends one as a text message's ID.
                 guard messageID == nil,
                       let decoded = String(data: value, encoding: .utf8),
-                      !decoded.isEmpty else { return nil }
+                      !decoded.isEmpty,
+                      !PrivateMediaMessageIdentity.isStableID(decoded) else { return nil }
                 messageID = decoded
             case .content, .extendedContent:
                 guard content == nil,

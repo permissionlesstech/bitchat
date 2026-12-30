@@ -151,12 +151,14 @@ struct ChatsInboxView: View {
                 accessibilityLabel: String(localized: "chats.accessibility.add_friend", defaultValue: "Invite or add friend", comment: "Accessibility label for add friend toolbar button"),
                 action: onOpenAddFriend
             )
+            .accessibilityIdentifier("bitchat.inbox.add_friend")
 
             TopBarIconButton(
                 systemImage: "person.3.fill",
                 accessibilityLabel: String(localized: "chats.accessibility.new_group", defaultValue: "New group", comment: "Accessibility label for new group toolbar button"),
                 action: onOpenCreateGroup
             )
+            .accessibilityIdentifier("bitchat.inbox.new_group")
         }
         .stealthTripleTapPanicWipe {
             appChromeModel.requestPanicWipe()
@@ -193,7 +195,7 @@ struct ChatsInboxView: View {
             if displayedRows.isEmpty && !debouncedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 24))
+                        .font(.bitchatSystem(size: 24))
                         .foregroundColor(palette.secondary.opacity(0.6))
                     Text(String(localized: "chats.search.no_results", defaultValue: "No matching chats", comment: "Empty state shown when inbox search finds no matches"))
                         .bitchatFont(size: 14, weight: .medium)
@@ -431,7 +433,7 @@ struct ChatsInboxView: View {
 
                     if row.disappearingTimer != .off {
                         Image(systemName: row.disappearingTimer.iconName)
-                            .font(.system(size: 11))
+                            .font(.bitchatSystem(size: 11))
                             .foregroundColor(palette.secondary)
                     }
 
@@ -453,12 +455,12 @@ struct ChatsInboxView: View {
                     Spacer(minLength: 4)
                     if row.isMuted {
                         Image(systemName: "bell.slash.fill")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.bitchatSystem(size: 11, weight: .medium))
                             .foregroundColor(palette.secondary)
                     }
                     if row.isPinned {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.bitchatSystem(size: 11, weight: .medium))
                             .foregroundColor(Color.orange)
                     }
                     if row.hasUnread {
@@ -484,7 +486,7 @@ struct ChatsInboxView: View {
                 .frame(width: 44, height: 44)
             if row.isGroup {
                 Image(systemName: "person.3.fill")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.bitchatSystem(size: 16, weight: .semibold))
                     .foregroundColor(tint)
             } else {
                 Text(String(row.displayName.prefix(1)).uppercased())
@@ -499,19 +501,19 @@ struct ChatsInboxView: View {
         switch reachability {
         case .meshConnected:
             Image(systemName: "antenna.radiowaves.left.and.right")
-                .font(.system(size: 11))
+                .font(.bitchatSystem(size: 11))
                 .foregroundColor(palette.accentBlue)
         case .meshReachable:
             Image(systemName: "point.3.filled.connected.trianglepath.dotted")
-                .font(.system(size: 11))
+                .font(.bitchatSystem(size: 11))
                 .foregroundColor(palette.accentBlue)
         case .nostr:
             Image(systemName: "globe")
-                .font(.system(size: 11))
+                .font(.bitchatSystem(size: 11))
                 .foregroundColor(.purple)
         case .group:
             Image(systemName: "lock.fill")
-                .font(.system(size: 10))
+                .font(.bitchatSystem(size: 10))
                 .foregroundColor(palette.secondary)
         case .offline:
             EmptyView()
@@ -524,7 +526,7 @@ struct ChatsInboxView: View {
                 Spacer(minLength: 36)
 
                 Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.system(size: 42))
+                    .font(.bitchatSystem(size: 42))
                     .foregroundColor(palette.accent)
                     .padding(18)
                     .background(palette.accent.opacity(0.14))
@@ -642,7 +644,7 @@ private struct InboxNearbyBanner: View {
                 HStack(spacing: 10) {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.bitchatSystem(size: 14, weight: .semibold))
                             .foregroundColor(palette.accentBlue)
                         if hasUnread {
                             Circle()
@@ -696,7 +698,7 @@ private struct InboxNearbyBanner: View {
                     }
 
                     Image(systemName: "chevron.right")
-                        .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                        .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                         .flipsForRightToLeftLayoutDirection(true)
                         .foregroundColor(palette.secondary)
                 }
@@ -729,7 +731,7 @@ private struct InboxSearchBar: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
+                .font(.bitchatSystem(size: 13, weight: .medium))
                 .foregroundColor(palette.secondary)
 
             TextField(
@@ -752,7 +754,7 @@ private struct InboxSearchBar: View {
                     debouncedQuery = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.bitchatSystem(size: 14))
                         .foregroundColor(palette.secondary)
                 }
                 .buttonStyle(.plain)

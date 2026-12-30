@@ -500,4 +500,80 @@ struct VoiceNotePlaybackControllerTests {
         await coordinator.drain()
         #expect(session.activationCalls == [true, false, true, false])
     }
+
+    @Test func offMainDeallocationInvalidatesTimersAndStopsPlayersOnMainThread() async throws {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let session = RecordingAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = try Data(contentsOf: url)
+
+        let (controllerBox, controllerDeallocated): (ReleaseBox<VoiceNotePlaybackController>, () -> Bool) = await {
+            let controller = VoiceNotePlaybackController(
+                url: url,
+                sessionCoordinator: coordinator,
+                exclusivity: VoiceNotePlaybackCoordinator()
+            )
+            controller.play()
+            await waitUntil {
+                session.activationCalls == [true] && !controller.isPlaybackStartPending
+            }
+            #expect(controller.isPlaying)
+            return (ReleaseBox(controller), { [weak controller] in controller == nil })
+        }()
+
+        let releasedControllerOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                controllerBox.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedControllerOffMain)
+        #expect(controllerDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        await waitUntil { session.activationCalls == [true, false] }
+
+        let (ephemeralBox, ephemeralDeallocated): (ReleaseBox<EphemeralDataAudioPlayer>, () -> Bool) = await {
+            let ephemeral = EphemeralDataAudioPlayer(
+                data: data,
+                sessionCoordinator: coordinator,
+                exclusivity: VoiceNotePlaybackCoordinator()
+            )
+            ephemeral.play()
+            await waitUntil {
+                session.activationCalls == [true, false, true] && !ephemeral.isPlaybackStartPending
+            }
+            #expect(ephemeral.isPlaying)
+            return (ReleaseBox(ephemeral), { [weak ephemeral] in ephemeral == nil })
+        }()
+
+        let releasedEphemeralOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                ephemeralBox.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedEphemeralOffMain)
+        #expect(ephemeralDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        await waitUntil { session.activationCalls == [true, false, true, false] }
+        await coordinator.drain()
+    }
 }

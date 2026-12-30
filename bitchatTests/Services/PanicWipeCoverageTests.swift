@@ -158,6 +158,7 @@ final class PanicWipeCoverageTests: XCTestCase {
         let service = GeohashPresenceService(
             availableChannelsProvider: { [] },
             isLocationAuthorized: { true },
+            isStealthMode: { false },
             locationChanges: Empty().eraseToAnyPublisher(),
             torReadyPublisher: Empty().eraseToAnyPublisher(),
             torIsReady: { false },
@@ -366,15 +367,60 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertTrue(store.load().isEmpty)
     }
 
+    /// Courier mail, prekey bundles and processed event IDs are plain files, so
+    /// a panic wipe must not commit while one of them is still on disk.
+    func test_plainFileStores_reportFailedRemovalToPanicWipe() throws {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory
+            .appendingPathComponent("panic-verified-wipe-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        func setPermissions(_ mode: Int) throws {
+            try files.setAttributes([.posixPermissions: mode], ofItemAtPath: dir.path)
+        }
+        defer {
+            try? setPermissions(0o700)
+            try? files.removeItem(at: dir)
+        }
+        let urls = ["envelopes.json", "bundles.json", "events.json"].map(dir.appendingPathComponent)
+        for url in urls {
+            try Data("[]".utf8).write(to: url)
+        }
+        let courier = CourierStore(persistsToDisk: true, fileURL: urls[0])
+        let bundles = PrekeyBundleStore(fileURL: urls[1])
+        let deduplication = MessageDeduplicationService(
+            contentCapacity: 10,
+            nostrEventCapacity: 10,
+            nostrEventStore: NostrProcessedEventStore(fileURL: urls[2])
+        )
+
+        // A read-only directory keeps its files from being deleted.
+        try setPermissions(0o500)
+        XCTAssertFalse(courier.wipeForPanicVerified())
+        XCTAssertFalse(bundles.wipeForPanicVerified())
+        XCTAssertFalse(deduplication.clearAll())
+
+        try setPermissions(0o700)
+        XCTAssertTrue(courier.wipeForPanicVerified())
+        XCTAssertTrue(bundles.wipeForPanicVerified())
+        XCTAssertTrue(deduplication.clearAll())
+        for url in urls {
+            XCTAssertFalse(files.fileExists(atPath: url.path))
+        }
+        // Nothing left to delete also counts as wiped.
+        XCTAssertTrue(courier.wipeForPanicVerified())
+        XCTAssertTrue(bundles.wipeForPanicVerified())
+        XCTAssertTrue(deduplication.clearAll())
+    }
+
     func test_privacyModeSettings_resetForPanic_clearsSendReadReceiptsPreference() {
         let suite = "PanicWipeReadReceipts-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        // A choice to send receipts is a preference like any other: it goes.
         PrivacyModeSettings.setMode(.everyday, in: defaults)
-        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
-        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
 
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
@@ -387,6 +433,61 @@ final class PanicWipeCoverageTests: XCTestCase {
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
         XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+    }
+
+    /// With its keys gone, Everyday Mode defaults to history on disk and read
+    /// receipts sent. A wipe must not hand that default to someone who had
+    /// switched either off, which includes a 1.x upgrade that stayed RAM-only.
+    func test_privacyModeSettings_resetForPanic_keepsHistoryAndReadReceiptsOffInEverydayMode() {
+        let suite = "PanicWipeStricterChoices-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .everyday)
+        XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertFalse(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+        XCTAssertTrue(NetworkActivationService.persistedTorPreference(in: defaults))
+    }
+
+    func test_privacyModeSettings_resetForPanic_restoresDefaultsThatWereNotTightened() {
+        let suite = "PanicWipeDefaultChoices-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.persistHistoryKey))
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
+        XCTAssertTrue(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertTrue(PrivacyModeSettings.shouldSendReadReceipts(in: defaults))
+    }
+
+    /// Stealth Mode forces receipts off whatever is stored, so a wipe from it
+    /// has no stored choice to carry: leaving Stealth later gives the default.
+    func test_privacyModeSettings_resetForPanic_fromStealthStoresNoReadReceiptsChoice() {
+        let suite = "PanicWipeStealthReceipts-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+
+        PrivacyModeSettings.resetForPanic(in: defaults)
+
+        XCTAssertEqual(PrivacyModeSettings.currentMode(in: defaults), .stealth)
+        XCTAssertFalse(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults))
+        XCTAssertNil(defaults.object(forKey: PrivacyModeSettings.sendReadReceiptsKey))
     }
 
     func test_encryptedHistoryStore_wipe_clearsSealedReadReceipts() {
@@ -454,6 +555,61 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertTrue(relaunched.isBlocked(fingerprint: postPanicBlocked))
         XCTAssertTrue(relaunched.isVerified(fingerprint: postPanicVerified))
         XCTAssertFalse(relaunched.isBlocked(fingerprint: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"))
+    }
+
+    /// The identity store is told which peers the favorites, group and
+    /// private-chat stores refer to. A wipe must forget that too, or a device
+    /// that is still in range has its keys and nickname saved again.
+    func test_secureIdentityStateManager_clearAllIdentityData_forgetsThePeersOfOtherStores() {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var date = Date(timeIntervalSince1970: 1_800_000_000)
+            var now: Date { lock.withLock { date } }
+            func advance() { lock.withLock { date = date.addingTimeInterval(1) } }
+        }
+        let clock = Clock()
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain, now: { clock.now })
+        let favoriteKey = TestHelpers.generateRandomData(length: 32)
+        let chatPartnerKey = TestHelpers.generateRandomData(length: 32)
+        func hear(_ noiseKey: Data) {
+            clock.advance()
+            manager.upsertCryptographicIdentity(
+                fingerprint: noiseKey.sha256Fingerprint(),
+                noisePublicKey: noiseKey,
+                signingPublicKey: Data(noiseKey.reversed()),
+                claimedNickname: "peer"
+            )
+        }
+        func knows(_ noiseKey: Data, _ manager: SecureIdentityStateManager) -> Bool {
+            !manager.getCryptoIdentitiesByPeerIDPrefix(PeerID(publicKey: noiseKey)).isEmpty
+                || manager.getSocialIdentity(for: noiseKey.sha256Fingerprint()) != nil
+        }
+
+        // Pre-panic: a favorite is saved, a partner of a RAM-only chat is held in memory.
+        manager.setPeerRelationships(
+            remembered: [PeerID(publicKey: favoriteKey)],
+            sessionOnly: [PeerID(publicKey: chatPartnerKey)],
+            isComplete: true
+        )
+        hear(favoriteKey)
+        hear(chatPartnerKey)
+        XCTAssertTrue(knows(favoriteKey, SecureIdentityStateManager(keychain)))
+
+        manager.clearAllIdentityData()
+
+        // Both devices are still in range and announce again.
+        hear(favoriteKey)
+        hear(chatPartnerKey)
+        XCTAssertNil(keychain.getIdentityKey(forKey: "bitchat.identityCache.v2"))
+        XCTAssertFalse(knows(favoriteKey, SecureIdentityStateManager(keychain)))
+
+        // Neither is exempt from the bound on strangers any more.
+        for _ in 0..<SecureIdentityStateManager.maxStrangerIdentities {
+            hear(TestHelpers.generateRandomData(length: 32))
+        }
+        XCTAssertFalse(knows(favoriteKey, manager))
+        XCTAssertFalse(knows(chatPartnerKey, manager))
     }
 
     func test_publicMessagePipeline_resetDropsBufferedMessages() {
@@ -740,13 +896,22 @@ final class PanicWipeCoverageTests: XCTestCase {
         )
         XCTAssertFalse(sender.courierStore.isEmpty)
 
-        let packetLock = NSLock()
-        var outboundCourierPackets: [BitchatPacket] = []
+        final class OutboundCourierCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [BitchatPacket] = []
+
+            func record(_ packet: BitchatPacket) {
+                guard packet.type == MessageType.courierEnvelope.rawValue else { return }
+                lock.withLock { storage.append(packet) }
+            }
+
+            var count: Int {
+                lock.withLock { storage.count }
+            }
+        }
+        let outboundCourierPackets = OutboundCourierCounter()
         sender._test_onOutboundPacket = { packet in
-            guard packet.type == MessageType.courierEnvelope.rawValue else { return }
-            packetLock.lock()
-            outboundCourierPackets.append(packet)
-            packetLock.unlock()
+            outboundCourierPackets.record(packet)
         }
 
         let sprayPolicyEvaluated = expectation(description: "spray policy evaluated")
@@ -756,7 +921,7 @@ final class PanicWipeCoverageTests: XCTestCase {
             return .favorite
         }
 
-        sender.sprayCourierMail(
+        sender.engine.sprayCourierMail(
             to: peerID,
             noiseKey: peerNoise.getStaticPublicKeyData(),
             isVerifiedPeer: true
@@ -764,9 +929,136 @@ final class PanicWipeCoverageTests: XCTestCase {
         await fulfillment(of: [sprayPolicyEvaluated], timeout: TestConstants.settleTimeout)
         await sender._test_drainPrivateMediaSendPipeline()
 
-        let sentCount = packetLock.withLock {
-            outboundCourierPackets.count
-        }
+        let sentCount = outboundCourierPackets.count
         XCTAssertEqual(sentCount, 0)
+    }
+
+    func test_panicWipeRegistry_drainsPhasesDeterministicallyDeduplicatesAndPrunesDeallocated() async {
+        final class RecordingParticipant: PanicWipeable, @unchecked Sendable {
+            let panicWipeID: String
+            let panicWipePhase: PanicWipePhase
+            private let onWipe: @MainActor (String) -> Void
+
+            init(id: String, phase: PanicWipePhase, onWipe: @escaping @MainActor (String) -> Void) {
+                self.panicWipeID = id
+                self.panicWipePhase = phase
+                self.onWipe = onWipe
+            }
+
+            @MainActor
+            func wipeForPanic() {
+                onWipe(panicWipeID)
+            }
+        }
+
+        let registry = PanicWipeRegistry()
+        var wipedIDs: [String] = []
+
+        // Register out of phase order and include a duplicate ID.
+        let runtimeA = RecordingParticipant(id: "runtime.a", phase: .runtimeState) { wipedIDs.append($0) }
+        let storeA = RecordingParticipant(id: "store.a", phase: .persistentStores) { wipedIDs.append($0) }
+        let cacheA = RecordingParticipant(id: "cache.a", phase: .caches) { wipedIDs.append($0) }
+        let cacheADup = RecordingParticipant(id: "cache.a", phase: .caches) { wipedIDs.append("dup:\($0)") }
+        let storeB = RecordingParticipant(id: "store.b", phase: .persistentStores) { wipedIDs.append($0) }
+        let cacheB = RecordingParticipant(id: "cache.b", phase: .caches) { wipedIDs.append($0) }
+
+        registry.register(runtimeA)
+        registry.register(storeA)
+        registry.register(cacheA)
+        registry.register(cacheADup)
+        registry.register(storeB)
+        registry.register(cacheB)
+
+        // Short-lived participant that deallocates before wipe is lazily pruned.
+        do {
+            let ephemeral = RecordingParticipant(id: "ephemeral.gone", phase: .caches) { wipedIDs.append($0) }
+            registry.register(ephemeral)
+        }
+
+        // Concurrent cross-thread registrations remain thread-safe.
+        let concurrentParticipants: [RecordingParticipant] = (0..<4).map { idx in
+            RecordingParticipant(id: "concurrent.\(idx)", phase: .runtimeState) { wipedIDs.append($0) }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for participant in concurrentParticipants {
+                group.addTask {
+                    registry.register(participant)
+                }
+            }
+        }
+
+        registry.wipeAll()
+
+        // Strict phase ordering (.caches -> .persistentStores -> .runtimeState),
+        // registration order preserved within each phase, duplicate ignored,
+        // and deallocated participant never invoked.
+        XCTAssertEqual(
+            Array(wipedIDs.prefix(5)),
+            ["cache.a", "cache.b", "store.a", "store.b", "runtime.a"]
+        )
+        XCTAssertFalse(wipedIDs.contains("dup:cache.a"))
+        XCTAssertFalse(wipedIDs.contains("ephemeral.gone"))
+        XCTAssertEqual(Set(wipedIDs.dropFirst(5)), Set(concurrentParticipants.map(\.panicWipeID)))
+
+        // A new live participant can reclaim an ID previously held by a deallocated instance.
+        wipedIDs.removeAll()
+        let replacement = RecordingParticipant(id: "ephemeral.gone", phase: .caches) { wipedIDs.append($0) }
+        registry.register(replacement)
+        registry.wipeAll()
+        XCTAssertTrue(wipedIDs.contains("ephemeral.gone"))
+
+        withExtendedLifetime((runtimeA, storeA, cacheA, cacheADup, storeB, cacheB, concurrentParticipants, replacement)) {}
+    }
+
+    func test_chatViewModel_panicClearAllData_drainsRegisteredPanicWipeRegistryParticipants() async {
+        final class CustomParticipant: PanicWipeable {
+            let panicWipeID: String
+            let panicWipePhase: PanicWipePhase = .runtimeState
+            var wipeCount = 0
+
+            init(id: String) {
+                self.panicWipeID = id
+            }
+
+            @MainActor
+            func wipeForPanic() {
+                wipeCount += 1
+            }
+        }
+
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let custom = CustomParticipant(id: "test.custom.\(UUID().uuidString)")
+            PanicWipeRegistry.shared.register(custom)
+
+            // Seed built-in registered singletons across phases.
+            let interopPubkey = String(repeating: "ab", count: 32)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: interopPubkey)
+            let transferID = "panic-reg-tx-\(UUID().uuidString)"
+            TransferProgressManager.shared.start(id: transferID, totalFragments: 2)
+            XCTAssertNotNil(TransferProgressManager.shared.snapshot(id: transferID))
+            XCTAssertEqual(NostrPeerInteropStore.shared.mode(forPubkeyHex: interopPubkey), .standardNIP17Plaintext)
+
+            let suiteName = "PanicRegistryVM-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let keychain = MockKeychain()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: keychain),
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                locationManager: LocationChannelManager(storage: defaults),
+                userDefaults: defaults,
+                readReceiptsDefaults: defaults,
+                encryptedHistoryStore: EncryptedHistoryStore(keychain: keychain, persistsToDisk: false)
+            )
+
+            XCTAssertTrue(vm.panicClearAllData(restartServices: false))
+
+            XCTAssertEqual(custom.wipeCount, 1)
+            XCTAssertNil(NostrPeerInteropStore.shared.mode(forPubkeyHex: interopPubkey))
+            XCTAssertNil(TransferProgressManager.shared.snapshot(id: transferID))
+        }
     }
 }

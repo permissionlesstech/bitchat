@@ -79,6 +79,14 @@ enum TransportConfig {
     // BLE duty/announce/connect
     static let bleConnectRateLimitInterval: TimeInterval = 0.5
     static let bleMaxCentralLinks: Int = 6
+    /// Central link slot(s) reserved in foreground for fringe-signal peers so
+    /// dense nearby clusters cannot fill all 6 slots and starve distant links.
+    static let bleReservedFringeLinks: Int = 1
+    /// RSSI band (`floor...ceiling`) defining a fringe candidate eligible for a
+    /// reserved fringe slot. Stronger links compete for the normal central budget;
+    /// weaker links below `floor` wait for isolation.
+    static let bleFringeLinkRSSICeiling: Int = -85
+    static let bleFringeLinkRSSIFloor: Int = -95
     static let bleDutyOnDuration: TimeInterval = 5.0
     static let bleDutyOffDuration: TimeInterval = 10.0
     static let bleAnnounceMinInterval: TimeInterval = 1.0
@@ -133,9 +141,6 @@ enum TransportConfig {
     // Sample interval for the periodic store-audit "OK" heartbeat line
     // (first + every Nth audit); violations always log at error level.
     static let conversationStoreAuditLogInterval: Int = 10
-    // Sample interval for the mirrored-republish debug line in the ID-only
-    // delivery fan-out (first + every Nth republish).
-    static let conversationStoreMirroredRepublishLogInterval: Int = 25
 
     // UI thresholds
     static let uiProcessedNostrEventsCap: Int = 2000
@@ -281,6 +286,10 @@ enum TransportConfig {
     // bootstrap deadline) to attempt before unblocking pending EOSE callers.
     static let nostrTorReadyMaxWaitAttempts: Int = 3
     static let nostrPendingSendQueueCap: Int = 200
+    // Bounded per-event write retries and queue TTL for fire-and-forget sends
+    // whose async WebSocket write fails before delivery.
+    static let nostrPendingSendMaxRetries: Int = 3
+    static let nostrPendingSendTTLSeconds: TimeInterval = 600.0
     // Sample interval for the send-queue overflow warning (first + every Nth
     // dropped event). Drops are ephemeral presence/geo traffic — log-only.
     static let nostrPendingSendDropLogInterval: Int = 10
@@ -302,6 +311,13 @@ enum TransportConfig {
     static let nostrConfirmedSendAckTimeoutSeconds: TimeInterval = 10.0
     // After this long, a relay marked permanently failed gets another chance.
     static let nostrRelayFailureCooldownSeconds: TimeInterval = 600.0
+    // Per-relay forged-signature strike-banning / DoS throttling.
+    // Tolerates occasional corrupted events while disconnecting flooding relays
+    // with an escalating cooldown ladder (60s -> 120s -> 300s, capped).
+    static let nostrInvalidSignatureStrikeThreshold: Int = 8
+    static let nostrInvalidSignatureStrikeWindowSeconds: TimeInterval = 60.0
+    static let nostrInvalidSignatureCooldownLadderSeconds: [TimeInterval] = [60.0, 120.0, 300.0]
+    static let nostrInvalidSignatureHealthyResetSeconds: TimeInterval = 300.0
 
     // Geo relay directory
     static let geoRelayFetchIntervalSeconds: TimeInterval = 60 * 60 * 24

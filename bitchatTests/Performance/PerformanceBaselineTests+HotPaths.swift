@@ -136,7 +136,7 @@ extension PerformanceBaselineTests {
                         case .staleSubscription:
                             break
                         }
-                    case .duplicate:
+                    case .duplicate, .rejectedScopeMismatch:
                         dropped += 1
                     }
                 }

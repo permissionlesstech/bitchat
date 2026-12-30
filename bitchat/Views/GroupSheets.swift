@@ -126,7 +126,7 @@ struct CreateGroupSheet: View {
                                         HStack(spacing: 12) {
                                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                                 .foregroundColor(isSelected ? palette.accent : palette.secondary)
-                                                .font(.system(size: 18))
+                                                .font(.bitchatSystem(size: 18))
 
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(candidate.displayName)
@@ -251,7 +251,7 @@ struct GroupInfoSheet: View {
                         ThemedCard {
                             HStack(spacing: 12) {
                                 Image(systemName: "person.3.fill")
-                                    .font(.system(size: 22))
+                                    .font(.bitchatSystem(size: 22))
                                     .foregroundColor(palette.accent)
                                     .frame(width: 44, height: 44)
                                     .background(palette.accent.opacity(0.14))
@@ -302,7 +302,7 @@ struct GroupInfoSheet: View {
                                                 .bitchatFont(size: 13, weight: .semibold)
                                                 .foregroundColor(palette.accent)
                                             Image(systemName: "chevron.up.chevron.down")
-                                                .font(.system(size: 10))
+                                                .font(.bitchatSystem(size: 10))
                                                 .foregroundColor(palette.secondary)
                                         }
                                     }
@@ -409,7 +409,7 @@ struct GroupInfoSheet: View {
                                                     }
                                                     Spacer()
                                                     Image(systemName: "plus.circle.fill")
-                                                        .font(.system(size: 18))
+                                                        .font(.bitchatSystem(size: 18))
                                                         .foregroundColor(palette.accent)
                                                 }
                                                 .padding(.horizontal, 14)

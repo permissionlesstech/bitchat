@@ -181,4 +181,148 @@ struct PublicMessagePipelineTests {
         #expect(delegate.messages(in: .mesh).map(\.id) == ["sys-1"])
         #expect(delegate.recordedContentKeys.count == 1)
     }
+
+    @Test
+    func mainThreadDeinit_dispatchesOffMainTeardownOntoMainThread() async {
+        final class ThreadProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var ranOnMainThread: Bool?
+            var callbackThreadID: UInt64 = 0
+            var runCount = 0
+        }
+
+        let probe = ThreadProbe()
+        let (calledOffMain, callerThreadID) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                var tid: UInt64 = 0
+                pthread_threadid_np(nil, &tid)
+                MainThreadDeinit.perform(with: probe) { target in
+                    var callbackTID: UInt64 = 0
+                    pthread_threadid_np(nil, &callbackTID)
+                    target.lock.withLock {
+                        target.ranOnMainThread = Thread.isMainThread
+                        target.callbackThreadID = callbackTID
+                        target.runCount += 1
+                    }
+                }
+                continuation.resume(returning: (offMain, tid))
+            }
+        }
+        #expect(calledOffMain)
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+
+        let (ranOnMain, callbackTID, count) = probe.lock.withLock {
+            (probe.ranOnMainThread, probe.callbackThreadID, probe.runCount)
+        }
+        #expect(ranOnMain == true)
+        #expect(callbackTID != 0)
+        #expect(callbackTID != callerThreadID)
+        #expect(count == 1)
+    }
+
+    @Test @MainActor
+    func mainThreadDeinit_invalidatesMainRunLoopTimerOnMainThreadWhenCalledOffMain() async {
+        final class TimerTransfer: @unchecked Sendable {
+            let timer: Timer
+            init(_ timer: Timer) { self.timer = timer }
+        }
+
+        let timer = Timer(timeInterval: 60, repeats: true) { _ in }
+        RunLoop.main.add(timer, forMode: .common)
+        #expect(timer.isValid)
+
+        let transfer = TimerTransfer(timer)
+        let calledOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                MainThreadDeinit.invalidate(transfer.timer)
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(calledOffMain)
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        #expect(!timer.isValid)
+    }
+
+    @Test @MainActor
+    func offMainDeallocation_invalidatesScheduledTimerSafelyOnMainThread() async {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let delegate = TestPipelineDelegate()
+        let (box, isDeallocated): (ReleaseBox<PublicMessagePipeline>, () -> Bool) = {
+            let pipeline = PublicMessagePipeline(baseFlushInterval: 60)
+            pipeline.delegate = delegate
+            pipeline.enqueue(makeMessage(id: "off-main-1", content: "buffered", timestamp: Date()), to: .mesh)
+            return (ReleaseBox(pipeline), { [weak pipeline] in pipeline == nil })
+        }()
+
+        let releasedOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                box.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedOffMain)
+        #expect(isDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        #expect(delegate.committed.isEmpty)
+    }
+
+    @Test @MainActor
+    func offMainDeallocation_globeFrameClockAndCameraScannerCoordinatorAreSafe() async {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let (clockBox, clockDeallocated): (ReleaseBox<GlobeFrameClock>, () -> Bool) = {
+            let clock = GlobeFrameClock { _ in }
+            clock.start()
+            return (ReleaseBox(clock), { [weak clock] in clock == nil })
+        }()
+
+        let (scannerBox, scannerDeallocated): (ReleaseBox<CameraScannerCoordinator>, () -> Bool) = {
+            let scanner = CameraScannerCoordinator()
+            scanner.setActive(false)
+            return (ReleaseBox(scanner), { [weak scanner] in scanner == nil })
+        }()
+
+        let releasedOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                clockBox.value = nil
+                scannerBox.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedOffMain)
+        #expect(clockDeallocated())
+        #expect(scannerDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+    }
 }

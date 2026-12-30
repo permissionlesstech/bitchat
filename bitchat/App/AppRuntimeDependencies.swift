@@ -4,6 +4,8 @@ import Foundation
 import Tor
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Runtime service seams injected into `AppRuntime` so startup, lifecycle,
@@ -48,18 +50,19 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
-    var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
+    var activationAllowed: @MainActor @Sendable () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
     var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
     var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
+    var hasUnconfirmedGiftWraps: () -> Bool = { NostrRelayManager.shared.hasUnconfirmedGiftWraps }
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
     var configurePushExtensionSyncProviders: (
         _ blockedNostrPubkeys: @escaping () -> Set<String>,
         _ isFingerprintBlocked: @escaping (String) -> Bool,
-        _ nostrKeyMapping: @escaping () -> [PeerID: String],
+        _ nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
         _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool
     ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral in
         PushWakeupService.shared.configureExtensionSyncProviders(
@@ -82,7 +85,7 @@ struct AppRuntimeDependencies {
             peerNickname: nickname
         )
     }
-    var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
+    var hasLinkedDevices: @MainActor @Sendable () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
     var syncPendingCashuWithMints: () async -> Void = {
         await CashuWalletStore.shared.syncPendingWithMints(respectingRecoveryBackoff: true)
     }
@@ -100,6 +103,8 @@ struct AppRuntimeDependencies {
     }
     #if os(iOS)
     var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
+    #elseif os(macOS)
+    var isMacApplicationActive: () -> Bool = { NSApp?.isActive ?? false }
     #endif
     var isApplicationBackgrounded: () -> Bool = {
         #if os(iOS)
@@ -112,6 +117,8 @@ struct AppRuntimeDependencies {
         PushWakeupSettings.isEnabled() && PrivacyModeSettings.mode != .stealth
     }
     var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
+    /// Limit of the whole wake. A wake that reaches it counts as failed.
+    var pushWakeupBudgetSeconds: TimeInterval = 18.0
     var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
     var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
         guard duration > 0 else { return }
@@ -141,20 +148,87 @@ struct AppRuntimeDependencies {
             startNetworkActivation: { NetworkActivationService.shared.start() },
             startGeohashPresence: { GeohashPresenceService.shared.start() },
             activationAllowedPublisher: {
-                NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+                ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
             },
             nostrIsConnectedPublisher: {
-                NostrRelayManager.shared.$isConnected.eraseToAnyPublisher()
+                ObservationToken.publisher { NostrRelayManager.shared.isConnected }
             },
             torEnforced: { TorManager.shared.torEnforced },
             torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
             performMediaMaintenance: {
+                guard !TestEnvironment.isRunningTests else { return }
                 Task.detached(priority: .utility) {
                     let store = BLEIncomingFileStore.shared
                     store.expireAgedMedia()
                     store.migrateFileProtectionIfNeeded()
+                    _ = TorManager.removeLegacyCTorDirectories()
+                    ChatViewModel.sweepStaleTemporaryFiles()
                 }
             }
         )
     }
+
+    #if DEBUG
+    /// Deterministic, offline dependency set for `--ui-testing` runs.
+    /// Suppresses CoreLocation, Notification Center, Tor/Arti, Nostr relays,
+    /// and push registration so XCUITest never blocks on system prompts or
+    /// network I/O.
+    static func uiTesting(
+        locationManager: LocationChannelManager? = nil
+    ) -> AppRuntimeDependencies {
+        let isolatedLocationManager = locationManager
+            ?? LocationChannelManager(storage: TestEnvironment.appUserDefaults)
+        var dependencies = AppRuntimeDependencies(
+            locationManager: { isolatedLocationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(false).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Just(false).eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in },
+            clearDeliveredNotificationIDs: { _ in },
+            consumePushAuthenticatedHandoff: { _, _, _ in nil },
+            drainPushAuthenticatedHandoffs: { _, _ in [] },
+            activationAllowed: { false },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            connectNostrRelays: {},
+            recoverFailedNostrRelays: {},
+            isNostrDMRelayConnected: { false },
+            hasUnconfirmedGiftWraps: { false },
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
+            configurePushEphemeralPeerIDsProvider: nil,
+            refreshPushRegistrationIfNeeded: {},
+            addCrewInviteFavorite: { _, _, _ in },
+            hasLinkedDevices: { false },
+            syncPendingCashuWithMints: {},
+            performPushBackgroundWakeFetch: { _, _ in .noData },
+            torIsReady: { false },
+            torIsReadyOrStarting: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in false },
+            isApplicationBackgrounded: { false },
+            isPushWakeupEnabled: { false }
+        )
+        #if os(iOS)
+        dependencies.endLocationLiveRefresh = {}
+        #endif
+        return dependencies
+    }
+    #endif
 }
