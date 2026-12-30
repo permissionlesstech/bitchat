@@ -20,6 +20,27 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         return dir
     }
 
+    /// Posts an unlock and waits for the load that it starts. The wait has no
+    /// deadline: a CI runner can stall for longer than one, and the deadline
+    /// then passes before the load gets a turn.
+    private func unlock(
+        _ store: NostrPeerRouteStore,
+        keychain: MockKeychain,
+        center: NotificationCenter,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let reads = keychain.getIdentityKeyCallCount
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        await TestHelpers.waitForMainQueueTurn()
+        if store.isInitialLoadSettled {
+            // `waitForCompleteRouteState` would start a load here and hide a missing one.
+            XCTAssertGreaterThan(keychain.getIdentityKeyCallCount, reads, "The unlock started no load", file: file, line: line)
+        } else {
+            _ = await store.waitForCompleteRouteState()
+        }
+    }
+
     func test_encryptedHistoryStore_saveWhileAsyncLoadInFlightPreservesExistingHistory() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
@@ -218,25 +239,18 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
 
         keychain.simulatedReadError = .deviceLocked
         let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, loadSynchronously: false, persistenceEnabledProvider: { true })
-        let settled = await TestHelpers.waitUntil { store.isInitialLoadSettled }
-        XCTAssertTrue(settled)
+        let readable = await store.waitForCompleteRouteState()
+        XCTAssertFalse(readable)
         XCTAssertTrue(store.routes.isEmpty)
         store.removeRoute(forFingerprint: removed.sha256Fingerprint())
 
         // An early notification must not flush the empty store or lose the removal.
-        let reads = keychain.getIdentityKeyCallCount
-        let notification = EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification
-        center.post(name: notification, object: nil)
-        let retried = await TestHelpers.waitUntil {
-            store.isInitialLoadSettled && keychain.getIdentityKeyCallCount > reads
-        }
-        guard retried else { return XCTFail("Expected a retry while the key was still locked") }
+        await unlock(store, keychain: keychain, center: center)
         XCTAssertTrue(store.routes.isEmpty)
 
         keychain.simulatedReadError = nil
-        center.post(name: notification, object: nil)
-        let recovered = await TestHelpers.waitUntil { store.noisePublicKey(forNostrPubkey: pubkey) == kept }
-        XCTAssertTrue(recovered)
+        await unlock(store, keychain: keychain, center: center)
+        XCTAssertEqual(store.noisePublicKey(forNostrPubkey: pubkey), kept)
         XCTAssertNil(store.nostrPubkeyHex(forNoiseKey: removed))
         AppSupportFileStore.drainPendingWrites()
         let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
@@ -260,9 +274,9 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
 
         keychain.simulatedReadError = nil
-        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
-        let saved = await TestHelpers.waitUntil { FileManager.default.fileExists(atPath: url.path) }
-        XCTAssertTrue(saved)
+        await unlock(store, keychain: keychain, center: center)
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
     }
