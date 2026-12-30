@@ -14,6 +14,7 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     var unreadPrivateMessages: Set<PeerID> { get }
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
+    var networkActivationAllowed: Bool { get }
     var sendReadReceiptsEnabled: Bool { get }
     var nostrKeyMapping: [PeerID: String] { get }
     /// Originating geohash bound to a GeoDM conversation, if recorded.
@@ -40,6 +41,8 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     func markPrivateMessagesAsRead(from peerID: PeerID)
     /// Clears the chat's unread state in the private chat manager. Sends no READ.
     func markChatAsRead(from peerID: PeerID)
+    /// Prunes expired disappearing private messages before scanning for read receipts.
+    func pruneExpiredPrivateMessagesForReadScan()
     /// Schedules main-actor work after a UI-timing delay. Injected so tests
     /// can run the work synchronously instead of polling wall-clock queues.
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void)
@@ -82,6 +85,11 @@ extension ChatLifecycleContext {
     }
 }
 
+extension ChatLifecycleContext {
+    var networkActivationAllowed: Bool { true }
+    func pruneExpiredPrivateMessagesForReadScan() {}
+}
+
 extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `selectedPrivateChatPeer`, `nickname`, `myPeerID`, `activeChannel`,
@@ -97,6 +105,10 @@ extension ChatViewModel: ChatLifecycleContext {
 
     func markChatAsRead(from peerID: PeerID) {
         privateChatManager.markAsRead(from: peerID)
+    }
+
+    func pruneExpiredPrivateMessagesForReadScan() {
+        pruneAllExpiredPrivateMessages()
     }
 
     func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
@@ -175,7 +187,8 @@ final class ChatLifecycleCoordinator {
         activeReadPassGeneration &+= 1
         pendingActiveReadPeer = nil
 
-        guard let peerID = context.selectedPrivateChatPeer else { return }
+        guard context.networkActivationAllowed,
+              let peerID = context.selectedPrivateChatPeer else { return }
 
         markPrivateMessagesAsRead(from: peerID)
 
@@ -190,6 +203,7 @@ final class ChatLifecycleCoordinator {
                   let scheduledPeerID = self.pendingActiveReadPeer else { return }
             self.pendingActiveReadPeer = nil
             guard let context = self.context,
+                  context.networkActivationAllowed,
                   context.isAppActive,
                   context.selectedPrivateChatPeer == scheduledPeerID else { return }
             context.markPrivateMessagesAsRead(from: scheduledPeerID)
@@ -213,7 +227,8 @@ final class ChatLifecycleCoordinator {
         // here right now. Documenting something (or someone) is a core use
         // of a protest app; it must not out the person doing it. Screenshot
         // notices remain a DM-only courtesy between the two people involved.
-        guard let peerID = context.selectedPrivateChatPeer else { return }
+        guard context.networkActivationAllowed,
+              let peerID = context.selectedPrivateChatPeer else { return }
 
         if let lastSent = lastScreenshotNotificationAtByPeer[peerID] {
             let elapsed = currentTime.timeIntervalSince(lastSent)
@@ -263,7 +278,8 @@ final class ChatLifecycleCoordinator {
     }
 
     func markPrivateMessagesAsRead(from peerID: PeerID) {
-        guard let context else { return }
+        guard let context, context.networkActivationAllowed else { return }
+        context.pruneExpiredPrivateMessagesForReadScan()
         context.markChatAsRead(from: peerID)
 
         // Group chats are keyed under a virtual group_ peerID; no member IS the

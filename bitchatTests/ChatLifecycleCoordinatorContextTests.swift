@@ -33,7 +33,15 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
+    var networkActivationAllowed = true
     var sendReadReceiptsEnabled = true
+    private(set) var pruneExpiredCallCount = 0
+    var onPruneExpired: (() -> Void)?
+
+    func pruneExpiredPrivateMessagesForReadScan() {
+        pruneExpiredCallCount += 1
+        onPruneExpired?()
+    }
     var canSendGeohashReadReceipt = true
     var sentReadReceipts: Set<String> = []
     var nickname = "me"
@@ -785,6 +793,42 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(!context.unreadPrivateMessages.contains(shortPeerID))
         #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
         #expect(!context.sentReadReceipts.contains("plaintext-alias-msg"))
+    }
+
+    @Test @MainActor
+    func markPrivateMessagesAsRead_prunesExpiredBeforeScanningAndGuardsOnNetworkActivationAllowed() {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let peer = PeerID(str: "1122334455667788")
+        let now = Date()
+
+        _ = context.appendPrivateMessage(
+            makePrivateMessage(id: "expired-1", timestamp: now.addingTimeInterval(-90_000), senderPeerID: peer),
+            to: peer
+        )
+        _ = context.appendPrivateMessage(
+            makePrivateMessage(id: "fresh-1", timestamp: now.addingTimeInterval(-10), senderPeerID: peer),
+            to: peer
+        )
+        context.unreadPrivateMessages.insert(peer)
+        context.onPruneExpired = { [weak context] in
+            context?.privateChats[peer]?.removeAll { $0.id == "expired-1" }
+        }
+
+        // While panic-recovery blocks network activation, read passes must neither prune nor emit/withhold receipts.
+        context.networkActivationAllowed = false
+        coordinator.markPrivateMessagesAsRead(from: peer)
+        #expect(context.pruneExpiredCallCount == 0)
+        #expect(context.managerReadMarks.isEmpty)
+        #expect(context.routedReadReceipts.isEmpty)
+        #expect(context.unreadPrivateMessages.contains(peer))
+
+        // Once unblocked, markPrivateMessagesAsRead prunes expired messages before scanning for read receipts.
+        context.networkActivationAllowed = true
+        coordinator.markPrivateMessagesAsRead(from: peer)
+        #expect(context.pruneExpiredCallCount == 1)
+        #expect(context.routedReadReceipts.map(\.messageID) == ["fresh-1"])
+        #expect(!context.sentReadReceipts.contains("expired-1"))
     }
 
 }

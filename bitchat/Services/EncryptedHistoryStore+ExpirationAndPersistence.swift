@@ -25,6 +25,7 @@ extension EncryptedHistoryStore {
         scopedReadReceipts: Set<ScopedReadReceipt>,
         scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
         pendingPushHandoffAckIDs: Set<String>,
+        effectiveTimer: ((PeerID) -> DisappearingTimer)?,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -43,7 +44,7 @@ extension EncryptedHistoryStore {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
             let rawPeerID = peerID.id
-            let chatTimer = timer(for: peerID)
+            let chatTimer = effectiveTimer?(peerID) ?? timer(for: peerID)
             guard chatTimer != .ephemeral else { continue }
 
             let retained = Self.filterMessages(conversation.messages, timer: chatTimer, now: now)
