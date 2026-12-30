@@ -599,6 +599,9 @@ extension NostrRelayManager {
     /// Subscribe to events matching a filter. If `relayUrls` provided, targets only those relays.
     /// `allowsEOSEGrace` fires `onEOSE` 2 s after the first EOSE instead of waiting for every
     /// relay: opt in only when EOSE just ends a spinner and the subscription stays open.
+    /// `authenticationIdentity` supplies the NIP-42 signer for a single-recipient `#p` inbox
+    /// subscription whose filter already names that public key. Passing `nil`, or passing a
+    /// non-`#p` filter, disables NIP-42 authentication.
     func subscribe(
         filter: NostrFilter,
         id: String = UUID().uuidString,
@@ -606,7 +609,8 @@ extension NostrRelayManager {
         isolationContext: TorURLSession.IsolationContext? = nil,
         allowsEOSEGrace: Bool = false,
         handler: @escaping (NostrEvent) -> Void,
-        onEOSE: (() -> Void)? = nil
+        onEOSE: (() -> Void)? = nil,
+        authenticationIdentity: (() -> NostrIdentity?)? = nil
     ) {
         guard dependencies.activationAllowed() else {
             onEOSE?()
@@ -650,10 +654,27 @@ extension NostrRelayManager {
                 isolationContext: resolvedContext
             )
 
+            let resolvedAuthProvider: (() -> NostrIdentity?)?
+            if let authenticationIdentity, let expectedPubkey = filter.inboxRecipientPubkey {
+                resolvedAuthProvider = {
+                    guard let identity = authenticationIdentity(),
+                          identity.publicKeyHex.lowercased() == expectedPubkey else {
+                        return nil
+                    }
+                    return identity
+                }
+            } else {
+                resolvedAuthProvider = nil
+            }
+
             let isIdenticalRequest = subscriptionRequestState[id] == requestState
+                && (subscriptionAuthentication[id] == nil) == (resolvedAuthProvider == nil)
             let withinCoalesceWindow = subscribeCoalesce[id].map { now.timeIntervalSince($0) < subscribeCoalesceInterval } ?? false
             if isIdenticalRequest && (withinCoalesceWindow || subscriptionStateExists(id: id, requestState: requestState)) {
                 messageHandlers[id] = handler
+                if let resolvedAuthProvider {
+                    subscriptionAuthentication[id] = resolvedAuthProvider
+                }
                 if let onEOSE {
                     if var tracker = eoseTrackers[id] {
                         let existing = tracker.callback
@@ -712,6 +733,9 @@ extension NostrRelayManager {
             }
             if desiredSet.isEmpty {
                 subscriptionRequestState.removeValue(forKey: id)
+                subscriptionAuthentication.removeValue(forKey: id)
+                subscriptionGeneration.removeValue(forKey: id)
+                forgetSubscriptionFromAllAuthSessions(id)
                 inboundRouter.unregisterSubscriptionScope(subscriptionID: id)
                 messageHandlers.removeValue(forKey: id)
                 subscribeCoalesce.removeValue(forKey: id)
@@ -723,6 +747,16 @@ extension NostrRelayManager {
             // so `resetForNetworkRecovery()` and `recoverFailedRelays()` restore
             // the subscription once connectivity returns.
             subscriptionRequestState[id] = requestState
+            // A (re)subscribe with this id supersedes any pending relay
+            // authentication started for the previous subscription.
+            forgetSubscriptionFromAllAuthSessions(id)
+            nextSubscriptionGeneration &+= 1
+            subscriptionGeneration[id] = nextSubscriptionGeneration
+            if let resolvedAuthProvider {
+                subscriptionAuthentication[id] = resolvedAuthProvider
+            } else {
+                subscriptionAuthentication.removeValue(forKey: id)
+            }
             inboundRouter.registerSubscriptionScope(
                 subscriptionID: id,
                 contextKey: requestState.isolationContext.rawValue,
@@ -825,6 +859,7 @@ extension NostrRelayManager {
             if let connection = removeConnection(for: poolKey) {
                 connection.cancel(with: .goingAway, reason: nil)
             }
+            authentication.removeValue(forKey: poolKey)
             teardownRelayInboundPipeline(for: poolKey)
             subscriptions.removeValue(forKey: poolKey)
             pendingSubscriptions.removeValue(forKey: poolKey)
@@ -947,6 +982,9 @@ extension NostrRelayManager {
         inboundRouter.removeRecentInboundEvents(forSubscriptionID: id)
         subscribeCoalesce.removeValue(forKey: id)
         subscriptionRequestState.removeValue(forKey: id)
+        subscriptionAuthentication.removeValue(forKey: id)
+        subscriptionGeneration.removeValue(forKey: id)
+        forgetSubscriptionFromAllAuthSessions(id)
         var unblockedCallbacks: [() -> Void] = []
         if let parked = pendingEOSECallbacks.removeValue(forKey: id) {
             unblockedCallbacks.append(parked.callback)
@@ -998,7 +1036,13 @@ extension NostrRelayManager {
                 || $0.failedConnectPools.contains(poolKey)
         }
         let hasInFlightWrites = inFlightFireAndForgetWrites.keys.contains { $0.poolKey == poolKey }
-        return !hasActiveSubs && !hasPendingSubs && !hasConfirmedSends && !hasInFlightWrites && !hasPendingMessages(for: poolKey)
+        let hasPendingAuth = authentication[poolKey]?.hasPendingAuth == true
+        return !hasActiveSubs
+            && !hasPendingSubs
+            && !hasConfirmedSends
+            && !hasInFlightWrites
+            && !hasPendingAuth
+            && !hasPendingMessages(for: poolKey)
     }
 
     func scheduleIdleTeardownIfUnused(for poolKey: RelayPoolKey) {
@@ -1024,7 +1068,10 @@ extension NostrRelayManager {
                     return
                 }
                 SecureLogger.debug("🧹 Closing idle Nostr relay pool: \(poolKey.pipelineKey)", category: .nostr)
-                self.dropRelayPools([poolKey])
+                // Keep any subscription intent intact (for example after a relay
+                // `CLOSED` frame made a pool idle) so a later reconnect can send
+                // the `REQ` again; explicit unsubscribes already removed intent.
+                self.dropRelayPools([poolKey], pruneSubscriptionIntent: false)
                 if poolKey.context.isDynamicGeohash,
                    !self.relayStates.contains(where: { $0.isolationContext == poolKey.context }) {
                     self.dependencies.evictSessionForContext?(poolKey.context)

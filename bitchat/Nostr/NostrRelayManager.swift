@@ -267,6 +267,17 @@ final class NostrRelayManager {
         var completion: ((Bool) -> Void)?
     }
     @ObservationIgnored var confirmedSends: [String: ConfirmedSendState] = [:]
+    /// Per-socket NIP-42 authentication state for `#p` inbox `REQ`s, keyed by
+    /// relay pool and bound to the exact connection it belongs to.
+    @ObservationIgnored var authentication: [RelayPoolKey: NostrRelayAuthentication] = [:]
+    /// Originating NIP-42 signer per active `#p` inbox subscription ID.
+    /// Absent for every non-inbox subscription and any subscription that omits
+    /// an explicit signer.
+    @ObservationIgnored var subscriptionAuthentication: [String: () -> NostrIdentity?] = [:]
+    /// Monotonic per-subscription generation bumped on every registration or
+    /// replacement so authenticated replay never replays a superseded filter.
+    @ObservationIgnored var subscriptionGeneration: [String: UInt64] = [:]
+    @ObservationIgnored var nextSubscriptionGeneration: UInt64 = 0
     @ObservationIgnored var pendingSendDropCount = 0
     @ObservationIgnored let encoder = JSONEncoder()
     var shouldUseTor: Bool { dependencies.userTorEnabled() }
@@ -748,6 +759,7 @@ final class NostrRelayManager {
             task.cancel(with: .goingAway, reason: nil)
         }
         removeAllConnections()
+        authentication.removeAll()
         teardownAllRelayInboundPipelines()
         markRelaySocketsClosed(resetState: false)
         subscriptions.removeAll()
@@ -809,6 +821,9 @@ final class NostrRelayManager {
                 inboundRouter.removeRecentInboundEvents(forSubscriptionID: id)
                 subscribeCoalesce.removeValue(forKey: id)
                 subscriptionRequestState.removeValue(forKey: id)
+                subscriptionAuthentication.removeValue(forKey: id)
+                subscriptionGeneration.removeValue(forKey: id)
+                forgetSubscriptionFromAllAuthSessions(id)
                 if let parked = pendingEOSECallbacks.removeValue(forKey: id) {
                     unblockedCallbacks.append(parked.callback)
                 }
@@ -872,6 +887,10 @@ final class NostrRelayManager {
         pendingSubscriptions.removeAll()
         messageHandlers.removeAll()
         subscriptionRequestState.removeAll()
+        subscriptionAuthentication.removeAll()
+        subscriptionGeneration.removeAll()
+        nextSubscriptionGeneration = 0
+        authentication.removeAll()
         subscribeCoalesce.removeAll()
         eoseTrackers.removeAll()
         pendingEOSECallbacks.removeAll()

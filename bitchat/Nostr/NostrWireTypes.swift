@@ -2,6 +2,7 @@ import Foundation
 
 enum NostrRequest: Encodable {
     case event(NostrEvent)
+    case auth(NostrEvent)
     case subscribe(id: String, filters: [NostrFilter])
     case close(id: String)
 
@@ -11,6 +12,10 @@ enum NostrRequest: Encodable {
         switch self {
         case .event(let event):
             try container.encode("EVENT")
+            try container.encode(event)
+
+        case .auth(let event):
+            try container.encode("AUTH")
             try container.encode(event)
 
         case .subscribe(let id, let filters):
@@ -37,6 +42,18 @@ struct NostrFilter: Encodable {
 
     // Tag filters - stored internally but encoded specially
     fileprivate var tagFilters: [String: [String]]?
+
+    /// The single recipient public key named by a `#p` inbox filter, or `nil`
+    /// for any non-inbox or multi-recipient filter.
+    var inboxRecipientPubkey: String? {
+        guard let recipients = tagFilters?["p"],
+              recipients.count == 1,
+              let recipient = recipients.first,
+              !recipient.isEmpty else {
+            return nil
+        }
+        return recipient.lowercased()
+    }
 
     init() {
         // Default initializer
