@@ -125,11 +125,18 @@ final class NostrFollowsStore {
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
-    /// True when the initial keychain read failed due to a transient error
-    /// (e.g. locked boot) rather than `.itemNotFound`. While true, writes are
-    /// deferred and replayed once the Keychain becomes readable so existing
-    /// follows are never clobbered.
-    @ObservationIgnored private var loadUnavailable = false
+    private enum LoadState {
+        case loaded
+        case retryableFailure
+        case decodeFailure
+    }
+
+    /// Tracks whether the Keychain follow list loaded, hit a retryable read
+    /// failure (e.g. locked boot), or failed JSON decoding. Only
+    /// `.retryableFailure` retries reads and replays queued mutations;
+    /// `.decodeFailure` keeps writes blocked until an explicit clear or panic
+    /// wipe so undecodable Keychain bytes stay intact.
+    @ObservationIgnored private var loadState: LoadState = .loaded
     @ObservationIgnored private var pendingFollows: [String: FollowedAuthor] = [:]
     @ObservationIgnored private var pendingUnfollows: Set<String> = []
     @ObservationIgnored private var explicitFollowByHex: [String: FollowedAuthor] = [:]
@@ -179,12 +186,12 @@ final class NostrFollowsStore {
     }
     #endif
 
-    /// Re-attempts reading the Keychain follow list after a locked-boot failure
-    /// and replays any queued follow/unfollow mutations without clobbering.
+    /// Re-attempts reading the Keychain follow list after a retryable read
+    /// failure and replays any queued follow/unfollow mutations without clobbering.
     func retryDeferredLoad() {
-        guard loadUnavailable else { return }
+        guard loadState == .retryableFailure else { return }
         loadExplicitFollows()
-        guard !loadUnavailable else { return }
+        guard loadState == .loaded else { return }
 
         var mutated = false
         if !pendingUnfollows.isEmpty {
@@ -226,7 +233,7 @@ final class NostrFollowsStore {
     /// fetch that author's per-place posts from the place's geo relays.
     @discardableResult
     func follow(_ pubkeyOrNpub: String, alias: String? = nil, sourceGeohash: String? = nil) -> Bool {
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             retryDeferredLoad()
         }
         guard let hex = NostrProtocol.normalizePubkeyHex(pubkeyOrNpub) else {
@@ -244,11 +251,14 @@ final class NostrFollowsStore {
                 changed = true
             }
             if changed {
-                if loadUnavailable {
+                switch loadState {
+                case .loaded:
+                    saveExplicitFollows()
+                case .retryableFailure:
                     pendingFollows[hex] = explicitFollows[index]
                     pendingUnfollows.remove(hex)
-                } else {
-                    saveExplicitFollows()
+                case .decodeFailure:
+                    break
                 }
                 refreshMergedFollows()
             }
@@ -264,11 +274,14 @@ final class NostrFollowsStore {
             sourceGeohashes: cleanGeohash.map { [$0] }
         )
         explicitFollows.insert(entry, at: 0)
-        if loadUnavailable {
+        switch loadState {
+        case .loaded:
+            saveExplicitFollows()
+        case .retryableFailure:
             pendingFollows[hex] = entry
             pendingUnfollows.remove(hex)
-        } else {
-            saveExplicitFollows()
+        case .decodeFailure:
+            break
         }
         refreshMergedFollows()
         return true
@@ -284,32 +297,39 @@ final class NostrFollowsStore {
             return
         }
         guard explicitFollows[index].addSourceGeohash(cleanGeohash) else { return }
-        if loadUnavailable {
+        switch loadState {
+        case .loaded:
+            saveExplicitFollows()
+        case .retryableFailure:
             pendingFollows[hex] = explicitFollows[index]
             pendingUnfollows.remove(hex)
-        } else {
-            saveExplicitFollows()
+        case .decodeFailure:
+            break
         }
         refreshMergedFollows()
     }
 
     /// Remove an explicitly followed pubkey.
     func unfollow(_ pubkeyHex: String) {
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             retryDeferredLoad()
         }
         let normalized = NostrProtocol.normalizePubkeyHex(pubkeyHex) ?? pubkeyHex.lowercased()
         let before = explicitFollows.count
         explicitFollows.removeAll { $0.pubkeyHex == normalized }
-        if loadUnavailable {
+        switch loadState {
+        case .loaded:
+            guard explicitFollows.count != before else { return }
+            saveExplicitFollows()
+            refreshMergedFollows()
+        case .retryableFailure:
             pendingFollows.removeValue(forKey: normalized)
             pendingUnfollows.insert(normalized)
             refreshMergedFollows()
-            return
+        case .decodeFailure:
+            guard explicitFollows.count != before else { return }
+            refreshMergedFollows()
         }
-        guard explicitFollows.count != before else { return }
-        saveExplicitFollows()
-        refreshMergedFollows()
     }
 
     @discardableResult
@@ -456,7 +476,7 @@ final class NostrFollowsStore {
     }
 
     private func resetExplicitStorage() {
-        loadUnavailable = false
+        loadState = .loaded
         pendingFollows.removeAll(keepingCapacity: false)
         pendingUnfollows.removeAll(keepingCapacity: false)
         explicitFollows.removeAll(keepingCapacity: false)
@@ -469,13 +489,12 @@ final class NostrFollowsStore {
         let data: Data
         switch keychain.loadWithResult(key: Self.storageKey, service: Self.keychainService) {
         case .success(let loadedData):
-            loadUnavailable = false
             data = loadedData
         case .itemNotFound:
-            loadUnavailable = false
+            loadState = .loaded
             return
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
+            loadState = .retryableFailure
             SecureLogger.warning("NostrFollowsStore: keychain read unavailable at launch; deferring writes to prevent overwrite", category: .security)
             return
         }
@@ -494,14 +513,18 @@ final class NostrFollowsStore {
                     sourceGeohashes: entry.sourceGeohashes
                 )
             }
+            loadState = .loaded
         } catch {
-            SecureLogger.error("NostrFollowsStore: failed to decode follows: \(error)", category: .nostr)
+            loadState = .decodeFailure
+            pendingFollows.removeAll(keepingCapacity: false)
+            pendingUnfollows.removeAll(keepingCapacity: false)
+            SecureLogger.error("NostrFollowsStore: failed to decode follows; blocking writes to prevent overwrite: \(error)", category: .nostr)
         }
     }
 
     private func saveExplicitFollows() {
-        guard !loadUnavailable else {
-            SecureLogger.warning("NostrFollowsStore: skipping keychain save while initial load is unavailable", category: .security)
+        guard loadState == .loaded else {
+            SecureLogger.warning("NostrFollowsStore: skipping keychain save while stored follows are unavailable", category: .security)
             return
         }
         do {
