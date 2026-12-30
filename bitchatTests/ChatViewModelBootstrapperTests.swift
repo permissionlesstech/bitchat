@@ -541,6 +541,46 @@ struct ChatViewModelBootstrapperTests {
         #expect(viewModel.shouldActivateHybridNostr(forRoutes: [:]))
     }
 
+    @Test("Unsolicited Crew group invite cannot authorize inbound UWB ranging until local participation")
+    func unsolicitedCrewGroupDoesNotAuthorizeUWBRanging() async throws {
+        let viewModel = makeViewModel()
+        let mockTransport = try #require(viewModel.meshService as? MockTransport)
+        let groupID = Data(repeating: 0x77, count: BitchatGroup.groupIDLength)
+        let key = Data(repeating: 0x88, count: BitchatGroup.keyLength)
+        let strangerNoiseKey = Data(repeating: 0x99, count: 32)
+        let strangerFP = strangerNoiseKey.sha256Fingerprint()
+        let strangerPeerID = PeerID(str: String(strangerFP.prefix(16)))
+        mockTransport.peerFingerprints[strangerPeerID] = strangerFP
+
+        let stranger = GroupMember(
+            fingerprint: strangerFP,
+            signingKey: Data(repeating: 0x12, count: 32),
+            nickname: "stranger"
+        )
+        let localMember = GroupMember(
+            fingerprint: String(repeating: "ff", count: 32),
+            signingKey: Data(repeating: 0x23, count: 32),
+            nickname: "me"
+        )
+        let unsolicitedCrew = BitchatGroup(
+            groupID: groupID,
+            name: "Unsolicited Crew",
+            epoch: 1,
+            members: [stranger, localMember],
+            creatorFingerprint: stranger.fingerprint,
+            crewModeEnabled: true
+        )
+        #expect(viewModel.groupStore.upsert(unsolicitedCrew, key: key, isUnsolicitedInvite: true))
+        #expect(viewModel.getFingerprint(for: strangerPeerID) == strangerFP)
+
+        // Unsolicited Crew invite must fail closed for inbound UWB ranging.
+        #expect(!ChatViewModelBootstrapper.isPeerAuthorizedForCrewRanging(strangerPeerID, groupID: groupID, in: viewModel))
+
+        // After explicit local participation, Crew UWB ranging is authorized for members.
+        viewModel.groupStore.markLocallyParticipated(groupID: groupID)
+        #expect(ChatViewModelBootstrapper.isPeerAuthorizedForCrewRanging(strangerPeerID, groupID: groupID, in: viewModel))
+    }
+
     @Test("recordVerifiedMemberNostrPubkey notifies @Observable observers even when unverified member key already matches")
     func verifiedMemberBindingNotifiesObserversWhenGroupsArrayIsEqual() async {
         let viewModel = makeViewModel()

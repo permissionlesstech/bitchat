@@ -643,11 +643,15 @@ extension NostrRelayManager {
                 !isPermanentlyFailed(RelayPoolKey(url: $0, context: resolvedContext))
             }
             let activeSet = Set(activeUrls)
+            let allowedAuthors: Set<String>? = filter.authors.map { Set($0.map { $0.lowercased() }) }
+            let allowedKinds: Set<Int>? = filter.kinds.map { Set($0) }
             let requestState = SubscriptionRequestState(
                 messageString: messageString,
                 relayURLs: desiredSet,
                 usesDefaultRelays: usesDefaultRelays,
-                isolationContext: resolvedContext
+                isolationContext: resolvedContext,
+                allowedAuthors: allowedAuthors,
+                allowedKinds: allowedKinds
             )
 
             let isIdenticalRequest = subscriptionRequestState[id] == requestState
@@ -726,7 +730,9 @@ extension NostrRelayManager {
             inboundRouter.registerSubscriptionScope(
                 subscriptionID: id,
                 contextKey: requestState.isolationContext.rawValue,
-                relayURLs: requestState.relayURLs
+                relayURLs: requestState.relayURLs,
+                allowedAuthors: requestState.allowedAuthors,
+                allowedKinds: requestState.allowedKinds
             )
 
             for poolKey in targetPoolSet {
@@ -885,7 +891,9 @@ extension NostrRelayManager {
             inboundRouter.registerSubscriptionScope(
                 subscriptionID: id,
                 contextKey: state.isolationContext.rawValue,
-                relayURLs: state.relayURLs
+                relayURLs: state.relayURLs,
+                allowedAuthors: state.allowedAuthors,
+                allowedKinds: state.allowedKinds
             )
             if state.relayURLs.isEmpty,
                let parked = pendingEOSECallbacks.removeValue(forKey: id) {
@@ -905,7 +913,9 @@ extension NostrRelayManager {
             inboundRouter.registerSubscriptionScope(
                 subscriptionID: id,
                 contextKey: state.isolationContext.rawValue,
-                relayURLs: state.relayURLs
+                relayURLs: state.relayURLs,
+                allowedAuthors: state.allowedAuthors,
+                allowedKinds: state.allowedKinds
             )
             for url in added {
                 let poolKey = RelayPoolKey(url: url, context: state.isolationContext)

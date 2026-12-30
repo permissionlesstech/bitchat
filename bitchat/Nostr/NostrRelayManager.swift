@@ -178,6 +178,8 @@ final class NostrRelayManager {
         var relayURLs: Set<String>
         let usesDefaultRelays: Bool
         let isolationContext: TorURLSession.IsolationContext
+        let allowedAuthors: Set<String>?
+        let allowedKinds: Set<Int>?
     }
     @ObservationIgnored var subscriptionRequestState: [String: SubscriptionRequestState] = [:]
 

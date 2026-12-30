@@ -33,11 +33,13 @@ extension CashuWalletStore {
         let decodedTokens: [CashuToken]
         do {
             decodedTokens = try CashuProtocol.decodeTokens(from: rawToken)
+        } catch CashuProtocolError.unsupportedSpendingCondition {
+            throw CashuWalletError.unsupportedSpendingCondition
         } catch {
             throw CashuWalletError.invalidToken
         }
         guard let firstToken = decodedTokens.first,
-              decodedTokens.allSatisfy({ !$0.proofs.isEmpty && $0.unit == firstToken.unit }) else {
+              decodedTokens.allSatisfy({ !$0.proofs.isEmpty && $0.unit.lowercased() == firstToken.unit.lowercased() }) else {
             throw CashuWalletError.invalidToken
         }
 
@@ -124,6 +126,21 @@ extension CashuWalletStore {
             throw CashuWalletError.untrustedMint(untrustedEntry.token.mintURL)
         }
 
+        // Reject immediately if any proof references a cached keyset whose unit
+        // contradicts the token's claimed currency unit (blocks offline & online unit relabeling).
+        for item in entriesToClaim {
+            let claimedUnit = item.token.unit.lowercased()
+            if let unitMap = cachedKeysetUnits[item.token.mintURL] {
+                for proof in item.newProofs {
+                    if let knownUnit = unitMap[proof.id], knownUnit != claimedUnit {
+                        throw CashuWalletError.mintSwapFailed(
+                            "Token unit (\(item.token.unit)) does not match keyset unit (\(knownUnit))."
+                        )
+                    }
+                }
+            }
+        }
+
         // Synchronously claim all decoded proof IDs across EVERY mint entry before
         // any network `await` so a concurrent `claimToken` on a multi-mint token
         // cannot race onto later mints while an earlier mint is awaiting a swap.
@@ -160,11 +177,14 @@ extension CashuWalletStore {
                 uniqueHosts.append(host)
             }
             let mintKeysetsSnapshot = cachedKeysets[token.mintURL]
+            let mintKeysetUnitsSnapshot = cachedKeysetUnits[token.mintURL]
+            let normalizedTokenUnit = token.unit.lowercased()
             let entryDLEQVerified: Bool
-            if let mintKeysetsSnapshot {
+            if let mintKeysetsSnapshot, let mintKeysetUnitsSnapshot {
                 entryDLEQVerified = await Task.detached(priority: .userInitiated) {
                     newProofs.allSatisfy { proof in
-                        guard let pubHex = mintKeysetsSnapshot[proof.id]?[proof.amount],
+                        guard mintKeysetUnitsSnapshot[proof.id] == normalizedTokenUnit,
+                              let pubHex = mintKeysetsSnapshot[proof.id]?[proof.amount],
                               let pubData = Data(hexString: pubHex) else {
                             return false
                         }
@@ -202,6 +222,11 @@ extension CashuWalletStore {
                         guard amount > fee else {
                             throw CashuWalletError.mintSwapFailed(
                                 "Token amount (\(amount) \(token.unit)) does not cover mint fee (\(fee) \(token.unit))."
+                            )
+                        }
+                        guard Self.isSwapFeeWithinSafetyLimit(fee: fee, totalAmount: amount) else {
+                            throw CashuWalletError.mintSwapFailed(
+                                "Mint fee (\(fee) \(token.unit)) exceeds safety limit for \(amount) \(token.unit)."
                             )
                         }
                         return CashuProtocol.splitAmountToDenominations(amount - fee)
@@ -468,10 +493,15 @@ extension CashuWalletStore {
                     let keysets = try await mintClient.fetchKeysets(mintURL: targetMint)
                     guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
                     var feeMap = cachedKeysetFees[targetMint] ?? [:]
+                    var unitMap = cachedKeysetUnits[targetMint] ?? [:]
                     for ks in keysets {
                         feeMap[ks.id] = ks.inputFeePPK
+                        if let normalizedUnit = ks.unit.trimmedOrNilIfEmpty?.lowercased() {
+                            unitMap[ks.id] = normalizedUnit
+                        }
                     }
                     cachedKeysetFees[targetMint] = feeMap
+                    cachedKeysetUnits[targetMint] = unitMap
                 } catch let error as CashuWalletError {
                     throw error
                 } catch {
@@ -510,6 +540,11 @@ extension CashuWalletStore {
             guard let coverSum = Self.checkedSum(inputs.map(\.amount)) else {
                 throw CashuWalletError.mintSwapFailed("Selected input proofs exceed maximum representable amount.")
             }
+            guard Self.isSendFeeWithinSafetyLimit(fee: cover.fee, sendAmount: amount, inputTotal: coverSum) else {
+                throw CashuWalletError.mintSwapFailed(
+                    "Mint fee (\(cover.fee) \(unit)) exceeds safety limit for a \(amount) \(unit) transfer."
+                )
+            }
             let sendDenoms = CashuProtocol.splitAmountToDenominations(amount)
 
             // Pre-flight check the split token's compact size BEFORE contacting the mint.
@@ -542,6 +577,11 @@ extension CashuWalletStore {
                         throw CashuWalletError.insufficientBalance(
                             available: coverSum > fee ? coverSum - fee : 0,
                             requested: amount
+                        )
+                    }
+                    guard Self.isSendFeeWithinSafetyLimit(fee: fee, sendAmount: amount, inputTotal: coverSum) else {
+                        throw CashuWalletError.mintSwapFailed(
+                            "Mint fee (\(fee) \(unit)) exceeds safety limit for a \(amount) \(unit) transfer."
                         )
                     }
                     let changeAmount = coverSum - required
@@ -916,6 +956,11 @@ extension CashuWalletStore {
             guard amount > fee else {
                 throw CashuWalletError.mintSwapFailed(
                     "Transfer amount (\(amount) \(first.unit)) does not cover mint fee (\(fee) \(first.unit))."
+                )
+            }
+            guard Self.isSwapFeeWithinSafetyLimit(fee: fee, totalAmount: amount) else {
+                throw CashuWalletError.mintSwapFailed(
+                    "Mint fee (\(fee) \(first.unit)) exceeds safety limit for \(amount) \(first.unit)."
                 )
             }
             return CashuProtocol.splitAmountToDenominations(amount - fee)
