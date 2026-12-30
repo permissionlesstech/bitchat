@@ -1170,9 +1170,20 @@ final class UWBRangingService {
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
             // A verification the user is standing next to outranks passive radar.
-            let radarSessions = sessions.filter { $0.value.purpose != .proximityVerify }
-            let evictable = radarSessions.isEmpty ? sessions : radarSessions
-            if let oldest = evictable.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
+            // Finished or orphaned Point-to-Verify slots go before a live check.
+            let liveVerify = verificationProgress?.peerID
+            if let oldest = sessions.min(by: { lhs, rhs in
+                func tier(_ peerID: PeerID, _ meta: PeerSessionMeta) -> Int {
+                    if peerID == liveVerify { return 2 }
+                    if meta.purpose != .proximityVerify { return 0 }
+                    if postConfirmCleanupTasks[peerID] != nil { return 0 }
+                    return 1
+                }
+                let left = tier(lhs.key, lhs.value)
+                let right = tier(rhs.key, rhs.value)
+                if left != right { return left < right }
+                return lhs.value.startedAt < rhs.value.startedAt
+            })?.key {
                 stopSession(for: oldest, notifyPeer: true)
             }
         }
