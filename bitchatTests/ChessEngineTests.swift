@@ -127,9 +127,24 @@ struct ChessEngineTests {
         #expect(encoded.hasPrefix(ChessWireMessage.prefix))
         let decoded = ChessWireMessage.decode(encoded)
         #expect(decoded == msg)
+        #expect(ChessWireMessage.isChessWireMessage(encoded))
 
         let c1 = ChessWireMessage.resolveChallengerColor(preference: .random, gameId: "abc12345")
         let c2 = ChessWireMessage.resolveChallengerColor(preference: .random, gameId: "abc12345")
         #expect(c1 == c2)
+    }
+
+    @Test("A 3+10 game is rapid under the FIDE 60-move estimate")
+    func threePlusTenIsRapid() {
+        let control = ChessTimeControl(initialSeconds: 180, incrementSeconds: 10)
+        #expect(control.category == .rapid)
+        #expect(ChessTimeControl(initialSeconds: 180, incrementSeconds: 2).category == .blitz)
+    }
+
+    @Test("Chess control packets stay out of chat previews")
+    func chessPacketsStayOutOfPreviews() {
+        let encoded = ChessWireMessage(t: .move, g: "abc12345", ply: 1, u: "e2e4").encode()!
+        #expect(MessageInteractionCodec.formattedPreview(for: encoded) == "Chess")
+        #expect(!MessageInteractionCodec.formattedPreview(for: encoded).contains("[BCCHESS:"))
     }
 }

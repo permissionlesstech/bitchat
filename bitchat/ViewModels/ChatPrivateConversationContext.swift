@@ -571,6 +571,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
+        guard !ChessWireMessage.isChessWireMessage(message) else { return }
         guard !isConversationMuted(for: peerID, in: userDefaults) else { return }
         let threadKey = canonicalMuteKey(for: peerID)
         notificationService.sendPrivateMessageNotification(

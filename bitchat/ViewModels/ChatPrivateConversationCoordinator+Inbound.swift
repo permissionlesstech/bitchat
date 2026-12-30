@@ -89,7 +89,8 @@ extension ChatPrivateConversationCoordinator {
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.hasHandledRead(messageID, in: conversationPeerID)
-        let shouldMarkUnread = !wasReadBefore && !isViewing
+        let isChessControl = ChessWireMessage.isChessWireMessage(message.content)
+        let shouldMarkUnread = !wasReadBefore && !isViewing && !isChessControl
         if shouldMarkUnread {
             context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
         }
@@ -265,7 +266,8 @@ extension ChatPrivateConversationCoordinator {
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.hasHandledRead(messageId, in: conversationPeerID)
-        let shouldMarkUnread = !wasReadBefore && !isViewing
+        let isChessControl = ChessWireMessage.isChessWireMessage(message.content)
+        let shouldMarkUnread = !wasReadBefore && !isViewing && !isChessControl
         if shouldMarkUnread {
             context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
         }
@@ -453,7 +455,7 @@ extension ChatPrivateConversationCoordinator {
                     context.markReadReceiptSent(processedMessage.id, in: peerID)
                 }
             }
-        } else {
+        } else if !ChessWireMessage.isChessWireMessage(processedMessage.content) {
             context.markPrivateChatUnread(peerID, firstUnreadMessageID: processedMessage.id)
             let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
                 content: message.content,

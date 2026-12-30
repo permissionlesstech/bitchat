@@ -538,7 +538,7 @@ struct ChessMatchView: View {
 
                 if session.status == .awaitingAccept {
                     statusOverlay(title: "Waiting for \(session.opponentName)…", subtitle: "Challenge sent over bitchat")
-                } else if session.status == .finished {
+                } else if session.status == .finished && isViewingLive {
                     gameOverOverlay
                 }
             }

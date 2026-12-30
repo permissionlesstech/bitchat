@@ -193,7 +193,9 @@ extension NotificationServiceProcessor {
             )
         }
         let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.hasPrefix("verify:") {
+        if trimmed.isEmpty
+            || trimmed.hasPrefix("verify:")
+            || trimmed.hasPrefix("[BCCHESS:v1]") {
             return DecryptedPushDM(
                 recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
@@ -549,7 +551,8 @@ extension NotificationServiceProcessor {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty
                     || isFavoriteControlContent(trimmed)
-                    || trimmed.hasPrefix("verify:") {
+                    || trimmed.hasPrefix("verify:")
+                    || trimmed.hasPrefix("[BCCHESS:v1]") {
                     return (nil, nil, decoded.messageID, false, true)
                 }
                 let handoffContent = text.utf8.count <= maxPlaintextBytes ? text : nil

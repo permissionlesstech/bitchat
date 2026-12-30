@@ -48,7 +48,7 @@ public struct ChessTimeControl: Codable, Hashable, Sendable, Identifiable {
     /// FIDE-aligned time control categories based on estimated 60-move game duration.
     public var category: ChessRatingCategory {
         if isUnlimited { return .classical }
-        let estimatedTotalSeconds = initialSeconds + 40 * incrementSeconds
+        let estimatedTotalSeconds = initialSeconds + 60 * incrementSeconds
         if estimatedTotalSeconds < 180 { return .bullet }
         if estimatedTotalSeconds < 600 { return .blitz }
         if estimatedTotalSeconds < 3600 { return .rapid }
