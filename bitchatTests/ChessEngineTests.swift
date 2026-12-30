@@ -255,6 +255,69 @@ struct ChessEngineTests {
         #expect(manager.matches["gamebbbb"]?.localColor == .white)
     }
 
+    @Test("History restore keeps a pending rematch after a locally sent invitation")
+    @MainActor
+    func historyRestoreKeepsPendingRematchAfterLocalInvite() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.local-rematch.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)] = [
+            (
+                raw: ChessWireMessage(t: .invite, g: "gameaaaa", tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+                messageID: "invite-a",
+                peerKey: "peer-a",
+                senderName: "me",
+                isLocal: true
+            ),
+            (
+                raw: ChessWireMessage(t: .accept, g: "gameaaaa").encode()!,
+                messageID: "accept-a",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            ),
+            (
+                raw: ChessWireMessage(t: .rematch, g: "gameaaaa", tc: 600, inc: 0, elo: 1400, ng: "gamebbbb").encode()!,
+                messageID: "rematch-b",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            )
+        ]
+        manager.restoreHistoricalPackets(packets)
+        #expect(manager.matches["gameaaaa"] == nil)
+        #expect(manager.matches["gamebbbb"]?.status == .incomingInvite)
+        #expect(manager.matches["gamebbbb"]?.localColor == .black)
+    }
+
+    @Test("Migrating a conversation alias keeps a cached rematch source authorized")
+    @MainActor
+    func migratePeerKeyUpdatesCachedRematchSource() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.migrate-source.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)] = [
+            (
+                raw: ChessWireMessage(t: .invite, g: "gameaaaa", tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+                messageID: "invite-a",
+                peerKey: "noise-a",
+                senderName: "alice",
+                isLocal: false
+            ),
+            (
+                raw: ChessWireMessage(t: .accept, g: "gameaaaa").encode()!,
+                messageID: "accept-a",
+                peerKey: "noise-a",
+                senderName: "me",
+                isLocal: true
+            )
+        ]
+        manager.restoreHistoricalPackets(packets)
+        manager.migratePeerKey(from: "noise-a", to: "ble-a")
+        let rematch = ChessWireMessage(t: .rematch, g: "gameaaaa", tc: 600, inc: 0, elo: 1400, ng: "gamebbbb").encode()!
+        #expect(manager.handleIncomingMessage(rematch, messageID: "rematch-b", fromPeer: "ble-a", senderName: "alice"))
+        #expect(manager.matches["gamebbbb"]?.status == .incomingInvite)
+        #expect(manager.matches["gamebbbb"]?.peerKey == "ble-a")
+    }
+
     @Test("Completed local draw accepts remain prunable at the retention cap")
     @MainActor
     func completedDrawsStayPrunable() {

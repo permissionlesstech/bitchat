@@ -132,6 +132,10 @@ public final class ChessSessionManager {
             session.peerKey = newPeerKey
             matches[id] = session
         }
+        for (id, var session) in restoredSourceByGameID where session.peerKey == oldPeerKey {
+            session.peerKey = newPeerKey
+            restoredSourceByGameID[id] = session
+        }
     }
 
     /// Closure wired by the app to send a private message to a peer key.
@@ -658,14 +662,22 @@ public final class ChessSessionManager {
     public func restoreHistoricalPackets(
         _ packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)]
     ) {
+        var locallyOfferedGameIDs = Set<String>()
         var answeredGameIDs = Set<String>()
-        for packet in packets where packet.isLocal {
+        for packet in packets {
             guard let wire = ChessWireMessage.decode(packet.raw) else { continue }
-            if wire.t == .accept || wire.t == .decline {
+            if packet.isLocal && (wire.t == .invite || wire.t == .rematch) {
+                locallyOfferedGameIDs.insert(wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g)
+            }
+        }
+        for packet in packets {
+            guard let wire = ChessWireMessage.decode(packet.raw) else { continue }
+            if wire.t == .accept || wire.t == .decline,
+               packet.isLocal || locallyOfferedGameIDs.contains(wire.g) {
                 answeredGameIDs.insert(wire.g)
             }
         }
-        for packet in packets where !packet.isLocal {
+        for packet in packets {
             if let wire = ChessWireMessage.decode(packet.raw) {
                 let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
                 if (wire.t == .invite || wire.t == .rematch) && answeredGameIDs.contains(restoredID) {
@@ -673,11 +685,13 @@ public final class ChessSessionManager {
                         wire,
                         gameID: restoredID,
                         peerKey: packet.peerKey,
-                        senderName: packet.senderName
+                        senderName: packet.senderName,
+                        isLocal: packet.isLocal
                     )
                     continue
                 }
             }
+            guard !packet.isLocal else { continue }
             handleIncomingMessage(
                 packet.raw,
                 messageID: packet.messageID,
@@ -693,14 +707,16 @@ public final class ChessSessionManager {
         _ wire: ChessWireMessage,
         gameID: String,
         peerKey: String,
-        senderName: String
+        senderName: String,
+        isLocal: Bool
     ) {
         let timeControl: ChessTimeControl
         let localColor: ChessColor
         if wire.t == .invite {
             timeControl = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
             let pref = ChessColorPreference(rawValue: wire.col ?? "r") ?? .random
-            localColor = ChessWireMessage.resolveChallengerColor(preference: pref, gameId: wire.g).opposite
+            let challengerColor = ChessWireMessage.resolveChallengerColor(preference: pref, gameId: wire.g)
+            localColor = isLocal ? challengerColor : challengerColor.opposite
         } else if let previous = matches[wire.g] ?? restoredSourceByGameID[wire.g] {
             timeControl = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
             localColor = previous.localColor.opposite
