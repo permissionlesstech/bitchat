@@ -195,4 +195,32 @@ struct BLEQueueContractTests {
             "Central-role CoreBluetooth callbacks must defer cancelPeripheralConnection via scheduleCancelPeripheralConnectionIfPoweredOn / bleQueue.async so _handleMsg: unwinds before CBXpcConnection _sendBarrier: \(hits)"
         )
     }
+
+    @Test func bleQueueSyncStaysConfinedToBLELinkLayerAndBounded() throws {
+        let syncLines = try Self.bleLines()
+            .filter {
+                !$0.waived
+                    && !$0.text.trimmingCharacters(in: .whitespaces).hasPrefix("//")
+                    && $0.text.contains("bleQueue.sync")
+            }
+
+        let outsideLinkLayer = syncLines
+            .filter { $0.file != "BLELinkLayer.swift" }
+            .map { "\($0.file):\($0.number): \($0.text.trimmingCharacters(in: .whitespaces))" }
+        #expect(
+            outsideLinkLayer.isEmpty,
+            "Do not call bleQueue.sync outside BLELinkLayer.swift; read BLELinkStateStore snapshots instead so main/engine never stall behind CoreBluetooth XPC barriers (#3085): \(outsideLinkLayer)"
+        )
+
+        // Pre-#3085 had 10 `bleQueue.sync` calls in `BLELinkLayer.swift`; 5 unwaived
+        // (+ 1 waived) remain for accept/teardown boundaries. Cap so a new call
+        // requires an explicit `queue-contract-ok:` waiver and review decision.
+        let insideLinkLayer = syncLines
+            .filter { $0.file == "BLELinkLayer.swift" }
+            .map { "\($0.file):\($0.number): \($0.text.trimmingCharacters(in: .whitespaces))" }
+        #expect(
+            insideLinkLayer.count <= 5,
+            "Unwaived bleQueue.sync calls in BLELinkLayer.swift grew beyond the post-#3085 ceiling of 5 (\(insideLinkLayer.count)); read BLELinkStateStore snapshots or waive with queue-contract-ok: \(insideLinkLayer)"
+        )
+    }
 }

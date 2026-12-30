@@ -1,0 +1,17 @@
+# Strict production-only SwiftLint pass (excludes unit/UI test suites and dev scripts).
+# Enforces AST-level crash-prevention rules such as `force_unwrapping` across
+# shipping app, extension, local package, and push-gateway source files without
+# churning idiomatic force-unwraps in test fixtures.
+included:
+  - bitchat
+  - bitchatNotificationServiceExtension
+  - bitchatShareExtension
+  - localPackages/Arti/Sources
+  - localPackages/BitFoundation/Sources
+  - localPackages/BitLogger/Sources
+  - localPackages/BitNostrCore/Sources
+  - localPackages/BitSecp256k1/Sources
+  - push-gateway/Sources
+
+only_rules:
+  - force_unwrapping

@@ -77,8 +77,9 @@ struct NostrEvent: Codable, Sendable {
         // Sign with Schnorr (BIP-340)
         let messageBytes = [UInt8](eventIdHash)
         var auxRand = [UInt8](repeating: 0, count: 32)
-        let auxStatus = auxRand.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
+        let auxStatus = auxRand.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 32, baseAddress)
         }
         guard auxStatus == errSecSuccess else {
             throw NostrError.cryptographicFailure

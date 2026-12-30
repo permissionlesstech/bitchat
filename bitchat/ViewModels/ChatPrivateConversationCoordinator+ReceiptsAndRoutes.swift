@@ -211,7 +211,7 @@ extension ChatPrivateConversationCoordinator {
         pendingDeliveryAcks.removeAll()
         for item in queued {
             if context.isNostrBlocked(pubkeyHexLowercased: item.senderPubKey.lowercased())
-                || (item.conversationPeerID?.noiseKey != nil && context.isPeerBlocked(item.conversationPeerID!)) {
+                || item.conversationPeerID.map({ $0.noiseKey != nil && context.isPeerBlocked($0) }) == true {
                 continue
             }
             if let peer = item.conversationPeerID,

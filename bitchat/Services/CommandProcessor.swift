@@ -460,7 +460,10 @@ final class CommandProcessor {
             var geoNames: [String] = []
             if let vm = contextProvider {
                 let visible = vm.getVisibleGeoParticipants()
-                let visibleIndex = Dictionary(uniqueKeysWithValues: visible.map { ($0.id.lowercased(), $0.displayName) })
+                let visibleIndex = Dictionary(
+                    visible.map { ($0.id.lowercased(), $0.displayName) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 for pk in geoBlocked {
                     if let name = visibleIndex[pk.lowercased()] {
                         geoNames.append(name)
@@ -1134,7 +1137,7 @@ extension ChatViewModel {
         guard let group = groupStore.group(for: groupPeerID) else { return nil }
         let entries: [(id: String, nickname: String, displayName: String)] = group.members.map { member in
             let petname = identityManager.getSocialIdentity(for: member.fingerprint)?.localPetname
-            let display = (petname?.isEmpty == false) ? petname! : member.nickname
+            let display = petname.flatMap { $0.isEmpty ? nil : $0 } ?? member.nickname
             return (id: member.fingerprint, nickname: member.nickname, displayName: display)
         }
         guard let matchedFP = NicknameLookup.uniquePeerIDString(for: nickname, peers: entries),

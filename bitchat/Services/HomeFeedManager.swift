@@ -389,7 +389,7 @@ final class HomeFeedManager {
                 return item.isFromFollowedAuthor
             }
         }
-        let lookup = Dictionary(uniqueKeysWithValues: scoped.map { ($0.id, $0) })
+        let lookup = Dictionary(scoped.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let organizedNotices = PlaceFeedOrganizer.organize(
             items: scoped.map(\.noticeItem),
             sort: sort,

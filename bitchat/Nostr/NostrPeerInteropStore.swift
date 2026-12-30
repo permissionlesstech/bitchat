@@ -19,11 +19,11 @@ import Synchronization
 /// Detected or preferred wire mode for a remote Nostr public key.
 enum NostrPeerWireMode: String, Codable, Equatable, Sendable {
     /// BitChat-native `bitchat1:` packet inside BitChat `v2:` envelope.
-    case bitchatLegacyV2
+    case bitchatLegacyV2 = "bitchatLegacyV2"
     /// BitChat-native `bitchat1:` packet inside standard NIP-44 v2 / NIP-17 envelope.
-    case bitchatNIP44v2
+    case bitchatNIP44v2 = "bitchatNIP44v2"
     /// Standard NIP-17 / NIP-44 v2 plaintext DM (Damus, Amethyst, Primal, 0xchat, etc.).
-    case standardNIP17Plaintext
+    case standardNIP17Plaintext = "standardNIP17Plaintext"
 
     var usesStandardNIP44: Bool {
         self == .bitchatNIP44v2 || self == .standardNIP17Plaintext

@@ -102,7 +102,7 @@ struct MessageOutboxPages {
     ) throws {
         let encoder = JSONEncoder()
         if snapshot.values.reduce(0, { $0 + $1.count }) <= Self.pageSize {
-            let inline = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.id, $0.value) })
+            let inline = Dictionary(snapshot.map { ($0.key.id, $0.value) }, uniquingKeysWith: { _, latest in latest })
             let sealed = try SealedEnvelopeCodec.sealJSON(inline, using: key, encoder: encoder)
             try root.writeRaw(sealed, write: writeData)
             if !committed.isEmpty { removeAll() }
@@ -138,7 +138,7 @@ struct MessageOutboxPages {
                 created.append(change.page.id)
                 try writePage(change.page)
             }
-            let index = Index(pagesByPeer: Dictionary(uniqueKeysWithValues: next.map { ($0.key.id, $0.value.map(\.id)) }))
+            let index = Index(pagesByPeer: Dictionary(next.map { ($0.key.id, $0.value.map(\.id)) }, uniquingKeysWith: { _, latest in latest }))
             let sealed = try SealedEnvelopeCodec.sealJSON(index, using: key, encoder: encoder)
             try root.writeRaw(sealed, write: writeData)
         } catch {

@@ -127,7 +127,10 @@ final class VerificationService: Sendable {
         let signKey = transport.noiseSigningPublicKeyData().hexEncodedString()
         let ts = Int64(Date().timeIntervalSince1970)
         var nonce = Data(count: 16)
-        let status = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
+        let status = nonce.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, baseAddress)
+        }
         guard status == errSecSuccess else { return nil }
         let nonceB64 = nonce.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         let payload = VerificationQR(v: 1, noiseKeyHex: noiseKey, signKeyHex: signKey, npub: npub, nickname: nickname, ts: ts, nonceB64: nonceB64, sigHex: "")
@@ -170,7 +173,7 @@ final class VerificationService: Sendable {
         var tlv = Data()
         let n0: [UInt8] = [0x01, UInt8(min(noiseKeyHex.count, 255))]
         tlv.append(contentsOf: n0)
-        tlv.append(noiseKeyHex.data(using: .utf8)!.prefix(255))
+        tlv.append(Data(noiseKeyHex.utf8).prefix(255))
         tlv.append(0x02)
         tlv.append(UInt8(min(nonceA.count, 255)))
         tlv.append(nonceA.prefix(255))

@@ -202,7 +202,7 @@ extension String {
             return resolved
         }
 
-        let cacheKey = defaultValue == nil ? keyString : "\(keyString)\u{0000}\(String(describing: defaultValue!))"
+        let cacheKey = defaultValue.map { "\(keyString)\u{0000}\(String(describing: $0))" } ?? keyString
         return CompressedLocalizations.shared.cachedBundleFallback(for: cacheKey) {
             let plural = Bundle.main.localizedString(
                 forKey: keyString,

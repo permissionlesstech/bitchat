@@ -13,22 +13,29 @@ import XCTest
 final class PostExpiryTests: XCTestCase {
     private let legacyGeoKey = "bitchat.postExpiry.lastUsed"
     private let meshKey = "bitchat.postExpiry.lastUsedMesh"
-    private var suiteName: String!
-    private var defaults: UserDefaults!
+    private var suiteName = ""
+    private var isolatedDefaults: UserDefaults?
 
-    override func setUp() {
-        super.setUp()
-        suiteName = "PostExpiryTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+    private var defaults: UserDefaults {
+        guard let isolatedDefaults else {
+            preconditionFailure("PostExpiryTests.setUpWithError() must initialize isolatedDefaults before test execution")
+        }
+        return isolatedDefaults
     }
 
-    override func tearDown() {
-        if let suiteName {
-            defaults?.removePersistentDomain(forName: suiteName)
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        suiteName = "PostExpiryTests.\(UUID().uuidString)"
+        isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+
+    override func tearDownWithError() throws {
+        if !suiteName.isEmpty {
+            isolatedDefaults?.removePersistentDomain(forName: suiteName)
         }
-        defaults = nil
-        suiteName = nil
-        super.tearDown()
+        isolatedDefaults = nil
+        suiteName = ""
+        try super.tearDownWithError()
     }
 
     func test_optionsOrderAndDurations() {
@@ -140,7 +147,8 @@ final class PostExpiryTests: XCTestCase {
         )
         let sixHourPayload = try XCTUnwrap(transport.sentBoardPayloads.last)
         guard case .post(let sixHourPost) = BoardWire.decode(from: sixHourPayload) else {
-            return XCTFail("Expected decodable 6h BoardPostPacket")
+            XCTFail("Expected decodable 6h BoardPostPacket")
+            return
         }
         XCTAssertEqual(sixHourPost.expiresAt - sixHourPost.createdAt, 6 * 60 * 60 * 1000)
 
@@ -156,7 +164,8 @@ final class PostExpiryTests: XCTestCase {
         )
         let clampedPayload = try XCTUnwrap(transport.sentBoardPayloads.last)
         guard case .post(let clampedPost) = BoardWire.decode(from: clampedPayload) else {
-            return XCTFail("Expected decodable clamped BoardPostPacket")
+            XCTFail("Expected decodable clamped BoardPostPacket")
+            return
         }
         XCTAssertEqual(clampedPost.expiresAt - clampedPost.createdAt, BoardWireConstants.maxLifetimeMs)
     }

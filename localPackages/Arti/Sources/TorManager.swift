@@ -286,7 +286,14 @@ public final class TorManager: ObservableObject {
                 bytes[index] = UInt8.random(in: 0...UInt8.max, using: &rng)
             }
         }
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(bytes.count * 2)
+        for byte in bytes {
+            out.append(hexDigits[Int(byte >> 4)])
+            out.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(bytes: out, encoding: .utf8) ?? ""
     }
 
     nonisolated static func decodeBootstrapSummaryBuffer(_ buf: [CChar], written: Int32) -> String {

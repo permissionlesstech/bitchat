@@ -312,7 +312,8 @@ extension BLELinkLayer: CBCentralManagerDelegate {
         extendBackgroundWakeIfNeeded(reason: "disconnect")
         postSubscribeAnnouncePendingPeripherals.remove(peripheralID)
 
-        SecureLogger.info("📱 Disconnected link=p:\(peripheralID.prefix(8))…\(error != nil ? " err=\(error!.localizedDescription)" : "")", category: .ble)
+        let errorSuffix = error.map { " err=\($0.localizedDescription)" } ?? ""
+        SecureLogger.info("📱 Disconnected link=p:\(peripheralID.prefix(8))…\(errorSuffix)", category: .ble)
 
         if error != nil {
             radio.recordDisconnectError(peripheralID: peripheralID, at: Date())
@@ -540,7 +541,7 @@ extension BLELinkLayer: CBPeripheralDelegate {
         // link is attributed before every frame that rode behind it.
         for frame in result.frames {
             guard let packet = BinaryProtocol.decode(frame) else {
-                let prefix = frame.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+                let prefix = frame.prefix(16).hexEncodedString()
                 SecureLogger.error("❌ Failed to decode assembled notification frame (len=\(frame.count), prefix=\(prefix))", category: .ble)
                 continue
             }

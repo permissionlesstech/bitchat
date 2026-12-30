@@ -825,13 +825,13 @@ struct BLEFileTransferHandlerTests {
             content: content
         )
         let payload = try #require(file.encode())
-        var handler: BLEFileTransferHandler!
+        var handler: BLEFileTransferHandler?
         var nestedResult: Bool?
         var failFirstSave = true
         recorder.saveOverride = { _, _, _, _, _ in
             if failFirstSave {
                 failFirstSave = false
-                nestedResult = handler.handlePrivatePayload(
+                nestedResult = handler?.handlePrivatePayload(
                     payload,
                     from: self.remotePeerID,
                     timestamp: Date(timeIntervalSince1970: 1_235)
@@ -840,11 +840,12 @@ struct BLEFileTransferHandlerTests {
             }
             return recorder.saveResult
         }
-        handler = makeHandler(recorder: recorder)
+        let resolvedHandler = makeHandler(recorder: recorder)
+        handler = resolvedHandler
 
         // The nested arrival sees the first reservation as pending. It is
         // coalesced without an ACK; then the first durable save fails.
-        #expect(!handler.handlePrivatePayload(
+        #expect(!resolvedHandler.handlePrivatePayload(
             payload,
             from: remotePeerID,
             timestamp: Date(timeIntervalSince1970: 1_234)
@@ -856,7 +857,7 @@ struct BLEFileTransferHandlerTests {
 
         // Failure released the reservation, so the sender's later retry can
         // persist and deliver normally.
-        #expect(handler.handlePrivatePayload(
+        #expect(resolvedHandler.handlePrivatePayload(
             payload,
             from: remotePeerID,
             timestamp: Date(timeIntervalSince1970: 1_236)

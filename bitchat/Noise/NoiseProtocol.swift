@@ -418,7 +418,7 @@ final class NoiseSymmetricState {
         self.cipherState = NoiseCipherState()
         
         // Initialize with protocol name
-        let nameData = protocolName.data(using: .utf8)!
+        let nameData = Data(protocolName.utf8)
         if nameData.count <= 32 {
             self.hash = nameData + Data(repeating: 0, count: 32 - nameData.count)
         } else {
@@ -580,7 +580,6 @@ final class NoiseHandshakeState {
     private var localStaticPrivate: Curve25519.KeyAgreement.PrivateKey?
     private var localStaticPublic: Curve25519.KeyAgreement.PublicKey?
     private var localEphemeralPrivate: Curve25519.KeyAgreement.PrivateKey?
-    private var localEphemeralPublic: Curve25519.KeyAgreement.PublicKey?
     
     private var remoteStaticPublic: Curve25519.KeyAgreement.PublicKey?
     private var remoteEphemeralPublic: Curve25519.KeyAgreement.PublicKey?
@@ -680,15 +679,17 @@ final class NoiseHandshakeState {
             switch pattern {
             case .e:
                 // Generate ephemeral key (or use predetermined key for tests)
+                let ephemeralPrivate: Curve25519.KeyAgreement.PrivateKey
                 if let predetermined = predeterminedEphemeralKey {
-                    localEphemeralPrivate = predetermined
+                    ephemeralPrivate = predetermined
                     predeterminedEphemeralKey = nil
                 } else {
-                    localEphemeralPrivate = Curve25519.KeyAgreement.PrivateKey()
+                    ephemeralPrivate = Curve25519.KeyAgreement.PrivateKey()
                 }
-                localEphemeralPublic = localEphemeralPrivate!.publicKey
-                messageBuffer.append(localEphemeralPublic!.rawRepresentation)
-                symmetricState.mixHash(localEphemeralPublic!.rawRepresentation)
+                let ephemeralPublic = ephemeralPrivate.publicKey
+                localEphemeralPrivate = ephemeralPrivate
+                messageBuffer.append(ephemeralPublic.rawRepresentation)
+                symmetricState.mixHash(ephemeralPublic.rawRepresentation)
                 
             case .s:
                 // Send static key (encrypted if cipher is initialized)

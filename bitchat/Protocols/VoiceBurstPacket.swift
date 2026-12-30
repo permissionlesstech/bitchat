@@ -179,8 +179,9 @@ struct VoiceBurstPacket: Equatable {
 
     static func makeBurstID() -> Data {
         var bytes = Data(count: burstIDSize)
-        let result = bytes.withUnsafeMutableBytes {
-            SecRandomCopyBytes(kSecRandomDefault, burstIDSize, $0.baseAddress!)
+        let result = bytes.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, burstIDSize, baseAddress)
         }
         guard result == errSecSuccess else {
             return Data((0..<burstIDSize).map { _ in UInt8.random(in: .min ... .max) })

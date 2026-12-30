@@ -54,6 +54,9 @@ struct PlaceFeedPostCard: View {
     }
 
     var body: some View {
+        // Conditional `.accessibilityAddTraits` avoids removing `.isButton` from child buttons
+        // on non-tappable Home posts; SwiftLint only recognizes unconditional `.isButton`.
+        // swiftlint:disable:next accessibility_trait_for_button
         VStack(alignment: .leading, spacing: 10) {
             // Header row: avatar + author + timestamp + badges + follow/delete
             HStack(alignment: .top, spacing: 10) {
@@ -168,6 +171,7 @@ struct PlaceFeedPostCard: View {
                 onOpenThread()
             }
         }
+        .accessibilityAddTraits(item.nostrNote != nil && onOpenThread != nil ? .isButton : [])
         // Block adds this key to the shared Nostr blocklist, which also
         // filters its chats and DMs, so ask first, as Contact Detail does.
         .alert(

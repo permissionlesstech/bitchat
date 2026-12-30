@@ -34,7 +34,7 @@ final class GroupStore {
     struct PendingKeyDelivery: Codable, Equatable, Sendable {
         enum Kind: String, Codable, Equatable, Sendable {
             case invite
-            case keyUpdate
+            case keyUpdate = "keyUpdate"
         }
 
         let kind: Kind

@@ -431,7 +431,10 @@ final class ChatVerificationCoordinator {
         }
 
         var nonce = Data(count: 16)
-        let status = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
+        let status = nonce.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, baseAddress)
+        }
         guard status == errSecSuccess else { return false }
         let pendingID = UUID()
         var pending = PendingVerification(

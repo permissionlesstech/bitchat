@@ -24,7 +24,7 @@ enum LoRaRadioProtocol: String, Codable, CaseIterable, Equatable, Sendable {
     /// Off-the-shelf Meshtastic BLE radios (Heltec V3, RAK WisBlock, LilyGO T-Beam/T-Echo).
     case meshtastic
     /// RNode / Reticulum / KISS TNC radios over Nordic UART BLE Service.
-    case rnodeKISS
+    case rnodeKISS = "rnodeKISS"
 
     var displayName: String {
         switch self {
@@ -36,11 +36,11 @@ enum LoRaRadioProtocol: String, Codable, CaseIterable, Equatable, Sendable {
 
 enum LoRaRegionPreset: String, Codable, CaseIterable, Equatable, Sendable {
     /// Maximum range (~15-40 km line-of-sight), ~1 kbps, conservative airtime budget.
-    case longFast
+    case longFast = "longFast"
     /// Balanced urban/suburban (~5-15 km), ~3.5 kbps.
-    case mediumFast
+    case mediumFast = "mediumFast"
     /// High-density festival/city (~2-6 km), ~10 kbps.
-    case shortFast
+    case shortFast = "shortFast"
 
     var displayName: String {
         switch self {

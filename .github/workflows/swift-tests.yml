@@ -496,6 +496,15 @@ jobs:
       - name: Run SwiftLint
         run: swiftlint lint --strict --reporter github-actions-logging
 
+      # Advisory during rollout (mirrors Periphery #1410 -> #1648) so existing
+      # open PRs do not turn main red before rebasing; promote to blocking once
+      # the open PR queue drains and main stays clean.
+      - name: Run SwiftLint regression guardrails (advisory)
+        continue-on-error: true
+        run: |
+          swiftlint lint --strict --config .swiftlint-guardrails.yml --reporter github-actions-logging
+          swiftlint lint --strict --config .swiftlint-production.yml --reporter github-actions-logging
+
   push-gateway-linux:
     name: Push Gateway (Linux)
     runs-on: ubuntu-latest

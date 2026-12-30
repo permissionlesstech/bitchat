@@ -393,7 +393,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 ThemedCard(padding: 0, spacing: 0) {
                     ForEach(Array(nearby.enumerated()), id: \.element.id) { index, channel in
                         let placeName = locationChannelsModel.locationName(for: channel.level)
-                        let primaryTitle = (placeName?.isEmpty == false ? placeName! : channel.level.displayName)
+                        let primaryTitle = placeName.flatMap { $0.isEmpty ? nil : $0 } ?? channel.level.displayName
                         let coverage = GeohashCoverage.string(forPrecision: channel.geohash.count)
                         let count = peerListModel.participantCount(for: channel.geohash)
                         placeRow(
@@ -522,7 +522,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     let level = GeohashCoverage.level(forLength: gh.count)
                     let channel = GeohashChannel(level: level, geohash: gh)
                     let resolvedName = locationChannelsModel.bookmarkNames[gh]
-                    let title = (resolvedName?.isEmpty == false ? resolvedName! : "#\(gh)")
+                    let title = resolvedName.flatMap { $0.isEmpty ? nil : $0 } ?? "#\(gh)"
                     let coverage = GeohashCoverage.string(forPrecision: gh.count)
                     let count = peerListModel.participantCount(for: gh)
                     placeRow(

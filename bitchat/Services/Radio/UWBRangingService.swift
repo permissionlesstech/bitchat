@@ -1325,8 +1325,9 @@ final class UWBRangingService {
 
     private static func randomNonce() -> Data {
         var bytes = Data(count: UWBHandshakePayload.nonceBytes)
-        let status = bytes.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, UWBHandshakePayload.nonceBytes, ptr.baseAddress!)
+        let status = bytes.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, UWBHandshakePayload.nonceBytes, baseAddress)
         }
         if status != errSecSuccess {
             return Data((0..<UWBHandshakePayload.nonceBytes).map { _ in UInt8.random(in: 0...255) })

@@ -378,7 +378,7 @@ cluster?.startAndWaitForInitialDiscovery(timeoutSeconds: 2.0)
 watcher.start()
 PushGatewayIO.writeStdout("bitchat-push-gateway listening on :\(port)")
 if let internalPort {
-    let hostLabel = (internalBindHost?.isEmpty == false ? internalBindHost! : "*")
+    let hostLabel = internalBindHost.flatMap { $0.isEmpty ? nil : $0 } ?? "*"
     PushGatewayIO.writeStdout("  Internal    : \(hostLabel):\(internalPort)")
 }
 PushGatewayIO.writeStdout("  APNs Key ID : \(resolvedKeyID)")

@@ -62,7 +62,7 @@ final class CashuWalletStore {
 
     enum SwapOrigin: String, Codable, Equatable, Sendable {
         case claim
-        case onlineSplit
+        case onlineSplit = "onlineSplit"
         case reclaim
     }
 

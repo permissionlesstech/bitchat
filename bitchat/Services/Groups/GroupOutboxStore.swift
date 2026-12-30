@@ -83,7 +83,8 @@ final class GroupOutboxStore {
             } else if let legacyAttempts = try container.decodeIfPresent(Int.self, forKey: .sendAttempts),
                       legacyAttempts > 0 {
                 attemptsByMember = Dictionary(
-                    uniqueKeysWithValues: pendingMemberFingerprints.map { ($0, legacyAttempts) }
+                    pendingMemberFingerprints.map { ($0, legacyAttempts) },
+                    uniquingKeysWith: { _, latest in latest }
                 )
             } else {
                 attemptsByMember = [:]

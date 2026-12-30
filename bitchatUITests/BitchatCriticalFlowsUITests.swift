@@ -30,6 +30,7 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
     }
 
     override func setUpWithError() throws {
+        try super.setUpWithError()
         continueAfterFailure = false
     }
 

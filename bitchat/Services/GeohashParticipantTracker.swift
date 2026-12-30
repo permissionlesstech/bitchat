@@ -92,7 +92,7 @@ final class GeohashParticipantTracker {
     }
 
     deinit {
-        refreshTimer?.invalidate()
+        MainThreadDeinit.invalidate(refreshTimer)
     }
 
     /// Configure with a context provider

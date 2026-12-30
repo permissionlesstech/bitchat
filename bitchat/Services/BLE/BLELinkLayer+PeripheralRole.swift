@@ -411,7 +411,7 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
     private func logFailedSingleWriteIfNeeded(hasMultiple: Bool, sortedRequests: [CBATTRequest]) {
         guard !hasMultiple, let raw = sortedRequests.first?.value else { return }
 
-        let prefix = raw.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+        let prefix = raw.prefix(16).hexEncodedString()
         SecureLogger.error("❌ Failed to decode packet from central (len=\(raw.count), prefix=\(prefix))", category: .ble)
     }
 

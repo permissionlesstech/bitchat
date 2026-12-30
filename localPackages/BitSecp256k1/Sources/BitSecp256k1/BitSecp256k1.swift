@@ -369,11 +369,13 @@ public enum BitSecp256k1 {
         var parsed = try compressedPublicKeys.map { try parseCompressed($0) }
         var combined = secp256k1_pubkey()
         let ok: Int32 = parsed.withUnsafeMutableBufferPointer { buf in
+            guard let bufBase = buf.baseAddress else { return 0 }
             var ptrs: [UnsafePointer<secp256k1_pubkey>?] = (0..<buf.count).map {
-                UnsafePointer(buf.baseAddress!.advanced(by: $0))
+                UnsafePointer(bufBase.advanced(by: $0))
             }
             return ptrs.withUnsafeMutableBufferPointer { ptrBuf in
-                secp256k1_ec_pubkey_combine(sharedContext, &combined, ptrBuf.baseAddress!, ptrBuf.count)
+                guard let ptrBase = ptrBuf.baseAddress else { return 0 }
+                return secp256k1_ec_pubkey_combine(sharedContext, &combined, ptrBase, ptrBuf.count)
             }
         }
         guard ok == 1 else {

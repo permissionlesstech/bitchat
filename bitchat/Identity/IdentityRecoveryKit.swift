@@ -211,8 +211,9 @@ enum IdentityRecoveryKit {
         try validateKeyMaterial(payload)
 
         var salt = Data(count: 16)
-        let status = salt.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 16, ptr.baseAddress!)
+        let status = salt.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, baseAddress)
         }
         guard status == errSecSuccess else {
             throw IdentityRecoveryError.randomGenerationFailed
@@ -254,8 +255,9 @@ enum IdentityRecoveryKit {
         try validateKeyMaterial(payload)
 
         var salt = Data(count: 16)
-        let status = salt.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, 16, ptr.baseAddress!)
+        let status = salt.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, baseAddress)
         }
         guard status == errSecSuccess else {
             throw IdentityRecoveryError.randomGenerationFailed

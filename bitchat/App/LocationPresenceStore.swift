@@ -119,9 +119,12 @@ final class LocationPresenceStore {
         if ordered.count > geoNicknameCapacity {
             let kept = Array(ordered.suffix(geoNicknameCapacity))
             ordered = kept
-            normalized = Dictionary(uniqueKeysWithValues: kept.compactMap { key in
-                normalized[key].map { (key, $0) }
-            })
+            normalized = Dictionary(
+                kept.compactMap { key in
+                    normalized[key].map { (key, $0) }
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
         }
         geoNicknameOrder = ordered
         geoNicknameOrderHead = 0

@@ -1288,8 +1288,8 @@ struct BLEFragmentHandlerTests {
         var currentNowMs: UInt64 = SyncReplyRig.nowMs
         var currentNow: Date { Date(timeIntervalSince1970: TimeInterval(currentNowMs) / 1000) }
 
-        lazy var requestSyncManager = RequestSyncManager(now: { [unowned self] in
-            TimeInterval(self.currentNowMs) / 1000
+        lazy var requestSyncManager = RequestSyncManager(now: { [weak self] in
+            TimeInterval(self?.currentNowMs ?? SyncReplyRig.nowMs) / 1000
         })
         var buffer = BLEFragmentAssemblyBuffer()
         var ingressChecks: [(packet: BitchatPacket, peer: PeerID, accepted: Bool)] = []

@@ -157,7 +157,10 @@ final class DeviceLinkingService {
         // so captured link URLs cannot be brute-forced offline.
         let pin = try Self.generatePairingSecret()
         var salt = Data(count: 16)
-        guard salt.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }) == errSecSuccess else {
+        guard salt.withUnsafeMutableBytes({ ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 16, baseAddress)
+        }) == errSecSuccess else {
             throw DeviceLinkError.identityUnavailable
         }
 
@@ -488,8 +491,9 @@ final class DeviceLinkingService {
                 }
             }
         }
-        let status = bytes.withUnsafeMutableBytes { ptr in
-            SecRandomCopyBytes(kSecRandomDefault, ptr.count, ptr.baseAddress!)
+        let status = bytes.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, ptr.count, baseAddress)
         }
         guard status == errSecSuccess else {
             throw DeviceLinkError.identityUnavailable

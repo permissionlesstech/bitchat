@@ -173,8 +173,9 @@ public enum NIP44v2 {
             nonce = providedNonce
         } else {
             var randomNonce = Data(count: 32)
-            let status = randomNonce.withUnsafeMutableBytes { ptr in
-                SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
+            let status = randomNonce.withUnsafeMutableBytes { ptr -> OSStatus in
+                guard let baseAddress = ptr.baseAddress else { return errSecAllocate }
+                return SecRandomCopyBytes(kSecRandomDefault, 32, baseAddress)
             }
             guard status == errSecSuccess else {
                 throw Error.randomGenerationFailed
