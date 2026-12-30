@@ -54,6 +54,57 @@ struct PeerListModelTests {
         }
     }
 
+    /// The model remembers a fingerprint for each contact. A panic wipe must
+    /// clear that in every open window, and not only delete the stores.
+    @Test func panicWipeDropsTheFingerprintsOfContacts() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let noiseKey = Data(repeating: 0xD7, count: 32)
+            var favorites = [noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: try NostrIdentity.generate().npub,
+                peerNickname: "alice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )]
+            func remembered(_ model: PeerListModel) throws -> [Data: String] {
+                try #require(Mirror(reflecting: model).descendant("fingerprintByNoiseKey") as? [Data: String])
+            }
+            let registry = PanicWipeRegistry()
+            // Nearby, but without a known identity: the model hashes the key itself.
+            let nearbyKey = Data(repeating: 0xD8, count: 32)
+            let nearby = BitchatPeer(peerID: PeerID(publicKey: nearbyKey), noisePublicKey: nearbyKey, nickname: "bob")
+            let viewModels = (0..<2).map { _ in makeViewModel() }
+            let models = viewModels.map { viewModel in
+                PeerListModel(
+                    chatViewModel: viewModel,
+                    conversations: viewModel.conversations,
+                    locationChannelsModel: LocationChannelsModel(manager: makeLocationManager()),
+                    favoritesProvider: { favorites },
+                    panicWipeRegistry: registry
+                )
+            }
+            await drainMainQueue()
+            viewModels.forEach { $0.allPeers = [nearby] }
+            await drainMainQueue()
+            for model in models {
+                _ = model.groupInviteCandidates()
+                #expect(try remembered(model)[noiseKey] == noiseKey.sha256Fingerprint())
+                #expect(try remembered(model)[nearbyKey] == nearbyKey.sha256Fingerprint())
+            }
+
+            // The models still hold their own copy of the nearby peers. A refresh
+            // that is already queued must not fill the cache from it again.
+            favorites = [:]
+            #expect(registry.wipeAll())
+            await drainMainQueue()
+            for model in models {
+                #expect(try remembered(model).isEmpty)
+            }
+        }
+    }
+
     /// Under `@Observable`, updating direct-message inbox rows must NOT
     /// invalidate views that only observe mesh peer counts or mesh rows.
     @Test func inboxUpdateDoesNotInvalidateMeshObservation() async {
