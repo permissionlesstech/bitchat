@@ -1304,10 +1304,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         )
     }
 
+    private static func isBlocked(fingerprint: String, in cache: IdentityCache) -> Bool {
+        cache.socialIdentities[fingerprint]?.isBlocked == true
+    }
+
     @discardableResult
     func recordVouch(voucheeFingerprint: String, voucherFingerprint: String, timestamp: Date, now: Date) -> Bool {
         withExclusiveAccess {
             guard voucheeFingerprint != voucherFingerprint,
+                  !Self.isBlocked(fingerprint: voucherFingerprint, in: self.cache),
+                  !Self.isBlocked(fingerprint: voucheeFingerprint, in: self.cache),
                   self.cache.verifiedFingerprints.contains(voucherFingerprint),
                   !self.cache.verifiedFingerprints.contains(voucheeFingerprint) else {
                 return false
@@ -1357,7 +1363,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     ) -> Int {
         guard !entries.isEmpty else { return 0 }
         return withExclusiveAccess {
-            guard self.cache.verifiedFingerprints.contains(voucherFingerprint) else { return 0 }
+            guard !Self.isBlocked(fingerprint: voucherFingerprint, in: self.cache),
+                  self.cache.verifiedFingerprints.contains(voucherFingerprint) else { return 0 }
             var accepted = 0
             var acceptedEntries: [(voucheeFingerprint: String, signingKey: Data, timestamp: Date)] = []
             var dirty = false
@@ -1370,6 +1377,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             for entry in entries {
                 let voucheeFingerprint = entry.voucheeFingerprint
                 guard voucheeFingerprint != voucherFingerprint,
+                      !Self.isBlocked(fingerprint: voucheeFingerprint, in: self.cache),
                       !self.cache.verifiedFingerprints.contains(voucheeFingerprint) else {
                     continue
                 }
@@ -1461,6 +1469,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         guard let records = cache.vouchesByVouchee?[fingerprint] else { return [] }
         return records.filter { record in
             record.voucherFingerprint != fingerprint
+                && !isBlocked(fingerprint: record.voucherFingerprint, in: cache)
                 && cache.verifiedFingerprints.contains(record.voucherFingerprint)
                 && now.timeIntervalSince(record.timestamp) <= VouchAttestation.maxAge
         }
@@ -1505,7 +1514,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         queue.sync {
             let verifiedAt = cache.verifiedAt ?? [:]
             let ordered = cache.verifiedFingerprints
-                .filter { $0 != fingerprint }
+                .filter { $0 != fingerprint && !Self.isBlocked(fingerprint: $0, in: cache) }
                 .sorted {
                     (verifiedAt[$0] ?? .distantPast, $0) > (verifiedAt[$1] ?? .distantPast, $1)
                 }

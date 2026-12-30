@@ -11,6 +11,39 @@ import Foundation
 extension String {
     /// Maximum UTF-8 byte length accepted by `AnnouncementPacket` TLV encoding.
     static let maxNicknameUTF8Bytes = 255
+    /// Maximum UTF-8 byte length accepted for inbound Place/Home/Geo feed content.
+    static let maxFeedContentUTF8Bytes = 16_000
+    /// Maximum consecutive Unicode combining marks retained on a single base scalar
+    /// so stacked combining-mark ("Zalgo") payloads cannot stall CoreText layout.
+    static let maxCombiningMarksPerCluster = 4
+
+    /// Strips excessive consecutive Unicode combining marks beyond
+    /// `maxCombiningMarksPerCluster` while preserving normal multilingual scripts
+    /// and returning pure-ASCII strings untouched in O(1).
+    var clampedCombiningMarks: String {
+        guard utf8.count != unicodeScalars.count else { return self }
+        var consecutiveMarks = 0
+        var droppedAny = false
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(unicodeScalars.count)
+        for scalar in unicodeScalars {
+            let category = scalar.properties.generalCategory
+            let isCombiningMark = category == .nonspacingMark
+                || category == .enclosingMark
+                || category == .spacingMark
+            if isCombiningMark {
+                consecutiveMarks += 1
+                if consecutiveMarks > Self.maxCombiningMarksPerCluster {
+                    droppedAny = true
+                    continue
+                }
+            } else {
+                consecutiveMarks = 0
+            }
+            out.append(scalar)
+        }
+        return droppedAny ? String(out) : self
+    }
 
     /// Canonical form for nickname storage and comparison (Unicode NFC).
     /// "café" typed with a combining accent and "café" typed precomposed

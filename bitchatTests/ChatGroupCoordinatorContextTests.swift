@@ -1716,4 +1716,132 @@ struct ChatGroupCoordinatorContextTests {
         #expect(radarStore.sharingGroupIDs.isEmpty)
         #expect(!locationManager.isCrewCoordinateCaptureEnabled)
     }
+
+    @Test
+    func stealthMode_omitsSignedNostrBindingAndGroupRoutingPubkey() throws {
+        let ctx = MockChatGroupContext(identity: me)
+        ctx.ownNostrIdentity = try NostrIdentity.generate()
+        let coord = ChatGroupCoordinator(context: ctx)
+
+        // First send in Everyday Mode to populate the cached SignedNostrBinding, then switch to Stealth Mode.
+        ctx.isStealthMode = false
+        if case .success = coord.createGroup(named: "everyday-ops") {
+            let everyday = try #require(ctx.groupStore.groups.first(where: { $0.name == "everyday-ops" }))
+            let everydayKey = try #require(ctx.groupStore.key(forGroupID: everyday.groupID))
+            coord.sendGroupMessage("everyday hello", to: everyday.peerID)
+            let everydayRaw = try #require(ctx.broadcastedGroupPayloads.last)
+            let everydayEnvelope = try #require(GroupMessageEnvelope.decode(everydayRaw))
+            let openedEveryday = try GroupCrypto.openMessage(everydayEnvelope, key: everydayKey)
+            #expect(openedEveryday.senderNostrPubkeyHex == ctx.ownNostrIdentity?.publicKeyHex.lowercased())
+
+            // Switch to Stealth Mode: cached binding must be cleared and NOT emitted on messages or check-ins.
+            ctx.isStealthMode = true
+            coord.sendGroupMessage("stealth hello", to: everyday.peerID)
+            let msgRaw = try #require(ctx.broadcastedGroupPayloads.last)
+            let msgEnvelope = try #require(GroupMessageEnvelope.decode(msgRaw))
+            let openedMsg = try GroupCrypto.openMessage(msgEnvelope, key: everydayKey)
+            #expect(openedMsg.senderNostrPubkeyHex == nil)
+
+            coord.sendCrewCheckIn(.safe, location: nil, to: everyday.peerID)
+            let checkInRaw = try #require(ctx.broadcastedGroupPayloads.last)
+            let checkInEnvelope = try #require(GroupMessageEnvelope.decode(checkInRaw))
+            let openedCheckIn = try GroupCrypto.openMessage(checkInEnvelope, key: everydayKey)
+            #expect(openedCheckIn.senderNostrPubkeyHex == nil)
+        } else {
+            Issue.record("Expected createGroup in Everyday Mode to succeed")
+        }
+
+        // Group created in Stealth Mode omits our permanent Nostr pubkey from creator & invites.
+        ctx.isStealthMode = true
+        if case .success = coord.createGroup(named: "stealth-ops") {
+            let created = try #require(ctx.groupStore.groups.first(where: { $0.name == "stealth-ops" }))
+            #expect(created.creator?.nostrPubkeyHex == nil)
+        } else {
+            Issue.record("Expected createGroup in Stealth Mode to succeed")
+        }
+    }
+
+    @Test
+    func removalNoticeKey_cannotOverwriteRemainingMemberKeyAndNeverUsesUnverifiedNostrRoute() throws {
+        let (context, coordinator, _) = try makeJoinedGroup()
+
+        // Remaining member receives an admin-signed removal-notice payload containing themselves
+        // with `GroupStatePayload.removalNoticeKey` (0xFF...FF) at epoch+1 -> MUST be dropped!
+        let remainingRemovalNotice = try creatorState(
+            epoch: joinedEpoch + 1,
+            members: [creator.member, me.member],
+            key: GroupStatePayload.removalNoticeKey
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: remainingRemovalNotice)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+
+        // GroupStore.upsert also rejects `removalNoticeKey` directly.
+        let dummyGroup = try #require(context.groupStore.group(withID: groupID))
+        #expect(!context.groupStore.upsert(dummyGroup, key: GroupStatePayload.removalNoticeKey))
+
+        // Real removed member still tears down cleanly when receiving `removalNoticeKey` without themselves.
+        let actualRemoval = try creatorState(
+            epoch: joinedEpoch + 1,
+            members: [creator.member, member.member],
+            key: GroupStatePayload.removalNoticeKey
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: actualRemoval)
+        #expect(context.groupStore.group(withID: groupID) == nil)
+    }
+
+    @Test
+    func coAdminCannotSubstituteAnotherMembersSigningKeyAcrossStateUpdates() throws {
+        let coAdmin = TestIdentity(seed: 0xAA, nickname: "co-admin")
+        let victimAdmin = TestIdentity(seed: 0xBB, nickname: "victim-admin")
+        let attackerSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        ctx.fingerprintsByPeerID[coAdmin.peerID] = coAdmin.fingerprint
+
+        let initialGroup = BitchatGroup(
+            groupID: groupID,
+            name: "crew",
+            epoch: joinedEpoch,
+            members: [creator.member, coAdmin.member, victimAdmin.member, me.member],
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: [creator.fingerprint, coAdmin.fingerprint, victimAdmin.fingerprint]
+        )
+        let initialPayload = try #require(
+            GroupStatePayload.makeSigned(group: initialGroup, key: groupKey, signerFingerprint: creator.fingerprint, sign: creator.sign)?.encode()
+        )
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: initialPayload)
+        #expect(ctx.groupStore.group(withID: groupID)?.members.first(where: { $0.fingerprint == victimAdmin.fingerprint })?.signingKey == victimAdmin.member.signingKey)
+
+        // Rogue co-admin attempts to replace victimAdmin's Ed25519 signing key at epoch+1.
+        let hijackedVictim = GroupMember(
+            fingerprint: victimAdmin.fingerprint,
+            signingKey: attackerSigningKey,
+            nickname: victimAdmin.nickname
+        )
+        let rotatedKey = Data(repeating: 0x77, count: BitchatGroup.keyLength)
+        let tamperedGroup = BitchatGroup(
+            groupID: groupID,
+            name: "crew",
+            epoch: joinedEpoch + 1,
+            members: [creator.member, coAdmin.member, hijackedVictim, me.member],
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: [creator.fingerprint, coAdmin.fingerprint, victimAdmin.fingerprint]
+        )
+        let tamperedPayload = try #require(
+            GroupStatePayload.makeSigned(group: tamperedGroup, key: rotatedKey, signerFingerprint: coAdmin.fingerprint, sign: coAdmin.sign)?.encode()
+        )
+        coord.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: tamperedPayload)
+
+        // Update MUST be dropped; epoch, key, and victimAdmin's signing key remain unchanged.
+        let stored = try #require(ctx.groupStore.group(withID: groupID))
+        #expect(stored.epoch == joinedEpoch)
+        #expect(ctx.groupStore.key(forGroupID: groupID) == groupKey)
+        #expect(stored.members.first(where: { $0.fingerprint == victimAdmin.fingerprint })?.signingKey == victimAdmin.member.signingKey)
+
+        // Direct GroupStore.upsert also refuses mutated member signing keys.
+        #expect(!ctx.groupStore.upsert(tamperedGroup, key: rotatedKey))
+    }
 }

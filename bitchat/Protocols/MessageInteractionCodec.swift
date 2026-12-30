@@ -387,7 +387,8 @@ enum MessageInteractionCodec {
         guard !targetShortID.isEmpty,
               targetShortID.count <= 16,
               !emoji.isEmpty,
-              emoji.count <= 4 else {
+              emoji.count <= 4,
+              emoji.utf8.count <= 32 else {
             return nil
         }
         return ParsedReaction(targetShortID: targetShortID, emoji: emoji)

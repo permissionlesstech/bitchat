@@ -132,6 +132,8 @@ final class CashuWalletStore {
         var proofs: [StoredCashuProof]
         /// mintURL -> keysetID -> amount -> 66-hex compressed pubkey
         var cachedKeysets: [String: [String: [Int: String]]]
+        /// mintURL -> keysetID -> lowercased currency unit (e.g. "sat", "usd")
+        var cachedKeysetUnits: [String: [String: String]]
         /// mintURL -> keysetID -> NUT-02 input_fee_ppk
         var cachedKeysetFees: [String: [String: Int]]
         var transactions: [CashuWalletTransaction]
@@ -146,6 +148,7 @@ final class CashuWalletStore {
             version: Int = currentVersion,
             proofs: [StoredCashuProof] = [],
             cachedKeysets: [String: [String: [Int: String]]] = [:],
+            cachedKeysetUnits: [String: [String: String]] = [:],
             cachedKeysetFees: [String: [String: Int]] = [:],
             transactions: [CashuWalletTransaction] = [],
             pendingSwaps: [PendingSwapIntent] = [],
@@ -155,6 +158,7 @@ final class CashuWalletStore {
             self.version = version
             self.proofs = proofs
             self.cachedKeysets = cachedKeysets
+            self.cachedKeysetUnits = cachedKeysetUnits
             self.cachedKeysetFees = cachedKeysetFees
             self.transactions = transactions
             self.pendingSwaps = pendingSwaps
@@ -163,7 +167,7 @@ final class CashuWalletStore {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case version, proofs, cachedKeysets, cachedKeysetFees, transactions, pendingSwaps, claimedInputProofIDs
+            case version, proofs, cachedKeysets, cachedKeysetUnits, cachedKeysetFees, transactions, pendingSwaps, claimedInputProofIDs
             case trustedMintURLs
         }
 
@@ -172,6 +176,7 @@ final class CashuWalletStore {
             version = try c.decode(Int.self, forKey: .version)
             proofs = try c.decode([StoredCashuProof].self, forKey: .proofs)
             cachedKeysets = try c.decode([String: [String: [Int: String]]].self, forKey: .cachedKeysets)
+            cachedKeysetUnits = try c.decodeIfPresent([String: [String: String]].self, forKey: .cachedKeysetUnits) ?? [:]
             cachedKeysetFees = try c.decodeIfPresent([String: [String: Int]].self, forKey: .cachedKeysetFees) ?? [:]
             transactions = try c.decode([CashuWalletTransaction].self, forKey: .transactions)
             pendingSwaps = try c.decodeIfPresent([PendingSwapIntent].self, forKey: .pendingSwaps) ?? []
@@ -226,6 +231,7 @@ final class CashuWalletStore {
     var lastSyncError: String?
 
     @ObservationIgnored var cachedKeysets: [String: [String: [Int: String]]] = [:]
+    @ObservationIgnored var cachedKeysetUnits: [String: [String: String]] = [:]
     @ObservationIgnored var cachedKeysetFees: [String: [String: Int]] = [:]
     /// Canonical mint URLs explicitly approved by the user for mint contact.
     @ObservationIgnored var trustedMintURLs: Set<String> = []
@@ -538,12 +544,15 @@ final class CashuWalletStore {
         return allProofsStored
     }
 
-    /// Pre-caches a mint's keyset public keys for offline NUT-12 DLEQ verification and NUT-03 swaps.
-    func cacheKeyset(mintURL: String, keysetID: String, keys: [Int: String]) {
+    /// Pre-caches a mint's keyset public keys (and currency unit) for offline NUT-12 DLEQ verification and NUT-03 swaps.
+    func cacheKeyset(mintURL: String, keysetID: String, keys: [Int: String], unit: String = "sat") {
         _ = reloadIfNeeded()
         guard !loadUnavailable else { return }
         let canonicalMint = CashuProtocol.canonicalMintURL(mintURL)
         cachedKeysets[canonicalMint, default: [:]][keysetID] = keys
+        if let normalizedUnit = unit.trimmedOrNilIfEmpty?.lowercased() {
+            cachedKeysetUnits[canonicalMint, default: [:]][keysetID] = normalizedUnit
+        }
         persistToDisk()
     }
 
@@ -561,6 +570,7 @@ final class CashuWalletStore {
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
         swapRecoveryBackoff.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
+        cachedKeysetUnits.removeAll(keepingCapacity: false)
         cachedKeysetFees.removeAll(keepingCapacity: false)
         trustedMintURLs.removeAll(keepingCapacity: false)
         cachedKnownProofIDs.removeAll(keepingCapacity: false)

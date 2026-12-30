@@ -258,8 +258,20 @@ final class MessageReactionSummaryCache {
                 return
             }
         } else {
+            let existingByEmoji = actorsByTargetAndEmoji[targetMessageID]
+            let existingActors = existingByEmoji?[parsed.emoji]
+            let isNewEmoji = existingActors == nil
+            if isNewEmoji, !isMe, (existingByEmoji?.count ?? 0) >= 32 {
+                return
+            }
+            if !isMe,
+               let existingActors,
+               !existingActors.contains(actorKey),
+               existingActors.count >= 500 {
+                return
+            }
             actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].insert(actorKey)
-            if emojiOrderByTarget[targetMessageID]?.contains(parsed.emoji) != true {
+            if isNewEmoji {
                 emojiOrderByTarget[targetMessageID, default: []].append(parsed.emoji)
             }
         }

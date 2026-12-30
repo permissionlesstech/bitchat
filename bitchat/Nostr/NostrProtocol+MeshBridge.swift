@@ -742,6 +742,30 @@ extension NostrProtocol {
         guard trimmed.count == 1, trimmed.utf8.count <= 16 else {
             return nil
         }
+        // Reject combining diacriticals/marks stacked onto emojis (which would let
+        // a spammer mint millions of visually identical distinct reaction keys),
+        // while keeping at most one U+FE0F (emoji variation selector-16 for `❤️`)
+        // and one U+20E3 (combining enclosing keycap for `1️⃣`/`#️⃣`).
+        var variationSelectorCount = 0
+        var keycapMarkCount = 0
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value == 0xFE0F {
+                variationSelectorCount += 1
+                if variationSelectorCount > 1 { return nil }
+                continue
+            }
+            if scalar.value == 0x20E3 {
+                keycapMarkCount += 1
+                if keycapMarkCount > 1 { return nil }
+                continue
+            }
+            let category = scalar.properties.generalCategory
+            if category == .nonspacingMark
+                || category == .enclosingMark
+                || category == .spacingMark {
+                return nil
+            }
+        }
         let hasEmojiScalar = trimmed.unicodeScalars.contains { scalar in
             scalar.properties.isEmojiPresentation
                 || (scalar.properties.isEmoji && !scalar.isASCII)
