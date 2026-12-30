@@ -94,9 +94,28 @@ struct NostrProtocol {
     }
 
     /// Bound work before Base64-decoding either encrypted layer of an inbound
-    /// private envelope, and before parsing each decrypted nested JSON layer.
-    /// NIP-44 v2 maximum valid base64 ciphertext length is 87,472 bytes (65,535B plaintext).
+    /// NIP-44 v2 private envelope, and before parsing each decrypted nested JSON
+    /// layer. NIP-44 v2 maximum valid base64 ciphertext length is 87,472 bytes
+    /// (65,535B plaintext).
     static let maximumPrivateEnvelopeCiphertextBytes = 87_472
+
+    /// Bound for bitchat legacy `v2:` private envelopes, which have no NIP-44
+    /// length limit. The largest valid `GroupMessageEnvelope` (65,535B TLV
+    /// ciphertext, 65,583B total with `silentTelemetry`) expands to 156,633B
+    /// after `BitchatPacket` v2 (no signature or route), `bitchat1:`, `v2:`
+    /// seal (64-char rumor id), and `v2:` wrap encoding; 192 KiB leaves
+    /// ~39 KiB of headroom while keeping this crypto bound decoupled from
+    /// transport frame limits.
+    static let maximumLegacyEnvelopeCiphertextBytes = 192 * 1024
+
+    private static func maximumCiphertextBytes(for format: EnvelopeFormat) -> Int {
+        switch format {
+        case .legacyV2:
+            return maximumLegacyEnvelopeCiphertextBytes
+        case .nip44v2:
+            return maximumPrivateEnvelopeCiphertextBytes
+        }
+    }
 
     /// Create a BitChat private envelope for relay transport (outer kind 1059).
     static func createPrivateMessage(
@@ -309,11 +328,11 @@ struct NostrProtocol {
         let expectedCacheGeneration = sharedKeyCacheGeneration ?? sharedKeyCache.currentGeneration()
 
         // 0. Validate the untrusted outer envelope before any decryption work.
-        guard giftWrap.content.utf8.count <= maximumPrivateEnvelopeCiphertextBytes else {
+        let outerFormat: EnvelopeFormat = giftWrap.content.hasPrefix("v2:") ? .legacyV2 : .nip44v2
+        guard giftWrap.content.utf8.count <= maximumCiphertextBytes(for: outerFormat) else {
             SecureLogger.error("❌ Rejecting DM: oversized outer envelope ciphertext", category: .nostr)
             throw NostrError.invalidCiphertext
         }
-        let outerFormat: EnvelopeFormat = giftWrap.content.hasPrefix("v2:") ? .legacyV2 : .nip44v2
         guard giftWrap.kind == EventKind.giftWrap.rawValue,
               isGiftWrapAddressed(giftWrap, to: recipientIdentity.publicKeyHex),
               (outerSignatureAlreadyVerified || giftWrap.isValidSignature()) else {
@@ -699,7 +718,7 @@ struct NostrProtocol {
             plaintext = Data(decrypted.utf8)
         }
         defer { zeroize(&plaintext) }
-        return try decodeInnerNostrEvent(from: plaintext)
+        return try decodeInnerNostrEvent(from: plaintext, format: format)
     }
 
     private static func openSeal(
@@ -732,7 +751,7 @@ struct NostrProtocol {
             plaintext = Data(decrypted.utf8)
         }
         defer { zeroize(&plaintext) }
-        return try decodeInnerNostrEvent(from: plaintext)
+        return try decodeInnerNostrEvent(from: plaintext, format: format)
     }
 
     private static let innerEventDecoder = JSONDecoder()
@@ -747,8 +766,8 @@ struct NostrProtocol {
         let sig: String?
     }
 
-    private static func decodeInnerNostrEvent(from plaintext: Data) throws -> NostrEvent {
-        guard plaintext.count <= maximumPrivateEnvelopeCiphertextBytes else {
+    private static func decodeInnerNostrEvent(from plaintext: Data, format: EnvelopeFormat) throws -> NostrEvent {
+        guard plaintext.count <= maximumCiphertextBytes(for: format) else {
             throw NostrError.invalidCiphertext
         }
         // Authenticate UTF-8 validity matching legacy `String(data:encoding:.utf8)` behavior.
@@ -1052,7 +1071,7 @@ struct NostrProtocol {
     ) throws -> Data {
         // Expect BitChat's historical `v2:` private-envelope framing, and
         // bound work before Base64 decoding attacker-sized input.
-        guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
+        guard ciphertext.utf8.count <= maximumLegacyEnvelopeCiphertextBytes,
               ciphertext.hasPrefix("v2:") else {
             throw NostrError.invalidCiphertext
         }

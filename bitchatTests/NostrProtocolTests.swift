@@ -230,23 +230,84 @@ struct NostrProtocolTests {
         let oversizedContent = "v2:"
             + String(
                 repeating: "A",
-                count: NostrProtocol.maximumPrivateEnvelopeCiphertextBytes
+                count: NostrProtocol.maximumLegacyEnvelopeCiphertextBytes - 2
             )
-        let event = NostrEvent(
-            pubkey: wrapper.publicKeyHex,
-            createdAt: Date(),
-            kind: .giftWrap,
-            tags: [["p", recipient.publicKeyHex]],
-            content: oversizedContent
-        )
-        let signed = try event.sign(with: wrapper.schnorrSigningKey())
+        let oversizedNIP44 = "Ag"
+            + String(
+                repeating: "A",
+                count: NostrProtocol.maximumPrivateEnvelopeCiphertextBytes - 1
+            )
+        let unicodePrefix = "v2:\u{0301}"
+            + String(
+                repeating: "A",
+                count: NostrProtocol.maximumPrivateEnvelopeCiphertextBytes - 4
+            )
+        #expect(oversizedContent.utf8.count == NostrProtocol.maximumLegacyEnvelopeCiphertextBytes + 1)
+        #expect(oversizedNIP44.utf8.count == NostrProtocol.maximumPrivateEnvelopeCiphertextBytes + 1)
+        #expect(unicodePrefix.utf8.count == NostrProtocol.maximumPrivateEnvelopeCiphertextBytes + 1)
+        #expect(!unicodePrefix.hasPrefix("v2:"))
 
-        expectInvalidCiphertext {
-            _ = try NostrProtocol.decryptPrivateMessage(
-                giftWrap: signed,
-                recipientIdentity: recipient
+        for content in [oversizedContent, oversizedNIP44, unicodePrefix] {
+            let event = NostrEvent(
+                pubkey: wrapper.publicKeyHex,
+                createdAt: Date(),
+                kind: .giftWrap,
+                tags: [["p", recipient.publicKeyHex]],
+                content: content
             )
+
+            expectInvalidCiphertext {
+                _ = try NostrProtocol.decryptPrivateMessage(
+                    giftWrap: event,
+                    recipientIdentity: recipient
+                )
+            }
         }
+    }
+
+    @Test func decryptAcceptsMaxSizeLegacyGroupMessageEnvelope() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let maxCiphertext = Data((0..<Int(UInt16.max)).map { UInt8(truncatingIfNeeded: $0) })
+        let groupEnvelope = try GroupMessageEnvelope(
+            groupID: Data(repeating: 0x11, count: BitchatGroup.groupIDLength),
+            epoch: 1,
+            nonce: Data(repeating: 0x22, count: 12),
+            ciphertext: maxCiphertext,
+            isSilentTelemetry: true
+        ).encode()
+        #expect(groupEnvelope.count == 65_583)
+
+        let packet = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data(repeating: 0x33, count: 8),
+            recipientID: Data(repeating: 0x44, count: 8),
+            timestamp: 1_750_000_000_000,
+            payload: groupEnvelope,
+            signature: nil,
+            ttl: 7,
+            version: 2
+        )
+        let packetBytes = try #require(packet.toBinaryData(padding: false))
+        let embedded = "bitchat1:" + Base64URLCoding.encode(packetBytes)
+        let giftWrap = try NostrProtocol.createPrivateMessageWithInnerTagsForTesting(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            innerMessageTags: [["p", recipient.publicKeyHex]]
+        )
+        let outerBytes = giftWrap.content.utf8.count
+        #expect(giftWrap.content.hasPrefix("v2:"))
+        #expect(outerBytes > NostrProtocol.maximumPrivateEnvelopeCiphertextBytes)
+        #expect(outerBytes <= NostrProtocol.maximumLegacyEnvelopeCiphertextBytes)
+
+        let decrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: giftWrap,
+            recipientIdentity: recipient
+        )
+        #expect(decrypted.format == .legacyV2)
+        #expect(decrypted.senderPubkey == sender.publicKeyHex)
+        #expect(decrypted.content == embedded)
     }
 
     @Test func decryptDoesNotMisinterpretStandardNIP44Payload() throws {

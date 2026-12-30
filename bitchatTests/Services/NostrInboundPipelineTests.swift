@@ -52,6 +52,44 @@ struct NostrInboundPipelineTests {
         #expect(ctx.standardNIP17Messages.count == 1)
     }
 
+    @Test("Oversized legacy v2: group message delivers without tombstoning")
+    func oversizedLegacyGroupMessageDeliversWithoutTombstoning() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.bitchatNIP44v2, forPubkeyHex: sender.publicKeyHex)
+        let pipeline = NostrInboundPipeline(
+            context: ctx,
+            presence: GeoPresenceTracker(context: ctx),
+            peerInteropStore: interopStore
+        )
+
+        let groupPayload = Data((0..<48_000).map { UInt8(truncatingIfNeeded: $0) })
+        let embedded = try #require(
+            NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+                payload: groupPayload,
+                recipientPeerID: PeerID(nostr_: recipient.publicKeyHex),
+                senderPeerID: PeerID(nostr_: sender.publicKeyHex)
+            )
+        )
+        let giftWrap = try NostrProtocol.createPrivateMessageWithInnerTagsForTesting(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            innerMessageTags: [["p", recipient.publicKeyHex]]
+        )
+        #expect(giftWrap.content.hasPrefix("v2:"))
+        #expect(giftWrap.content.utf8.count > NostrProtocol.maximumPrivateEnvelopeCiphertextBytes)
+
+        await pipeline.processNostrMessage(giftWrap)
+
+        #expect(ctx.groupMessages.count == 1)
+        #expect(ctx.groupMessages.first?.0 == groupPayload)
+        #expect(ctx.processedEventIDs.contains(giftWrap.id))
+        #expect(interopStore.mode(forPubkeyHex: sender.publicKeyHex) == .bitchatLegacyV2)
+    }
+
     @Test("Standard NIP-17 self-copy restores peer route, originalMessageID, and wire mode hint")
     func standardNIP17SelfCopyRestoresTargetPeerAndOriginalID() async throws {
         let me = try NostrIdentity.generate()
