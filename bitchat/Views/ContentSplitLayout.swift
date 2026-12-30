@@ -22,17 +22,56 @@ struct ContentSplitLayout: Equatable {
     static let fallbackGapWidth: CGFloat = 40
     /// Two-column gap on wide iPad and macOS windows (no physical hinge).
     static let desktopGapWidth: CGFloat = 12
-    /// Upper bound on the master leading column on wide iPad and macOS windows
-    /// so ultra-wide canvases give extra horizontal space to the active
+    /// Upper bound on the master leading column on wide macOS windows so
+    /// ultra-wide canvases give extra horizontal space to the active
     /// conversation, globe, or feed pane.
     static let maximumDesktopLeadingWidth: CGFloat = 440
+    /// Minimum iPad canvas width before engaging side-by-side two-column mode.
+    /// Portrait iPad mini (744pt), iPad Air / 10th gen (820pt), and 11" iPad
+    /// Pro (834pt) stay in a spacious single-column layout instead of squeezing
+    /// a 340pt column narrower than an iPhone, while 13" iPad portrait (1024pt)
+    /// and all iPad landscapes (1080–1366pt) render side-by-side panes.
+    static let minimumPadSplitWidth: CGFloat = 900
+    /// Minimum leading column width on iPad split layouts so top-bar chrome,
+    /// the composer placeholder, and Places cards never truncate or clip.
+    static let minimumPadLeadingWidth: CGFloat = 410
+    /// Minimum trailing column width on iPad split layouts.
+    static let minimumPadTrailingWidth: CGFloat = 420
+    /// Upper bound on the leading column on wide iPad landscapes.
+    static let maximumPadLeadingWidth: CGFloat = 460
 
     let leadingWidth: CGFloat
     let gapWidth: CGFloat
     let trailingWidth: CGFloat
 
-    /// Resolves a native master-detail two-column layout for wide iPad and
-    /// macOS windows, collapsing to `nil` (single-column) when narrower than
+    /// Resolves a native two-column layout for wide iPad canvases, keeping
+    /// portrait 744–834pt iPads and narrow multitasking windows in single-column
+    /// mode while giving landscape iPads and 13" portrait iPads generous panes.
+    static func resolvePad(
+        width: CGFloat,
+        height: CGFloat
+    ) -> ContentSplitLayout? {
+        guard width >= minimumPadSplitWidth, height > 0 else { return nil }
+        let usableWidth = width - desktopGapWidth
+        let preferredLeading = floor(width * 0.40)
+        let leadingWidth = min(
+            max(preferredLeading, minimumPadLeadingWidth),
+            min(maximumPadLeadingWidth, usableWidth - minimumPadTrailingWidth)
+        )
+        let trailingWidth = usableWidth - leadingWidth
+        guard leadingWidth >= minimumPadLeadingWidth,
+              trailingWidth >= minimumPadTrailingWidth else {
+            return nil
+        }
+        return ContentSplitLayout(
+            leadingWidth: leadingWidth,
+            gapWidth: desktopGapWidth,
+            trailingWidth: trailingWidth
+        )
+    }
+
+    /// Resolves a native master-detail two-column layout for wide desktop
+    /// (macOS) windows, collapsing to `nil` (single-column) when narrower than
     /// two `minimumColumnWidth` panes plus `desktopGapWidth`.
     static func resolveDesktop(
         width: CGFloat,
@@ -68,8 +107,8 @@ struct ContentSplitLayout: Equatable {
     ///   - leadingInset: Layout-leading safe-area inset.
     ///   - trailingInset: Layout-trailing safe-area inset.
     ///   - isRightToLeft: Whether `layoutDirection == .rightToLeft`.
-    ///   - isPad: Whether the host device idiom is `.pad` (uses master-detail
-    ///     proportions with no hinge gap in both portrait and landscape).
+    ///   - isPad: Whether the host device idiom is `.pad` (uses `resolvePad`
+    ///     with no hinge gap and spacious column floors).
     ///   - division: The hinge's `ReservedRegion(.division)` frame in the
     ///     geometry proxy's physical left-to-right coordinate space, if any.
     static func resolve(
@@ -97,7 +136,7 @@ struct ContentSplitLayout: Equatable {
             leadingWidth = isRightToLeft ? physicalRight : physicalLeft
             trailingWidth = isRightToLeft ? physicalLeft : physicalRight
         } else if isPad {
-            return resolveDesktop(width: width, height: height)
+            return resolvePad(width: width, height: height)
         } else {
             // Without a reported division region, only split landscape/wide
             // canvases (e.g. Duo book orientation 951x669) so tall portrait
