@@ -354,7 +354,7 @@ struct CashuWalletSheetView: View {
                         Image(systemName: tx.direction == .sent ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                             .foregroundColor(tx.direction == .sent ? palette.accentBlue : palette.accent)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: "\(tx.direction == .sent ? "-" : "+")\(tx.amount) \(tx.unit) · \(tx.mintHost)")
+                            Text(verbatim: "\(tx.direction == .sent ? "-" : "+")\(tx.displayAmount) \(tx.unit) · \(tx.mintHost)")
                                 .strikethrough(status == .notReceived)
                                 .bitchatFont(size: 12, weight: .semibold)
                                 .foregroundColor(status == .pending || status == .notReceived ? palette.secondary : palette.primary)

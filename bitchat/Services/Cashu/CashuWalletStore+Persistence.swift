@@ -89,6 +89,9 @@ extension CashuWalletStore {
             }
         }
 
+        var seenFingerprints = Set<String>()
+        let claimedFingerprints = raw.claimedInputFingerprints.filter { seenFingerprints.insert($0).inserted }
+
         var seenTrustedMints = Set<String>()
         var normalizedTrustedMints: [String] = []
         normalizedTrustedMints.reserveCapacity(raw.trustedMintURLs.count)
@@ -108,6 +111,7 @@ extension CashuWalletStore {
             transactions: raw.transactions,
             pendingSwaps: raw.pendingSwaps,
             claimedInputProofIDs: normalizedClaimedIDs,
+            claimedInputFingerprints: claimedFingerprints,
             trustedMintURLs: normalizedTrustedMints
         )
     }
@@ -180,6 +184,7 @@ extension CashuWalletStore {
             self.transactions = persistMetadata ? snapshot.transactions : []
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
+            self.claimedInputFingerprints = snapshot.claimedInputFingerprints
             self.trustedMintURLs = Set(snapshot.trustedMintURLs)
             self.loadUnavailable = false
             self.canRetryProtectedLoad = false
@@ -218,6 +223,7 @@ extension CashuWalletStore {
             transactions: persistedTransactions,
             pendingSwaps: pendingSwaps,
             claimedInputProofIDs: claimedInputProofIDs,
+            claimedInputFingerprints: claimedInputFingerprints,
             trustedMintURLs: trustedMintURLs.sorted()
         )
         do {
