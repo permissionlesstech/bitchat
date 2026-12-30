@@ -370,7 +370,7 @@ final class PrivateConversationModel {
         } ?? false
         let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
         if didIdentityChange {
-            chatViewModel.commandProcessor.cancelInFlightPayTasks()
+            chatViewModel.commandProcessor.invalidateInFlightPays()
             chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.mediaTransferCoordinator.resetForPanic()
@@ -732,6 +732,7 @@ final class PrivateConversationModel {
     }
 
     func clearHistory(for peerID: PeerID) {
+        chatViewModel.discardQueuedDMs(chatViewModel.privateMessages(for: peerID), to: peerID)
         conversations.clear(.directPeer(peerID))
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         settingsRevision &+= 1

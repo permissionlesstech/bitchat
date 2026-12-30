@@ -213,18 +213,22 @@ final class EncryptedHistoryStore {
     /// holds in-memory messages (whose latest preview appears in the Chats inbox).
     /// Also `true` while persisted timers are not loaded yet: until then every
     /// timer reads `.off`, so this fails closed.
-    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+    func hasActiveEphemeralChat(
+        in conversations: ConversationStore,
+        effectiveTimer: ((PeerID) -> DisappearingTimer)? = nil
+    ) -> Bool {
         if hasPendingTimerLoad {
             return true
         }
         if let selected = conversations.selectedPrivatePeerID,
-           timer(for: selected) == .ephemeral {
+           (effectiveTimer?(selected) ?? timer(for: selected)) == .ephemeral {
             return true
         }
         for (id, conversation) in conversations.conversationsByID {
             guard !conversation.messages.isEmpty,
                   case .direct(let handle) = id else { continue }
-            if timer(for: handle.routingPeerID) == .ephemeral {
+            let peerID = handle.routingPeerID
+            if (effectiveTimer?(peerID) ?? timer(for: peerID)) == .ephemeral {
                 return true
             }
         }
@@ -365,7 +369,14 @@ final class EncryptedHistoryStore {
             return nil
         }
 
-        guard let key = resolveExistingKey() else {
+        let key: SymmetricKey
+        switch resolveExistingKey() {
+        case .available(let existing):
+            key = existing
+        case .missing:
+            discardHistoryWithLostKey()
+            return nil
+        case .unavailable:
             loadUnavailable = true
             return nil
         }
@@ -409,6 +420,7 @@ final class EncryptedHistoryStore {
                 case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], [BitchatMessage], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
+                case keyLost
                 case failed
             }
 
@@ -418,20 +430,19 @@ final class EncryptedHistoryStore {
                 case .success(nil):
                     return .empty
                 case .success(let sealedBytes?):
-                    let resolvedKey: SymmetricKey?
+                    let key: SymmetricKey
                     if let existingCachedKey {
-                        resolvedKey = existingCachedKey
+                        key = existingCachedKey
                     } else {
                         switch SealedFileStore.lookupExistingKey(in: keychainRef, key: Self.encryptionKeyName) {
-                        case .available(let key):
-                            resolvedKey = key
+                        case .available(let existing):
+                            key = existing
                         case .missing:
-                            resolvedKey = nil
+                            return .keyLost
                         case .unavailable:
                             return .keyUnavailable
                         }
                     }
-                    guard let key = resolvedKey else { return .failed }
                     do {
                         let decoded = try sealed.openJSON(Snapshot.self, from: sealedBytes, using: key)
                             .movingLocationThreadsToGeohashKeys()
@@ -513,6 +524,12 @@ final class EncryptedHistoryStore {
                     self.isLoadInFlight = false
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
+                case .keyLost:
+                    self.discardHistoryWithLostKey()
+                    self.isLoadInFlight = false
+                    runWithTestCacheScope {
+                        completion(nil, true)
+                    }
                 case .failed:
                     self.loadUnavailable = true
                     self.isLoadInFlight = false
@@ -572,6 +589,15 @@ final class EncryptedHistoryStore {
                 self.persistSnapshot(merged, synchronous: false)
             }
         }
+    }
+
+    /// Without its key the file can never be opened again, so keeping it would
+    /// only block every later save. Files that fail to decrypt with a present
+    /// key are kept.
+    private func discardHistoryWithLostKey() {
+        SecureLogger.warning("Private history key is gone; removing the unreadable file and starting clean", category: .security)
+        clearDiskFileOnly()
+        loadUnavailable = false
     }
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
@@ -649,6 +675,7 @@ final class EncryptedHistoryStore {
         scopedReadReceipts: Set<ScopedReadReceipt> = [],
         scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
         pendingPushHandoffAckIDs: Set<String> = [],
+        effectiveTimer: ((PeerID) -> DisappearingTimer)? = nil,
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -669,6 +696,7 @@ final class EncryptedHistoryStore {
                     scopedReadReceipts: scopedReadReceipts,
                     scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                     pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                    effectiveTimer: effectiveTimer,
                     now: now
                 )
             }
@@ -695,6 +723,7 @@ final class EncryptedHistoryStore {
                         scopedReadReceipts: scopedReadReceipts,
                         scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                         pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                        effectiveTimer: effectiveTimer,
                         now: now
                     )
                 }
@@ -712,6 +741,7 @@ final class EncryptedHistoryStore {
                 scopedReadReceipts: scopedReadReceipts,
                 scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                 pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                effectiveTimer: effectiveTimer,
                 now: now
             )
             let merged = Self.mergeSnapshots(disk: diskSnapshot, live: liveSnapshot, timers: timers, now: now)
@@ -730,6 +760,7 @@ final class EncryptedHistoryStore {
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: effectiveTimer,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
