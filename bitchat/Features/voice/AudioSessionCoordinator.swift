@@ -262,6 +262,9 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Calling `setActive(true)` in the background fails with `'!pri'` (561015905),
     /// and calling `setActive(false)` conflicts with PushToTalk's session lifecycle.
     private var externallyManaged = false
+    /// True after `prepareForExternalActivation` until PushToTalk activates or
+    /// cancels. Playback release in that window must not call `setActive(false)`.
+    private var pendingExternalActivation = false
     #endif
     /// Written once in init, read in deinit — never touched concurrently.
     private var observers: [NSObjectProtocol] = []
@@ -362,9 +365,11 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         // Only a live holder or an active Push to Talk session may keep the
         // capture category. `prepareForExternalActivation` sets it in advance,
         // and playback must not inherit it when no transmission followed.
-        var captureInUse = !holders.isEmpty
+        let captureInUse: Bool
         #if os(iOS)
-        captureInUse = captureInUse || externallyManaged
+        captureInUse = !holders.isEmpty || externallyManaged
+        #else
+        captureInUse = !holders.isEmpty
         #endif
         let keepsCapture = captureInUse && currentCategory == .playAndRecord
         let target: Category = (use == .capture || keepsCapture) ? .playAndRecord : .playback
@@ -400,8 +405,10 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         guard holders.removeValue(forKey: id) != nil else { return }
         guard holders.isEmpty else { return }
         #if os(iOS)
-        if externallyManaged {
+        if externallyManaged || pendingExternalActivation {
             // iOS PushToTalk owns deactivation and will call didDeactivateAudioSession.
+            // `prepareForExternalActivation` runs before `didActivate`, so a
+            // playback holder that stops in that window must not deactivate.
             return
         }
         #endif
@@ -444,6 +451,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
             #if os(iOS)
             self.externallyManaged = false
+            self.pendingExternalActivation = false
             #endif
             self.sessionActive = false
             return self.holders.values.compactMap { $0.token?.record(.interrupted) }
@@ -493,6 +501,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
             return []
         }
+        self.pendingExternalActivation = true
         return replacesPlayback
             ? holders.values.compactMap { $0.token?.record(.categoryEscalated) }
             : []
@@ -503,6 +512,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// skips `setActive(false)` until `handleExternalDeactivation()` runs.
     func handleExternalActivation() {
         queue.sync {
+            self.pendingExternalActivation = false
             self.externallyManaged = true
             self.sessionActive = true
             if self.holders.isEmpty, self.currentCategory != .playAndRecord {
@@ -520,12 +530,30 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// external ownership and interrupts any remaining holders.
     func handleExternalDeactivation() async {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            self.pendingExternalActivation = false
             self.externallyManaged = false
             self.sessionActive = false
             self.currentCategory = nil
             return self.holders.values.compactMap { $0.token?.record(.interrupted) }
         }
         await deliver(tickets)
+    }
+
+    /// PushToTalk never activated after `prepareForExternalActivation`. Drop
+    /// the pending latch and deactivate if nothing else holds the session.
+    func cancelPendingExternalActivation() {
+        queue.sync {
+            guard self.pendingExternalActivation, !self.externallyManaged else { return }
+            self.pendingExternalActivation = false
+            guard self.holders.isEmpty, self.sessionActive else { return }
+            self.currentCategory = nil
+            self.sessionActive = false
+            do {
+                try self.session.setActive(false, notifyOthersOnDeactivation: true)
+            } catch {
+                SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .voice)
+            }
+        }
     }
     #endif
 
@@ -547,6 +575,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
             #if os(iOS)
             self.externallyManaged = false
+            self.pendingExternalActivation = false
             #endif
             self.sessionActive = false
             self.currentCategory = nil
