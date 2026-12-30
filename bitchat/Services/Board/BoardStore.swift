@@ -52,7 +52,9 @@ final class BoardStore: @unchecked Sendable {
     }
 
     private struct EntryKey: Hashable {
+        // periphery:ignore - read only via the synthesized Hashable
         let postID: Data
+        // periphery:ignore - read only via the synthesized Hashable
         let authorSigningKey: Data
 
         init(_ post: BoardPostPacket) {

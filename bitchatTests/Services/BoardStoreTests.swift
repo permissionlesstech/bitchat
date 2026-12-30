@@ -620,34 +620,24 @@ struct BoardStoreTests {
         let victim = Curve25519.Signing.PrivateKey()
         let collidingID = Data(repeating: 0xAB, count: BoardWireConstants.postIDLength)
 
-        var fillerAuthor = Curve25519.Signing.PrivateKey()
-        for index in 0..<(BoardStore.Limits.maxPosts - 1) {
-            if index % BoardStore.Limits.maxPostsPerAuthor == 0 {
-                fillerAuthor = Curve25519.Signing.PrivateKey()
-            }
-            let filler = try makePost(author: fillerAuthor, createdAt: baseMs + 20_000 + UInt64(index) * 10)
-            #expect(store.ingest(filler.wire, packet: filler.packet) == .accepted)
-        }
-
-        let attackerPost = try makePost(author: attacker, postID: collidingID, createdAt: baseMs)
+        let attackerPost = try makePost(author: attacker, postID: collidingID, createdAt: baseMs, lifetimeMs: 60 * 60 * 1000)
         #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
         await drainMainQueueTwice()
-        #expect(store.postsSnapshot.count == BoardStore.Limits.maxPosts)
-        #expect(store.postsSnapshot.last?.postID == collidingID)
-        #expect(store.postsSnapshot.last?.authorSigningKey == attacker.publicKey.rawRepresentation)
+        #expect(store.postsSnapshot.map(\.postID) == [collidingID])
+        #expect(store.postsSnapshot.first?.authorSigningKey == attacker.publicKey.rawRepresentation)
 
-        // Evicts attacker's oldest post at the tail slot and places victim's
-        // post with the same postID in that same slot.
-        let victimPost = try makePost(author: victim, postID: collidingID, createdAt: baseMs + 50_000)
+        // Advance past attackerPost's expiry so ingest prunes it and inserts
+        // victimPost with the same postID, leaving bare postIDs unchanged.
+        let laterDate = baseDate.addingTimeInterval(2 * 60 * 60)
+        clock.now = laterDate
+        let laterMs = UInt64(laterDate.timeIntervalSince1970 * 1000)
+        let victimPost = try makePost(author: victim, postID: collidingID, createdAt: laterMs)
         #expect(store.ingest(victimPost.wire, packet: victimPost.packet) == .accepted)
         await drainMainQueueTwice()
-        #expect(store.postsSnapshot.count == BoardStore.Limits.maxPosts)
-        #expect(store.postsSnapshot.contains {
-            $0.postID == collidingID && $0.authorSigningKey == victim.publicKey.rawRepresentation
-        })
-        #expect(!store.postsSnapshot.contains {
-            $0.postID == collidingID && $0.authorSigningKey == attacker.publicKey.rawRepresentation
-        })
+        #expect(store.postsSnapshot.count == 1)
+        #expect(store.postsSnapshot.first?.postID == collidingID)
+        #expect(store.postsSnapshot.first?.authorSigningKey == victim.publicKey.rawRepresentation)
+        #expect(!store.postsSnapshot.contains { $0.authorSigningKey == attacker.publicKey.rawRepresentation })
     }
 
     @Test @MainActor func immediatelyEvictedCollidingPostDoesNotFirePostArrivals() async throws {
