@@ -41,10 +41,58 @@ final class GlobeTouchSurface: UIView {
     private var lastTapTime: TimeInterval = 0
     private var lastTapPosition: CGPoint = .zero
 
+    private var lastScrollTranslationY: CGFloat = 0
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         backgroundColor = .clear
+
+        // Support iPad trackpad two-finger scroll and mouse wheel zoom without
+        // intercepting direct finger touches handled by touchesBegan/Moved/Ended.
+        let scrollRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handleScrollZoom(_:)))
+        scrollRecognizer.allowedTouchTypes = []
+        scrollRecognizer.allowedScrollTypesMask = [.continuous, .discrete]
+        addGestureRecognizer(scrollRecognizer)
+
+        // Support iPad trackpad two-finger pinch zoom.
+        let pinchRecognizer = UIPinchGestureRecognizer(target: self, action: #selector(handleIndirectPinch(_:)))
+        pinchRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        addGestureRecognizer(pinchRecognizer)
+    }
+
+    @objc private func handleScrollZoom(_ recognizer: UIPanGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            lastScrollTranslationY = 0
+            state?.cancelAnimations()
+        case .changed:
+            let y = recognizer.translation(in: self).y
+            let delta = y - lastScrollTranslationY
+            lastScrollTranslationY = y
+            if delta != 0 {
+                state?.zoomBy(Double(exp(delta * 0.008)))
+            }
+        case .ended, .cancelled, .failed:
+            lastScrollTranslationY = 0
+        default:
+            break
+        }
+    }
+
+    @objc private func handleIndirectPinch(_ recognizer: UIPinchGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            state?.cancelAnimations()
+        case .changed:
+            let scale = recognizer.scale
+            recognizer.scale = 1.0
+            if scale > 0, scale != 1.0 {
+                state?.zoomBy(Double(scale))
+            }
+        default:
+            break
+        }
     }
 
     required init?(coder: NSCoder) {

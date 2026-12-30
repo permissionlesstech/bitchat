@@ -181,7 +181,9 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(selectionChanges.value == 1)
         #expect(vm.conversations.selectedPrivatePeerID == stable)
         #expect(vm.disappearingTimer(for: stable) == .hours24)
-        #expect(vm.disappearingTimer(for: short) == .off)
+        #expect(vm.disappearingTimer(for: short) == .hours24)
+        #expect(vm.encryptedHistoryStore.timer(for: stable) == .hours24)
+        #expect(vm.encryptedHistoryStore.timer(for: short) == .off)
         #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })
         #expect(vm.conversations.conversationsByID[.directPeer(short)] == nil)
     }
@@ -1142,7 +1144,10 @@ struct ChatViewModelEncryptedHistoryTests {
                 try FileManager.default.createDirectory(at: corruptHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let rawCorruptBytes = Data("not-valid-chacha-ciphertext".utf8)
                 try rawCorruptBytes.write(to: corruptHistoryURL, options: .atomic)
-                let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(historyURL: corruptHistoryURL)
+                // The key is still there. Without it the file would be removed.
+                let corruptKeychain = MockKeychain()
+                #expect(corruptKeychain.saveIdentityKey(Data(repeating: 7, count: 32), forKey: "privateHistoryEncryptionKey"))
+                let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(keychain: corruptKeychain, historyURL: corruptHistoryURL)
                 defer { dCorrupt.removePersistentDomain(forName: sCorrupt) }
                 let settledCorrupt = await TestHelpers.waitUntil(
                     { !vmCorrupt.encryptedHistoryStore.isLoadInFlight },
@@ -1931,6 +1936,188 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
     }
 
+    @Test("markPrivateMessagesAsRead and pruneAllExpiredPrivateMessages resolve disappearing timer across unconsolidated peer aliases")
+    func disappearingTimerAppliesAcrossUnconsolidatedPeerAliasesBeforeReadReceipts() async throws {
+        let (vm, keychain, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let vmReady = await TestHelpers.waitUntil(
+            { !vm.encryptedHistoryStore.isLoadInFlight },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(vmReady)
+        let transport = try #require(vm.meshService as? MockTransport)
+
+        let noiseKey = Data(repeating: 0x33, count: 32)
+        let stablePeer = PeerID(hexData: noiseKey)
+        let shortPeer = stablePeer.toShort()
+        let nostrHex = String(repeating: "a", count: 64)
+        let nostrAlias = PeerID(nostr_: nostrHex)
+
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey,
+            nostrPubkey: nostrHex,
+            nickname: "Alice"
+        )
+        vm.registerNostrKeyMapping(nostrHex, for: nostrAlias)
+        transport.connectedPeers.insert(shortPeer)
+        transport.connectedPeers.insert(stablePeer)
+
+        // Set the 24h timer on the canonical Noise-key thread while unconsolidated
+        // short/nostr alias buckets still hold raw `.off` timer entries.
+        vm.encryptedHistoryStore.setTimer(.hours24, for: stablePeer)
+
+        let now = Date()
+        _ = vm.conversations.append(
+            BitchatMessage(
+                id: "expired-short-alias",
+                sender: "Alice",
+                content: "old ble msg",
+                timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: shortPeer
+            ),
+            to: .directPeer(shortPeer)
+        )
+        _ = vm.conversations.append(
+            BitchatMessage(
+                id: "expired-nostr-alias",
+                sender: "Alice",
+                content: "old nostr msg",
+                timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: nostrAlias
+            ),
+            to: .directPeer(nostrAlias)
+        )
+        _ = vm.conversations.append(
+            BitchatMessage(
+                id: "fresh-stable",
+                sender: "Alice",
+                content: "recent msg",
+                timestamp: now.addingTimeInterval(-30),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: stablePeer
+            ),
+            to: .directPeer(stablePeer)
+        )
+
+        vm.setAppActive(true)
+        vm.selectedPrivateChatPeer = stablePeer
+        vm.markPrivateMessagesAsRead(from: stablePeer)
+
+        #expect(vm.conversations.conversationsByID[.directPeer(shortPeer)]?.messages.isEmpty != false)
+        #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.isEmpty != false)
+        #expect(vm.conversations.conversationsByID[.directPeer(stablePeer)]?.messages.map(\.id) == ["fresh-stable"])
+        #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["fresh-stable"])
+
+        // Displayed timer on linked short/nostr aliases must match the enforced `.hours24` timer,
+        // and explicitly choosing `.days7` or `.off` ("Keep history") on an alias reconciles
+        // the linked stable timer so subsequent sweeps do not re-apply `.hours24`.
+        #expect(vm.disappearingTimer(for: shortPeer) == .hours24)
+        #expect(vm.disappearingTimer(for: nostrAlias) == .hours24)
+
+        let threeDayMsg = BitchatMessage(
+            id: "three-day-short-alias",
+            sender: "Alice",
+            content: "3d old msg",
+            timestamp: now.addingTimeInterval(-(3 * 24 * 3_600)),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: shortPeer
+        )
+        vm.setDisappearingTimer(.days7, for: shortPeer)
+        #expect(vm.disappearingTimer(for: shortPeer) == .days7)
+        #expect(vm.disappearingTimer(for: stablePeer) == .days7)
+        #expect(vm.disappearingTimer(for: nostrAlias) == .days7)
+        _ = vm.conversations.append(threeDayMsg, to: .directPeer(shortPeer))
+        vm.pruneAllExpiredPrivateMessages(now: now)
+        #expect(vm.conversations.conversationsByID[.directPeer(shortPeer)]?.messages.map(\.id) == ["three-day-short-alias"])
+
+        let tenDayMsg = BitchatMessage(
+            id: "ten-day-nostr-alias",
+            sender: "Alice",
+            content: "10d old msg",
+            timestamp: now.addingTimeInterval(-(10 * 24 * 3_600)),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: nostrAlias
+        )
+        vm.setDisappearingTimer(.off, for: shortPeer)
+        #expect(vm.disappearingTimer(for: shortPeer) == .off)
+        #expect(vm.disappearingTimer(for: stablePeer) == .off)
+        #expect(vm.disappearingTimer(for: nostrAlias) == .off)
+        _ = vm.conversations.append(tenDayMsg, to: .directPeer(nostrAlias))
+        vm.pruneAllExpiredPrivateMessages(now: now)
+        #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.map(\.id) == ["ten-day-nostr-alias"])
+
+        // Selecting `.ephemeral` on one alias must purge cached Blossom media across
+        // unconsolidated sibling aliases (while leaving unrelated chats' cached media intact)
+        // and never leak sibling buckets onto disk when building the encrypted snapshot.
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-alias-eph-blossom-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (siblingDesc, siblingPlain) = try makeRemoteDescriptor(filename: "sibling-alias-ephemeral.jpg")
+            let (unrelatedDesc, unrelatedPlain) = try makeRemoteDescriptor(filename: "unrelated-persisted.jpg")
+            defer {
+                BlossomMediaService.removeCachedDecryptedFile(for: siblingDesc)
+                BlossomMediaService.removeCachedDecryptedFile(for: unrelatedDesc)
+            }
+
+            let unrelatedPeer = PeerID(str: "7788990011223344")
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "sibling-blossom-msg",
+                    sender: "Alice",
+                    content: try EncryptedRemoteMedia.encodeMarker(siblingDesc),
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: nostrAlias
+                ),
+                to: .directPeer(nostrAlias)
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "unrelated-blossom-msg",
+                    sender: "Bob",
+                    content: try EncryptedRemoteMedia.encodeMarker(unrelatedDesc),
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: unrelatedPeer
+                ),
+                to: .directPeer(unrelatedPeer)
+            )
+            _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: siblingPlain, descriptor: siblingDesc, defaults: defaults))
+            _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: unrelatedPlain, descriptor: unrelatedDesc, defaults: defaults))
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: siblingDesc) != nil)
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: unrelatedDesc) != nil)
+
+            vm.setDisappearingTimer(.ephemeral, for: stablePeer)
+
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: siblingDesc) == nil)
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: unrelatedDesc) != nil)
+        }
+
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        let snapshot = reader.load(now: now)
+        #expect(snapshot?.messagesByPeerID[stablePeer.id] == nil)
+        #expect(snapshot?.messagesByPeerID[shortPeer.id] == nil)
+        #expect(snapshot?.messagesByPeerID[nostrAlias.id] == nil)
+    }
+
     private func makeGeoDMTestViewModel(
         senderIdentity: NostrIdentity,
         allowNostr: OSAllocatedUnfairLock<Bool>,
@@ -2423,11 +2610,8 @@ struct ChatViewModelEncryptedHistoryTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try backupSealedBytes.write(to: fileURL, options: .atomic)
         #expect(store.load() == nil)
-        #expect(store.isLoadUnavailable)
 
-        // Clearing resets availability; resuming Everyday Mode mints a brand-new 256-bit key.
-        store.clearPersistedHistory()
-        #expect(!store.isLoadUnavailable)
+        // Resuming Everyday Mode mints a brand-new 256-bit key.
         let resumedConversations = ConversationStore()
         _ = resumedConversations.append(
             BitchatMessage(
@@ -2455,6 +2639,56 @@ struct ChatViewModelEncryptedHistoryTests {
         )
         let snapshot = try #require(reloaded.load())
         #expect(snapshot.messagesByPeerID[peer.id]?.map(\.content) == ["fresh key after stealth"])
+    }
+
+    @Test("A history file whose key is gone is removed, so new history is saved again", arguments: [true, false])
+    func historyWithLostKeyDoesNotBlockLaterSaves(loadsSynchronously: Bool) async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-lost-key-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = MockKeychain()
+        func makeStore() -> EncryptedHistoryStore {
+            EncryptedHistoryStore(keychain: keychain, fileURL: fileURL, persistenceEnabledProvider: { true })
+        }
+        let peer = PeerID(str: "0102030405060708")
+        func conversations(messageID: String) -> ConversationStore {
+            let conversations = ConversationStore()
+            _ = conversations.append(
+                BitchatMessage(
+                    id: messageID,
+                    sender: "Alice",
+                    content: messageID,
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            return conversations
+        }
+        makeStore().save(from: conversations(messageID: "old"), nostrKeyMapping: [:], synchronous: true)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(keychain.deleteIdentityKey(forKey: "privateHistoryEncryptionKey"))
+
+        let store = makeStore()
+        if loadsSynchronously {
+            #expect(store.load() == nil)
+        } else {
+            let (snapshot, isAuthoritative) = await withCheckedContinuation { continuation in
+                store.loadAsyncWithOutcome { continuation.resume(returning: ($0, $1)) }
+            }
+            #expect(snapshot == nil)
+            #expect(isAuthoritative)
+        }
+        #expect(!store.isLoadUnavailable)
+        #expect(!store.hasPendingTimerLoad)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        store.save(from: conversations(messageID: "new"), nostrKeyMapping: [:], synchronous: true)
+        let reloaded = try #require(makeStore().load())
+        #expect(reloaded.messagesByPeerID[peer.id]?.map(\.id) == ["new"])
     }
 
     @Test("EncryptedHistoryStore binds explicit domain AAD on seal, migrates legacy empty-AAD files, and rejects wrong AAD")

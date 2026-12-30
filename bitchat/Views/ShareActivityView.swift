@@ -15,8 +15,9 @@ struct ShareActivityView: View {
 
     var body: some View {
         #if os(iOS)
-        ShareActivityController(items: [text])
+        ShareActivityController(items: [text], onDismiss: { dismiss() })
             .ignoresSafeArea()
+            .presentationDetents([.medium, .large])
         #elseif os(macOS)
         VStack(alignment: .leading, spacing: 16) {
             Text(text)
@@ -48,9 +49,17 @@ import UIKit
 
 private struct ShareActivityController: UIViewControllerRepresentable {
     let items: [Any]
+    let onDismiss: @MainActor () -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let dismissAction = onDismiss
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            Task { @MainActor in
+                dismissAction()
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

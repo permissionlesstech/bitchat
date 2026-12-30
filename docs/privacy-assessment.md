@@ -82,7 +82,7 @@ Residual risk: Nostr relay, Blossom server, and Cashu mint retention and logging
 
 ## Location and Offline Crew Mode
 
-- When-in-use CoreLocation access computes geohash choices, bridge cells, friendly place labels, and opt-in Offline Crew Mode pins. Permission revocation stops live sampling and releases subscriptions.
+- When-in-use CoreLocation access computes geohash choices, bridge cells, friendly place labels, and opt-in Offline Crew Mode pins. Permission revocation stops live sampling and releases subscriptions. In Stealth Mode, automatic regional geohash sampling stops, so regional channels are not subscribed automatically unless explicitly bookmarked or opened.
 - Exact coordinates are never persisted to disk by bitchat and are never placed into public mesh, geohash, Place Feed, or bridge payloads.
 - **Offline Crew Mode (opt-in per private group, hard-disabled in Stealth Mode):** When a member explicitly shares a Crew Radar pin or attaches location to a Crew Check-In, exact coordinates (microdegree precision), accuracy, optional heading, battery %, and TTL (default 30 min) are sealed inside an Ed25519-signed ChaCha20-Poly1305 `GroupMessageEnvelope` and sent over BLE mesh and Nostr (per-member `kind 1059` gift wraps). Received pins live in RAM only (`CrewRadarStore`), auto-expire after their TTL, and clear immediately on Stealth Mode, group removal, or panic wipe. Check-in status text (without coordinates) is appended to the group timeline.
 - Selected/bookmarked geohashes, teleport flags, and display names persist in local preferences; a fine geohash can identify a small area.

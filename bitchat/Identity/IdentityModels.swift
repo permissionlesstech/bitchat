@@ -122,6 +122,14 @@ struct IdentityCache: Codable {
     // public-message signing identity. Optional for old cache compatibility.
     var authenticatedSigningKeysByFingerprint: [String: Data]? = nil
 
+    // Noise-fingerprint -> Ed25519 announcement key that a verified contact
+    // vouched for, kept only while no Noise session has bound a key. It is
+    // that contact's statement, not proof: it holds the place against a
+    // different unproven key and authorises nothing by itself. Always
+    // encoded, so a cache without it comes from a build that stored these
+    // keys among the session-bound ones.
+    var vouchedSigningKeysByFingerprint: [String: Data] = [:]
+
     // Fingerprint -> Cryptographic identity (noise + pinned signing key).
     // Persisting the signing-key pin is security-critical: it must survive
     // app restarts so an attacker cannot replay a known peer's
@@ -152,6 +160,27 @@ struct IdentityCache: Codable {
         authenticatedSigningKeysByFingerprint = try container.decodeIfPresent([String: Data].self, forKey: .authenticatedSigningKeysByFingerprint)
         cryptographicIdentities = try container.decodeIfPresent([String: CryptographicIdentity].self, forKey: .cryptographicIdentities) ?? [:]
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        if let vouchedKeys = try container.decodeIfPresent([String: Data].self, forKey: .vouchedSigningKeysByFingerprint) {
+            vouchedSigningKeysByFingerprint = vouchedKeys
+        } else {
+            separateVouchedSigningKeysFromOlderCache()
+        }
+    }
+
+    /// An older cache holds vouched keys among the session-bound ones and
+    /// does not say which is which. A vouched key was only ever stored
+    /// together with a vouch record, so the key of every peer that has one is
+    /// treated as vouched. Where a Noise session had in fact bound that key,
+    /// the next session with the peer binds it again.
+    private mutating func separateVouchedSigningKeysFromOlderCache() {
+        guard var sessionBoundKeys = authenticatedSigningKeysByFingerprint,
+              let vouches = vouchesByVouchee else { return }
+        for fingerprint in vouches.keys {
+            if let signingKey = sessionBoundKeys.removeValue(forKey: fingerprint) {
+                vouchedSigningKeysByFingerprint[fingerprint] = signingKey
+            }
+        }
+        authenticatedSigningKeysByFingerprint = sessionBoundKeys
     }
 }
 
