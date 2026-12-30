@@ -578,6 +578,16 @@ private extension ChatGroupCoordinator {
         return context.groupStore.group(for: selected)
     }
 
+    /// Who a group state says the admins and the members are, in a fixed
+    /// order: the admins, then every member with its signing key. The rest
+    /// of a state gives no one a role, and a copy can differ in it: every
+    /// device adds the Nostr keys it knows to the roster it stores.
+    func rolesAndMembers(of group: BitchatGroup) -> [String] {
+        let admins = group.adminFingerprints.sorted()
+        let members = group.members.sorted { $0.fingerprint < $1.fingerprint }
+        return [String(admins.count)] + admins + members.flatMap { [$0.fingerprint, $0.signingKey.hexEncodedString()] }
+    }
+
     func applyGroupState(from peerID: PeerID, payload: Data, isInvite: Bool) {
         guard let context else { return }
         guard let state = GroupStatePayload.decode(payload) else {
@@ -672,6 +682,7 @@ private extension ChatGroupCoordinator {
 
         let myFingerprint = context.myNoiseFingerprint()
         var replacesFormerAdminState = false
+        var saysWhatTheStoredStateSays = true
 
         if let existing {
             // A group keeps the creator it was created with. The checks above
@@ -760,6 +771,42 @@ private extension ChatGroupCoordinator {
                 )
                 return
             }
+            // A state can also have the stored epoch and key and still name
+            // other admins or other members. The app makes a new key for
+            // every such change, so only a changed app sends this, but
+            // then the two are different states, and which one stands
+            // must not depend on which arrived first. The creator's state
+            // stands. Otherwise the one that no longer names the other's
+            // signer as an admin stands: had it arrived first, that
+            // signer's state would have been refused. When each names the
+            // other's signer, a fixed order of what they say decides, as
+            // the order of the keys does above. Messages sealed under the
+            // state that gives way stay valid, because epoch and key are
+            // the same.
+            if state.epoch == existing.epoch,
+               !replacesFormerAdminState,
+               !isCreatorsState,
+               state.key == context.groupStore.key(forGroupID: existing.groupID) {
+                let incoming = state.asGroup
+                let said = rolesAndMembers(of: incoming)
+                let stored = rolesAndMembers(of: existing)
+                saysWhatTheStoredStateSays = said == stored
+                if !saysWhatTheStoredStateSays {
+                    // No step at the stored epoch: the creator signed the
+                    // stored state, or it was stored before signers were
+                    // kept.
+                    let storedSigner = context.groupStore.stateLineage(forGroupID: existing.groupID)?.steps.last
+                        .map { $0.signer ?? myFingerprint } ?? existing.creatorFingerprint
+                    guard storedSigner != existing.creatorFingerprint,
+                          !incoming.isAdmin(fingerprint: storedSigner) || said.lexicographicallyPrecedes(stored) else {
+                        SecureLogger.info(
+                            "Dropping group state that names other admins or members at the stored epoch \(state.epoch) and key: the stored state stands",
+                            category: .security
+                        )
+                        return
+                    }
+                }
+            }
         }
 
         // A creator-signed roster that no longer includes us is a removal.
@@ -781,8 +828,10 @@ private extension ChatGroupCoordinator {
             && storedKey.map { $0 != state.key } == true
         // An admin sends the stored state again on every new session. Such a
         // repeat says nothing new about where the state comes from, unless
-        // the creator signs it.
-        let repeatsStoredState = existing?.epoch == state.epoch && storedKey == state.key
+        // the creator signs it. A state that names other admins or members
+        // at that epoch and key is not a repeat: it replaces the stored
+        // one, and its signer goes on record.
+        let repeatsStoredState = existing?.epoch == state.epoch && storedKey == state.key && saysWhatTheStoredStateSays
         var sanitizedGroup = state.asGroup
         sanitizedGroup.name = trimmedName
         sanitizedGroup.members = enrichedRoutingMembers(

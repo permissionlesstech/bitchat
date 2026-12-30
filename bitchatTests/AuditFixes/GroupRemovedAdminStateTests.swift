@@ -1485,6 +1485,154 @@ struct GroupRemovedAdminStateTests {
         }
     }
 
+    // MARK: - States that share an epoch and a key
+
+    @Test("A state that corrects the admins at the stored epoch and key stands, and is on record as its signer's, in every order of arrival")
+    func correctedAdminsAtTheSameEpochAndKeyStandInEveryOrder() throws {
+        // The co-admin takes the role from the former admin and keeps it as
+        // a member, so the former admin learns the new key. It signs that
+        // epoch and key again with itself still an admin. The creator's
+        // older state, which takes the role away too, arrives at any time.
+        let sharedKey = Data(repeating: 0x05, count: 32)
+        let withTheFormerAdmin = [creator, formerAdmin, coAdmin]
+        let invite = Delivery(sender: creator, payload: try state(
+            epoch: joinedEpoch,
+            key: joinedKey,
+            members: everyone,
+            admins: withTheFormerAdmin,
+            signedBy: creator
+        ))
+        let demotion = Delivery(sender: creator, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: creatorKey,
+            members: everyone,
+            admins: [creator, coAdmin],
+            signedBy: creator
+        ))
+        let corrected = Delivery(sender: coAdmin, payload: try state(
+            epoch: joinedEpoch + 2,
+            key: sharedKey,
+            members: everyone,
+            admins: [creator, coAdmin],
+            signedBy: coAdmin
+        ))
+        let signedAgain = Delivery(sender: formerAdmin, payload: try state(
+            epoch: joinedEpoch + 2,
+            key: sharedKey,
+            members: everyone,
+            admins: withTheFormerAdmin,
+            signedBy: formerAdmin
+        ))
+        let names = [
+            invite.payload: "invite",
+            demotion.payload: "demotion",
+            corrected.payload: "co-admin's state",
+            signedAgain.payload: "former admin's copy"
+        ]
+        for order in everyOrder(of: [invite, demotion, corrected, signedAgain]) {
+            // The first state to arrive is the one the device joins with.
+            let (device, coordinator) = try makeJoinedDevice(sendsInvite: false)
+            deliver(order, to: coordinator)
+
+            let orderNames = order.compactMap { names[$0.payload] }.joined(separator: ", ")
+            let end = held(on: device)
+            #expect(end?.epoch == joinedEpoch + 2, "\(orderNames)")
+            #expect(end?.key == sharedKey, "\(orderNames)")
+            #expect(end?.members == Set(everyone.map(\.fingerprint)), "\(orderNames)")
+            #expect(end?.admins == Set([creator, coAdmin].map(\.fingerprint)), "\(orderNames)")
+            let record = device.groupStore.stateLineage(forGroupID: groupID)
+            #expect(record?.steps.last?.signer == coAdmin.fingerprint, "\(orderNames)")
+        }
+    }
+
+    @Test("Two states of one epoch and key whose signers keep each other as admins settle on the same one in either order")
+    func sameEpochAndKeyStatesThatKeepEachOthersSignerSettleInEitherOrder() throws {
+        let sharedKey = Data(repeating: 0x05, count: 32)
+        let admins = [creator, formerAdmin, coAdmin]
+        let fromCoAdmin = Delivery(sender: coAdmin, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: sharedKey,
+            members: everyone,
+            admins: admins,
+            signedBy: coAdmin
+        ))
+        let fromFormerAdmin = Delivery(sender: formerAdmin, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: sharedKey,
+            members: everyone + [newcomer],
+            admins: admins,
+            signedBy: formerAdmin
+        ))
+        var ends: [Held?] = []
+        for order in everyOrder(of: [fromCoAdmin, fromFormerAdmin]) {
+            let (device, coordinator) = try makeJoinedDevice()
+            deliver(order, to: coordinator)
+
+            let end = held(on: device)
+            ends.append(end)
+            #expect(end?.epoch == joinedEpoch + 1)
+            #expect(end?.key == sharedKey)
+            // The record names the signer of the state that stands.
+            let signer = end?.members.contains(newcomer.fingerprint) == true ? formerAdmin : coAdmin
+            #expect(device.groupStore.stateLineage(forGroupID: groupID)?.steps.last?.signer == signer.fingerprint)
+        }
+        #expect(ends.count == 2)
+        #expect(ends.first == ends.last)
+    }
+
+    @Test("A co-admin's state at the epoch and key of the creator's state does not change what the creator's state says, in either order")
+    func coAdminDoesNotChangeTheCreatorsStateAtItsEpochAndKey() throws {
+        let fromCreator = Delivery(sender: creator, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: creatorKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            signedBy: creator
+        ))
+        let fromFormerAdmin = Delivery(sender: formerAdmin, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: creatorKey,
+            members: everyone + [newcomer],
+            admins: [creator, formerAdmin, coAdmin, newcomer],
+            signedBy: formerAdmin
+        ))
+        for order in everyOrder(of: [fromCreator, fromFormerAdmin]) {
+            let (device, coordinator) = try makeJoinedDevice()
+            deliver(order, to: coordinator)
+
+            let names = order.map(\.sender.nickname).joined(separator: ", ")
+            let end = held(on: device)
+            #expect(end?.epoch == joinedEpoch + 1, "\(names)")
+            #expect(end?.key == creatorKey, "\(names)")
+            #expect(end?.members == Set(everyone.map(\.fingerprint)), "\(names)")
+            #expect(end?.admins == Set([creator, formerAdmin, coAdmin].map(\.fingerprint)), "\(names)")
+        }
+    }
+
+    @Test("A copy of the removed admin's state that differs only in the Nostr keys it lists is still a copy")
+    func copyWithOtherNostrKeysIsStillACopy() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        // Every device adds the Nostr keys it knows to the roster it stores,
+        // so the copy an admin sends on can list other ones.
+        let fork = try formerAdminState(epoch: joinedEpoch + 1, key: smallestKey)
+        let copy = try state(
+            epoch: joinedEpoch + 1,
+            key: smallestKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            creatorNostrKey: creatorNostrKey,
+            signedBy: coAdmin
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: fork)
+        coordinator.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: copy)
+        #expect(device.groupStore.key(forGroupID: groupID) == smallestKey)
+        #expect(device.groupStore.stateLineage(forGroupID: groupID)?.steps.last?.signer == formerAdmin.fingerprint)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
+
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
     // MARK: - A record longer than a device keeps in full
 
     private typealias Step = GroupStore.StateLineage.Step
