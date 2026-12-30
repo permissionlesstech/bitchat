@@ -161,7 +161,7 @@ enum MessageInteractionCodec {
     ) -> BitchatMessage? {
         guard let last = messages.last else { return nil }
         if parseReaction(from: last.content) == nil,
-           !ChessWireMessage.isChessWireMessage(last.content) {
+           !ChessWireMessage.isSilentChessPacket(last.content) {
             return last
         }
 
@@ -190,7 +190,7 @@ enum MessageInteractionCodec {
         }
 
         for message in messages.reversed() {
-            if ChessWireMessage.isChessWireMessage(message.content) {
+            if ChessWireMessage.isSilentChessPacket(message.content) {
                 continue
             }
             if let parsed = parseReaction(from: message.content) {

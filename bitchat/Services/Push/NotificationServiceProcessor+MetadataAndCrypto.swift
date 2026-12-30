@@ -575,14 +575,17 @@ extension NotificationServiceProcessor {
         EmbeddedBitChatCodec.isFavoriteControlContent(trimmed)
     }
 
-    /// NSE only compiles this file, so invite detection stays a string check.
+    /// NSE only compiles this file, so invite detection cannot call ChessWireMessage.
+    /// Parse the top-level `t` field so whitespace around the colon still counts.
     static func isChessChallengeContent(_ trimmed: String) -> Bool {
         guard trimmed.hasPrefix("[BCCHESS:v1]") else { return false }
-        let json = trimmed.dropFirst("[BCCHESS:v1]".count)
-        return json.contains("\"t\":\"invite\"")
-            || json.contains("\"t\": \"invite\"")
-            || json.contains("\"t\":\"rematch\"")
-            || json.contains("\"t\": \"rematch\"")
+        let json = String(trimmed.dropFirst("[BCCHESS:v1]".count))
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let kind = object["t"] as? String else {
+            return false
+        }
+        return kind == "invite" || kind == "rematch"
     }
 
     static func decompressEmbeddedPayload(_ payload: Data.SubSequence, version: UInt8) -> Data? {

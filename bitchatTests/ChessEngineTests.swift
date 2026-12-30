@@ -160,5 +160,26 @@ struct ChessEngineTests {
         #expect(!ChessWireMessage.isSilentChessPacket(invite))
         #expect(NotificationServiceProcessor.isChessChallengeContent(invite))
         #expect(!NotificationServiceProcessor.isChessChallengeContent(move))
+        let spacedInvite = "[BCCHESS:v1]{\"g\":\"abc12345\",\"t\" : \"invite\"}"
+        #expect(NotificationServiceProcessor.isChessChallengeContent(spacedInvite))
+        #expect(ChessWireMessage.isChessChallenge(spacedInvite))
+    }
+
+    @Test("A chess invite remains an inbox preview candidate")
+    func chessInviteStaysEligibleForInboxPreview() {
+        let invite = BitchatMessage(
+            sender: "alice",
+            content: ChessWireMessage(t: .invite, g: "abc12345", tc: 180, inc: 10, col: "w", elo: 1400).encode()!,
+            timestamp: Date(),
+            isRelay: false
+        )
+        let move = BitchatMessage(
+            sender: "alice",
+            content: ChessWireMessage(t: .move, g: "abc12345", ply: 1, u: "e2e4").encode()!,
+            timestamp: Date(),
+            isRelay: false
+        )
+        #expect(MessageInteractionCodec.latestPreviewMessage(in: [invite])?.id == invite.id)
+        #expect(MessageInteractionCodec.latestPreviewMessage(in: [invite, move])?.id == invite.id)
     }
 }

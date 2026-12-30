@@ -733,13 +733,17 @@ public final class ChessSessionManager {
         guard !session.ratingApplied,
               !session.isComputerGame,
               let score = session.state.outcome.score(for: session.localColor) else { return }
-        ratingEvents.removeAll { $0.gameId == session.id }
-        ratingEvents.append((
+        let event = (
             gameId: session.id,
             category: session.timeControl.category,
             opponentRating: session.opponentRating,
             score: score
-        ))
+        )
+        if let index = ratingEvents.firstIndex(where: { $0.gameId == session.id }) {
+            ratingEvents[index] = event
+        } else {
+            ratingEvents.append(event)
+        }
         rebuildRatingsFromEvents()
         if let update = matches[session.id]?.localRatingUpdate {
             session.localRatingUpdate = update
