@@ -45,7 +45,7 @@ private final class LVDownloadGate: @unchecked Sendable {
 @Suite("Live Voice Deleted Chat & Left Group Teardown Tests")
 @MainActor
 struct LiveVoiceDeletedChatTests {
-    private struct Harness {
+    struct Harness {
         let vm: ChatViewModel
         let transport: MockTransport
         let fileStore: BLEIncomingFileStore
@@ -53,7 +53,7 @@ struct LiveVoiceDeletedChatTests {
         let cleanup: () -> Void
     }
 
-    private func makeHarness() throws -> Harness {
+    static func makeHarness() throws -> Harness {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("lv-\(UUID().uuidString)", isDirectory: true)
         let suite = "lv-\(UUID().uuidString)"
@@ -200,7 +200,7 @@ struct LiveVoiceDeletedChatTests {
 
     @Test("DM delete stops live voice and blocks unseen pre-deletion bursts")
     func dmDeleteStopsStateAndBlocksUnseenLateBursts() async throws {
-        let harness = try makeHarness()
+        let harness = try Self.makeHarness()
         defer { harness.cleanup() }
         let aliceKey = Data(repeating: 0x1A, count: 32)
         let aliceShort = PeerID(publicKey: aliceKey)
@@ -246,8 +246,17 @@ struct LiveVoiceDeletedChatTests {
         harness.vm.handlePrivateMessage(note("late-unseen", sender: "alice", content: "\(MimeType.Category.audio.messagePrefix)voice_\(unseenID.hexEncodedString()).m4a", from: aliceShort, at: Date().addingTimeInterval(30)))
         #expect(harness.vm.conversations.conversationsByID[.directPeer(aliceShort)] == nil)
 
-        try startBurst(burst(0x14), from: aliceShort, in: coordinator, frames: frames, at: Date().addingTimeInterval(30))
-        #expect(coordinator.assemblies.count == 1)
+        let frameOnlyID = burst(0x15)
+        let frameOnly = try #require(VoiceBurstPacket(burstID: frameOnlyID, seq: 1, kind: .frames(frames)))
+        coordinator.handleVoiceFramePayload(from: aliceShort, payload: frameOnly.encode(), timestamp: Date().addingTimeInterval(30))
+        #expect(coordinator.assemblies.isEmpty)
+        #expect(harness.vm.conversations.conversationsByID[.directPeer(aliceShort)] == nil)
+
+        coordinator.handlePublicVoiceFramePayload(from: aliceShort, nickname: "alice", payload: frameOnly.encode(), timestamp: Date())
+        #expect(coordinator.assemblies[.init(peerID: aliceShort, scope: .publicMesh, burstID: frameOnlyID)] != nil)
+
+        try startBurst(frameOnlyID, from: aliceShort, in: coordinator, frames: frames, at: Date().addingTimeInterval(30))
+        #expect(coordinator.assemblies[.init(peerID: aliceShort, scope: .directMessage, burstID: frameOnlyID)] != nil)
     }
 
     @Test("Group leave, creator removal, and rejoin suppress live voice and stale bursts")
@@ -258,7 +267,7 @@ struct LiveVoiceDeletedChatTests {
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
             try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
-                let harness = try makeHarness()
+                let harness = try Self.makeHarness()
                 defer {
                     BlossomMediaService.clearEncryptedRemoteMediaCache()
                     harness.cleanup()
@@ -305,7 +314,7 @@ struct LiveVoiceDeletedChatTests {
                 try startBurst(burst(0x24), from: bobPeer, groupID: leftGroup.groupID, in: coordinator)
                 try endBurst(burst(0x24), from: bobPeer, groupID: leftGroup.groupID, in: coordinator)
                 #expect(coordinator.absorbFinalizedVoiceNote(note("lv-up", sender: "bob", content: marker, from: bobPeer), groupPeerID: leftGroup.peerID))
-                #expect(await TestHelpers.waitUntil({ gate.isStarted }, timeout: 2.0))
+                #expect(await TestHelpers.waitUntil({ gate.isStarted }, timeout: TestConstants.settleTimeout))
                 _ = try #require(BlossomMediaService.precacheDecryptedFile(
                     plaintext: plaintext,
                     descriptor: descriptor,
@@ -318,7 +327,7 @@ struct LiveVoiceDeletedChatTests {
                 #expect(coordinator.assemblies.isEmpty)
                 #expect(coordinator.finishedBursts.isEmpty)
                 #expect(leaves == 1)
-                #expect(await TestHelpers.waitUntil({ gate.wasCancelled }, timeout: 2.0))
+                #expect(await TestHelpers.waitUntil({ gate.wasCancelled }, timeout: TestConstants.settleTimeout))
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
 
                 let creatorNoise = Data(repeating: 0xC1, count: 32)
@@ -353,7 +362,12 @@ struct LiveVoiceDeletedChatTests {
                 try startBurst(unseenID, from: creatorPeer, groupID: groupID, in: coordinator, at: Date().addingTimeInterval(30))
                 #expect(coordinator.assemblies.isEmpty)
                 #expect(harness.vm.privateMessages(for: joined.peerID).count == before)
-                try startBurst(burst(0x27), from: creatorPeer, groupID: groupID, in: coordinator, at: Date().addingTimeInterval(30))
+                let frameOnlyID = burst(0x27)
+                let frameOnly = try #require(VoiceBurstPacket(burstID: frameOnlyID, seq: 1, kind: .frames(frames), groupID: groupID))
+                coordinator.handleVoiceFramePayload(from: creatorPeer, payload: frameOnly.encode(), timestamp: Date().addingTimeInterval(30))
+                #expect(coordinator.assemblies.isEmpty)
+                #expect(harness.vm.privateMessages(for: joined.peerID).count == before)
+                try startBurst(frameOnlyID, from: creatorPeer, groupID: groupID, in: coordinator, at: Date().addingTimeInterval(30))
                 #expect(coordinator.assemblies.count == 1)
             }
         }
@@ -361,7 +375,7 @@ struct LiveVoiceDeletedChatTests {
 
     @Test("Noise aliases match while Nostr location/account DMs, malformed IDs, #mesh, and groups stay isolated")
     func aliasMatchingAndNostrLocationIsolation() throws {
-        let harness = try makeHarness()
+        let harness = try Self.makeHarness()
         defer { harness.cleanup() }
         let aliceKey = Data(repeating: 0x7A, count: 32)
         let aliceShort = PeerID(publicKey: aliceKey)
@@ -407,14 +421,18 @@ struct LiveVoiceDeletedChatTests {
         #expect(!ChatLiveVoiceCoordinator.matches(scope: .publicMesh, peerID: bob, in: [bob]))
     }
 
-    #if os(iOS)
+}
+
+#if os(iOS)
+extension ChatLiveVoiceCoordinatorTests {
     @Test("Deleting a DM leaves its pinned shared System PTT channel")
+    @MainActor
     func sharedPinnedPTTTeardown() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             let ptt = SystemPTTChannelManager.shared
             try #require(ptt.isRuntimeSupported)
             defer { ptt.leaveCurrentChannel(abortActiveCapture: true) }
-            let harness = try makeHarness()
+            let harness = try LiveVoiceDeletedChatTests.makeHarness()
             defer { harness.cleanup() }
             let peer = PeerID(str: "bbbbccccdddd0004")
             let info = SystemPTTChannelInfo(channelKey: peer.id, displayName: "@bob", target: .privateChat(peer))
@@ -427,5 +445,5 @@ struct LiveVoiceDeletedChatTests {
             #expect(ptt.activeChannel == nil)
         }
     }
-    #endif
 }
+#endif

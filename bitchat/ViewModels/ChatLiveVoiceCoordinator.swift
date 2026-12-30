@@ -153,6 +153,7 @@ final class ChatLiveVoiceCoordinator {
     private let blossomMediaService: BlossomMediaService
     let idleTimeoutSeconds: TimeInterval
     static let canceledBurstsCap = 40
+    static let teardownCutoffsCap = 128
     let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
     let systemPTTSpeakerReporter: @MainActor (String?) -> Void
     private let systemPTTChannelLeaver: @MainActor () -> Void
@@ -171,8 +172,8 @@ final class ChatLiveVoiceCoordinator {
         capacity: canceledBurstsCap,
         ttl: TransportConfig.pttFinishedBurstRegistrySeconds
     )
-    private var departedGroupCutoffs = BoundedCache<PeerID, Date>(
-        capacity: BitchatGroup.maxGroups,
+    private var teardownCutoffs = BoundedCache<PeerID, Date>(
+        capacity: teardownCutoffsCap,
         ttl: TimeInterval(TransportConfig.bleMaxTimestampSkewMs) / 1000
     )
     /// Live capture filenames created by *this* coordinator instance so an
@@ -329,11 +330,15 @@ final class ChatLiveVoiceCoordinator {
             if isCanceledBurst(peerID: peerID, scope: resolvedScope, burstID: packet.burstID, now: now) {
                 return
             }
-            if case .group(let groupPeerID) = resolvedScope,
-               let cutoff = departedGroupCutoffs.value(for: groupPeerID, now: now),
-               timestamp <= cutoff {
-                canceledBursts.set(key, value: [], now: now)
-                return
+            let cutoffKey = Self.teardownCutoffKey(scope: resolvedScope, peerID: peerID)
+            if let cutoffKey, let cutoff = teardownCutoffs.value(for: cutoffKey, now: now) {
+                if timestamp <= cutoff {
+                    canceledBursts.set(key, value: [], now: now)
+                    return
+                }
+                if case .frames = packet.kind {
+                    return
+                }
             }
             // A data packet with no prior START (lost or mid-burst join)
             // still opens the assembly with the default codec.
@@ -343,6 +348,9 @@ final class ChatLiveVoiceCoordinator {
             }
             let nickname = resolveNickname()
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
+            if resolvedScope == .directMessage, let cutoffKey {
+                teardownCutoffs.remove(cutoffKey)
+            }
             assemblies[key] = assembly
             updatePublicTalkerIndicator()
             apply(packet, payloadByteCount: payloadByteCount, to: assembly)
@@ -392,7 +400,7 @@ final class ChatLiveVoiceCoordinator {
         }
         finishedBursts.removeAll(keepingCapacity: false)
         canceledBursts.removeAll(keepingCapacity: false)
-        departedGroupCutoffs.removeAll(keepingCapacity: false)
+        teardownCutoffs.removeAll(keepingCapacity: false)
         createdCaptureFileNames.removeAll(keepingCapacity: false)
         startupSweepTask?.cancel()
         startupSweepTask = nil
@@ -421,8 +429,11 @@ final class ChatLiveVoiceCoordinator {
             : []
         var canceledUpgradeMessages: [BitchatMessage] = []
 
-        for peerID in peerIDs where peerID.isGroup {
-            departedGroupCutoffs.set(peerID, value: now, now: now)
+        for peerID in peerIDs {
+            let scope: VoiceBurstScope = peerID.isGroup ? .group(peerID) : .directMessage
+            if let cutoffKey = Self.teardownCutoffKey(scope: scope, peerID: peerID) {
+                teardownCutoffs.set(cutoffKey, value: now, now: now)
+            }
         }
         // Record lowest-urgency bursts first so active assemblies stay newest
         // under `canceledBursts`'s capacity cap.
@@ -485,6 +496,14 @@ final class ChatLiveVoiceCoordinator {
         guard isEligibleNoiseAlias(candidate) else { return false }
         let shortID = candidate.toShort()
         return peerIDs.contains { isEligibleNoiseAlias($0) && $0.toShort() == shortID }
+    }
+
+    private static func teardownCutoffKey(scope: VoiceBurstScope, peerID: PeerID) -> PeerID? {
+        switch scope {
+        case .group(let groupPeerID): groupPeerID
+        case .directMessage: isEligibleNoiseAlias(peerID) ? peerID.toShort() : nil
+        case .publicMesh: nil
+        }
     }
 
     private static func isEligibleNoiseAlias(_ peerID: PeerID) -> Bool {
