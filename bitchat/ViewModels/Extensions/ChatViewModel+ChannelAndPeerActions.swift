@@ -376,8 +376,8 @@ extension ChatViewModel {
     func computedDirectNostrRoutes() -> [PeerID: String] {
         var routes: [PeerID: String] = [:]
 
-        // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
         if !isStealthMode {
+            // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
             for (noiseKey, route) in nostrPeerRouteStore.routes {
                 let fingerprint = noiseKey.sha256Fingerprint()
                 guard !identityManager.isBlocked(fingerprint: fingerprint),
@@ -385,22 +385,22 @@ extension ChatViewModel {
                 routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
                 routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
             }
-        }
 
-        // 2. Shared encrypted private-group members whose Nostr pubkeys were
-        //    cryptographically proven by the member itself (`SignedNostrBinding`).
-        for group in groupStore.groups {
-            for member in group.members {
-                guard let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group) else {
-                    continue
-                }
-                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
-                if routes[shortID] == nil {
-                    routes[shortID] = verified.pubkeyHex
-                }
-                let fullID = PeerID(hexData: verified.noisePublicKey)
-                if routes[fullID] == nil {
-                    routes[fullID] = verified.pubkeyHex
+            // 2. Shared encrypted private-group members whose Nostr pubkeys were
+            //    cryptographically proven by the member itself (`SignedNostrBinding`).
+            for group in groupStore.groups where groupStore.isLocallyParticipated(groupID: group.groupID) {
+                for member in group.members {
+                    guard let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group) else {
+                        continue
+                    }
+                    let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                    if routes[shortID] == nil {
+                        routes[shortID] = verified.pubkeyHex
+                    }
+                    let fullID = PeerID(hexData: verified.noisePublicKey)
+                    if routes[fullID] == nil {
+                        routes[fullID] = verified.pubkeyHex
+                    }
                 }
             }
         }
@@ -472,8 +472,9 @@ extension ChatViewModel {
     /// Precomputes the set of 16-hex short peer IDs reachable via member-proven
     /// shared encrypted group bindings so list rebuilds don't scan every group per row.
     func groupNostrShortPeerIDs() -> Set<String> {
+        guard !isStealthMode else { return [] }
         var shortIDs: Set<String> = []
-        for group in groupStore.groups {
+        for group in groupStore.groups where groupStore.isLocallyParticipated(groupID: group.groupID) {
             for member in group.members {
                 guard verifiedGroupMemberDirectNostrRoute(for: member, in: group) != nil else {
                     continue
@@ -490,6 +491,7 @@ extension ChatViewModel {
         if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
             return true
         }
+        guard !isStealthMode else { return false }
         if nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
             return true
         }
@@ -497,7 +499,7 @@ extension ChatViewModel {
         if let precomputedGroupShortIDs {
             return precomputedGroupShortIDs.contains(short.id)
         }
-        for group in groupStore.groups {
+        for group in groupStore.groups where groupStore.isLocallyParticipated(groupID: group.groupID) {
             if group.members.contains(where: { member in
                 String(member.fingerprint.prefix(16)) == short.id
                     && verifiedGroupMemberDirectNostrRoute(for: member, in: group) != nil

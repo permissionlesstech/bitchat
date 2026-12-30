@@ -482,6 +482,13 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh([.mesh, .inbox])
+            }
+            .store(in: &cancellables)
+
         observePeerIdentityStore()
 
         NotificationCenter.default.publisher(for: .peerStatusUpdated)

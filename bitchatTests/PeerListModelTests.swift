@@ -144,7 +144,7 @@ struct PeerListModelTests {
     /// A mesh row's Nostr route also comes from verified group bindings, so a
     /// group change must rebuild the mesh rows too.
     @Test func groupBindingRefreshesOfflineMeshRow() async throws {
-        try await SharedStateTestGate.shared.withSharedAccess {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
             let transport = MockTransport()
             let keychain = MockKeychain()
             let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
@@ -169,10 +169,11 @@ struct PeerListModelTests {
             )
             let member = GroupMember(fingerprint: fingerprint, signingKey: signingKey, nickname: "bob")
             let group = try #require(viewModel.groupStore.createGroup(named: "crew", creator: member))
+            let locationChannelsModel = LocationChannelsModel(manager: locationManager)
             let model = PeerListModel(
                 chatViewModel: viewModel,
                 conversations: viewModel.conversations,
-                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                locationChannelsModel: locationChannelsModel,
                 favoritesProvider: { [:] }
             )
             transport.updatePeerSnapshots([TransportPeerSnapshot(
@@ -200,6 +201,51 @@ struct PeerListModelTests {
 
             let after = try #require(model.meshRows.first { $0.peerID == peerID })
             #expect(after.isNostrAvailable)
+            #expect(viewModel.computedDirectNostrRoutes()[peerID] == nostr.publicKeyHex.lowercased())
+
+            PrivacyModeSettings.setMode(.stealth, in: storage)
+            let hidden = await TestHelpers.waitUntil({
+                viewModel.messageRouter.nostrTransport?.isPeerReachable(peerID) != true
+                    && model.meshRows.first { $0.peerID == peerID }?.isNostrAvailable == false
+            }, timeout: TestConstants.settleTimeout)
+            #expect(hidden)
+            #expect(viewModel.computedDirectNostrRoutes().isEmpty)
+            #expect(viewModel.groupNostrShortPeerIDs().isEmpty)
+            #expect(!viewModel.hasDirectNostrRoute(for: peerID))
+            #expect(!viewModel.hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: [peerID.id]))
+
+            PrivacyModeSettings.setMode(.everyday, in: storage)
+            let restored = await TestHelpers.waitUntil({
+                viewModel.messageRouter.nostrTransport?.isPeerReachable(peerID) == true
+                    && model.meshRows.first { $0.peerID == peerID }?.isNostrAvailable == true
+            }, timeout: TestConstants.settleTimeout)
+            #expect(restored)
+            #expect(viewModel.computedDirectNostrRoutes()[peerID] == nostr.publicKeyHex.lowercased())
+            #expect(viewModel.groupNostrShortPeerIDs() == [peerID.id])
+            #expect(viewModel.hasDirectNostrRoute(for: peerID))
+
+            // Open-conversation header availability also refreshes on Stealth <-> Everyday switches.
+            let conversationModel = PrivateConversationModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: locationChannelsModel,
+                peerIdentityStore: viewModel.peerIdentityStore
+            )
+            transport.updatePeerSnapshots([])
+            viewModel.selectedPrivateChatPeer = peerID
+            #expect(await TestHelpers.waitUntil({
+                let state = conversationModel.selectedHeaderState?.availability
+                return state == .nostrAvailable || state == .nostrQueued
+            }, timeout: TestConstants.settleTimeout))
+            PrivacyModeSettings.setMode(.stealth, in: storage)
+            #expect(await TestHelpers.waitUntil({
+                conversationModel.selectedHeaderState?.availability == .offline
+            }, timeout: TestConstants.settleTimeout))
+            PrivacyModeSettings.setMode(.everyday, in: storage)
+            #expect(await TestHelpers.waitUntil({
+                let state = conversationModel.selectedHeaderState?.availability
+                return state == .nostrAvailable || state == .nostrQueued
+            }, timeout: TestConstants.settleTimeout))
         }
     }
 

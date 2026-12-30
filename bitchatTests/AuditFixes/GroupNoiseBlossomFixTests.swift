@@ -303,11 +303,25 @@ struct GroupNoiseBlossomFixTests {
         )
         victimVM.groupCoordinator.handleGroupMessagePayload(realAliceMsg, timestamp: Date())
 
+        // Unsolicited stranger-invited group: member-proven binding stays out of direct
+        // 1:1 route export, peer-list badges, and hybrid Nostr activation until local participation.
+        let unsolicitedRoutes = victimVM.computedDirectNostrRoutes()
+        #expect(unsolicitedRoutes.isEmpty)
+        #expect(victimVM.groupNostrShortPeerIDs().isEmpty)
+        #expect(!victimVM.hasDirectNostrRoute(for: alice.fullPeerID))
+        #expect(!victimVM.hasDirectNostrRoute(for: alice.shortPeerID))
+        #expect(!victimVM.shouldActivateHybridNostr(forRoutes: unsolicitedRoutes))
+        #expect(victimVM.hybridAccountDMConversationKey(forNostrPubkey: realAliceNostr.publicKeyHex) == alice.fullPeerID)
+        #expect(victimVM.hybridAccountDMConversationKey(forNostrPubkey: eveNostr2.publicKeyHex) == nil)
+
+        victimVM.groupStore.markLocallyParticipated(groupID: poisonGroupID)
         let verifiedRoutes = victimVM.computedDirectNostrRoutes()
         #expect(verifiedRoutes[alice.fullPeerID] == realAliceNostr.publicKeyHex.lowercased())
         #expect(verifiedRoutes[alice.shortPeerID] == realAliceNostr.publicKeyHex.lowercased())
-        #expect(victimVM.hybridAccountDMConversationKey(forNostrPubkey: realAliceNostr.publicKeyHex) == alice.fullPeerID)
-        #expect(victimVM.hybridAccountDMConversationKey(forNostrPubkey: eveNostr2.publicKeyHex) == nil)
+        #expect(victimVM.groupNostrShortPeerIDs() == [String(alice.fingerprint.prefix(16))])
+        #expect(victimVM.hasDirectNostrRoute(for: alice.fullPeerID))
+        #expect(victimVM.hasDirectNostrRoute(for: alice.shortPeerID))
+        #expect(victimVM.shouldActivateHybridNostr(forRoutes: verifiedRoutes))
     }
 
     @Test("Media auto-load and Nostr start trust the sender of a group invite, not the creator it names")
@@ -329,7 +343,8 @@ struct GroupNoiseBlossomFixTests {
             // receiver as the creator.
             @MainActor func receiveInvite(
                 from sender: MemberFixture,
-                namingCreator creator: MemberFixture?
+                namingCreator creator: MemberFixture?,
+                withThirdParty thirdParty: MemberFixture? = nil
             ) throws -> (loadsMedia: Bool, startsNostr: Bool) {
                 let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel()
                 defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -351,6 +366,15 @@ struct GroupNoiseBlossomFixTests {
                 if let creator, creator.fingerprint != sender.fingerprint {
                     members.append(creator.makeGroupMember())
                 }
+                if let thirdParty {
+                    identityManager.upsertCryptographicIdentity(
+                        fingerprint: thirdParty.fingerprint,
+                        noisePublicKey: thirdParty.noisePublicKey,
+                        signingPublicKey: thirdParty.signingPublicKey,
+                        claimedNickname: thirdParty.nickname
+                    )
+                    members.append(thirdParty.makeGroupMember())
+                }
                 let group = BitchatGroup(
                     groupID: Data(repeating: 0x5D, count: BitchatGroup.groupIDLength),
                     name: "invite",
@@ -368,7 +392,21 @@ struct GroupNoiseBlossomFixTests {
                 vm.groupCoordinator.handleGroupInvitePayload(from: sender.shortPeerID, payload: payload)
                 let stored = try #require(vm.groupStore.group(withID: group.groupID))
                 #expect(stored.creatorFingerprint == creatorFingerprint)
-                return (vm.isTrustedRemoteMediaPeer(stored.peerID), vm.shouldActivateHybridNostr(forRoutes: [:]))
+                let startsNostr = vm.shouldActivateHybridNostr(forRoutes: [:])
+                if let thirdParty {
+                    let nostr = try NostrIdentity.generate()
+                    #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
+                        groupID: group.groupID,
+                        memberFingerprint: thirdParty.fingerprint,
+                        signingKey: thirdParty.signingPublicKey,
+                        nostrPubkeyHex: nostr.publicKeyHex
+                    ))
+                    #expect(!vm.groupStore.isLocallyParticipated(groupID: group.groupID))
+                    #expect(vm.computedDirectNostrRoutes()[thirdParty.fullPeerID] == nil)
+                    #expect(vm.groupNostrShortPeerIDs().isEmpty)
+                    #expect(!vm.hasDirectNostrRoute(for: thirdParty.fullPeerID))
+                }
+                return (vm.isTrustedRemoteMediaPeer(stored.peerID), startsNostr)
             }
 
             // A stranger gets no trust, whoever the invite names as creator.
@@ -390,6 +428,9 @@ struct GroupNoiseBlossomFixTests {
 
             // A blocked creator still stops the Nostr start.
             #expect(try !receiveInvite(from: favorite, namingCreator: blocked).startsNostr)
+
+            // A favorite-invited group starts Nostr while withholding third-party direct routes until local use.
+            #expect(try receiveInvite(from: favorite, namingCreator: favorite, withThirdParty: MemberFixture(nickname: "bob")).startsNostr)
         }
     }
 

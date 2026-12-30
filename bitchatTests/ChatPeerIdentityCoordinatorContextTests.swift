@@ -178,6 +178,7 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var knownOfflineNoiseKeysByShortPeerID: [PeerID: Data] = [:]
     var accountDMNoiseKeysByPeerID: [PeerID: Data] = [:]
     var verifiedGroupMemberNostrPubkeysByNoiseKey: [Data: String] = [:]
+    var directNostrRoutePeers: Set<PeerID> = []
 
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
         favoriteRelationshipsByNoiseKey[noiseKey]
@@ -201,6 +202,10 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     func verifiedGroupMemberNostrPubkeyHex(forNoiseKey noiseKey: Data) -> String? {
         verifiedGroupMemberNostrPubkeysByNoiseKey[noiseKey]
+    }
+
+    func hasActiveDirectNostrRoute(for peerID: PeerID) -> Bool {
+        directNostrRoutePeers.contains(peerID)
     }
 }
 
@@ -758,6 +763,14 @@ struct ChatPeerIdentityCoordinatorContextTests {
 
         #expect(coordinator.accountNostrPeerID(for: groupStableID) == groupNostrDM)
         #expect(coordinator.hasUnreadMessages(for: groupStableID))
+        // Without an active direct Nostr route or mesh path (e.g. unsolicited or Stealth Mode group),
+        // stay on the working account DM instead of redirecting to an unroutable Noise ID.
+        coordinator.startPrivateChat(with: groupNostrDM)
+        #expect(context.begunChatSessions.last == groupNostrDM)
+        #expect(context.markedReadPeers.last == groupNostrDM)
+
+        // Once the group-derived direct route is active, redirect to the canonical Noise-key conversation.
+        context.directNostrRoutePeers.insert(groupStableID)
         coordinator.startPrivateChat(with: groupNostrDM)
         #expect(context.begunChatSessions.last == groupStableID)
         #expect(context.consolidatedPeers.last == groupStableID)

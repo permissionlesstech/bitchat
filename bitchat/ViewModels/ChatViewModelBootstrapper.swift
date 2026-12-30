@@ -331,6 +331,7 @@ extension ChatViewModelBootstrapper {
             .sink { [weak viewModel] _ in
                 MainActor.assumeIsolated {
                     viewModel?.syncPeerRelationshipsToIdentityStore()
+                    viewModel?.syncDirectNostrRoutes()
                 }
             }
             .store(in: &viewModel.cancellables)

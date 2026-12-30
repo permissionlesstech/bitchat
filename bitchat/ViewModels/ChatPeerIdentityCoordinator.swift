@@ -95,6 +95,8 @@ protocol ChatPeerIdentityContext: AnyObject {
     func accountDMNoiseKey(for peerID: PeerID) -> Data?
     /// Verified 64-hex Nostr pubkey bound to `noiseKey` via a group member's `SignedNostrBinding`.
     func verifiedGroupMemberNostrPubkeyHex(forNoiseKey noiseKey: Data) -> String?
+    /// True when `peerID` has an active direct 1:1 Nostr route.
+    func hasActiveDirectNostrRoute(for peerID: PeerID) -> Bool
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID)
 }
@@ -257,6 +259,10 @@ extension ChatViewModel: ChatPeerIdentityContext {
         }
         return nil
     }
+
+    func hasActiveDirectNostrRoute(for peerID: PeerID) -> Bool {
+        hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: nil)
+    }
 }
 
 @MainActor
@@ -374,7 +380,17 @@ final class ChatPeerIdentityCoordinator {
         if peerID.isGeoDM,
            let boundNoiseKey = validNoiseKey(context.accountDMNoiseKey(for: peerID)) {
             let candidateTarget = PeerID(hexData: boundNoiseKey)
-            targetPeerID = accountNostrPeerID(for: candidateTarget) == peerID ? candidateTarget : peerID
+            let shortTarget = candidateTarget.toShort()
+            let hasMutualFavoriteNostr = context.favoriteRelationship(forNoiseKey: boundNoiseKey).map {
+                $0.isMutual && $0.hasValidNostrPublicKey
+            } ?? false
+            let hasLiveRoute = hasMutualFavoriteNostr
+                || context.hasActiveDirectNostrRoute(for: candidateTarget)
+                || context.isPeerConnected(candidateTarget)
+                || context.isPeerReachable(candidateTarget)
+                || context.isPeerConnected(shortTarget)
+                || context.isPeerReachable(shortTarget)
+            targetPeerID = (accountNostrPeerID(for: candidateTarget) == peerID && hasLiveRoute) ? candidateTarget : peerID
         } else {
             targetPeerID = peerID
         }
