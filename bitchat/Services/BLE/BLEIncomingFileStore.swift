@@ -1,6 +1,7 @@
 import BitLogger
 import BitFoundation
 import Foundation
+import Synchronization
 
 struct PanicRecoveryIntent {
     let fileMarkerEstablished: Bool
@@ -149,38 +150,31 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         var wipeGeneration: UInt64 = 0
     }
 
-    private final class PendingDeliveryTracker: @unchecked Sendable {
-        let lock = NSLock()
-        var pendingDeliveryCounts: [String: Int] = [:]
+    private final class PendingDeliveryTracker: Sendable {
+        private let pendingDeliveryCounts = Mutex<[String: Int]>([:])
 
         func removeAll() {
-            lock.lock()
-            defer { lock.unlock() }
-            pendingDeliveryCounts.removeAll(keepingCapacity: false)
+            pendingDeliveryCounts.withLock { $0.removeAll(keepingCapacity: false) }
         }
 
         func beginPendingDelivery(path: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            pendingDeliveryCounts[path, default: 0] += 1
+            pendingDeliveryCounts.withLock { $0[path, default: 0] += 1 }
         }
 
         func finishPendingDelivery(path: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            if let count = pendingDeliveryCounts[path] {
-                if count <= 1 {
-                    pendingDeliveryCounts.removeValue(forKey: path)
-                } else {
-                    pendingDeliveryCounts[path] = count - 1
+            pendingDeliveryCounts.withLock { counts in
+                if let count = counts[path] {
+                    if count <= 1 {
+                        counts.removeValue(forKey: path)
+                    } else {
+                        counts[path] = count - 1
+                    }
                 }
             }
         }
 
         func pendingDeliveryPathsSnapshot() -> Set<String> {
-            lock.lock()
-            defer { lock.unlock() }
-            return Set(pendingDeliveryCounts.keys)
+            pendingDeliveryCounts.withLock { Set($0.keys) }
         }
     }
 

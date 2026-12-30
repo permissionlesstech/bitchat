@@ -34,8 +34,8 @@ struct CrewInvite: Equatable, Sendable {
     let inviterNoisePublicKey: Data // 32 bytes X25519
     let inviterSigningPublicKey: Data // 32 bytes Ed25519
     let inviterNostrNpub: String
-    /// Short-lived 8-byte invite token so an admin's device can auto-approve
-    /// QR joins during an active Crew boarding window.
+    /// Random 8-byte token, covered by both signatures. No code uses it to
+    /// approve a join.
     let inviteToken: Data
     /// 64-byte BIP-340 Schnorr signature by `inviterNostrNpub` over the binding digest.
     let bindingSignature: Data
@@ -239,11 +239,7 @@ struct CrewInvite: Equatable, Sendable {
     }
 
     /// Universal Link (`https://bitchat.free/crew#...`) accepted by `parse` and
-    /// `onContinueUserActivity`. Emits client-only `#` URL fragments so keys,
-    /// group metadata, and auto-approve invite tokens stay off the wire (never
-    /// sent in HTTP requests to `bitchat.free`, CDNs, proxies, or link
-    /// previewers); `parse(url:)` remains backward-compatible with legacy `?`
-    /// query links.
+    /// `onContinueUserActivity`. `FriendInvite.universalURL` says why it uses `#`.
     var universalURL: URL? { universalURL(useFragment: true) }
 
     /// Builds a Universal Link carrying parameters either in the client-only

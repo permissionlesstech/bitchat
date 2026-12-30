@@ -288,14 +288,17 @@ final class PrekeyBundleStore: @unchecked Sendable {
 
     // MARK: - Maintenance
 
-    /// Panic wipe: drop all cached bundles from memory and disk.
-    func wipe() {
+    /// Panic wipe: drop all cached bundles from memory and disk, returning
+    /// `true` only when the persisted file is confirmed absent.
+    @discardableResult
+    func wipe() -> Bool {
         queue.sync {
             clearDeferredMergeTrackingLocked()
             needsPersistAfterDeferredLoad = false
             lastPersistenceEnabled = shouldPersistToDisk
             bundles.removeAll()
             removeDurableFileLocked()
+            return !fileScrubPending
         }
     }
 
