@@ -280,6 +280,11 @@ final class BridgeService {
     @ObservationIgnored private var presenceTimerArmed = false
     @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var lastPresenceAt = Date.distantPast
+    /// Raised each time the bridge goes off: switched off, Stealth Mode, a
+    /// panic reset. An outgoing copy that still waits for its radio-copy tag
+    /// then stays unsent, also when the bridge is on again by the time the
+    /// tag arrives.
+    @ObservationIgnored private var outgoingGeneration: UInt64 = 0
 
     /// pubkey -> (lastSeen, last known nickname).
     @ObservationIgnored private var participants: [String: (lastSeen: Date, nickname: String?)] = [:]
@@ -377,6 +382,7 @@ final class BridgeService {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
         if !enabled {
+            outgoingGeneration &+= 1
             presenceTimerTask?.cancel()
             presenceTimerTask = nil
             presenceTimerArmed = false
@@ -401,6 +407,7 @@ final class BridgeService {
             closeSubscription?()
         }
         isEnabled = false
+        outgoingGeneration &+= 1
         nearbyOnly = false
         defaults.removeObject(forKey: Self.enabledKey)
         activeCell = nil
@@ -568,8 +575,13 @@ final class BridgeService {
             timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
             content: content
         )
+        // The tag comes on a later main-actor turn. A copy from before the
+        // bridge went off is not published once it is on again, and is not
+        // signed with the identity of after a panic reset.
+        let generation = outgoingGeneration
         sentRadioCopyTag(radioMessageID) { [weak self] tag in
-            self?.publishOutgoing(content: content, cell: cell, radioCopyTag: tag)
+            guard let self, self.outgoingGeneration == generation else { return }
+            self.publishOutgoing(content: content, cell: cell, radioCopyTag: tag)
         }
     }
 
