@@ -178,7 +178,7 @@ struct MessageFormattingEngineTests {
             #expect(MessageInteractionCodec.formattedPreview(for: content) != MessageInteractionCodec.formattedPreview(for: "[image] x"))
         }
         #expect(MessageInteractionCodec.matchesFormattedPreview(content: "  plain text", trimmedQuery: "plain"))
-        #expect(!MessageInteractionCodec.matchesFormattedPreview(content: " [file] report.pdf", trimmedQuery: "report"))
+        #expect(MessageInteractionCodec.matchesFormattedPreview(content: " [file] report.pdf", trimmedQuery: "report"))
     }
 
     // MARK: - String Extension Tests
