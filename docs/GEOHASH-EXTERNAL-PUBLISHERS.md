@@ -19,6 +19,8 @@ A relay accepting an event does not mean the apps show it. Both have a spam filt
 - 2 links or bare domains per minute
 - repeated or near-identical text
 
+The filter also compares messages from different senders. If one client receives the same text in four cells under four different keys within 10 minutes, it can hide the fourth copy.
+
 Android users can also turn on a proof-of-work filter (off by default). With it on, chat messages without sufficient NIP-13 work are dropped.
 
 ## Which relays to publish to
