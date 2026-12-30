@@ -1008,6 +1008,44 @@ struct BlossomEncryptedMediaServiceTests {
         }
     }
 
+    #if os(macOS)
+    @Test("upgrade sweep seals plaintext v2- files in place and tries again after a failed write")
+    func upgradeSweepSealsPlaintextV2Files() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-sweep-seal-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: isolatedCache.path)
+                try? FileManager.default.removeItem(at: isolatedCache)
+            }
+
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                defer { BlossomMediaService.clearEncryptedRemoteMediaCache() }
+                let plaintext = Data("photo cached by version 2.2.3".utf8)
+                let cached = isolatedCache.appendingPathComponent("v2-\(String(repeating: "c", count: 64)).jpg")
+                try plaintext.write(to: cached)
+                let cachedAt = Date(timeIntervalSince1970: 1_700_000_000)
+                try FileManager.default.setAttributes([.modificationDate: cachedAt], ofItemAtPath: cached.path)
+
+                // A read-only folder makes the write fail. The file must survive.
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: isolatedCache.path)
+                BlossomMediaService.purgeLegacyDecryptedCacheFilesIfNeeded()
+                #expect(try Data(contentsOf: cached) == plaintext)
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: isolatedCache.path)
+                BlossomMediaService.purgeLegacyDecryptedCacheFilesIfNeeded()
+                let sealed = try Data(contentsOf: cached)
+                #expect(sealed.starts(with: BlossomMediaService.macOSCacheMagic))
+                #expect(BlossomMediaService.readCachedDecryptedData(at: cached) == plaintext)
+                let attributes = try FileManager.default.attributesOfItem(atPath: cached.path)
+                #expect(attributes[.modificationDate] as? Date == cachedAt)
+                #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+            }
+        }
+    }
+    #endif
+
     @Test("upgrade sweep and pruneDecryptedCache purge pre-upgrade legacy files while keeping valid v2- files")
     func upgradeSweepAndPrunePurgeLegacyFilesWhileKeepingValidV2Files() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
