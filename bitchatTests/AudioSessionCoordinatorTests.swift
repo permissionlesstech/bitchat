@@ -540,7 +540,10 @@ struct AudioSessionCoordinatorTests {
     @Test func transmissionTakesTheCategoryBackFromAPlayingVoiceNote() async throws {
         let session = MockAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
-        coordinator.prepareForExternalActivation(.capture)
+        // Join-time prewarm sets the capture category without the pending Talk
+        // latch, so the voice note can still drop to playback before Talk.
+        coordinator.schedulePrepareForExternalActivation(.capture)
+        await coordinator.drain()
         var escalations = 0
         let playback = try await coordinator.acquire(.playback, onInterrupted: {}, onCategoryEscalated: { escalations += 1 })
 
