@@ -29,7 +29,7 @@ enum PanicWipePhase: Int, Comparable, Sendable {
 
 /// Participant that clears its state synchronously on `@MainActor` during panic wipe.
 protocol PanicWipeable: AnyObject {
-    /// Stable identifier used for idempotent registration and deterministic ordering.
+    /// Stable name used in logs.
     nonisolated var panicWipeID: String { get }
     /// Execution phase in which this participant runs during `PanicWipeRegistry.wipeAll()`.
     nonisolated var panicWipePhase: PanicWipePhase { get }
@@ -62,14 +62,15 @@ final class PanicWipeRegistry: @unchecked Sendable {
     }
 
     private struct WeakEntry: @unchecked Sendable {
-        let id: String
         let phase: PanicWipePhase
         let order: UInt64
         weak var participant: (any PanicWipeable)?
     }
 
     private struct State: Sendable {
-        var entriesByID: [String: WeakEntry] = [:]
+        /// Keyed by object, not by `panicWipeID`: two stores that share an ID by
+        /// mistake must both be wiped.
+        var entries: [ObjectIdentifier: WeakEntry] = [:]
         var nextOrder: UInt64 = 0
     }
 
@@ -80,22 +81,20 @@ final class PanicWipeRegistry: @unchecked Sendable {
         self.defaultParticipantsProvider = defaultParticipantsProvider
     }
 
-    /// Registers a participant idempotently by `panicWipeID`.
-    /// Safe to call from any thread; duplicate IDs keep their existing live slot
-    /// while deallocated weak references are lazily pruned.
+    /// Registers a participant. Registering the same object again keeps its
+    /// existing slot. Safe to call from any thread; deallocated weak references
+    /// are lazily pruned.
     func register(_ participant: any PanicWipeable) {
-        let id = participant.panicWipeID
+        let id = ObjectIdentifier(participant)
         let phase = participant.panicWipePhase
         let box = ParticipantBox(participant: participant)
         state.withLock { state in
-            state.entriesByID = state.entriesByID.filter { $0.value.participant != nil }
-            if let existing = state.entriesByID[id], existing.participant != nil {
-                return
-            }
+            // Pruned first, because a new object can reuse a deallocated one's address.
+            state.entries = state.entries.filter { $0.value.participant != nil }
+            guard state.entries[id] == nil else { return }
             let order = state.nextOrder
             state.nextOrder &+= 1
-            state.entriesByID[id] = WeakEntry(
-                id: id,
+            state.entries[id] = WeakEntry(
                 phase: phase,
                 order: order,
                 participant: box.participant
@@ -116,25 +115,10 @@ final class PanicWipeRegistry: @unchecked Sendable {
             }
         }
         let orderedParticipants: [ParticipantBox] = state.withLock { state in
-            var live: [WeakEntry] = []
-            live.reserveCapacity(state.entriesByID.count)
-            for (id, entry) in state.entriesByID {
-                if entry.participant != nil {
-                    live.append(entry)
-                } else {
-                    state.entriesByID.removeValue(forKey: id)
-                }
-            }
-            live.sort { lhs, rhs in
-                if lhs.phase != rhs.phase {
-                    return lhs.phase < rhs.phase
-                }
-                if lhs.order != rhs.order {
-                    return lhs.order < rhs.order
-                }
-                return lhs.id < rhs.id
-            }
-            return live.compactMap { $0.participant.map(ParticipantBox.init(participant:)) }
+            state.entries = state.entries.filter { $0.value.participant != nil }
+            return state.entries.values
+                .sorted { ($0.phase, $0.order) < ($1.phase, $1.order) }
+                .compactMap { $0.participant.map(ParticipantBox.init(participant:)) }
         }
         var allSucceeded = true
         for entry in orderedParticipants {
