@@ -351,6 +351,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
 
     func beginLiveRefresh(owner: String = "default") {
         guard permissionState == .authorized else { return }
+        guard PrivacyModeSettings.currentMode(in: storage) != .stealth else {
+            if !liveRefreshOwners.isEmpty {
+                endLiveRefresh(force: true)
+            }
+            requestOneShotLocation()
+            return
+        }
         let wasEmpty = liveRefreshOwners.isEmpty
         liveRefreshOwners.insert(owner)
         if wasEmpty {
@@ -372,8 +379,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         if force {
             liveRefreshOwners.removeAll()
         } else {
-            liveRefreshOwners.remove(owner)
-            guard liveRefreshOwners.isEmpty else { return }
+            guard liveRefreshOwners.remove(owner) != nil, liveRefreshOwners.isEmpty else { return }
         }
         cl.stopUpdatingLocation()
         cl.desiredAccuracy = kCLLocationAccuracyHundredMeters
@@ -923,11 +929,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    /// Cancels in-flight clearnet Apple Maps reverse geocodes and clears live
-    /// friendly place labels immediately when Stealth Mode activates.
+    /// Stops live GPS updates and Crew capture, cancels in-flight clearnet Apple Maps
+    /// reverse geocodes, and clears live friendly place labels when Stealth Mode activates.
     func handleStealthModeActivated() {
         geocodeGeneration &+= 1
         panicGeneration &+= 1
+        if !liveRefreshOwners.isEmpty {
+            endLiveRefresh(force: true)
+        }
         geocoder.cancelGeocode()
         bookmarkGeocoder.cancelGeocode()
         setCrewCoordinateCaptureEnabled(false)
