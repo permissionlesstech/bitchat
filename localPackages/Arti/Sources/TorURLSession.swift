@@ -175,7 +175,7 @@ public final class TorURLSession: @unchecked Sendable {
     public convenience init() {
         self.init(
             socksHost: TorProxyDefaults.host,
-            socksPort: TorProxyDefaults.port,
+            socksPort: Int(TorProxyDefaults.unsetPort),
             socksAuthSecret: nil,
             maxCachedGeoSessions: Self.defaultMaxCachedGeoSessions
         )
@@ -233,6 +233,7 @@ public final class TorURLSession: @unchecked Sendable {
     /// Updates the live Arti loopback SOCKS5 port and per-run authentication
     /// secret. When either changes, invalidates cached Tor sessions and rotates
     /// the isolation epoch so subsequent connections target the live endpoint.
+    /// Pass `TorProxyDefaults.unsetPort` when no Arti run is live.
     public func configureProxy(port: UInt16, authSecret: String?) {
         let normalizedSecret = (authSecret?.isEmpty == false) ? authSecret : nil
         var oldTorSessions: [URLSession] = []
@@ -599,7 +600,7 @@ public final class TorURLSession: @unchecked Sendable {
         let cfg = makeEphemeralConfiguration(waitsForConnectivity: false)
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: UInt16(TorProxyDefaults.port))
+            port: NWEndpoint.Port(integerLiteral: port)
         )
         var proxy = ProxyConfiguration(socksv5Proxy: endpoint)
         proxy.applyCredential(username: context.rawValue, password: epochNonce)

@@ -667,6 +667,19 @@ struct TorURLSessionTests {
         #expect(creds[1].password == expectedRotated)
     }
 
+    @Test func sessionWithoutLiveEndpointFailsClosed() async throws {
+        let manager = TorURLSession()
+        defer { manager.rebuild() }
+        #expect(manager.isUsingTorProxy)
+        #expect(manager.socksPort == TorProxyDefaults.unsetPort)
+
+        let url = try #require(URL(string: "http://example.invalid/no-endpoint"))
+        let error = await #expect(throws: URLError.self) {
+            _ = try await manager.session(for: .nostrDM).data(from: url)
+        }
+        #expect(error?.code == .cannotConnectToHost)
+    }
+
     @Test @MainActor
     func torManagerWiresEphemeralBoundPortAndPerRunAuthSecretToTorURLSession() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -774,6 +787,9 @@ struct TorURLSessionTests {
         // Restart must generate a fresh auth secret and pick up the newly bound ephemeral port.
         manager.ensureRunningOnForeground(forceRestart: true)
         try #require(await waitUntilMainActor { state.snapshot().starts.count == 2 })
+        // The first run's port is free for any process while the next run bootstraps.
+        #expect(torSession.socksPort == TorProxyDefaults.unsetPort)
+        #expect(torSession.socksAuthSecret == nil)
         state.finishBind(port: 54322)
         try #require(await waitUntilMainActor { manager.isReady && manager.socksPort == 54322 })
 
@@ -786,6 +802,13 @@ struct TorURLSessionTests {
         #expect(torSession.currentPassword(for: .nostrDM).hasPrefix("\(secondStart.secret):"))
 
         manager.shutdownCompletely()
+        #expect(torSession.socksPort == TorProxyDefaults.unsetPort)
+        #expect(torSession.socksAuthSecret == nil)
+
+        torSession.configureProxy(port: 54322, authSecret: secondStart.secret)
+        manager.wipeStateDirectoryForPanic()
+        #expect(torSession.socksPort == TorProxyDefaults.unsetPort)
+        #expect(torSession.socksAuthSecret == nil)
     }
 
     @Test @MainActor func panicWipeAndStartupRemoveLegacyCTorDirectories() async throws {
