@@ -19,7 +19,7 @@ import BitFoundation
 // MARK: - Mock Context
 
 @MainActor
-private final class MockChatGroupContext: ChatGroupContext {
+private class MockChatGroupContext: ChatGroupContext {
     // Identity & state
     let nickname = "me"
     let myPeerID: PeerID
@@ -43,6 +43,8 @@ private final class MockChatGroupContext: ChatGroupContext {
     var fingerprintsByPeerID: [PeerID: String] = [:]
     var senderNostrPubkeysByPeerID: [PeerID: String] = [:]
     var nostrPubkeyHexByFingerprint: [String: String] = [:]
+    var nostrReachableByFingerprint: [String: PeerID] = [:]
+    var trustedInviters: Set<String> = []
     var cryptoIdentitiesByPeerID: [PeerID: (fingerprint: String, signingKey: Data)] = [:]
     var peerNicknamesByPeerID: [PeerID: String] = [:]
     var peerIDsByNickname: [String: PeerID] = [:]
@@ -65,7 +67,13 @@ private final class MockChatGroupContext: ChatGroupContext {
     func myNostrPubkeyHex() -> String? { ownNostrIdentity?.publicKeyHex }
     func currentNostrIdentity() -> NostrIdentity? { ownNostrIdentity }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nostrPubkeyHexByFingerprint[fingerprint] }
+    func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
+        nostrReachableByFingerprint[fingerprint]
+    }
     func isFingerprintBlocked(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
+    func isTrustedGroupInviter(_ fingerprint: String) -> Bool {
+        !isFingerprintBlocked(fingerprint) && trustedInviters.contains(fingerprint)
+    }
     func isNostrDMRelayConnected() -> Bool { dmRelayConnected }
 
     // Transport
@@ -75,9 +83,17 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     var meshInvites: [(Data, PeerID)] = []
     var meshKeyUpdates: [(Data, PeerID)] = []
+    var sentNostrPeers: [PeerID] = []
+    var sentNostrPubkeys: [String] = []
     var confirmedStateHandler: ((Data, GroupStore.PendingKeyDelivery.Kind, GroupMember, @escaping @MainActor (Bool) -> Void) -> Void)?
     func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) { meshInvites.append((payload, peerID)) }
     func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) { meshKeyUpdates.append((payload, peerID)) }
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
+        sentNostrPeers.append(peerID)
+    }
+    func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        sentNostrPubkeys.append(pubkeyHex)
+    }
     var isStealthMode: Bool = false
     var broadcastedGroupPayloads: [Data] = []
 
@@ -189,6 +205,14 @@ private final class GroupRetryClock {
     }
 }
 
+@MainActor
+private final class SessionMockChatGroupContext: MockChatGroupContext, ChatGroupNoiseSessionProviding {
+    var sessionPeers: Set<PeerID> = []
+    var triggeredHandshakes: [PeerID] = []
+    func hasEstablishedNoiseSession(with peerID: PeerID) -> Bool { sessionPeers.contains(peerID) }
+    func triggerHandshake(with peerID: PeerID) { triggeredHandshakes.append(peerID) }
+}
+
 // MARK: - Fixtures
 
 /// A Noise identity (fingerprint → short peer ID) plus a real Ed25519
@@ -204,6 +228,7 @@ private struct TestIdentity {
     }
 
     var peerID: PeerID { PeerID(str: String(fingerprint.prefix(16))) }
+    var nostrPeerID: PeerID { PeerID(hexData: Data(hexString: fingerprint) ?? Data(repeating: 0xAA, count: 32)) }
 
     var member: GroupMember {
         GroupMember(fingerprint: fingerprint, signingKey: signingKey.publicKey.rawRepresentation, nickname: nickname)
@@ -1715,5 +1740,259 @@ struct ChatGroupCoordinatorContextTests {
         #expect(ctx.groupStore.group(withID: groupID) == nil)
         #expect(radarStore.sharingGroupIDs.isEmpty)
         #expect(!locationManager.isCrewCoordinateCaptureEnabled)
+    }
+
+    // MARK: - Group Key Sync Privacy & Amplification Guards
+
+    private func makeKeySyncGroup(
+        reachable: [TestIdentity],
+        other: [TestIdentity] = [],
+        rosterHex: [String: String] = [:],
+        participated: Bool = true,
+        inviter: TestIdentity? = nil,
+        now: @escaping () -> Date = Date.init
+    ) -> (ctx: SessionMockChatGroupContext, inbox: GroupMessageInbox) {
+        let ctx = SessionMockChatGroupContext(identity: me)
+        let admins = reachable + other
+        for admin in reachable {
+            ctx.nostrReachableByFingerprint[admin.fingerprint] = admin.nostrPeerID
+            ctx.nostrPubkeyHexByFingerprint[admin.fingerprint] = admin.fingerprint
+        }
+        let members = ([me] + admins).map { id -> GroupMember in
+            var entry = id.member
+            entry.nostrPubkeyHex = rosterHex[id.fingerprint]
+            return entry
+        }
+        let group = BitchatGroup(
+            groupID: groupID, name: "g", epoch: 1, members: members,
+            creatorFingerprint: admins[0].fingerprint, adminFingerprints: admins.map(\.fingerprint)
+        )
+        let stored = ctx.groupStore.upsert(
+            group,
+            key: groupKey,
+            isUnsolicitedInvite: !participated,
+            inviterFingerprint: inviter?.fingerprint
+        )
+        #expect(stored)
+        if participated { ctx.groupStore.markLocallyParticipated(groupID: groupID) }
+        return (ctx, GroupMessageInbox(context: ctx, now: now, onRouteLearned: {}))
+    }
+
+    private func makeKeySyncEnvelope(
+        _ gid: Data? = nil,
+        epoch: UInt32,
+        ciphertextBytes: Int = 48
+    ) throws -> Data {
+        try GroupMessageEnvelope(
+            groupID: gid ?? groupID,
+            epoch: epoch,
+            nonce: Data(repeating: 0x07, count: 12),
+            ciphertext: Data(repeating: 0x42, count: ciphertextBytes)
+        ).encode()
+    }
+
+    @Test("Unsolicited stranger invites suppress syncs while trusted inviters sync safely")
+    func unsolicitedInvitesSuppressSyncsAndTrustedInviterSyncsSafely() throws {
+        let founderHex = String(repeating: "11", count: 32)
+        let coAdminHex = String(repeating: "22", count: 32)
+        let (ctx, inbox) = makeKeySyncGroup(
+            reachable: [creator],
+            other: [member, attacker],
+            rosterHex: [creator.fingerprint: founderHex, member.fingerprint: coAdminHex],
+            participated: false,
+            inviter: attacker
+        )
+        ctx.nostrPubkeyHexByFingerprint[creator.fingerprint] = founderHex
+        #expect(ctx.groupStore.recordVerifiedMemberNostrPubkey(
+            groupID: groupID,
+            memberFingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nostrPubkeyHex: coAdminHex
+        ))
+        // Non-inviter co-admin with an active BLE session still receives zero BLE key syncs.
+        ctx.connectedPeers = [creator.peerID, member.peerID]
+        ctx.connectedFingerprints = [creator.fingerprint, member.fingerprint]
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        ctx.sessionPeers = [creator.peerID]
+
+        inbox.handleGroupMessagePayload(try makeKeySyncEnvelope(epoch: 2), timestamp: Date())
+        inbox.handleGroupMessagePayload(try makeKeySyncEnvelope(epoch: 1), timestamp: Date())
+        inbox.requestMissingKeys(from: creator.fingerprint, peerID: creator.peerID)
+
+        #expect(ctx.sentNostrPeers.isEmpty)
+        #expect(ctx.sentNostrPubkeys.isEmpty)
+        #expect(ctx.triggeredHandshakes.isEmpty)
+        #expect(ctx.meshKeyUpdates.isEmpty)
+        for admin in [creator, member, attacker] {
+            #expect(!inbox.hasBufferedGroupMessagesAwaitingAdmin(fingerprint: admin.fingerprint))
+            #expect(inbox.adminFingerprintsAwaitingKeySync(matchingShortPeerID: admin.peerID).isEmpty)
+        }
+
+        // Trusted inviter consent allows syncing only to reachable unblocked admins.
+        let (trustedCtx, trustedInbox) = makeKeySyncGroup(
+            reachable: [creator],
+            other: [member],
+            rosterHex: [member.fingerprint: coAdminHex],
+            participated: false,
+            inviter: creator
+        )
+        trustedCtx.trustedInviters.insert(creator.fingerprint)
+        trustedCtx.blockedFingerprints.insert(member.fingerprint)
+        trustedInbox.handleGroupMessagePayload(try makeKeySyncEnvelope(epoch: 2), timestamp: Date())
+        #expect(trustedCtx.sentNostrPeers.isEmpty)
+        #expect(trustedCtx.sentNostrPubkeys == [creator.fingerprint])
+        #expect(trustedInbox.hasBufferedGroupMessagesAwaitingAdmin(fingerprint: creator.fingerprint))
+        #expect(!trustedInbox.hasBufferedGroupMessagesAwaitingAdmin(fingerprint: member.fingerprint))
+        #expect(trustedInbox.adminFingerprintsAwaitingKeySync(matchingShortPeerID: member.peerID).isEmpty)
+    }
+
+    @Test("Consented group caps Nostr at 2, rotates admins, and resets on key change")
+    func consentedGroupCapsNostrRotatesAdminsAndResetsOnKeyChange() throws {
+        let admins = (0..<4).map { TestIdentity(seed: UInt8(0x22 + $0), nickname: "a\($0)") }
+        let sybilHex = String(repeating: "aa", count: 32)
+        let oneSidedHex = String(repeating: "bb", count: 32)
+        var now = Date(timeIntervalSince1970: 1_800_400_000)
+        let (ctx, inbox) = makeKeySyncGroup(
+            reachable: admins,
+            other: [member, attacker],
+            rosterHex: [member.fingerprint: sybilHex, attacker.fingerprint: oneSidedHex],
+            now: { now }
+        )
+        ctx.nostrPubkeyHexByFingerprint[attacker.fingerprint] = oneSidedHex
+        #expect(ctx.groupStore.recordVerifiedMemberNostrPubkey(
+            groupID: groupID,
+            memberFingerprint: member.fingerprint,
+            signingKey: member.member.signingKey,
+            nostrPubkeyHex: sybilHex
+        ))
+        let env = try makeKeySyncEnvelope(epoch: 2)
+
+        inbox.handleGroupMessagePayload(env, timestamp: now)
+        #expect(ctx.sentNostrPeers.isEmpty)
+        #expect(ctx.sentNostrPubkeys == [admins[0].fingerprint, admins[1].fingerprint])
+
+        // Cooldown holds within the 10s window.
+        now = now.addingTimeInterval(5)
+        inbox.handleGroupMessagePayload(env, timestamp: now)
+        #expect(ctx.sentNostrPubkeys.count == 2)
+
+        // Wave 2 at t=11 rotates to admins 2 & 3; Wave 3 at t=22 wraps past unrouted admins.
+        now = now.addingTimeInterval(6)
+        inbox.handleGroupMessagePayload(env, timestamp: now)
+        #expect(ctx.sentNostrPubkeys == admins.map(\.fingerprint))
+        now = now.addingTimeInterval(11)
+        inbox.handleGroupMessagePayload(env, timestamp: now)
+        #expect(ctx.sentNostrPeers.isEmpty)
+        let expectedWrapped = admins.map(\.fingerprint) + [admins[0].fingerprint, admins[1].fingerprint]
+        #expect(ctx.sentNostrPubkeys == expectedWrapped)
+
+        // A genuine key rotation resets the Nostr window so back-to-back epochs sync promptly.
+        now = now.addingTimeInterval(2)
+        inbox.resetKeySyncCooldown(forGroupID: groupID)
+        inbox.handleGroupMessagePayload(try makeKeySyncEnvelope(epoch: 3), timestamp: now)
+        #expect(ctx.sentNostrPubkeys == expectedWrapped + [admins[0].fingerprint, admins[1].fingerprint])
+    }
+
+    @Test("Authenticated mesh skips Nostr while arrival and post-auth reconnect stay safe")
+    func meshSessionChecksAndReconnectStaySafe() throws {
+        let peerID = creator.peerID
+        var now = Date(timeIntervalSince1970: 1_800_500_000)
+        let (ctx, inbox) = makeKeySyncGroup(reachable: [creator], now: { now })
+        let env = try makeKeySyncEnvelope(epoch: 2)
+
+        func configure(connected: Bool = true, liveFP: String?, hasSession: Bool, advanceSeconds: TimeInterval = 11) {
+            ctx.connectedPeers = connected ? [peerID] : []
+            ctx.connectedFingerprints = connected ? [creator.fingerprint] : []
+            ctx.fingerprintsByPeerID[peerID] = liveFP
+            ctx.sessionPeers = hasSession ? [peerID] : []
+            ctx.meshKeyUpdates.removeAll()
+            ctx.sentNostrPeers.removeAll()
+            ctx.sentNostrPubkeys.removeAll()
+            ctx.triggeredHandshakes.removeAll()
+            now = now.addingTimeInterval(advanceSeconds)
+        }
+
+        // Message arrival: authenticated direct BLE skips Nostr.
+        configure(liveFP: creator.fingerprint, hasSession: true)
+        inbox.handleGroupMessagePayload(env, timestamp: now)
+        #expect(ctx.meshKeyUpdates.map(\.1) == [peerID])
+        #expect(ctx.sentNostrPubkeys.isEmpty)
+
+        // Message arrival: missing/mismatched liveFP or disconnected peer fails closed on BLE.
+        for (connected, liveFP, hasSession) in [
+            (true, nil as String?, true),
+            (true, String(repeating: "ff", count: 32), false),
+            (false, creator.fingerprint, true)
+        ] {
+            configure(connected: connected, liveFP: liveFP, hasSession: hasSession)
+            inbox.handleGroupMessagePayload(env, timestamp: now)
+            #expect(ctx.meshKeyUpdates.isEmpty)
+            #expect(ctx.triggeredHandshakes.isEmpty)
+            #expect(ctx.sentNostrPeers.isEmpty)
+            #expect(ctx.sentNostrPubkeys == [creator.fingerprint])
+        }
+
+        // Message arrival: connected peer without a session triggers handshake and falls back to Nostr.
+        configure(liveFP: nil, hasSession: false)
+        inbox.handleGroupMessagePayload(env, timestamp: now)
+        #expect(ctx.meshKeyUpdates.isEmpty)
+        #expect(ctx.triggeredHandshakes == [peerID])
+        #expect(ctx.sentNostrPeers.isEmpty)
+        #expect(ctx.sentNostrPubkeys == [creator.fingerprint])
+
+        // Post-auth reconnect (`requestMissingKeys`): direct and multi-hop sessions sync BLE-only.
+        for connected in [true, false] {
+            configure(connected: connected, liveFP: creator.fingerprint, hasSession: true, advanceSeconds: 0)
+            inbox.requestMissingKeys(from: creator.fingerprint, peerID: peerID)
+            #expect(ctx.meshKeyUpdates.map(\.1) == [peerID])
+            #expect(ctx.triggeredHandshakes.isEmpty)
+            #expect(ctx.sentNostrPubkeys.isEmpty)
+        }
+
+        // Post-auth reconnect fails closed when the session is gone, fingerprint is nil, or rebound.
+        for (liveFP, hasSession) in [
+            (creator.fingerprint as String?, false),
+            (nil, true),
+            (String(repeating: "ff", count: 32), true)
+        ] {
+            configure(connected: true, liveFP: liveFP, hasSession: hasSession, advanceSeconds: 0)
+            inbox.requestMissingKeys(from: creator.fingerprint, peerID: peerID)
+            #expect(ctx.meshKeyUpdates.isEmpty)
+            #expect(ctx.triggeredHandshakes.isEmpty)
+            #expect(ctx.sentNostrPubkeys.isEmpty)
+        }
+    }
+
+    @Test("Out-of-range epochs and truncated ciphertexts are dropped without buffering")
+    func outOfRangeEpochsAndTruncatedCiphertextsAreDropped() throws {
+        let (ctx, inbox) = makeKeySyncGroup(reachable: [creator])
+        let dropped = [
+            try makeKeySyncEnvelope(epoch: 1 + BitchatGroup.maxEpochStep + 1),
+            try makeKeySyncEnvelope(epoch: UInt32.max),
+            try makeKeySyncEnvelope(epoch: 2, ciphertextBytes: 1),
+            try makeKeySyncEnvelope(epoch: 1, ciphertextBytes: 16)
+        ]
+        for env in dropped {
+            #expect(inbox.handleGroupMessagePayload(env, timestamp: Date()))
+        }
+        #expect(!inbox.hasBufferedGroupMessagesAwaitingAdmin(fingerprint: creator.fingerprint))
+        #expect(ctx.sentNostrPeers.isEmpty)
+        #expect(ctx.sentNostrPubkeys.isEmpty)
+
+        let maxValid = try makeKeySyncEnvelope(epoch: 1 + BitchatGroup.maxEpochStep, ciphertextBytes: 17)
+        #expect(!inbox.handleGroupMessagePayload(maxValid, timestamp: Date()))
+        #expect(inbox.hasBufferedGroupMessagesAwaitingAdmin(fingerprint: creator.fingerprint))
+        #expect(ctx.sentNostrPeers.isEmpty)
+        #expect(ctx.sentNostrPubkeys == [creator.fingerprint])
+
+        let unknown = Data(repeating: 0xE1, count: BitchatGroup.groupIDLength)
+        let epochZero = try makeKeySyncEnvelope(unknown, epoch: 0)
+        let epochOverMax = try makeKeySyncEnvelope(unknown, epoch: BitchatGroup.maxEpoch + 1)
+        let epochOne = try makeKeySyncEnvelope(unknown, epoch: 1)
+        let epochMax = try makeKeySyncEnvelope(unknown, epoch: BitchatGroup.maxEpoch)
+        #expect(inbox.handleGroupMessagePayload(epochZero, timestamp: Date(), viaNostr: true))
+        #expect(inbox.handleGroupMessagePayload(epochOverMax, timestamp: Date(), viaNostr: true))
+        #expect(!inbox.handleGroupMessagePayload(epochOne, timestamp: Date(), viaNostr: true))
+        #expect(!inbox.handleGroupMessagePayload(epochMax, timestamp: Date(), viaNostr: true))
     }
 }

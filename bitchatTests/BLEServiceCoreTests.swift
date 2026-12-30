@@ -2314,6 +2314,33 @@ struct BLEServiceCoreTests {
         #expect(handshakePackets.count == 1)
         #expect(handshakePackets.first?.recipientID == Data(hexString: carol.myPeerID.id))
     }
+
+    @Test
+    func groupKeySyncRequestDropsWithoutEstablishedNoiseSessionWhileStateUpdateQueues() async throws {
+        let alice = makeService()
+        let bob = makeService()
+        let outbound = OutboundPacketTap()
+        alice._test_onOutboundPacket = outbound.record
+
+        let syncPayload = try #require(GroupKeySyncRequestPayload.makeSigned(
+            groupID: Data(repeating: 0x11, count: BitchatGroup.groupIDLength),
+            currentEpoch: 1,
+            observedEpoch: 2,
+            requesterFingerprint: alice.noiseIdentityFingerprint(),
+            timestampMs: 1_800_000_000_000,
+            sign: { alice.noiseSignData($0) }
+        )?.encode())
+
+        // Dropping a key-sync request when no Noise session exists must not start a handshake.
+        alice.sendGroupKeyUpdate(syncPayload, to: bob.myPeerID)
+        await alice._test_drainAllPipelines()
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
+
+        // Ordinary group state updates still queue and initiate a handshake as before.
+        alice.sendGroupKeyUpdate(Data([0x01, 0x02, 0x03]), to: bob.myPeerID)
+        await alice._test_drainAllPipelines()
+        #expect(outbound.count(ofType: .noiseHandshake) == 1)
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.

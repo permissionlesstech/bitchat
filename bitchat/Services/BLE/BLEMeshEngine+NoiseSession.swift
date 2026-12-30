@@ -563,6 +563,10 @@ extension BLEMeshEngine {
             return
         }
         guard noiseService.hasEstablishedSession(with: peerID) else {
+            if typedPayload.first == NoisePayloadType.groupKeyUpdate.rawValue,
+               typedPayload.dropFirst().starts(with: GroupKeySyncRequestPayload.magic) {
+                return
+            }
             enqueuePendingTypedPayload(typedPayload, for: peerID)
             SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .noise)
             if !initiateOnlyIfReachable || (!noiseService.hasSession(with: peerID) && isPeerReachable(peerID)) {

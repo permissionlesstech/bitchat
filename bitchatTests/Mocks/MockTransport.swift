@@ -76,6 +76,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     var securePeers: Set<PeerID>?
     var peerNicknames: [PeerID: String] = [:]
     var peerFingerprints: [PeerID: String] = [:]
+    var peerSessionPublicKeys: [PeerID: Data] = [:]
     var peerNoiseStates: [PeerID: LazyHandshakeState] = [:]
     var privateMediaPolicies: [PeerID: PrivateMediaSendPolicy] = [:]
     var privateMediaReceiptSessionGenerations: [PeerID: UUID] = [:]
@@ -160,7 +161,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     private(set) lazy var mockNoiseService = NoiseEncryptionService(keychain: mockKeychain)
 
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? {
-        mockNoiseService.getPeerPublicKeyData(peerID)
+        peerSessionPublicKeys[peerID] ?? mockNoiseService.getPeerPublicKeyData(peerID)
     }
 
     func noiseIdentityFingerprint() -> String {
