@@ -117,6 +117,12 @@ final class MessageReactionSummaryCache {
         )
     }
 
+    /// Exposed for tests verifying that index keys are lowercase and that no
+    /// stable-ID alias is computed when an ID prefix resolves the reaction.
+    var shortIDIndexKeysForTesting: Set<String> {
+        Set(targetIDByShortID.keys)
+    }
+
     private func publish(
         contextKey: String,
         count: Int,
@@ -161,11 +167,12 @@ final class MessageReactionSummaryCache {
         }
         guard !reactionEntries.isEmpty else { return }
 
-        // First index only cheap message.id prefixes (zero SHA-256).
+        // First index only cheap message.id prefixes (zero SHA-256). Keys are
+        // lowercase because lookups are; UUID message IDs are uppercase.
         hasIndexedTargets = true
         for message in messages where message.sender != "system" {
             if MessageInteractionCodec.parseReaction(from: message.content) == nil {
-                let shortKey = MessageInteractionCodec.shortID(for: message.id)
+                let shortKey = MessageInteractionCodec.shortID(for: message.id).lowercased()
                 shortIDsByTargetID[message.id] = [shortKey]
                 targetIDByShortID[shortKey] = message.id
             }
@@ -224,7 +231,7 @@ final class MessageReactionSummaryCache {
                     targetIDByShortID[key] = message.id
                 }
             } else {
-                let shortKey = MessageInteractionCodec.shortID(for: message.id)
+                let shortKey = MessageInteractionCodec.shortID(for: message.id).lowercased()
                 shortIDsByTargetID[message.id] = [shortKey]
                 targetIDByShortID[shortKey] = message.id
             }

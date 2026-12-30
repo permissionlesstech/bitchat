@@ -169,7 +169,12 @@ final class LocationPresenceStore {
     func clearTeleported(_ pubkeyHex: String) {
         let key = pubkeyHex.lowercased()
         guard teleportedGeoStorage.remove(key) != nil else { return }
-        // Lazily tombstoned in `teleportedGeoOrder`; eviction skips removed keys.
+        // Drop the order entry now. A stale entry would evict this key as the
+        // oldest right after it is marked again, and repeated mark and clear
+        // would grow the array.
+        if let index = teleportedGeoOrder[teleportedGeoOrderHead...].firstIndex(of: key) {
+            teleportedGeoOrder.remove(at: index)
+        }
         teleportedGeoRevision &+= 1
     }
 
@@ -267,6 +272,12 @@ final class LocationPresenceStore {
             geoNicknameOrder.removeFirst(geoNicknameOrderHead)
             geoNicknameOrderHead = 0
         }
+    }
+
+    /// Exposed for tests verifying that mark and clear cycles keep the
+    /// eviction order bounded.
+    var teleportedOrderCountForTesting: Int {
+        teleportedGeoOrder.count - teleportedGeoOrderHead
     }
 
     private func compactTeleportedOrderIfNeeded() {

@@ -725,8 +725,16 @@ private struct InboxSearchBar: View {
     @ThemedPalette private var palette
     @Binding var debouncedQuery: String
 
-    @State private var draftQuery = ""
+    @State private var draftQuery: String
     @State private var debounceTask: Task<Void, Never>?
+
+    /// The parent keeps the applied query while this bar is removed (the inbox
+    /// emptied) and still filters by it when the bar comes back. Start the
+    /// field from that query so the text and the clear button match the filter.
+    init(debouncedQuery: Binding<String>) {
+        _debouncedQuery = debouncedQuery
+        _draftQuery = State(initialValue: debouncedQuery.wrappedValue)
+    }
 
     var body: some View {
         HStack(spacing: 8) {
