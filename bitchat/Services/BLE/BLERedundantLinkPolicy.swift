@@ -24,26 +24,39 @@ enum BLERedundantLinkPolicy {
         /// When didConnect last fired for this link in this process. Nil
         /// for restored links, whose connect predates the relaunch.
         let lastConnectedAt: Date?
+        /// Whether this exact peripheral link holds a Noise authentication
+        /// proof for `peerID`.
+        let isAuthenticated: Bool
 
         init(
             uuid: String,
             peerID: PeerID?,
             isConnected: Bool,
             hasCharacteristic: Bool,
-            lastConnectedAt: Date? = nil
+            lastConnectedAt: Date? = nil,
+            isAuthenticated: Bool = false
         ) {
             self.uuid = uuid
             self.peerID = peerID
             self.isConnected = isConnected
             self.hasCharacteristic = hasCharacteristic
             self.lastConnectedAt = lastConnectedAt
+            self.isAuthenticated = isAuthenticated
         }
     }
 
     /// The link to keep when a peer has several connected bound peripheral
     /// links, or nil when there is nothing to consolidate.
     ///
-    /// Prefers the most recently CONNECTED candidate. Duplicates arise when
+    /// Prefers Noise-authenticated candidates first so consolidation never
+    /// retires a peer's authenticated link in favor of an unauthenticated
+    /// duplicate bound before the handshake finished (or via a replayed
+    /// direct announce). Defers if every authenticated link lacks a
+    /// characteristic while an unauthenticated duplicate is writable.
+    ///
+    /// Among authenticated candidates (or among all bound candidates when
+    /// none is authenticated), prefers the most recently CONNECTED
+    /// candidate. Duplicates arise when
     /// the peer reappears under a fresh BLE address (privacy address
     /// rotation) while an older connection — typically state-restored —
     /// lives on: only the newest connection sits on the address the peer
@@ -62,12 +75,12 @@ enum BLERedundantLinkPolicy {
     /// The survivor must be writable while any writable candidate exists:
     /// keeping a characteristic-less link and cancelling the writable
     /// duplicate would strand outbound traffic on the central link until
-    /// rediscovery finishes. But when the physically NEWEST connection is
-    /// the one that is not writable yet (service discovery still running),
-    /// consolidation defers entirely — selecting an older writable link
-    /// would cancel the freshly advertised connection and recreate the
-    /// oscillation. When no candidate is identifiable, consolidation waits
-    /// for a later announce rather than guessing.
+    /// rediscovery finishes. But when the physically NEWEST connection in
+    /// the active pool is the one that is not writable yet (service
+    /// discovery still running), consolidation defers entirely — selecting
+    /// an older writable link would cancel the freshly advertised connection
+    /// and recreate the oscillation. When no candidate is identifiable,
+    /// consolidation waits for a later announce rather than guessing.
     static func keptPeripheralUUID(
         ingressPeripheralUUID: String?,
         mostRecentlyBoundUUID: String?,
@@ -77,16 +90,30 @@ enum BLERedundantLinkPolicy {
         let bound = links.filter { $0.peerID == peerID && $0.isConnected }
         guard bound.count > 1 else { return nil }
 
-        let writable = bound.filter(\.hasCharacteristic)
-        let candidates = writable.isEmpty ? bound : writable
+        let authenticated = bound.filter(\.isAuthenticated)
+        let pool = authenticated.isEmpty ? bound : authenticated
 
-        // The newest connection is still mid-service-discovery while a
-        // writable (typically restored, stale-address) duplicate exists:
-        // defer to a later announce instead of keeping the older link and
-        // cancelling the one connection on the currently advertised address.
+        let writable = pool.filter(\.hasCharacteristic)
+        // Defer if authenticated links are mid-rediscovery while an
+        // unauthenticated duplicate is still writable.
+        if writable.isEmpty, bound.contains(where: \.hasCharacteristic) {
+            return nil
+        }
+        // Keep the sole authenticated survivor directly even when anchors
+        // still point at an unauthenticated duplicate.
+        if authenticated.count == 1 {
+            return authenticated[0].uuid
+        }
+        let candidates = writable.isEmpty ? pool : writable
+
+        // The newest connection in the pool is still mid-service-discovery
+        // while a writable (typically restored, stale-address) duplicate
+        // exists: defer to a later announce instead of keeping the older
+        // link and cancelling the one connection on the currently advertised
+        // address.
         if !writable.isEmpty,
-           let newestBoundDate = bound.compactMap(\.lastConnectedAt).max(),
-           !writable.contains(where: { $0.lastConnectedAt == newestBoundDate }) {
+           let newestPoolDate = pool.compactMap(\.lastConnectedAt).max(),
+           !writable.contains(where: { $0.lastConnectedAt == newestPoolDate }) {
             return nil
         }
 
