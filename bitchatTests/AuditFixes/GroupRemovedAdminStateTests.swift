@@ -1230,7 +1230,7 @@ struct GroupRemovedAdminStateTests {
         let (device, coordinator) = try makeJoinedDevice()
         let signer = storedStateIsTheFormerAdmins ? formerAdmin : coAdmin
         coordinator.handleGroupKeyUpdatePayload(from: signer.peerID, payload: try state(
-            epoch: joinedEpoch + 2,
+            epoch: joinedEpoch + 3,
             key: formerAdminKey,
             members: everyone,
             admins: [creator, formerAdmin, coAdmin],
@@ -1239,16 +1239,17 @@ struct GroupRemovedAdminStateTests {
         let lineage = device.groupStore.stateLineage(forGroupID: groupID)
 
         // It comes in the creator's own session, and only its key tells it
-        // from the creator's state of that epoch.
+        // from the creator's state of that epoch. Such a state would raise
+        // the epoch below which the record takes nothing from the creator.
         coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
-            epoch: joinedEpoch + 1,
+            epoch: joinedEpoch + 2,
             key: GroupStatePayload.removalNoticeKey,
             members: [creator, coAdmin, me],
             admins: [creator, coAdmin],
             signedBy: creator
         ))
 
-        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 2)
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
         #expect(device.groupStore.key(forGroupID: groupID) == formerAdminKey)
         #expect(device.groupStore.stateLineage(forGroupID: groupID) == lineage)
     }
