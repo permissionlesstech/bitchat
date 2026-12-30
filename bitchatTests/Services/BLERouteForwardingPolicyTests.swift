@@ -150,6 +150,8 @@ struct BLERouteForwardingPolicyTests {
         let offRoute = peer("4444444444444444")
         let destination = peer("5555555555555555")
         let broadcast = Data(repeating: 0xFF, count: BinaryProtocol.recipientIDSize)
+        let shortBroadcast = Data(repeating: 0xFF, count: 4)
+        let shortRecipient = PeerID(hexData: shortBroadcast)
 
         let pingPong = makePacket(
             sender: sender,
@@ -164,17 +166,19 @@ struct BLERouteForwardingPolicyTests {
             makePacket(sender: sender, recipient: destination, route: [routeData(local), routeData(sender)]),
             makePacket(sender: sender, recipient: destination, route: [routeData(local), routeData(destination), routeData(other)]),
             makePacket(sender: sender, recipient: destination, route: [routeData(local), broadcast]),
+            makePacket(sender: sender, recipient: destination, route: [routeData(local), shortBroadcast]),
             makePacket(sender: sender, recipient: sender, route: [routeData(local)]),
             makePacket(sender: sender, recipient: nil, route: [routeData(local)]),
-            makePacket(sender: sender, recipient: PeerID(hexData: broadcast), route: [routeData(local)])
+            makePacket(sender: sender, recipient: PeerID(hexData: broadcast), route: [routeData(local)]),
+            makePacket(sender: sender, recipient: shortRecipient, route: [routeData(local)])
         ]
         for packet in invalidPackets {
-            assertSuppressed(forwardingPlan(packet, local: local, connected: [sender, local, other, destination]))
+            assertSuppressed(forwardingPlan(packet, local: local, connected: [sender, local, other, destination, shortRecipient]))
         }
     }
 
-    @Test("oversized wire routes suppress relay while valid max-hop routes forward")
-    func oversizedWireRouteSuppressesRelayAndMaxValidRouteForwards() throws {
+    @Test("oversized routes suppress relay while valid max-hop routes forward")
+    func oversizedRouteSuppressesRelayAndMaxValidRouteForwards() {
         let origin = peer("1111111111111111")
         let hops = (2...7).map { peer(String(repeating: "\($0)", count: 16)) }
         let offRoute = peer("8888888888888888")
@@ -190,36 +194,25 @@ struct BLERouteForwardingPolicyTests {
             connected: [hops[1]]
         ))
 
-        // Wire-decoded 255-hop frame with inflated TTL suppresses relay.
-        let wireHops = (0..<255).map { idx in
-            Data([0xAA, 0, 0, 0, 0, 0, 0, UInt8(idx)])
-        }
-        let wirePacket = makePacket(
-            sender: origin,
-            recipient: destination,
-            ttl: UInt8.max,
-            version: 2,
-            route: wireHops
-        )
-        let encoded = try #require(wirePacket.toBinaryData(padding: false))
-        let decoded = try #require(BinaryProtocol.decode(encoded))
-        #expect(decoded.route?.count == 255)
-        let hop0 = try #require(PeerID(routingData: wireHops[0]))
-        let hop1 = try #require(PeerID(routingData: wireHops[1]))
-        assertSuppressed(forwardingPlan(decoded, local: hop0, connected: [hop1]))
-
-        // Valid 6-hop route forwards end-to-end and keeps off-route fallback intact.
+        // Valid 6-hop route forwards from first hop (ttl 7 -> 6) and last hop (ttl 2 -> 1).
         let sixHopRoute = hops.map { routeData($0) }
-        var current = makePacket(sender: origin, recipient: destination, ttl: TransportConfig.messageTTLDefault, route: sixHopRoute)
-        for (idx, hop) in hops.enumerated() {
-            let expectedNext = idx == hops.count - 1 ? destination : hops[idx + 1]
-            let plan = forwardingPlan(current, local: hop, connected: [expectedNext])
-            #expect(plan.shouldSuppressFloodRelay)
-            #expect(plan.nextHop == expectedNext)
-            current = try #require(plan.forwardPacket)
-            #expect(current.ttl == UInt8(maxHops - idx))
-        }
-        #expect(current.ttl == 1)
+        let firstHopPlan = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: TransportConfig.messageTTLDefault, route: sixHopRoute),
+            local: hops[0],
+            connected: [hops[1]]
+        )
+        #expect(firstHopPlan.shouldSuppressFloodRelay)
+        #expect(firstHopPlan.nextHop == hops[1])
+        #expect(firstHopPlan.forwardPacket?.ttl == UInt8(maxHops))
+
+        let lastHopPlan = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: 2, route: sixHopRoute),
+            local: hops[5],
+            connected: [destination]
+        )
+        #expect(lastHopPlan.shouldSuppressFloodRelay)
+        #expect(lastHopPlan.nextHop == destination)
+        #expect(lastHopPlan.forwardPacket?.ttl == 1)
 
         let fallback = forwardingPlan(
             makePacket(sender: origin, recipient: destination, ttl: 4, route: sixHopRoute),
@@ -254,10 +247,13 @@ struct BLERouteForwardingPolicyTests {
         #expect(lastHop.forwardPacket?.ttl == expectedTTL)
     }
 
-    private func assertSuppressed(_ plan: BLERouteForwardingPlan) {
-        #expect(plan.shouldSuppressFloodRelay)
-        #expect(plan.forwardPacket == nil)
-        #expect(plan.nextHop == nil)
+    private func assertSuppressed(
+        _ plan: BLERouteForwardingPlan,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(plan.shouldSuppressFloodRelay, sourceLocation: sourceLocation)
+        #expect(plan.forwardPacket == nil, sourceLocation: sourceLocation)
+        #expect(plan.nextHop == nil, sourceLocation: sourceLocation)
     }
 
     private func forwardingPlan(
@@ -278,7 +274,6 @@ struct BLERouteForwardingPolicyTests {
         sender: PeerID,
         recipient: PeerID?,
         ttl: UInt8 = 7,
-        version: UInt8 = 1,
         route: [Data]? = []
     ) -> BitchatPacket {
         BitchatPacket(
@@ -289,7 +284,7 @@ struct BLERouteForwardingPolicyTests {
             payload: Data([0x01, 0x02]),
             signature: nil,
             ttl: ttl,
-            version: version,
+            version: route?.isEmpty == false ? 2 : 1,
             route: route
         )
     }

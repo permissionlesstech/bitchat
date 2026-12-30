@@ -151,14 +151,14 @@ struct BLERouteForwardingPolicy {
         }
 
         guard let recipientData = packet.recipientID,
+              recipientData.count == BinaryProtocol.recipientIDSize,
               !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientData),
               recipientData != packet.senderID,
               isValidForwardingRoute(route, senderID: packet.senderID, recipientData: recipientData) else {
             return .suppressFloodRelay
         }
 
-        let effectiveTTL = min(packet.ttl, TransportConfig.messageTTLDefault)
-        guard effectiveTTL > 1 else {
+        guard packet.ttl > 1 else {
             return .suppressFloodRelay
         }
 
@@ -170,27 +170,12 @@ struct BLERouteForwardingPolicy {
             guard packet.senderID == localRoutingData else {
                 return .allowFloodRelay
             }
-            return forward(
-                packet,
-                toRouteData: route[0],
-                effectiveTTL: effectiveTTL,
-                routingPeer: routingPeer,
-                isPeerConnected: isPeerConnected
-            )
-        }
-
-        if localIndex == route.count - 1 {
-            let destinationPeer = PeerID(hexData: recipientData)
-            guard isPeerConnected(destinationPeer) else {
-                return .allowFloodRelay
-            }
-            return .forward(relayed(packet, effectiveTTL: effectiveTTL), to: destinationPeer)
+            return forward(packet, toRouteData: route[0], routingPeer: routingPeer, isPeerConnected: isPeerConnected)
         }
 
         return forward(
             packet,
-            toRouteData: route[localIndex + 1],
-            effectiveTTL: effectiveTTL,
+            toRouteData: localIndex == route.count - 1 ? recipientData : route[localIndex + 1],
             routingPeer: routingPeer,
             isPeerConnected: isPeerConnected
         )
@@ -205,13 +190,12 @@ struct BLERouteForwardingPolicy {
             return false
         }
 
-        var seen = Set<Data>()
-        seen.reserveCapacity(route.count)
-        for hop in route {
-            guard !BLEPacketFreshnessPolicy.isBroadcastRecipient(hop),
+        for (index, hop) in route.enumerated() {
+            guard hop.count == BinaryProtocol.senderIDSize,
+                  !BLEPacketFreshnessPolicy.isBroadcastRecipient(hop),
                   hop != senderID,
                   hop != recipientData,
-                  seen.insert(hop).inserted else {
+                  !route[..<index].contains(hop) else {
                 return false
             }
         }
@@ -221,7 +205,6 @@ struct BLERouteForwardingPolicy {
     private static func forward(
         _ packet: BitchatPacket,
         toRouteData routeData: Data,
-        effectiveTTL: UInt8,
         routingPeer: (Data) -> PeerID?,
         isPeerConnected: (PeerID) -> Bool
     ) -> BLERouteForwardingPlan {
@@ -230,12 +213,12 @@ struct BLERouteForwardingPolicy {
             return .allowFloodRelay
         }
 
-        return .forward(relayed(packet, effectiveTTL: effectiveTTL), to: nextPeer)
+        return .forward(relayed(packet), to: nextPeer)
     }
 
-    private static func relayed(_ packet: BitchatPacket, effectiveTTL: UInt8) -> BitchatPacket {
+    private static func relayed(_ packet: BitchatPacket) -> BitchatPacket {
         var relayPacket = packet
-        relayPacket.ttl = effectiveTTL - 1
+        relayPacket.ttl = min(packet.ttl, TransportConfig.messageTTLDefault) - 1
         return relayPacket
     }
 }
