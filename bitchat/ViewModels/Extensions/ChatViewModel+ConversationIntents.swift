@@ -683,18 +683,44 @@ extension ChatViewModel {
         nostrNpub: String,
         hasVerifiedEd25519Binding: Bool
     ) -> Bool {
+        nostrBindingDecision(
+            noiseKey: noiseKey,
+            signingKey: signingKey,
+            nostrNpub: nostrNpub,
+            hasVerifiedEd25519Binding: hasVerifiedEd25519Binding
+        ) == .allowed
+    }
+
+    enum NostrBindingDecision {
+        case allowed
+        case refused
+        /// Refused because nothing proves that this known peer owns the `npub`.
+        /// Links from 2.2.3 and older are always like this. A favorite from
+        /// the peer over mesh gives the proof.
+        case needsVerification
+    }
+
+    /// The rule behind `canBindNostrIdentityFromUnauthenticatedChannel`, with
+    /// the reason, so an invite can tell the user what to do.
+    @MainActor
+    func nostrBindingDecision(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> NostrBindingDecision {
         guard nostrBindingStoresLoaded,
               noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
               signingKey.count == 32,
               let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub) else {
-            return false
+            return .refused
         }
         if let existingOwner = favoriteNoiseKey(forNostrPubkey: nostrNpub),
            existingOwner != noiseKey {
-            return false
+            return .refused
         }
         if storedNostrPubkeyDiffers(forNoiseKey: noiseKey, from: nostrNpub) {
-            return false
+            return .refused
         }
         let fingerprint = noiseKey.sha256Fingerprint()
         let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
@@ -704,11 +730,11 @@ extension ChatViewModel {
             .signingPublicKey
         if let existingPinned,
            existingPinned != signingKey {
-            return false
+            return .refused
         }
         if let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
            authSigningKey != signingKey {
-            return false
+            return .refused
         }
 
         // Check whether this Noise key already has this exact Nostr pubkey bound.
@@ -730,23 +756,22 @@ extension ChatViewModel {
             }
         }()
         if alreadyBoundToSameNpub {
-            return true
+            return .allowed
         }
 
         // Known BLE-only / unbound peer: require a verified Ed25519 co-signature
         // from our locally Noise-authenticated signing key (never TOFU).
         if isNoiseKeyLocallyKnown(noiseKey) {
-            guard hasVerifiedEd25519Binding,
-                  let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
-                  authSigningKey == signingKey else {
+            let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint)
+            guard hasVerifiedEd25519Binding, authSigningKey == signingKey else {
                 SecureLogger.warning(
                     "🚫 Rejecting unauthenticated Nostr binding onto locally known BLE Noise key \(fingerprint.prefix(8))…",
                     category: .security
                 )
-                return false
+                return .needsVerification
             }
         }
-        return true
+        return .allowed
     }
 
     /// Waits for the first load of both stores. `false` when either stays unreadable.
@@ -780,14 +805,15 @@ extension ChatViewModel {
         if myNoiseKey == invite.noisePublicKey {
             return .failure(.cannotInviteSelf)
         }
-        if !canBindNostrIdentityFromUnauthenticatedChannel(
+        let decision = nostrBindingDecision(
             noiseKey: invite.noisePublicKey,
             signingKey: invite.signingPublicKey,
             nostrNpub: invite.nostrNpub,
             hasVerifiedEd25519Binding: invite.hasVerifiedEd25519Binding
-        ) {
+        )
+        if decision != .allowed {
             SecureLogger.warning("🚫 Rejecting invite link with conflicting or unverified binding for a known Noise key", category: .security)
-            return .failure(.invalidLink)
+            return .failure(decision == .needsVerification ? .identityNotVerified(nickname: invite.nickname) : .invalidLink)
         }
 
         let fingerprint = invite.noiseFingerprint
