@@ -10,6 +10,7 @@
 
 import BitLogger
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -257,6 +258,43 @@ enum ImagePreviewExportPolicy {
     }
 }
 
+#if os(macOS)
+/// Shares a sealed private Blossom cache entry as decrypted image bytes. On
+/// macOS its file URL points at ciphertext, which no other app can open.
+struct SealedCacheImageShareItem: Transferable {
+    let url: URL
+    let contentType: UTType
+
+    /// Returns `nil` for ordinary files, which are shared by URL.
+    init?(url: URL) {
+        guard BlossomMediaService.isSealedCacheFile(at: url) else { return nil }
+        self.url = url
+        let fileType = UTType(filenameExtension: url.pathExtension)
+        self.contentType = [.png, .webP].first { $0 == fileType } ?? .jpeg
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        representation(for: .jpeg)
+        representation(for: .png)
+        representation(for: .webP)
+    }
+
+    private static func representation(for type: UTType) -> some TransferRepresentation<SealedCacheImageShareItem> {
+        DataRepresentation(exportedContentType: type) { try $0.decryptedData() }
+            .exportingCondition { $0.contentType == type }
+            .suggestedFileName { $0.url.lastPathComponent }
+    }
+
+    private func decryptedData() throws -> Data {
+        guard case .decrypted(let data) = BlossomMediaService.encryptedCachePayload(at: url) else {
+            SecureLogger.warning("Skipping image share because encrypted cache entry could not be decrypted", category: .media)
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return data
+    }
+}
+#endif
+
 struct ImagePreviewView: View {
     let url: URL
 
@@ -266,6 +304,7 @@ struct ImagePreviewView: View {
     @State private var platformImage: UIImage?
     #else
     @State private var platformImage: NSImage?
+    @State private var sealedShareItem: SealedCacheImageShareItem?
     #endif
     @State private var isExportableFile: Bool
     @State private var loadFailed = false
@@ -295,6 +334,9 @@ struct ImagePreviewView: View {
         )
         _platformImage = State(initialValue: seeded)
         _isExportableFile = State(initialValue: ImagePreviewExportPolicy.isExportableFile(at: url))
+        #if os(macOS)
+        _sealedShareItem = State(initialValue: SealedCacheImageShareItem(url: url))
+        #endif
     }
 
     private var effectiveZoomScale: CGFloat {
@@ -513,6 +555,34 @@ struct ImagePreviewView: View {
     }
 
     @ViewBuilder
+    private var shareLink: some View {
+        #if os(macOS)
+        if let sealedShareItem {
+            ShareLink(item: sealedShareItem, preview: SharePreview(url.lastPathComponent)) { shareLabel }
+        } else {
+            ShareLink(item: url) { shareLabel }
+        }
+        #else
+        ShareLink(item: url) { shareLabel }
+        #endif
+    }
+
+    private var shareLabel: some View {
+        Label(
+            String(localized: "common.share", defaultValue: "Share", comment: "Button to share media"),
+            systemImage: "square.and.arrow.up"
+        )
+        .font(.bitchatSystem(size: 14, weight: .semibold))
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
     private func chromeOverlay(containerSize: CGSize) -> some View {
         VStack {
             HStack {
@@ -602,23 +672,10 @@ struct ImagePreviewView: View {
 
                 let canExport = platformImage != nil && !loadFailed && isExportableFile
 
-                ShareLink(item: url) {
-                    Label(
-                        String(localized: "common.share", defaultValue: "Share", comment: "Button to share media"),
-                        systemImage: "square.and.arrow.up"
-                    )
-                    .font(.bitchatSystem(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75)
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(!canExport)
-                .opacity(canExport ? 1 : 0.45)
+                shareLink
+                    .buttonStyle(.plain)
+                    .disabled(!canExport)
+                    .opacity(canExport ? 1 : 0.45)
 
                 Button(action: saveCopy) {
                     Label(
@@ -704,6 +761,9 @@ struct ImagePreviewView: View {
         let expectedGeneration = loadGeneration
         let imageURL = url
         isExportableFile = ImagePreviewExportPolicy.isExportableFile(at: imageURL)
+        #if os(macOS)
+        sealedShareItem = SealedCacheImageShareItem(url: imageURL)
+        #endif
         if let cached = ImageDownsampler.cachedImage(
             for: imageURL,
             maxPixelSizes: [
