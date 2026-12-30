@@ -177,7 +177,10 @@ extension CashuWalletStore {
             self.cachedKeysets = snapshot.cachedKeysets
             self.cachedKeysetUnits = snapshot.cachedKeysetUnits
             self.cachedKeysetFees = snapshot.cachedKeysetFees
-            self.transactions = persistMetadata ? snapshot.transactions : []
+            self.transactions = Self.addingMissingReclaimRows(
+                to: persistMetadata ? snapshot.transactions : [],
+                proofs: snapshot.proofs
+            )
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
             self.trustedMintURLs = Set(snapshot.trustedMintURLs)
