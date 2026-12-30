@@ -155,6 +155,22 @@ extension AppInfoView {
                     .foregroundColor(palette.alertRed)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            // Stays visible while on, so a relay added later is not published unnoticed.
+            if !customRelays.isEmpty || publishesCustomRelays {
+                Divider().opacity(0.35)
+
+                settingToggle(
+                    title: Text(verbatim: Strings.Settings.relaysPublishTitle),
+                    subtitle: Text(verbatim: Strings.Settings.relaysPublishSubtitle),
+                    isOn: Binding(
+                        get: { publishesCustomRelays && privacyMode == .everyday },
+                        set: { NostrRelaySettings.setPublishCustomRelaysInDMList($0) }
+                    )
+                )
+                .disabled(privacyMode == .stealth)
+                .accessibilityIdentifier("bitchat.settings.publish_custom_relays")
+            }
         }
         // The store can change from outside this view — a panic wipe clears it —
         // so follow it rather than trusting the value read at creation.
@@ -177,6 +193,7 @@ extension AppInfoView {
 
     private func reloadCustomRelays() {
         customRelays = NostrRelaySettings.customRelays()
+        publishesCustomRelays = NostrRelaySettings.shouldPublishCustomRelaysInDMList()
     }
 
     var torToggleBinding: Binding<Bool> {
