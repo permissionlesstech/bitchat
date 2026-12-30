@@ -673,7 +673,11 @@ final class SystemPTTChannelManager {
                 onSystemTransmitEnded?()
             }
         }
+        // A delayed failure for a channel we already left must not clear the
+        // pending Talk latch of the channel that replaced it.
+        guard activeChannel?.channelUUID == channelUUID else { return }
         Task {
+            guard self.activeChannel?.channelUUID == channelUUID else { return }
             await AudioSessionCoordinator.shared.cancelPendingExternalActivation()
         }
     }
