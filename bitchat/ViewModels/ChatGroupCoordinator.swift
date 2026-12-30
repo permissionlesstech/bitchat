@@ -384,7 +384,11 @@ final class ChatGroupCoordinator {
             preserving: group.members,
             forGroupID: group.groupID
         )
-        guard let (updated, key) = context.groupStore.rotateKey(groupID: group.groupID, members: members),
+        guard let (updated, key) = context.groupStore.rotateKey(
+                  groupID: group.groupID,
+                  members: members,
+                  signedByCreator: group.creatorFingerprint == context.myNoiseFingerprint()
+              ),
               keyDelivery.distributeRotation(for: updated, key: key, change: .invite(newMember, meshPeerID: meshPeerID)) else {
             return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
         }
@@ -649,6 +653,7 @@ private extension ChatGroupCoordinator {
         }
 
         let myFingerprint = context.myNoiseFingerprint()
+        let signedByCreator = state.signerFingerprint == state.creatorFingerprint
 
         if let existing {
             // A group keeps the creator it was created with. The checks above
@@ -664,12 +669,14 @@ private extension ChatGroupCoordinator {
                 )
                 return
             }
-            // Pin every existing member's Ed25519 signing key across updates so a
-            // rogue co-admin cannot replace another member's or co-admin's signing
-            // key to forge messages/SOS pins or retain admin control after removal.
-            guard existing.preservesExistingMemberSigningKeys(in: state.asGroup) else {
+            // Pin the Ed25519 signing key of everyone who is or was in the group,
+            // so a rogue co-admin cannot replace another member's or co-admin's
+            // signing key to forge messages/SOS pins or retain admin control after
+            // removal. The creator can correct a key: a device that an admin gave
+            // a false one would otherwise drop every later state of the creator.
+            guard signedByCreator || !context.groupStore.changesKnownSigningKey(state.asGroup) else {
                 SecureLogger.warning(
-                    "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
+                    "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: known member signing key changed",
                     category: .security
                 )
                 return
@@ -748,6 +755,7 @@ private extension ChatGroupCoordinator {
         guard context.groupStore.upsert(
             sanitizedGroup,
             key: state.key,
+            signedByCreator: signedByCreator,
             isUnsolicitedInvite: isUnsolicitedInvite,
             inviterFingerprint: senderFingerprint
         ) else {

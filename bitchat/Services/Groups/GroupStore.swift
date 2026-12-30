@@ -3,8 +3,9 @@
 // bitchat
 //
 // Persistence for private groups: symmetric keys in the keychain, metadata
-// (roster, name, epoch, and verified Nostr bindings) sealed at rest with
-// ChaCha20-Poly1305 in Application Support (RAM-only in Stealth Mode).
+// (roster, name, epoch, verified Nostr bindings, and the signing keys of
+// current and former members) sealed at rest with ChaCha20-Poly1305 in
+// Application Support (RAM-only in Stealth Mode).
 // Both are dropped by the panic wipe.
 //
 // This is free and unencumbered software released into the public domain.
@@ -47,6 +48,12 @@ final class GroupStore {
         let epoch: UInt32
     }
 
+    /// The signing key of someone this device has seen in a group.
+    private struct MemberSigningKey: Codable, Sendable {
+        let fingerprint: String
+        let signingKey: Data
+    }
+
     private struct PersistedEnvelope: Codable, Sendable {
         static let currentVersion = 1
 
@@ -57,6 +64,7 @@ final class GroupStore {
         let locallyParticipatedGroupHexes: [String]
         let pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]]
         let inviterFingerprintsByGroupHex: [String: String]
+        let memberSigningKeysByGroupHex: [String: [MemberSigningKey]]
 
         private enum CodingKeys: String, CodingKey {
             case version
@@ -66,6 +74,7 @@ final class GroupStore {
             case locallyParticipatedGroupHexes
             case pendingKeyDeliveriesByGroupHex
             case inviterFingerprintsByGroupHex
+            case memberSigningKeysByGroupHex
         }
 
         init(
@@ -75,7 +84,8 @@ final class GroupStore {
             verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]],
             locallyParticipatedGroupHexes: [String],
             pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:],
-            inviterFingerprintsByGroupHex: [String: String] = [:]
+            inviterFingerprintsByGroupHex: [String: String] = [:],
+            memberSigningKeysByGroupHex: [String: [MemberSigningKey]] = [:]
         ) {
             self.version = version
             self.removedMemberships = removedMemberships
@@ -84,6 +94,7 @@ final class GroupStore {
             self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
             self.pendingKeyDeliveriesByGroupHex = pendingKeyDeliveriesByGroupHex
             self.inviterFingerprintsByGroupHex = inviterFingerprintsByGroupHex
+            self.memberSigningKeysByGroupHex = memberSigningKeysByGroupHex
         }
 
         init(from decoder: Decoder) throws {
@@ -106,6 +117,10 @@ final class GroupStore {
             self.inviterFingerprintsByGroupHex = try container.decodeIfPresent(
                 [String: String].self,
                 forKey: .inviterFingerprintsByGroupHex
+            ) ?? [:]
+            self.memberSigningKeysByGroupHex = try container.decodeIfPresent(
+                [String: [MemberSigningKey]].self,
+                forKey: .memberSigningKeysByGroupHex
             ) ?? [:]
         }
     }
@@ -161,6 +176,11 @@ final class GroupStore {
     /// counts by this, because a new group's creator is only a claim: a
     /// co-admin signs its own invite and can name anyone as the creator.
     @ObservationIgnored private var inviterFingerprintsByGroupID: [Data: String] = [:]
+    /// The signing keys of everyone this device has seen in a group it holds,
+    /// in the order it first saw them. People who are no longer in the group
+    /// stay listed, so an admin cannot take a member out and put it back
+    /// under another key.
+    @ObservationIgnored private var memberSigningKeysByGroupID: [Data: [MemberSigningKey]] = [:]
     @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
@@ -308,6 +328,29 @@ final class GroupStore {
     func group(for peerID: PeerID) -> BitchatGroup? {
         guard let groupID = peerID.groupIDData else { return nil }
         return group(withID: groupID)
+    }
+
+    /// The signing key of each person this device has seen in the group, by
+    /// fingerprint. Includes people who are no longer in it.
+    func rememberedSigningKeys(inGroup groupID: Data) -> [String: Data] {
+        Dictionary(
+            (memberSigningKeysByGroupID[groupID] ?? []).map { ($0.fingerprint, $0.signingKey) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    /// Whether `group` names another signing key for someone this device has
+    /// seen in that group. Only the group's creator may do that. Any other
+    /// admin could put a key of its own under a member's name, write as that
+    /// member, and keep control of the group after its own removal.
+    ///
+    /// People who are no longer in the group count too. Otherwise an admin
+    /// could take a member out and put it back under another key.
+    func changesKnownSigningKey(_ group: BitchatGroup) -> Bool {
+        let known = rememberedSigningKeys(inGroup: group.groupID)
+        return group.members.contains { member in
+            known[member.fingerprint].map { $0 != member.signingKey } ?? false
+        }
     }
 
     /// Current-epoch symmetric key for the group, cached in memory after first keychain read.
@@ -566,12 +609,14 @@ final class GroupStore {
     func upsert(
         _ group: BitchatGroup,
         key: Data,
+        signedByCreator: Bool = false,
         isUnsolicitedInvite: Bool = false,
         inviterFingerprint: String? = nil
     ) -> Bool {
         upsert(
             group,
             key: key,
+            signedByCreator: signedByCreator,
             isUnsolicitedInvite: isUnsolicitedInvite,
             inviterFingerprint: inviterFingerprint,
             shouldPersist: true
@@ -582,6 +627,7 @@ final class GroupStore {
     private func upsert(
         _ group: BitchatGroup,
         key: Data,
+        signedByCreator: Bool = false,
         isUnsolicitedInvite: Bool = false,
         inviterFingerprint: String? = nil,
         shouldPersist: Bool
@@ -604,9 +650,9 @@ final class GroupStore {
                 )
                 return false
             }
-            if !existing.preservesExistingMemberSigningKeys(in: group) {
+            if !signedByCreator, changesKnownSigningKey(group) {
                 SecureLogger.warning(
-                    "Refusing group state for \(group.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
+                    "Refusing group state for \(group.groupID.hexEncodedString().prefix(8))…: known member signing key changed",
                     category: .security
                 )
                 return false
@@ -666,6 +712,7 @@ final class GroupStore {
             }
             groups.append(sanitized)
         }
+        rememberSigningKeys(of: sanitized)
         if shouldPersist {
             persist()
         }
@@ -684,6 +731,7 @@ final class GroupStore {
         reconcileVerifiedBindings(for: &updated)
         reconcilePendingKeyDeliveries(for: updated)
         groups[index] = updated
+        rememberSigningKeys(of: updated)
         persist()
         return updated
     }
@@ -793,9 +841,13 @@ final class GroupStore {
         groupID: Data,
         members: [GroupMember],
         adminFingerprints: [String]? = nil,
-        crewModeEnabled: Bool? = nil
+        crewModeEnabled: Bool? = nil,
+        signedByCreator: Bool = false
     ) -> (group: BitchatGroup, key: Data)? {
+        // Other devices cannot decode a roster that has a signing key twice,
+        // so they would stay behind on the old epoch.
         guard let existing = group(withID: groupID),
+              Set(members.map(\.signingKey)).count == members.count,
               existing.epoch < BitchatGroup.maxEpoch,
               let newKey = Self.randomBytes(BitchatGroup.keyLength) else { return nil }
         var rotated = existing
@@ -807,7 +859,7 @@ final class GroupStore {
         if let crewModeEnabled {
             rotated.crewModeEnabled = crewModeEnabled
         }
-        guard upsert(rotated, key: newKey) else { return nil }
+        guard upsert(rotated, key: newKey, signedByCreator: signedByCreator) else { return nil }
         return (rotated, newKey)
     }
 
@@ -826,6 +878,7 @@ final class GroupStore {
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
         locallyParticipatedGroupIDs.remove(groupID)
         inviterFingerprintsByGroupID.removeValue(forKey: groupID)
+        memberSigningKeysByGroupID.removeValue(forKey: groupID)
         pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
         persist()
@@ -854,6 +907,7 @@ final class GroupStore {
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
         inviterFingerprintsByGroupID.removeAll()
+        memberSigningKeysByGroupID.removeAll()
         pendingKeyDeliveriesByGroupID.removeAll()
         AppSupportFileStore.drainPendingWrites()
         if let fileURL = fileStore.fileURL {
@@ -987,6 +1041,27 @@ final class GroupStore {
         }
     }
 
+    /// Takes the signing keys of `group`'s roster into the group's record.
+    private func rememberSigningKeys(of group: BitchatGroup) {
+        var keys = memberSigningKeysByGroupID[group.groupID] ?? []
+        for member in group.members {
+            let entry = MemberSigningKey(fingerprint: member.fingerprint, signingKey: member.signingKey)
+            if let index = keys.firstIndex(where: { $0.fingerprint == member.fingerprint }) {
+                keys[index] = entry
+            } else {
+                keys.append(entry)
+            }
+        }
+        // The people seen last go first. An admin can fill the record with
+        // people it makes up, and must not push out a member who was there
+        // before them.
+        while keys.count > BitchatGroup.maxRememberedSigningKeys,
+              let newestFormer = keys.lastIndex(where: { !group.isMember(fingerprint: $0.fingerprint) }) {
+            keys.remove(at: newestFormer)
+        }
+        memberSigningKeysByGroupID[group.groupID] = keys
+    }
+
     private func reconcilePendingKeyDeliveries(for group: BitchatGroup) {
         guard let pending = pendingKeyDeliveriesByGroupID[group.groupID] else { return }
         let memberFPs = Set(group.members.map(\.fingerprint))
@@ -1028,6 +1103,10 @@ final class GroupStore {
         for (groupID, inviter) in inviterFingerprintsByGroupID where validGroupIDs.contains(groupID) {
             encodedInviters[groupID.hexEncodedString()] = inviter
         }
+        var encodedSigningKeys: [String: [MemberSigningKey]] = [:]
+        for (groupID, keys) in memberSigningKeysByGroupID where validGroupIDs.contains(groupID) {
+            encodedSigningKeys[groupID.hexEncodedString()] = keys
+        }
         return PersistedEnvelope(
             version: PersistedEnvelope.currentVersion,
             removedMemberships: removedMemberships,
@@ -1035,7 +1114,8 @@ final class GroupStore {
             verifiedMemberBindingsByGroupHex: encodedBindings,
             locallyParticipatedGroupHexes: participatedHexes,
             pendingKeyDeliveriesByGroupHex: encodedPendingDeliveries,
-            inviterFingerprintsByGroupHex: encodedInviters
+            inviterFingerprintsByGroupHex: encodedInviters,
+            memberSigningKeysByGroupHex: encodedSigningKeys
         )
     }
 
@@ -1195,6 +1275,7 @@ final class GroupStore {
                     participatedIDs: Set<Data>,
                     pendingDeliveries: [Data: [String: PendingKeyDelivery]],
                     inviters: [Data: String],
+                    signingKeys: [Data: [MemberSigningKey]],
                     encryptionKey: SymmetricKey?,
                     migratedFromPlaintext: Bool
                 )
@@ -1289,6 +1370,7 @@ final class GroupStore {
                         participatedIDs: decodedParticipated,
                         pendingDeliveries: decodedPending,
                         inviters: decodedInviters,
+                        signingKeys: Self.decodeSigningKeys(in: envelope),
                         encryptionKey: loadedSymKey,
                         migratedFromPlaintext: migrated
                     )
@@ -1303,7 +1385,7 @@ final class GroupStore {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let inviters, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let inviters, let signingKeys, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
                     }
@@ -1329,6 +1411,8 @@ final class GroupStore {
                             self.pendingKeyDeliveriesByGroupID[group.groupID] = groupPending
                             self.reconcilePendingKeyDeliveries(for: group)
                         }
+                        self.memberSigningKeysByGroupID[group.groupID] = signingKeys[group.groupID]
+                        self.rememberSigningKeys(of: group)
                         self.keyCache[group.groupID] = keyData
                         loaded.append(group)
                     }
@@ -1371,6 +1455,16 @@ final class GroupStore {
         }
     }
 
+    private nonisolated static func decodeSigningKeys(in envelope: PersistedEnvelope) -> [Data: [MemberSigningKey]] {
+        var decoded: [Data: [MemberSigningKey]] = [:]
+        for (groupHex, keys) in envelope.memberSigningKeysByGroupHex {
+            if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                decoded[gid] = keys
+            }
+        }
+        return decoded
+    }
+
     private func applyLoadedEnvelope(_ envelope: PersistedEnvelope, migratedFromPlaintext: Bool) {
         for removal in envelope.removedMemberships where group(withID: removal.groupID) == nil {
             rememberRemoval(removal)
@@ -1399,6 +1493,7 @@ final class GroupStore {
                 decodedInviters[gid] = inviter
             }
         }
+        let decodedSigningKeys = Self.decodeSigningKeys(in: envelope)
 
         var seenGroupIDs = Set(groups.map(\.groupID))
         var loaded: [BitchatGroup] = []
@@ -1422,6 +1517,8 @@ final class GroupStore {
                     pendingKeyDeliveriesByGroupID[group.groupID] = groupPending
                     reconcilePendingKeyDeliveries(for: group)
                 }
+                memberSigningKeysByGroupID[group.groupID] = decodedSigningKeys[group.groupID]
+                rememberSigningKeys(of: group)
                 keyCache[group.groupID] = keyData
                 loaded.append(group)
             case .itemNotFound:
