@@ -641,9 +641,12 @@ final class HomeFeedManager {
         pendingFollowingEOSEIDs.insert(subID)
         isLoadingFollowing = true
         let filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
+        let allowedGeoAuthors = Set(authors.map { $0.lowercased() })
 
         dependencies.subscribeGeoRelays(filter, subID, relays, .nostrGeo(gh), { [weak self] event in
-            guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }
+            guard let self,
+                  self.geoFollowingSubscriptionIDs[gh] == subID,
+                  allowedGeoAuthors.contains(event.pubkey.lowercased()) else { return }
             self.ingestFollowingEvent(event)
         }, { [weak self] in
             guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }
@@ -695,7 +698,12 @@ final class HomeFeedManager {
 
     private func ingestFollowingEvent(_ event: NostrEvent) {
         guard event.kind == NostrProtocol.EventKind.textNote.rawValue else { return }
-        guard event.content.count <= 16_000 else { return }
+        let authorPubkey = event.pubkey.lowercased()
+        let ownPublicHex = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+        guard subscribedFollows.contains(authorPubkey)
+                || subscribedOwnPublicHex?.lowercased() == authorPubkey
+                || ownPublicHex == authorPubkey else { return }
+        guard event.content.utf8.count <= String.maxFeedContentUTF8Bytes else { return }
         let normalizedID = event.id.lowercased()
         guard !followingNoteIDs.contains(normalizedID),
               !deletedFollowingIDs.contains(normalizedID) else { return }
@@ -734,7 +742,7 @@ final class HomeFeedManager {
         let note = LocationNotesManager.Note(
             id: normalizedID,
             pubkey: event.pubkey.lowercased(),
-            content: event.content,
+            content: event.content.clampedCombiningMarks,
             createdAt: ts,
             nickname: nick,
             geohash: geohash,
@@ -932,6 +940,7 @@ final class HomeFeedManager {
         // 2. Following notes (merge into existing place entry when same event ID)
         for note in followingNotes {
             let pubkey = note.pubkey.lowercased()
+            guard followedSet.contains(pubkey) || ownPublicHex == pubkey else { continue }
             authorPubkeys.insert(pubkey)
             if let existing = mergedByID[note.id] {
                 mergedByID[note.id] = HomeFeedItem(

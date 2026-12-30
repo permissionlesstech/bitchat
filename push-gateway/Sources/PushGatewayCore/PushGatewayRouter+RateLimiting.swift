@@ -169,6 +169,7 @@ extension PushGatewayRouter {
         eventID: String,
         keyLimit: (bucketKey: String, perMinute: Int),
         now: Date,
+        unmatchedQuotaClientIP: String? = nil,
         unmeteredIf removesHeldRegistration: () -> Bool = { false }
     ) -> HTTPResponse? {
         guardLock.withLock {
@@ -176,8 +177,26 @@ extension PushGatewayRouter {
                 return HTTPResponse(statusCode: 401, json: ["error": "Replayed NIP-98 authorization event."])
             }
             if !removesHeldRegistration() {
-                guard isWithinRateLimitLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now),
-                      Self.takeToken(from: &signedGlobalBucket, capacity: signedGlobalCapacity, now: now),
+                guard isWithinRateLimitLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now) else {
+                    return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+                }
+                if let unmatchedQuotaClientIP {
+                    // Enforce the stricter hourly admission cap on unmatched unregisters
+                    // BEFORE charging `signedGlobalBucket` so throwaway-pubkey floods
+                    // cannot starve `/v1/register` or storm cluster replication.
+                    guard consumeTokenBucket(
+                        clientIP: unmatchedQuotaClientIP,
+                        perIPCapacity: newPubkeyPerIPPerHourCapacity,
+                        globalCapacity: newPubkeyGlobalPerHourCapacity,
+                        windowSeconds: 3600.0,
+                        ipBuckets: &unmatchedUnregisterIPBuckets,
+                        globalBucketStorage: &unmatchedUnregisterGlobalBucket,
+                        now: now
+                    ) else {
+                        return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+                    }
+                }
+                guard Self.takeToken(from: &signedGlobalBucket, capacity: signedGlobalCapacity, now: now),
                       allowRateLimitedLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now) else {
                     return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
                 }

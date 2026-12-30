@@ -40,7 +40,9 @@ extension NostrRelayManager {
                                 eventID: event.id,
                                 relayUrl: pipelineKey,
                                 isolationContextKey: poolKey.context.rawValue,
-                                expectedRelayURL: poolKey.url
+                                expectedRelayURL: poolKey.url,
+                                eventPubkey: event.pubkey,
+                                eventKind: event.kind
                             ) {
                             case .proceed(let epoch, let generation):
                                 resetEpoch = epoch
@@ -83,7 +85,9 @@ extension NostrRelayManager {
                                 expectedResetEpoch: resetEpoch,
                                 expectedGeneration: subscriptionGeneration,
                                 isolationContextKey: poolKey.context.rawValue,
-                                expectedRelayURL: poolKey.url
+                                expectedRelayURL: poolKey.url,
+                                eventPubkey: event.pubkey,
+                                eventKind: event.kind
                             ) {
                             case .recorded:
                                 verifiedEvents.append((subId: subId, event: event, expectedResetEpoch: resetEpoch))

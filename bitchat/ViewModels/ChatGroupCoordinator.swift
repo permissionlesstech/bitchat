@@ -92,7 +92,7 @@ final class ChatGroupCoordinator {
             fingerprint: myFingerprint,
             signingKey: mySigningKey,
             nickname: context.nickname,
-            nostrPubkeyHex: context.myNostrPubkeyHex()
+            nostrPubkeyHex: context.isStealthMode ? nil : context.myNostrPubkeyHex()
         )
         guard let group = context.groupStore.createGroup(named: name, creator: creator) else {
             return .error(message: String(localized: "system.group.create_failed", comment: "Error when group creation fails"))
@@ -405,13 +405,18 @@ final class ChatGroupCoordinator {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
+        let verifiedRemovedNostrPubkeyHex = context.keyDeliveryNostrPubkeyHex(for: member, inGroup: group.groupID)
         let remaining = enrichedRoutingMembers(
             group.members.filter { $0.fingerprint != member.fingerprint },
             preserving: group.members,
             forGroupID: group.groupID
         )
         guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
-              keyDelivery.distributeRotation(for: rotated, key: newKey, change: .remove(member)) else {
+              keyDelivery.distributeRotation(
+                  for: rotated,
+                  key: newKey,
+                  change: .remove(member, verifiedNostrPubkeyHex: verifiedRemovedNostrPubkeyHex)
+              ) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
         }
         return .success(message: String(
@@ -560,7 +565,9 @@ private extension ChatGroupCoordinator {
         return members.map { member in
             var copy = member
             if member.fingerprint == myFingerprint {
-                copy.nostrPubkeyHex = context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint]
+                copy.nostrPubkeyHex = context.isStealthMode
+                    ? nil
+                    : (context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint])
             } else if let known = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
                 copy.nostrPubkeyHex = known
             } else if let groupID,
@@ -704,6 +711,33 @@ private extension ChatGroupCoordinator {
                 )
                 return
             }
+            let isCreatorsState = state.signerFingerprint == existing.creatorFingerprint
+            // Pin every existing member's Ed25519 signing key across updates so a
+            // rogue co-admin cannot replace another member's or co-admin's signing
+            // key to forge messages/SOS pins or retain admin control after removal.
+            // The creator can correct a key: a co-admin can take a member out and
+            // put it back under another key, and the creator's state must still
+            // replace that one.
+            guard isCreatorsState || existing.preservesExistingMemberSigningKeys(in: state.asGroup) else {
+                SecureLogger.warning(
+                    "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
+                    category: .security
+                )
+                return
+            }
+            // A removal-notice payload (`removalNoticeKey`) is only valid for a
+            // member removed from `state.members`. Drop it here for everyone
+            // else, before it can say anything about who signed the group's
+            // states, take part in equal-epoch tie-breaking, or overwrite a
+            // live group key.
+            let isRemovalNotice = state.key == GroupStatePayload.removalNoticeKey
+            guard !isRemovalNotice || !state.members.contains(where: { $0.fingerprint == myFingerprint }) else {
+                SecureLogger.warning(
+                    "Dropping removal-notice group state for \(state.groupID.hexEncodedString().prefix(8))…: local member is still in roster",
+                    category: .security
+                )
+                return
+            }
             // The creator's word on who is an admin is final. A state the
             // creator signs replaces the stored one, also from a lower epoch
             // or against a smaller key, when the stored one comes from a
@@ -716,7 +750,6 @@ private extension ChatGroupCoordinator {
             // its admins under the signing keys it gives for them. Every
             // other state keeps the order below, which deployed versions
             // share.
-            let isCreatorsState = state.signerFingerprint == existing.creatorFingerprint
             let storedStateStands = !isCreatorsState
                 || context.groupStore.stateLineage(forGroupID: existing.groupID)?.stands(
                     againstCreatorStateAt: state.epoch,
@@ -768,6 +801,7 @@ private extension ChatGroupCoordinator {
             // key and roster regardless of message arrival order.
             if state.epoch == existing.epoch,
                !replacesFormerAdminState,
+               !isRemovalNotice,
                let existingKey = context.groupStore.key(forGroupID: existing.groupID),
                state.key != existingKey,
                !state.key.lexicographicallyPrecedes(existingKey) {
@@ -787,12 +821,10 @@ private extension ChatGroupCoordinator {
             // must not depend on which arrived first. The creator's state
             // stands. Otherwise the one that no longer names the other's
             // signer as an admin stands: had it arrived first, that
-            // signer's state would have been refused. A state that gives
-            // the other's signer another signing key does not name it
-            // either. When each names the other's signer, a fixed order of
-            // what they say decides, as the order of the keys does above.
-            // Messages sealed under the state that gives way stay valid,
-            // because epoch and key are the same.
+            // signer's state would have been refused. When each names the
+            // other's signer, a fixed order of what they say decides, as the
+            // order of the keys does above. Messages sealed under the state
+            // that gives way stay valid, because epoch and key are the same.
             if state.epoch == existing.epoch,
                !replacesFormerAdminState,
                !isCreatorsState,
@@ -821,10 +853,16 @@ private extension ChatGroupCoordinator {
                     }
                 }
             }
+        } else if state.key == GroupStatePayload.removalNoticeKey {
+            SecureLogger.warning(
+                "Dropping removal-notice group state for unknown group \(state.groupID.hexEncodedString().prefix(8))…",
+                category: .security
+            )
+            return
         }
 
         // A creator-signed roster that no longer includes us is a removal.
-        guard state.members.contains(where: { $0.fingerprint == myFingerprint }) else {
+        guard let myMemberEntry = state.members.first(where: { $0.fingerprint == myFingerprint }) else {
             if let existing {
                 teardownLocalGroupState(existing, throughRemovalEpoch: state.epoch, namingAdmins: state.adminFingerprints)
                 context.addSystemMessage(String(
@@ -833,6 +871,13 @@ private extension ChatGroupCoordinator {
                     existing.name
                 ))
             }
+            return
+        }
+        guard myMemberEntry.signingKey == context.mySigningPublicKey() else {
+            SecureLogger.warning(
+                "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: local member signing key mismatch",
+                category: .security
+            )
             return
         }
 
@@ -857,6 +902,7 @@ private extension ChatGroupCoordinator {
         guard context.groupStore.upsert(
             sanitizedGroup,
             key: state.key,
+            signedByCreator: state.signerFingerprint == state.creatorFingerprint,
             isUnsolicitedInvite: isUnsolicitedInvite,
             inviterFingerprint: senderFingerprint
         ) else {

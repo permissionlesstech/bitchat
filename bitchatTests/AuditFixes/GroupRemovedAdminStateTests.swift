@@ -113,9 +113,10 @@ struct GroupRemovedAdminStateTests {
     private let groupID = Data((0..<16).map { UInt8($0) })
     private let joinedEpoch: UInt32 = 3
     private let joinedKey = Data(repeating: 0x42, count: 32)
-    /// The largest and smallest possible keys: the raw-key order between two
-    /// states at one epoch always favours `smallestKey`.
-    private let creatorKey = Data(repeating: 0xFF, count: 32)
+    /// The raw-key order between two states at one epoch never favours
+    /// `creatorKey` and always favours `smallestKey`. The largest possible
+    /// key is `GroupStatePayload.removalNoticeKey`, which no group has.
+    private let creatorKey = Data(repeating: 0xFE, count: 32)
     private let smallestKey = Data(count: 32)
     private let formerAdminKey = Data(repeating: 0x0A, count: 32)
 
@@ -1224,6 +1225,34 @@ struct GroupRemovedAdminStateTests {
         expectCreatorsState(on: device, epoch: joinedEpoch + 1)
     }
 
+    @Test("A removal notice that reaches a member who stays leaves nothing behind", arguments: [false, true])
+    func removalNoticeLeavesNothingBehindForAMemberWhoStays(storedStateIsTheFormerAdmins: Bool) throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        let signer = storedStateIsTheFormerAdmins ? formerAdmin : coAdmin
+        coordinator.handleGroupKeyUpdatePayload(from: signer.peerID, payload: try state(
+            epoch: joinedEpoch + 2,
+            key: formerAdminKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            signedBy: signer
+        ))
+        let lineage = device.groupStore.stateLineage(forGroupID: groupID)
+
+        // It comes in the creator's own session, and only its key tells it
+        // from the creator's state of that epoch.
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: GroupStatePayload.removalNoticeKey,
+            members: [creator, coAdmin, me],
+            admins: [creator, coAdmin],
+            signedBy: creator
+        ))
+
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 2)
+        #expect(device.groupStore.key(forGroupID: groupID) == formerAdminKey)
+        #expect(device.groupStore.stateLineage(forGroupID: groupID) == lineage)
+    }
+
     @Test("A creator whose version signs no routing still moves the group forward over Nostr, and takes it back over a Noise session")
     func creatorWithoutRoutingSignatureIsStillHeard() throws {
         // A group as an earlier version stored it: the roster holds a Nostr
@@ -1309,7 +1338,7 @@ struct GroupRemovedAdminStateTests {
     func stateSignedAsAKeptCoAdminUnderAnotherKeyGivesWay() throws {
         let (device, coordinator) = try makeJoinedDevice()
         // The former admin's state gives the co-admin's fingerprint another
-        // signing key.
+        // signing key. A device that has the co-admin's key refuses it.
         coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
             epoch: joinedEpoch + 500,
             key: formerAdminKey,
@@ -1317,7 +1346,7 @@ struct GroupRemovedAdminStateTests {
             admins: [creator, formerAdmin, coAdminUnderAnotherKey],
             signedBy: formerAdmin
         ))
-        #expect(signingKeyStored(for: coAdmin, on: device) == coAdminUnderAnotherKey.member.signingKey)
+        #expect(signingKeyStored(for: coAdmin, on: device) == coAdmin.member.signingKey)
         // It then signs under that key and sends the state from a Nostr key
         // of its own. No Noise session is open under the co-admin's
         // fingerprint, so this is the only way in.
@@ -1326,8 +1355,7 @@ struct GroupRemovedAdminStateTests {
             from: relay,
             payload: try stateUnderTheOtherKey(epoch: joinedEpoch + 501, key: smallestKey)
         )
-        // While only the former admin has spoken, its states are the group's.
-        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 501)
+        #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch)
 
         coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
 
@@ -1376,8 +1404,16 @@ struct GroupRemovedAdminStateTests {
     @Test("A late state under the other signing key gives no one the role")
     func lateStateUnderAnotherKeyGivesNoOneTheRole() throws {
         let (device, coordinator) = try makeJoinedDevice()
-        // The former admin names the newcomer an admin, and the newcomer
-        // signs the state the device holds.
+        // The former admin takes the co-admin out and puts its fingerprint
+        // back under the other key. It also names the newcomer an admin, and
+        // the newcomer signs the state the device holds.
+        coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
+            epoch: joinedEpoch + 499,
+            key: smallestKey,
+            members: [creator, formerAdmin, me],
+            admins: [creator, formerAdmin],
+            signedBy: formerAdmin
+        ))
         coordinator.handleGroupKeyUpdatePayload(from: formerAdmin.peerID, payload: try state(
             epoch: joinedEpoch + 500,
             key: formerAdminKey,
@@ -1393,6 +1429,7 @@ struct GroupRemovedAdminStateTests {
             signedBy: newcomer
         ))
         #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 502)
+        #expect(signingKeyStored(for: coAdmin, on: device) == coAdminUnderAnotherKey.member.signingKey)
         // A state of the epoch between them, signed under the other key as
         // the co-admin, names the newcomer too. It arrives too late to be
         // applied.
@@ -1408,14 +1445,14 @@ struct GroupRemovedAdminStateTests {
         expectCreatorsState(on: device, epoch: joinedEpoch + 1)
     }
 
-    @Test("A state that gives the signer of another state of its epoch and key another signing key stands in either order")
-    func stateThatGivesTheOtherSignerAnotherKeyStandsInEitherOrder() throws {
+    @Test("A state that gives the signer of another state of its epoch and key another signing key is refused in either order")
+    func stateThatGivesTheOtherSignerAnotherKeyIsRefusedInEitherOrder() throws {
         let sharedKey = Data(repeating: 0x33, count: 32)
-        // A key that sorts after the co-admin's own, so that the fixed order
-        // of what the two states say favours the co-admin's state.
-        var underALaterKey = coAdminUnderAnotherKey
-        while !coAdmin.member.signingKey.lexicographicallyPrecedes(underALaterKey.member.signingKey) {
-            underALaterKey = Identity(seed: 0xB3, nickname: "co-admin")
+        // A key that sorts before the co-admin's own, so that the fixed order
+        // of what the two states say favours the former admin's state.
+        var underAnEarlierKey = coAdminUnderAnotherKey
+        while !underAnEarlierKey.member.signingKey.lexicographicallyPrecedes(coAdmin.member.signingKey) {
+            underAnEarlierKey = Identity(seed: 0xB3, nickname: "co-admin")
         }
         let fromCoAdmin = Delivery(sender: coAdmin, payload: try state(
             epoch: joinedEpoch + 1,
@@ -1427,8 +1464,8 @@ struct GroupRemovedAdminStateTests {
         let fromFormerAdmin = Delivery(sender: formerAdmin, payload: try state(
             epoch: joinedEpoch + 1,
             key: sharedKey,
-            members: [creator, formerAdmin, underALaterKey, me],
-            admins: [creator, formerAdmin, underALaterKey],
+            members: [creator, formerAdmin, underAnEarlierKey, me],
+            admins: [creator, formerAdmin, underAnEarlierKey],
             signedBy: formerAdmin
         ))
         var ends: [Data?] = []
@@ -1440,9 +1477,7 @@ struct GroupRemovedAdminStateTests {
             #expect(device.groupStore.key(forGroupID: groupID) == sharedKey)
             ends.append(signingKeyStored(for: coAdmin, on: device))
         }
-        // Had the former admin's state arrived first, the co-admin's would
-        // not pass under the key it gives. So it stands in both orders.
-        #expect(ends == [underALaterKey.member.signingKey, underALaterKey.member.signingKey])
+        #expect(ends == [coAdmin.member.signingKey, coAdmin.member.signingKey])
     }
 
     // MARK: - After a state left me out

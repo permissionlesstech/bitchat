@@ -33,12 +33,16 @@ extension CashuWalletStore {
         let feeCovered = candidates.first { candidate in
             let feeMap = cachedKeysetFees[candidate.mintURL] ?? [:]
             let entries = candidate.entries
-            return Self.selectMinimalCoverWithFees(
+            guard let cover = Self.selectMinimalCoverWithFees(
                 indices: Array(entries.indices),
                 amounts: { entries[$0].proof.amount },
                 feePPK: { feeMap[entries[$0].proof.id] ?? 0 },
                 target: amount
-            ) != nil
+            ) else {
+                return false
+            }
+            let coverSum = Self.saturatingSum(cover.indices.map { entries[$0].proof.amount })
+            return Self.isSendFeeWithinSafetyLimit(fee: cover.fee, sendAmount: amount, inputTotal: coverSum)
         }
         return (feeCovered ?? candidates.first)?.mintURL
     }
@@ -85,6 +89,40 @@ extension CashuWalletStore {
             if dp.count > 2048 { break }
         }
         return nil
+    }
+
+    /// Maximum percentage of the swapped or sent amount a mint fee may consume
+    /// automatically without user confirmation. Fees of 0 or 1 base unit are
+    /// always permitted (when covered) to accommodate NUT-02 ceiling rounding
+    /// on small proofs (e.g. 100 ppk on a 4-sat proof rounds up to 1 sat).
+    static let maxAutomaticSwapFeePercent = 10
+
+    /// Validates that a claim/reclaim swap fee does not consume an excessive
+    /// fraction of `totalAmount`.
+    static func isSwapFeeWithinSafetyLimit(fee: Int, totalAmount: Int) -> Bool {
+        guard fee >= 0, totalAmount > 0, totalAmount > fee else { return false }
+        if fee <= 1 { return true }
+        return isFeeWithinPercent(fee: fee, basis: totalAmount, maxPercent: maxAutomaticSwapFeePercent)
+    }
+
+    /// Validates that an online-split send fee does not consume an excessive
+    /// fraction of either the send amount or the selected input cover sum.
+    static func isSendFeeWithinSafetyLimit(fee: Int, sendAmount: Int, inputTotal: Int) -> Bool {
+        guard fee >= 0, sendAmount > 0, inputTotal > 0 else { return false }
+        let (required, overflow) = sendAmount.addingReportingOverflow(fee)
+        guard !overflow, inputTotal >= required else { return false }
+        if fee <= 1 { return true }
+        return isFeeWithinPercent(fee: fee, basis: sendAmount, maxPercent: maxAutomaticSwapFeePercent)
+            && isFeeWithinPercent(fee: fee, basis: inputTotal, maxPercent: maxAutomaticSwapFeePercent)
+    }
+
+    private static func isFeeWithinPercent(fee: Int, basis: Int, maxPercent: Int) -> Bool {
+        let (lhs, lhsOverflow) = fee.multipliedReportingOverflow(by: 100)
+        let (rhs, rhsOverflow) = basis.multipliedReportingOverflow(by: maxPercent)
+        if lhsOverflow || rhsOverflow {
+            return (fee / maxPercent) <= (basis / 100)
+        }
+        return lhs <= rhs
     }
 
     /// Computes the NUT-02 input fee `ceil(sum(input_fee_ppk) / 1000)` for a set of proofs.
