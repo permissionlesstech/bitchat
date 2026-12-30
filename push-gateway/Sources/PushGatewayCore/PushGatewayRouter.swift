@@ -56,6 +56,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
     internal let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))?
     private let onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)?
     private let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)?
+    /// Runs for each unregister that is let past the limits, right after that is decided.
+    /// Only tests set it, before the first request, to hold such a request while others arrive.
+    internal var unmeteredUnregisterForTesting: (@Sendable () -> Void)?
 
     internal let guardLock = NSLock()
     internal var seenNIP98EventIDs: [String: Date] = [:]
@@ -619,6 +622,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
             now: now
         ) {
             return refusal
+        }
+        if holdsRegistration {
+            unmeteredUnregisterForTesting?()
         }
         guard let cleanToken else {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid unregister body."])

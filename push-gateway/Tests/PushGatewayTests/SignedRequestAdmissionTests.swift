@@ -30,6 +30,30 @@ struct SignedRequestAdmissionTests {
         }
     }
 
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        @discardableResult
+        func increment() -> Int {
+            lock.withLock {
+                count += 1
+                return count
+            }
+        }
+
+        var value: Int { lock.withLock { count } }
+    }
+
+    /// Runs each request on a thread of its own. A request that a test holds then keeps
+    /// no other request from running, however few threads the shared pool has.
+    private final class ThreadPerRequest: TaskExecutor {
+        func enqueue(_ job: consuming ExecutorJob) {
+            let job = UnownedJob(job)
+            Thread { job.runSynchronously(on: self.asUnownedTaskExecutor()) }.start()
+        }
+    }
+
     private func makeClient(_ index: Int) throws -> Client {
         Client(
             key: try BitSecp256k1.SchnorrPrivateKey(),
@@ -42,7 +66,8 @@ struct SignedRequestAdmissionTests {
         perAddressPerMinute: Int = 60,
         sharedPerMinute: Int = 1_200,
         perKeyPerMinute: Int = 30,
-        maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets
+        maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
+        onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil
     ) throws -> PushGatewayRouter {
         let apns = try APNSClient(
             config: APNSConfiguration(
@@ -64,21 +89,24 @@ struct SignedRequestAdmissionTests {
             maxRequestsPerMinutePerPubkey: perKeyPerMinute,
             preAuthPerIPRatePerMinute: perAddressPerMinute,
             preAuthGlobalRatePerMinute: sharedPerMinute,
-            maxRateBuckets: maxRateBuckets
+            maxRateBuckets: maxRateBuckets,
+            onUnregisterReplicated: onUnregisterReplicated
         )
     }
 
     /// A NIP-98 header for `client`. `signedBy` signs with another key, which gives a
-    /// well-formed event whose signature does not verify.
+    /// well-formed event whose signature does not verify. `secondsAfterNow` moves the time
+    /// of the event, which gives another event for the same request.
     private func authorization(
         for client: Client,
         path: String,
         body: Data,
-        signedBy signer: BitSecp256k1.SchnorrPrivateKey? = nil
+        signedBy signer: BitSecp256k1.SchnorrPrivateKey? = nil,
+        secondsAfterNow: Int = 0
     ) throws -> String {
         let hashHex = Data(SHA256.hash(data: body)).map { String(format: "%02x", $0) }.joined()
         let tags: [[String]] = [["u", Self.origin + path], ["method", "POST"], ["payload", hashHex]]
-        let createdAt = Int(Self.now.timeIntervalSince1970)
+        let createdAt = Int(Self.now.timeIntervalSince1970) + secondsAfterNow
         let serialized: [Any] = [0, client.pubkeyHex, createdAt, 27235, tags, ""]
         let jsonBytes = try JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes])
         let digest = Data(SHA256.hash(data: jsonBytes))
@@ -125,13 +153,19 @@ struct SignedRequestAdmissionTests {
     private func unregisterRequest(
         _ client: Client,
         from address: String,
-        bodyPubkey: String? = nil
+        bodyPubkey: String? = nil,
+        secondsAfterNow: Int = 0
     ) throws -> HTTPRequest {
         let body = try JSONSerialization.data(withJSONObject: [
             "token": client.token,
             "pubkey": bodyPubkey ?? client.pubkeyHex
         ])
-        let header = try authorization(for: client, path: "/v1/unregister", body: body)
+        let header = try authorization(
+            for: client,
+            path: "/v1/unregister",
+            body: body,
+            secondsAfterNow: secondsAfterNow
+        )
         return HTTPRequest(
             method: "POST",
             path: "/v1/unregister",
@@ -278,6 +312,69 @@ struct SignedRequestAdmissionTests {
         #expect((await router.handle(removal, now: Self.now)).statusCode == 200)
         #expect(store.pubkeyCount == 0)
         #expect((await router.handle(removal, now: Self.now)).statusCode == 401)
+    }
+
+    @Test("Of many unregisters for one held registration only the one that removes it skips the limits")
+    func onlyTheUnregisterThatRemovesSkipsTheLimits() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let replications = Counter()
+        // The registration takes one of the three shared tokens, so two are left.
+        let router = try makeRouter(
+            store: store,
+            sharedPerMinute: 3,
+            onUnregisterReplicated: { _, _, _ in replications.increment() }
+        )
+        let owner = try makeClient(1)
+        #expect((await router.handle(try registerRequest(owner, from: "198.51.100.1"), now: Self.now)).statusCode == 200)
+
+        // The first request that is let past the limits stops until every other request
+        // has its answer. So the others arrive while the registration is being removed.
+        let unmetered = Counter()
+        let othersAnswered = DispatchSemaphore(value: 0)
+        router.unmeteredUnregisterForTesting = {
+            if unmetered.increment() == 1 {
+                othersAnswered.wait()
+            }
+        }
+
+        // Sixteen requests for the same pair, each with an event and an address of its own.
+        let requests = try (0..<16).map {
+            try unregisterRequest(owner, from: "203.0.113.\($0 + 1)", secondsAfterNow: $0)
+        }
+        let threads = ThreadPerRequest()
+        var statuses: [Int: Int] = [:]
+        await withTaskGroup(of: Int.self) { group in
+            for request in requests {
+                group.addTask(executorPreference: threads) {
+                    await router.handle(request, now: Self.now).statusCode
+                }
+            }
+            var answered = 0
+            for await status in group {
+                statuses[status, default: 0] += 1
+                answered += 1
+                if answered == requests.count - 1 {
+                    othersAnswered.signal()
+                }
+            }
+        }
+
+        // One request removed the registration and was not charged. The others were charged
+        // like an unregister for a pair the gateway does not hold: two took the two shared
+        // tokens, and the rest were refused before they left anything behind.
+        #expect(unmetered.value == 1)
+        #expect(statuses == [200: 3, 429: requests.count - 3])
+        #expect(store.pubkeyCount == 0)
+        // Only an admitted request tells the other machines, and only its ID is kept:
+        // the registration, the removal and the two charged requests.
+        #expect(replications.value == 3)
+        #expect(router.seenNIP98EventIDs.count == 4)
+
+        // A later request for the same pair has nothing to remove either.
+        let later = try unregisterRequest(owner, from: "198.51.100.1", secondsAfterNow: requests.count)
+        #expect((await router.handle(later, now: Self.now)).statusCode == 429)
+        #expect(unmetered.value == 1)
+        #expect(replications.value == 3)
     }
 
     @Test("An accepted request is not accepted again however many removals follow it")
