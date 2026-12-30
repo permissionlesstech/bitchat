@@ -207,9 +207,15 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         return mac.withUnsafeBytes { NIP98Verifier.lowercaseHex($0) }
     }
 
-    internal init(databaseURL: URL, initialHMACKeyData: Data? = nil) throws {
+    /// `externalHMACKeyData` is used as is and never written to the database. Without it, the
+    /// database stores its own key: `initialHMACKeyData` or a random one.
+    internal init(
+        databaseURL: URL,
+        initialHMACKeyData: Data? = nil,
+        externalHMACKeyData: Data? = nil
+    ) throws {
         self.databaseURL = databaseURL
-        let fallbackKey = initialHMACKeyData ?? Self.generateRandomHMACKeyData()
+        let fallbackKey = externalHMACKeyData ?? initialHMACKeyData ?? Self.generateRandomHMACKeyData()
         self.hmacKeyData = fallbackKey
         self.hmacKey = SymmetricKey(data: fallbackKey)
 
@@ -229,7 +235,10 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
 
         do {
             try configurePragmas()
-            try initializeSchemaAndMeta(defaultHMACKeyData: fallbackKey)
+            try initializeSchemaAndMeta(
+                defaultHMACKeyData: fallbackKey,
+                storesHMACKey: externalHMACKeyData == nil
+            )
             enforceFilePermissions()
         } catch {
             if let db = self.db {
@@ -308,7 +317,7 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         try exec("PRAGMA foreign_keys = ON;")
     }
 
-    private func initializeSchemaAndMeta(defaultHMACKeyData: Data) throws {
+    private func initializeSchemaAndMeta(defaultHMACKeyData: Data, storesHMACKey: Bool) throws {
         let resolvedKey: Data = try withImmediateTransaction {
             let version = try querySingleInt32("PRAGMA user_version;") ?? 0
             if version < Self.schemaVersion {
@@ -342,6 +351,13 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
                 """)
             }
 
+            guard storesHMACKey else {
+                // Rows hashed with a stored key cannot be hashed again, so they go with the key.
+                if try readMetaBlob(key: Self.metaSeenEventHMACKey) != nil {
+                    try exec("DELETE FROM seen_events; DELETE FROM meta WHERE key = '\(Self.metaSeenEventHMACKey)';")
+                }
+                return defaultHMACKeyData
+            }
             if let existing = try readMetaBlob(key: Self.metaSeenEventHMACKey), existing.count == 32 {
                 return existing
             }
@@ -353,6 +369,11 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         }
         self.hmacKeyData = resolvedKey
         self.hmacKey = SymmetricKey(data: resolvedKey)
+        if !storesHMACKey {
+            // On every open, not only after the delete above: a crash between the two would
+            // leave the old key and hashes in the main file.
+            _ = checkpoint(truncate: true)
+        }
     }
 
     internal func loadAllState() throws -> SQLiteLoadedState {
