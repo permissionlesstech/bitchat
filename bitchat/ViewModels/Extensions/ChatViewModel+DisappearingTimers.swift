@@ -358,7 +358,8 @@ extension ChatViewModel {
                 // with the same sender, and every push alert is an account chat's.
                 if peerID.isGeoDM, geoDMGeohashByPeerID[peerID] != nil { continue }
                 // The push extension groups a favorite's alerts under the full Noise key.
-                let favorite = favoriteRelationship(forPeerID: peerID)
+                // A chat can have that key as its ID; favorites are found by the short one.
+                let favorite = favoriteRelationship(forPeerID: peerID.toShort())
                 if let favorite {
                     let fullPeerID = PeerID(hexData: favorite.peerNoisePublicKey)
                     threads.insert(NotificationService.directThreadID(for: fullPeerID.id))

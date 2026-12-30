@@ -376,24 +376,54 @@ struct DeliveredAlertRemovalTests {
         #expect(!NotificationService.isPastTimer(content: other, deliveredAt: before, expiries: expiries))
     }
 
+    /// Where the app knows the Nostr key of a contact from.
+    enum NostrKeySource: CaseIterable, Sendable {
+        case keyMapping, favorite, learnedRoute
+    }
+
     /// The push extension files a sender it has no peer ID for under the
-    /// sender's Nostr key, while the chat can have the Noise key of that contact.
-    @Test("The alerts of a contact are also removed under its Nostr key")
-    func contactAlertsAreRemovedUnderNostrKey() {
-        let harness = makeHarness()
-        defer { harness.cleanUp() }
-        let viewModel = harness.viewModel
-        let peer = PeerID(hexData: TestHelpers.generateRandomData(length: 32))
-        let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
-        let extensionThread = NotificationService.directThreadID(for: PeerID(nostr_: nostrKey).id)
-        viewModel.registerNostrKeyMapping(nostrKey, for: peer, syncRoutes: false)
+    /// sender's Nostr key, and a push alert with hidden previews resolves to
+    /// that thread. The chat has the short peer ID or the full Noise key of
+    /// that contact, and the key mapping of a chat is gone after a relaunch
+    /// once its messages are.
+    @Test(
+        "The alerts of a contact are also removed under its Nostr key",
+        arguments: NostrKeySource.allCases, [false, true]
+    )
+    func contactAlertsAreRemovedUnderNostrKey(knownFrom source: NostrKeySource, chatHasFullNoiseKey: Bool) async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeHarness()
+            defer { harness.cleanUp() }
+            let viewModel = harness.viewModel
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peer = chatHasFullNoiseKey ? PeerID(hexData: noiseKey) : PeerID(publicKey: noiseKey)
+            let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+            let extensionThread = NotificationService.directThreadID(for: PeerID(nostr_: nostrKey).id)
+            switch source {
+            case .keyMapping:
+                viewModel.registerNostrKeyMapping(nostrKey, for: peer, syncRoutes: false)
+            case .favorite:
+                FavoritesPersistenceService.shared.addFavorite(
+                    peerNoisePublicKey: noiseKey,
+                    peerNostrPublicKey: nostrKey,
+                    peerNickname: "Alice"
+                )
+            case .learnedRoute:
+                viewModel.nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrKey, nickname: "Alice")
+            }
+            defer {
+                if source == .favorite {
+                    FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                }
+            }
 
-        viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
-        viewModel.pruneAllExpiredPrivateMessages()
-        #expect(harness.removals.pastTimers.last?.contains { $0.threadIdentifiers.contains(extensionThread) } == true)
+            viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+            viewModel.pruneAllExpiredPrivateMessages()
+            #expect(harness.removals.latestPastTimerThreads.contains(extensionThread))
 
-        viewModel.setDisappearingTimer(.ephemeral, for: peer)
-        #expect(harness.removals.removedThreads.contains(extensionThread))
+            viewModel.setDisappearingTimer(.ephemeral, for: peer)
+            #expect(harness.removals.removedThreads.contains(extensionThread))
+        }
     }
 
     /// With previews hidden the push extension leaves an alert in the generic
