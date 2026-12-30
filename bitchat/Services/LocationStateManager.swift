@@ -98,6 +98,12 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         crewCoordinateCaptureEnabled
     }
 
+    /// Whether Stealth Mode is active in this manager's `@ObservationIgnored`
+    /// backing storage; callers must observe `PrivacyModeSettings.didChangeNotification`.
+    var isStealthMode: Bool {
+        PrivacyModeSettings.currentMode(in: storage) == .stealth
+    }
+
     func setCrewCoordinateCaptureEnabled(_ enabled: Bool) {
         let allowCapture = enabled && PrivacyModeSettings.currentMode(in: storage) != .stealth
         let wasEnabled = crewCoordinateCaptureEnabled
