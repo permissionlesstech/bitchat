@@ -343,6 +343,16 @@ struct IdentitySyncSheetView: View {
         }
     }
 
+    static func deviceSymbolName(for device: LinkedDeviceRecord) -> String {
+        if device.platform == "macOS" {
+            return "laptopcomputer"
+        }
+        if device.name.localizedCaseInsensitiveContains("ipad") {
+            return "ipad"
+        }
+        return "iphone"
+    }
+
     private var linkedDevicesListCard: some View {
         ThemedCard {
             VStack(alignment: .leading, spacing: 8) {
@@ -351,7 +361,7 @@ struct IdentitySyncSheetView: View {
 
                 ForEach(linkingService.linkedDevices) { device in
                     HStack {
-                        Image(systemName: device.platform == "macOS" ? "laptopcomputer" : "iphone")
+                        Image(systemName: Self.deviceSymbolName(for: device))
                             .foregroundColor(palette.accent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: device.name)

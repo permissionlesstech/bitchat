@@ -2734,6 +2734,52 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func nostrPrivateMessageCannotCarryAReceivedMediaID() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "d", count: 64)
+        let convKey = PeerID(nostr_: senderHex)
+        // Each device derives this ID itself from a file it received.
+        let receivedMediaID = "media-\(String(repeating: "b", count: 32))"
+
+        // Handed over by the notification extension.
+        let handoff = coordinator.ingestPushDecryptedBitChatMessage(
+            messageID: receivedMediaID,
+            content: "hi there",
+            senderPubkey: senderHex,
+            convKey: convKey,
+            messageTimestamp: Date()
+        )
+        #expect(!handoff.didInsert)
+
+        // Replayed by a relay.
+        let textWithMediaID = PrivateMessagePacket(messageID: receivedMediaID, content: "hi there")
+        coordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: try #require(textWithMediaID.encode())),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+        #expect((context.privateChats[convKey] ?? []).isEmpty)
+        #expect(context.pendingPushHandoffAckIDs.isEmpty)
+        #expect(context.geoDeliveryAcks.isEmpty)
+
+        // The same sender's ordinary message still arrives.
+        let ordinaryID = UUID().uuidString
+        let ordinary = coordinator.ingestPushDecryptedBitChatMessage(
+            messageID: ordinaryID,
+            content: "hi there",
+            senderPubkey: senderHex,
+            convKey: convKey,
+            messageTimestamp: Date()
+        )
+        #expect(ordinary.didInsert)
+        #expect(context.privateChats[convKey]?.map(\.id) == [ordinaryID])
+    }
+
+    @Test @MainActor
     func nostrPrivateMessage_skipsRedundantDeliveryAcksForHistoryReplaysDeletedAndFavoriteControls() throws {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)

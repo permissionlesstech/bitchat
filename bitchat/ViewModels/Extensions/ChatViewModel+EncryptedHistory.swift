@@ -30,6 +30,7 @@ extension ChatViewModel {
             scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) },
             synchronous: true
         )
     }
@@ -171,6 +172,12 @@ extension ChatViewModel {
                 schedulePersistPrivateHistory()
             }
         }
+        // The saved timers are known now. An outbox file from an earlier
+        // session must hold nothing of a chat that is set to RAM-only.
+        if snapshot.timersByPeerID.values.contains(.ephemeral) {
+            messageRouter.refreshOutboxPersistence()
+            groupOutboxStore?.refreshPersistence()
+        }
         // Restore wire modes and geohash tags BEFORE key mappings so external
         // standard NIP-17 account conversations immediately register direct Nostr routes.
         for (pubkey, rawMode) in snapshot.nostrWireModesByPubkey {
@@ -207,7 +214,7 @@ extension ChatViewModel {
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
-            let currentTimer = encryptedHistoryStore.timer(for: peerID)
+            let currentTimer = effectiveDisappearingTimer(for: peerID)
             guard currentTimer != .ephemeral else { continue }
             let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
             let retained = EncryptedHistoryStore.filterMessages(messages, timer: currentTimer, now: now)
@@ -265,6 +272,12 @@ extension ChatViewModel {
         // Replay any authenticated DELIVERED/READ receipts that arrived before
         // encrypted history finished loading (cold launch or locked-screen wake).
         didApplyDeferredReceipts = replayPendingDeliveryReceiptsAfterHistoryRestore()
+
+        // Messages that expired while the app was not running were dropped by
+        // the load and never reach a timeline, so the expiry sweep cannot
+        // delete their local media files. Do it here, after the kept messages
+        // are in place, so a file that a kept message still names survives.
+        cleanupLocalBLEMedia(in: encryptedHistoryStore.consumeMessagesDroppedAtLoad())
     }
 
     func persistPrivateHistoryImmediately() {
@@ -281,7 +294,8 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
         )
     }
 
@@ -304,7 +318,8 @@ extension ChatViewModel {
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.persistedScopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
+                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs,
+                effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
             )
             self.historyPersistTask = nil
         }
