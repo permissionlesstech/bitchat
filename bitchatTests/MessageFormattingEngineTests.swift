@@ -207,6 +207,24 @@ struct MessageFormattingEngineTests {
         #expect(content.isLongForDisplay())
     }
 
+    /// Blank lines cost no characters worth counting but a full row each, so
+    /// a short message can still fill many screens.
+    @Test func isLongForDisplay_countsLinesAsWellAsCharacters() {
+        let limit = TransportConfig.uiLongMessageLineLimit
+        func lines(_ count: Int, separator: String = "\n") -> String {
+            Array(repeating: "a", count: count).joined(separator: separator)
+        }
+
+        #expect(!lines(limit).isLongForDisplay())
+        #expect(lines(limit + 1).isLongForDisplay())
+        // A CRLF pair is one line break.
+        #expect(!lines(limit, separator: "\r\n").isLongForDisplay())
+        #expect(lines(limit + 1, separator: "\r\n").isLongForDisplay())
+        #expect(lines(limit + 1, separator: "\u{2028}").isLongForDisplay())
+        // Fits the spam filter's 1,200-character budget.
+        #expect(("hi" + String(repeating: "\n", count: 1_190)).isLongForDisplay())
+    }
+
     @Test @MainActor func contentScan_matchesTheStringScansAndIsCachedInRenderCache() {
         let cashu = "cashuA" + String(repeating: "a", count: 40)
         let invoice = "lnbc1" + String(repeating: "q", count: 60)

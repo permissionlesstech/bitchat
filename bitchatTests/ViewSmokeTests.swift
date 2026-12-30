@@ -161,6 +161,17 @@ private struct ContentPeopleSheetHarness: View {
 }
 
 @MainActor
+private func fittingHeight<V: View>(_ view: V) -> CGFloat {
+    #if os(iOS)
+    return UIHostingController(rootView: view)
+        .sizeThatFits(in: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        .height
+    #else
+    return NSHostingView(rootView: view).fittingSize.height
+    #endif
+}
+
+@MainActor
 @discardableResult
 private func mount<V: View>(_ view: V) -> AnyObject {
     #if os(iOS)
@@ -818,6 +829,32 @@ struct ViewSmokeTests {
 
         #expect(truncatableMessage.content.count > TransportConfig.uiLongMessageLengthThreshold)
         #expect(paymentMessage.content.contains("lightning:") && paymentMessage.content.contains("cashu"))
+    }
+
+    /// A message padded with blank lines must not grow past the collapsed
+    /// height, in either chat theme.
+    @Test(arguments: [AppTheme.matrix, .liquidGlass])
+    func textMessageView_collapsesMessagePaddedWithBlankLines(theme: AppTheme) {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        func height(blankLines: Int) -> CGFloat {
+            let message = BitchatMessage(
+                sender: "alice",
+                content: "hi" + String(repeating: "\n", count: blankLines) + "bye",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                isRelay: false
+            )
+            return fittingHeight(
+                TextMessageView(message: message)
+                    .environment(featureModels.conversationUIModel)
+                    .environment(\.appTheme, theme)
+                    .frame(width: 320)
+            )
+        }
+
+        let collapsed = height(blankLines: TransportConfig.uiLongMessageLineLimit)
+        #expect(collapsed > height(blankLines: 1))
+        #expect(height(blankLines: 1_190) == collapsed)
     }
 
     @Test
