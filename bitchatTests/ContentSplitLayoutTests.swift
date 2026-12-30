@@ -183,7 +183,7 @@ final class ContentSplitLayoutTests: XCTestCase {
         XCTAssertEqual(layout.leadingWidth + layout.gapWidth + layout.trailingWidth, 1600, accuracy: 0.01)
     }
 
-    func test_iPadPortraitRegularWidthSplitsWithMasterDetailProportions() throws {
+    func test_iPadPortraitRegularWidthSplitsWithDesktopProportions() throws {
         // 11" iPad Pro portrait (834x1194) and 13" iPad Pro portrait (1024x1366)
         // must split with the compact 12pt gap instead of rejecting portrait or
         // adding a 40pt foldable hinge gap.
