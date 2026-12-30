@@ -1205,6 +1205,16 @@ struct LocationNotesManagerTests {
         }
         let firstCount = manager.reactions(forNoteID: note.id).first(where: { $0.emoji == cappedEmoji })?.count
         #expect(firstCount == LocationNotesManager.maxActorsPerReaction)
+
+        // 5. React -> remove last actor -> re-add produces a single unique reaction entry (no duplicate ForEach IDs).
+        let toggleTarget = "toggle-note-\(UUID().uuidString.lowercased())"
+        let actorA = String(format: "%064x", 99_001)
+        manager.applyReaction(targetID: toggleTarget, emoji: "🔥", actorPubkey: actorA, eventID: "toggle-1")
+        manager.removeReaction(targetID: toggleTarget, emoji: "🔥", actorPubkey: actorA)
+        #expect(manager.reactions(forNoteID: toggleTarget).isEmpty)
+        manager.applyReaction(targetID: toggleTarget, emoji: "🔥", actorPubkey: actorA, eventID: "toggle-2")
+        let toggledReactions = manager.reactions(forNoteID: toggleTarget)
+        #expect(toggledReactions == [AggregatedReaction(emoji: "🔥", count: 1, includesCurrentUser: false)])
     }
 
     private enum TestError: Error {

@@ -247,13 +247,15 @@ final class MessageReactionSummaryCache {
         let isMe = isCurrentUser(message)
         let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
 
-        let removedExisting = actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].remove(actorKey) != nil
+        let removedExisting = actorsByTargetAndEmoji[targetMessageID]?[parsed.emoji]?.remove(actorKey) != nil
         if removedExisting {
             if actorsByTargetAndEmoji[targetMessageID]?[parsed.emoji]?.isEmpty == true {
                 actorsByTargetAndEmoji[targetMessageID]?.removeValue(forKey: parsed.emoji)
+                emojiOrderByTarget[targetMessageID]?.removeAll { $0 == parsed.emoji }
             }
             if actorsByTargetAndEmoji[targetMessageID]?.isEmpty == true {
                 actorsByTargetAndEmoji.removeValue(forKey: targetMessageID)
+                emojiOrderByTarget.removeValue(forKey: targetMessageID)
                 reactionsByMessageID.removeValue(forKey: targetMessageID)
                 return
             }
@@ -261,17 +263,17 @@ final class MessageReactionSummaryCache {
             let existingByEmoji = actorsByTargetAndEmoji[targetMessageID]
             let existingActors = existingByEmoji?[parsed.emoji]
             let isNewEmoji = existingActors == nil
-            if isNewEmoji, !isMe, (existingByEmoji?.count ?? 0) >= 32 {
+            if isNewEmoji, !isMe, (existingByEmoji?.count ?? 0) >= MessageInteractionCodec.maxDistinctEmojisPerMessage {
                 return
             }
             if !isMe,
                let existingActors,
                !existingActors.contains(actorKey),
-               existingActors.count >= 500 {
+               existingActors.count >= MessageInteractionCodec.maxActorsPerReaction {
                 return
             }
             actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].insert(actorKey)
-            if isNewEmoji {
+            if emojiOrderByTarget[targetMessageID]?.contains(parsed.emoji) != true {
                 emojiOrderByTarget[targetMessageID, default: []].append(parsed.emoji)
             }
         }

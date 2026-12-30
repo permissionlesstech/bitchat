@@ -661,9 +661,11 @@ final class LocationNotesManager {
         }
         if reactionActorsByTarget[normalizedTarget]?[emoji]?.isEmpty == true {
             reactionActorsByTarget[normalizedTarget]?.removeValue(forKey: emoji)
+            reactionEmojiOrderByTarget[normalizedTarget]?.removeAll { $0 == emoji }
         }
         if reactionActorsByTarget[normalizedTarget]?.isEmpty == true {
             reactionActorsByTarget.removeValue(forKey: normalizedTarget)
+            reactionEmojiOrderByTarget.removeValue(forKey: normalizedTarget)
         }
         rebuildAggregatedReactions(forTargetID: normalizedTarget)
     }
@@ -724,7 +726,7 @@ final class LocationNotesManager {
             ownReactionEventIDs[Self.reactionTargetKey(targetID: normalizedTarget, emoji: emoji)] = eventID
         }
         guard inserted else { return }
-        if isNewEmoji {
+        if reactionEmojiOrderByTarget[normalizedTarget]?.contains(emoji) != true {
             reactionEmojiOrderByTarget[normalizedTarget, default: []].append(emoji)
         }
         rebuildAggregatedReactions(forTargetID: normalizedTarget)
