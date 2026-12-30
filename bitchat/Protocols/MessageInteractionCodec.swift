@@ -254,7 +254,7 @@ enum MessageInteractionCodec {
     /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
     static func parseReply(from content: String) -> ParsedReplyContent? {
         guard content.hasPrefix("> @"),
-              let newlineIndex = content.firstIndex(where: { $0 == "\n" || $0 == "\r" }) else {
+              let newlineIndex = content.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) else {
             return nil
         }
         let header = content[content.index(content.startIndex, offsetBy: 3)..<newlineIndex]
