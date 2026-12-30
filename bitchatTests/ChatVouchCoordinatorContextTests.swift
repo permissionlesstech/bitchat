@@ -350,4 +350,27 @@ struct ChatVouchCoordinatorContextTests {
         coordinator.setupNoiseCallbacks()
         #expect(context.installedObservers.count == 1)
     }
+
+    @Test @MainActor
+    func setupNoiseCallbacks_observerNoOpsAfterContextDeallocates() async throws {
+        weak var weakContext: MockChatVouchContext?
+        let coordinator: ChatVouchCoordinator
+        let observer: (PeerID, String) -> Void
+
+        do {
+            let (context, vouchCoordinator) = makeVerifiedCapablePeer()
+            weakContext = context
+            coordinator = vouchCoordinator
+            coordinator.setupNoiseCallbacks()
+            observer = try #require(context.installedObservers.first)
+        }
+
+        #expect(weakContext == nil)
+        observer(peerID, peerFingerprint)
+        // The observer hops through the main queue, so wait for that block.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        _ = coordinator
+    }
 }
