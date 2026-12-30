@@ -34,12 +34,13 @@ struct BoardStoreTests {
 
     private func makePost(
         author: Curve25519.Signing.PrivateKey,
+        postID: Data? = nil,
         geohash: String = "9q8yy",
         content: String = "note",
         createdAt: UInt64,
         lifetimeMs: UInt64 = 24 * 60 * 60 * 1000
     ) throws -> (wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket) {
-        let postID = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+        let postID = postID ?? Data((0..<16).map { _ in UInt8.random(in: 0...255) })
         let key = author.publicKey.rawRepresentation
         let expiresAt = createdAt + lifetimeMs
         let signingBytes = BoardPostPacket.signingBytes(
@@ -236,7 +237,7 @@ struct BoardStoreTests {
         #expect(store.syncCandidates().isEmpty)
     }
 
-    @Test func tombstoneFromWrongKeyIsRejected() throws {
+    @Test func tombstoneFromWrongKeyLeavesLivePostIntact() throws {
         let clock = MutableClock(now: baseDate)
         let store = makeStore(clock: clock)
         let author = Curve25519.Signing.PrivateKey()
@@ -245,10 +246,24 @@ struct BoardStoreTests {
         store.ingest(entry.wire, packet: entry.packet)
 
         // Attacker signs with their own key (self-consistent wire, so it
-        // passes signature verification) but targets the victim's post.
+        // passes signature verification) targeting the same postID. It is
+        // isolated as an orphan under attacker's key and leaves author's post live.
         let forged = try makeTombstone(for: entry.post, author: attacker, deletedAt: baseMs + 1000)
-        #expect(store.ingest(forged.wire, packet: forged.packet) == .rejected)
-        #expect(store.posts(forGeohash: "9q8yy").count == 1)
+        #expect(store.ingest(forged.wire, packet: forged.packet) == .accepted)
+        let livePosts = store.posts(forGeohash: "9q8yy")
+        #expect(livePosts.count == 1)
+        #expect(livePosts.first?.authorSigningKey == author.publicKey.rawRepresentation)
+        #expect(store.syncCandidates().count == 2)
+
+        // The wrong-key tombstone counts against attacker's orphan cap.
+        for index in 0..<BoardStore.Limits.maxOrphanTombstonesPerAuthor {
+            let dummy = try makePost(author: attacker, createdAt: baseMs + 2000 + UInt64(index))
+            let dummyTombstone = try makeTombstone(for: dummy.post, author: attacker, deletedAt: baseMs + 3000 + UInt64(index))
+            #expect(store.ingest(dummyTombstone.wire, packet: dummyTombstone.packet) == .accepted)
+        }
+        let attackerPost = try makePost(author: attacker, postID: entry.post.postID, createdAt: baseMs + 500)
+        #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+        #expect(store.posts(forGeohash: "9q8yy").contains { $0.authorSigningKey == author.publicKey.rawRepresentation })
     }
 
     @Test func tombstoneArrivingBeforePostSuppressesIt() throws {
@@ -517,6 +532,150 @@ struct BoardStoreTests {
                 }
             }
         }
+    }
+
+    @Test func attackerPostAndTombstoneDoNotEraseVictimTombstone() throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let victim = Curve25519.Signing.PrivateKey()
+        let attacker = Curve25519.Signing.PrivateKey()
+
+        // Matched tombstone: victim posts and deletes.
+        let matchedPost = try makePost(author: victim, createdAt: baseMs)
+        #expect(store.ingest(matchedPost.wire, packet: matchedPost.packet) == .accepted)
+        let matchedTombstone = try makeTombstone(for: matchedPost.post, author: victim, deletedAt: baseMs + 1000)
+        #expect(store.ingest(matchedTombstone.wire, packet: matchedTombstone.packet) == .accepted)
+
+        // Orphan tombstone: victim's delete arrives before victim's post.
+        let orphanPost = try makePost(author: victim, createdAt: baseMs + 500)
+        let orphanTombstone = try makeTombstone(for: orphanPost.post, author: victim, deletedAt: baseMs + 1500)
+        #expect(store.ingest(orphanTombstone.wire, packet: orphanTombstone.packet) == .accepted)
+
+        // Attacker posts and deletes colliding IDs; both victim tombstones must survive.
+        for victimEntry in [matchedPost, orphanPost] {
+            let attackerPost = try makePost(author: attacker, postID: victimEntry.post.postID, createdAt: baseMs + 2000)
+            #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+            let attackerTombstone = try makeTombstone(for: attackerPost.post, author: attacker, deletedAt: baseMs + 3000)
+            #expect(store.ingest(attackerTombstone.wire, packet: attackerTombstone.packet) == .accepted)
+            #expect(store.ingest(victimEntry.wire, packet: victimEntry.packet) == .rejected)
+        }
+        #expect(store.posts(forGeohash: "9q8yy").isEmpty)
+    }
+
+    @Test func collidingPostIDFromAnotherAuthorDoesNotBlockPostOrDelete() throws {
+        let clock = MutableClock(now: baseDate)
+        let victim = Curve25519.Signing.PrivateKey()
+        let attacker = Curve25519.Signing.PrivateKey()
+        let collidingID = Data(repeating: 0x5A, count: BoardWireConstants.postIDLength)
+
+        // Coexisting posts: attacker arrives first, victim's post is accepted, and
+        // victim's delete removes only victim's post.
+        let store = makeStore(clock: clock)
+        let attackerPost = try makePost(author: attacker, postID: collidingID, createdAt: baseMs)
+        let victimPost = try makePost(author: victim, postID: collidingID, createdAt: baseMs + 1000)
+        #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+        #expect(store.ingest(victimPost.wire, packet: victimPost.packet) == .accepted)
+        #expect(store.posts(forGeohash: "9q8yy").count == 2)
+
+        let victimTombstone = try makeTombstone(for: victimPost.post, author: victim, deletedAt: baseMs + 2000)
+        #expect(store.ingest(victimTombstone.wire, packet: victimTombstone.packet) == .accepted)
+        let remaining = store.posts(forGeohash: "9q8yy")
+        #expect(remaining.count == 1)
+        #expect(remaining.first?.authorSigningKey == attacker.publicKey.rawRepresentation)
+        #expect(store.ingest(victimPost.wire, packet: victimPost.packet) == .rejected)
+
+        // Pre-planted colliding post before victim's tombstone arrives must not
+        // block victim's out-of-order deletion.
+        let prePlantStore = makeStore(clock: clock)
+        #expect(prePlantStore.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+        #expect(prePlantStore.ingest(victimTombstone.wire, packet: victimTombstone.packet) == .accepted)
+        #expect(prePlantStore.ingest(victimPost.wire, packet: victimPost.packet) == .rejected)
+        #expect(prePlantStore.posts(forGeohash: "9q8yy").map(\.authorSigningKey) == [attacker.publicKey.rawRepresentation])
+    }
+
+    @Test func evictingCollidingPostFromAnotherAuthorLeavesVictimPostIntact() throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let victim = Curve25519.Signing.PrivateKey()
+        let attacker = Curve25519.Signing.PrivateKey()
+        let collidingID = Data(repeating: 0x6B, count: BoardWireConstants.postIDLength)
+
+        let attackerPost = try makePost(author: attacker, postID: collidingID, createdAt: baseMs)
+        let victimPost = try makePost(author: victim, postID: collidingID, createdAt: baseMs + 10_000)
+        #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+        #expect(store.ingest(victimPost.wire, packet: victimPost.packet) == .accepted)
+        for index in 0..<BoardStore.Limits.maxPostsPerAuthor {
+            let filler = try makePost(author: attacker, createdAt: baseMs + 1000 + UInt64(index))
+            #expect(store.ingest(filler.wire, packet: filler.packet) == .accepted)
+        }
+        let posts = store.posts(forGeohash: "9q8yy")
+        #expect(posts.contains { $0.postID == collidingID && $0.authorSigningKey == victim.publicKey.rawRepresentation })
+        #expect(!posts.contains { $0.postID == collidingID && $0.authorSigningKey == attacker.publicKey.rawRepresentation })
+    }
+
+    @Test @MainActor func replacingTailCollidingPostPublishesSnapshot() async throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let attacker = Curve25519.Signing.PrivateKey()
+        let victim = Curve25519.Signing.PrivateKey()
+        let collidingID = Data(repeating: 0xAB, count: BoardWireConstants.postIDLength)
+
+        var fillerAuthor = Curve25519.Signing.PrivateKey()
+        for index in 0..<(BoardStore.Limits.maxPosts - 1) {
+            if index % BoardStore.Limits.maxPostsPerAuthor == 0 {
+                fillerAuthor = Curve25519.Signing.PrivateKey()
+            }
+            let filler = try makePost(author: fillerAuthor, createdAt: baseMs + 20_000 + UInt64(index) * 10)
+            #expect(store.ingest(filler.wire, packet: filler.packet) == .accepted)
+        }
+
+        let attackerPost = try makePost(author: attacker, postID: collidingID, createdAt: baseMs)
+        #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+        await drainMainQueueTwice()
+        #expect(store.postsSnapshot.count == BoardStore.Limits.maxPosts)
+        #expect(store.postsSnapshot.last?.postID == collidingID)
+        #expect(store.postsSnapshot.last?.authorSigningKey == attacker.publicKey.rawRepresentation)
+
+        // Evicts attacker's oldest post at the tail slot and places victim's
+        // post with the same postID in that same slot.
+        let victimPost = try makePost(author: victim, postID: collidingID, createdAt: baseMs + 50_000)
+        #expect(store.ingest(victimPost.wire, packet: victimPost.packet) == .accepted)
+        await drainMainQueueTwice()
+        #expect(store.postsSnapshot.count == BoardStore.Limits.maxPosts)
+        #expect(store.postsSnapshot.contains {
+            $0.postID == collidingID && $0.authorSigningKey == victim.publicKey.rawRepresentation
+        })
+        #expect(!store.postsSnapshot.contains {
+            $0.postID == collidingID && $0.authorSigningKey == attacker.publicKey.rawRepresentation
+        })
+    }
+
+    @Test @MainActor func immediatelyEvictedCollidingPostDoesNotFirePostArrivals() async throws {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock)
+        let attacker = Curve25519.Signing.PrivateKey()
+        let victim = Curve25519.Signing.PrivateKey()
+        let collidingID = Data(repeating: 0xCD, count: BoardWireConstants.postIDLength)
+
+        var arrivedAuthors: [Data] = []
+        let cancellable = store.postArrivals.sink { post in
+            if post.postID == collidingID {
+                arrivedAuthors.append(post.authorSigningKey)
+            }
+        }
+        defer { cancellable.cancel() }
+
+        let attackerPost = try makePost(author: attacker, postID: collidingID, createdAt: baseMs + 10_000)
+        #expect(store.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
+        for index in 0..<BoardStore.Limits.maxPostsPerAuthor {
+            let newer = try makePost(author: victim, createdAt: baseMs + 20_000 + UInt64(index) * 1000)
+            #expect(store.ingest(newer.wire, packet: newer.packet) == .accepted)
+        }
+
+        let olderVictim = try makePost(author: victim, postID: collidingID, createdAt: baseMs)
+        #expect(store.ingest(olderVictim.wire, packet: olderVictim.packet) == .accepted)
+        await drainMainQueueTwice()
+        #expect(arrivedAuthors == [attacker.publicKey.rawRepresentation])
     }
 
     @Test func orphanTombstoneWithMaxDeletedAtDoesNotOverflow() throws {

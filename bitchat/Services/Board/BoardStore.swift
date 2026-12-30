@@ -51,10 +51,27 @@ final class BoardStore: @unchecked Sendable {
         static let clockSkewMs: UInt64 = 60 * 60 * 1000
     }
 
+    private struct EntryKey: Hashable {
+        let postID: Data
+        let authorSigningKey: Data
+
+        init(_ post: BoardPostPacket) {
+            self.postID = post.postID
+            self.authorSigningKey = post.authorSigningKey
+        }
+
+        init(_ tombstone: BoardTombstonePacket) {
+            self.postID = tombstone.postID
+            self.authorSigningKey = tombstone.authorSigningKey
+        }
+    }
+
     private struct StoredPost {
         let post: BoardPostPacket
         let packet: BitchatPacket
         let rawPacket: Data
+
+        var key: EntryKey { EntryKey(post) }
     }
 
     private struct StoredTombstone {
@@ -65,6 +82,8 @@ final class BoardStore: @unchecked Sendable {
         /// True when no matching post was known at ingest time; only these
         /// count against the orphan caps.
         let isOrphan: Bool
+
+        var key: EntryKey { EntryKey(tombstone) }
     }
 
     /// On-disk entry: the raw signed packet, plus the retention deadline for
@@ -159,15 +178,15 @@ final class BoardStore: @unchecked Sendable {
         guard let rawPacket = packet.toBinaryData(padding: false) else { return .rejected }
         let nowMs = currentMs()
         return queue.sync {
-            let postIDsBefore = posts.map(\.post.postID)
+            let postKeysBefore = posts.map(\.key)
             let result = ingestLocked(wire, packet: packet, rawPacket: rawPacket, nowMs: nowMs)
-            if posts.map(\.post.postID) != postIDsBefore {
+            if posts.map(\.key) != postKeysBefore {
                 publishSnapshotLocked()
             }
             if result == .accepted {
                 persistLocked()
                 if case .post(let post) = wire,
-                   posts.contains(where: { $0.post.postID == post.postID }) {
+                   posts.contains(where: { $0.key == EntryKey(post) }) {
                     DispatchQueue.main.async { [weak self] in
                         self?.postArrivals.send(post)
                     }
@@ -295,10 +314,11 @@ final class BoardStore: @unchecked Sendable {
               post.expiresAt <= nowMs &+ BoardWireConstants.maxLifetimeMs &+ Limits.clockSkewMs else {
             return .rejected
         }
-        if tombstones.contains(where: { $0.tombstone.postID == post.postID && $0.tombstone.authorSigningKey == post.authorSigningKey }) {
+        let key = EntryKey(post)
+        if tombstones.contains(where: { $0.key == key }) {
             return .rejected
         }
-        guard !posts.contains(where: { $0.post.postID == post.postID }) else { return .duplicate }
+        guard !posts.contains(where: { $0.key == key }) else { return .duplicate }
 
         posts.append(StoredPost(post: post, packet: packet, rawPacket: rawPacket))
 
@@ -322,13 +342,11 @@ final class BoardStore: @unchecked Sendable {
         nowMs: UInt64,
         retainUntilOverride: UInt64? = nil
     ) -> BoardIngestResult {
-        // Dedup by (postID, authorSigningKey) so an attacker's orphan tombstone
+        let key = EntryKey(tombstone)
+        // Dedup by (postID, authorSigningKey) so an attacker's tombstone
         // signed with a different key cannot block the genuine author's
         // tombstone from deleting their post.
-        guard !tombstones.contains(where: {
-            $0.tombstone.postID == tombstone.postID
-                && $0.tombstone.authorSigningKey == tombstone.authorSigningKey
-        }) else { return .duplicate }
+        guard !tombstones.contains(where: { $0.key == key }) else { return .duplicate }
 
         // Cap retention by both the claimed deletion time (so a doctored file
         // cannot pin a tombstone past any legal expiry) and the receive time:
@@ -343,19 +361,15 @@ final class BoardStore: @unchecked Sendable {
         )
         let retainUntil: UInt64
         let isOrphan: Bool
-        if let index = posts.firstIndex(where: { $0.post.postID == tombstone.postID }) {
+        // Match strictly on (postID, authorSigningKey): the tombstone
+        // signature was already verified against its embedded key, so a
+        // delete applies only to that author's post and never removes
+        // another author's tombstone.
+        if let index = posts.firstIndex(where: { $0.key == key }) {
             let target = posts[index].post
-            // Only the author's key can delete: the tombstone signature was
-            // already verified against its embedded key, so it suffices to
-            // require that key to be the post's author key.
-            guard target.authorSigningKey == tombstone.authorSigningKey else { return .rejected }
             retainUntil = target.expiresAt
             isOrphan = false
             posts.remove(at: index)
-            tombstones.removeAll {
-                $0.tombstone.postID == tombstone.postID
-                    && $0.tombstone.authorSigningKey != tombstone.authorSigningKey
-            }
         } else if let retainUntilOverride {
             // Restored from disk: the post is long gone, so trust the
             // retention deadline recorded when the delete was first applied.
@@ -393,9 +407,9 @@ final class BoardStore: @unchecked Sendable {
 
     private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>) {
         guard !victims.isEmpty else { return }
-        let victimKeys = Set(victims.map { $0.tombstone.postID + $0.tombstone.authorSigningKey })
+        let victimKeys = Set(victims.map(\.key))
         tombstones.removeAll {
-            $0.isOrphan && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
+            $0.isOrphan && victimKeys.contains($0.key)
         }
     }
 
@@ -404,8 +418,8 @@ final class BoardStore: @unchecked Sendable {
             .sorted { $0.post.createdAt < $1.post.createdAt }
             .prefix(max(0, candidates.count - keep))
         guard !victims.isEmpty else { return }
-        let victimIDs = Set(victims.map { $0.post.postID })
-        posts.removeAll { victimIDs.contains($0.post.postID) }
+        let victimKeys = Set(victims.map(\.key))
+        posts.removeAll { victimKeys.contains($0.key) }
     }
 
     private func pruneExpiredLocked(nowMs: UInt64) {

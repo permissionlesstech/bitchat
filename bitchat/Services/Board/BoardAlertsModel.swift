@@ -46,12 +46,12 @@ final class BoardAlertsModel {
     static let collapseDelaySeconds: TimeInterval = 4
     private static let alertContentMaxChars = 120
 
-    /// Unseen new pins by postID (hex) → geohash scope, cleared when the
-    /// notices sheet opens.
+    /// Unseen new pins by post key (postID:authorSigningKey hex) → geohash
+    /// scope, cleared when the notices sheet opens.
     private(set) var unseenPostScopes: [String: String] = [:]
 
-    /// PostIDs already handled this session, so store eviction/re-sync churn
-    /// can't re-alert. Bounded by session wire volume (32-byte strings).
+    /// Posts already handled this session, so store eviction/re-sync churn
+    /// can't re-alert. Bounded by session wire volume.
     @ObservationIgnored private var handledPostIDs = Set<String>()
     @ObservationIgnored private var pendingUrgent: [String: [BoardPostPacket]] = [:]
     @ObservationIgnored private var flushScheduled = false
@@ -117,12 +117,12 @@ final class BoardAlertsModel {
     }
 
     func handleArrival(_ post: BoardPostPacket) {
-        let postID = post.postID.hexEncodedString()
-        guard !handledPostIDs.contains(postID) else { return }
-        handledPostIDs.insert(postID)
+        let postKey = "\(post.postID.hexEncodedString()):\(post.authorSigningKey.hexEncodedString())"
+        guard !handledPostIDs.contains(postKey) else { return }
+        handledPostIDs.insert(postKey)
         guard !dependencies.isOwnPost(post) else { return }
 
-        unseenPostScopes[postID] = post.geohash
+        unseenPostScopes[postKey] = post.geohash
 
         let createdAt = Date(timeIntervalSince1970: TimeInterval(post.createdAt) / 1000)
         guard post.isUrgent,

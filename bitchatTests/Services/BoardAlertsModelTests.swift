@@ -166,6 +166,27 @@ struct BoardAlertsModelTests {
     }
 
     @Test
+    func collidingPostIDFromAnotherAuthor_doesNotSuppressAlertOrBadge() throws {
+        let harness = Harness()
+        let model = makeModel(harness: harness)
+        let sharedID = Data(repeating: 3, count: 16)
+        let ownCollidingID = Data(repeating: 4, count: 16)
+
+        model.handleArrival(makePost(content: "decoy", geohash: "u4pruyd", urgent: false, authorKey: Data(repeating: 1, count: 32), postID: sharedID))
+        model.handleArrival(makePost(content: "bridge out", geohash: "9q8yy", urgent: true, authorKey: Data(repeating: 2, count: 32), postID: sharedID))
+        model.handleArrival(makePost(content: "mine", geohash: "9q8yy", urgent: false, authorKey: ownKey, postID: ownCollidingID))
+        model.handleArrival(makePost(content: "water here", geohash: "9q8yy", urgent: true, authorKey: Data(repeating: 2, count: 32), postID: ownCollidingID))
+        harness.flushAll()
+
+        #expect(model.unseenCount(forGeohash: "u4pruyd") == 1)
+        #expect(model.unseenCount(forGeohash: "9q8yy") == 2)
+        #expect(harness.lines.count == 1)
+        let line = try #require(harness.lines.first)
+        #expect(line.geohash == "9q8yy")
+        #expect(line.content.contains("2"))
+    }
+
+    @Test
     func markSeen_clearsOnlyVisibleScopes() {
         let harness = Harness()
         let model = makeModel(harness: harness)

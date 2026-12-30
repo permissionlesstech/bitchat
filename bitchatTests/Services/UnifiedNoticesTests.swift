@@ -20,13 +20,15 @@ struct UnifiedNoticesTests {
         content: String,
         nickname: String = "alice",
         createdAt: UInt64? = nil,
-        urgent: Bool = false
+        urgent: Bool = false,
+        postID: Data? = nil,
+        authorSigningKey: Data = Data(repeating: 1, count: 32)
     ) -> BoardPostPacket {
         BoardPostPacket(
-            postID: Data((0..<16).map { _ in UInt8.random(in: 0...255) }),
+            postID: postID ?? Data((0..<16).map { _ in UInt8.random(in: 0...255) }),
             geohash: "9q8yy",
             content: content,
-            authorSigningKey: Data(repeating: 1, count: 32),
+            authorSigningKey: authorSigningKey,
             authorNickname: nickname,
             createdAt: createdAt ?? baseMs,
             expiresAt: (createdAt ?? baseMs) + 24 * 60 * 60 * 1000,
@@ -173,6 +175,18 @@ struct UnifiedNoticesTests {
         )
 
         #expect(merged.map(\.content) == ["fresh mesh notice", "active drop"])
+    }
+
+    @Test
+    func merge_assignsDistinctIDsForCollidingPostIDsFromDifferentAuthors() {
+        let sharedID = Data(repeating: 9, count: 16)
+        let first = makePost(content: "first notice", nickname: "alice", postID: sharedID, authorSigningKey: Data(repeating: 1, count: 32))
+        let second = makePost(content: "second notice", nickname: "bob", postID: sharedID, authorSigningKey: Data(repeating: 2, count: 32))
+
+        let merged = UnifiedNotices.merge(posts: [first, second], notes: [])
+
+        #expect(merged.count == 2)
+        #expect(Set(merged.map(\.id)).count == 2)
     }
 
     @Test @MainActor
