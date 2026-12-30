@@ -130,21 +130,52 @@ public final class ChessSessionManager {
         ratingEvents.removeAll()
     }
 
+    /// Identity-bearing match rows follow the same persistence gate as private
+    /// history. Aggregate ratings stay in the rating profile either way.
+    /// Isolated test stores skip the app privacy gate.
+    private func correctionJournalMayPersist(peerKey: String?) -> Bool {
+        if ratingStore.usesStandardDefaults {
+            guard PrivacyModeSettings.persistPrivateHistory else { return false }
+        }
+        guard let peerKey else { return true }
+        return peerAllowsPersistedHistory?(peerKey) ?? true
+    }
+
+    /// Optional per-chat RAM-only check. Nil means only the global history setting applies.
+    public var peerAllowsPersistedHistory: ((String) -> Bool)?
+
+    public func clearPersistedCorrectionJournal() {
+        ratingStore.clearCorrectionJournal()
+    }
+
     private func restoreCorrectionJournal() {
         guard let journal = ratingStore.loadCorrectionJournal() else { return }
+        if ratingStore.usesStandardDefaults && !PrivacyModeSettings.persistPrivateHistory {
+            ratingStore.clearCorrectionJournal()
+            return
+        }
         ratingBaseline = journal.ratingBaseline
         ratingEvents = journal.ratingEvents.map {
             (gameId: $0.gameId, category: $0.category, opponentRating: $0.opponentRating, score: $0.score)
         }
         crossedResignOfferByGameID = journal.crossedResignOfferByGameID
         localDrawAcceptByGameID = journal.localDrawAcceptByGameID
-        for session in journal.matches {
+        for session in journal.matches where correctionJournalMayPersist(peerKey: session.peerKey) {
             matches[session.id] = session
         }
     }
 
     private func persistCorrectionJournal() {
+        if ratingStore.usesStandardDefaults && !PrivacyModeSettings.persistPrivateHistory {
+            ratingStore.clearCorrectionJournal()
+            return
+        }
         let pendingIDs = Set(crossedResignOfferByGameID.keys).union(localDrawAcceptByGameID.keys)
+        let persistableMatches = pendingIDs.compactMap { id -> ChessMatchSession? in
+            guard let session = matches[id], correctionJournalMayPersist(peerKey: session.peerKey) else { return nil }
+            return session
+        }
+        let persistableIDs = Set(persistableMatches.map(\.id))
         let journal = ChessCorrectionJournal(
             ratingBaseline: ratingBaseline,
             ratingEvents: ratingEvents.map {
@@ -155,9 +186,9 @@ public final class ChessSessionManager {
                     score: $0.score
                 )
             },
-            crossedResignOfferByGameID: crossedResignOfferByGameID,
-            localDrawAcceptByGameID: localDrawAcceptByGameID,
-            matches: pendingIDs.compactMap { matches[$0] }
+            crossedResignOfferByGameID: crossedResignOfferByGameID.filter { persistableIDs.contains($0.key) },
+            localDrawAcceptByGameID: localDrawAcceptByGameID.filter { persistableIDs.contains($0.key) },
+            matches: persistableMatches
         )
         ratingStore.saveCorrectionJournal(journal)
     }
@@ -782,6 +813,21 @@ public final class ChessSessionManager {
                 }
             }
         }
+        // Unanswered local challenges are skipped below because they are local
+        // packets. Rebuild them as awaitingAccept before peer responses so a
+        // later accept still lands.
+        for packet in packets where packet.isLocal {
+            guard let wire = ChessWireMessage.decode(packet.raw) else { continue }
+            guard wire.t == .invite || wire.t == .rematch else { continue }
+            let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
+            guard !answeredGameIDs.contains(restoredID), matches[restoredID] == nil else { continue }
+            restoreLocalChallenge(
+                wire,
+                gameID: restoredID,
+                peerKey: packet.peerKey,
+                opponentName: packet.senderName
+            )
+        }
         for packet in packets {
             if let wire = ChessWireMessage.decode(packet.raw) {
                 let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
@@ -797,6 +843,47 @@ public final class ChessSessionManager {
                 senderName: packet.senderName
             )
         }
+    }
+
+    private func restoreLocalChallenge(
+        _ wire: ChessWireMessage,
+        gameID: String,
+        peerKey: String,
+        opponentName: String
+    ) {
+        let timeControl: ChessTimeControl
+        let localColor: ChessColor
+        if wire.t == .invite {
+            timeControl = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
+            let pref = ChessColorPreference(rawValue: wire.col ?? "r") ?? .random
+            localColor = ChessWireMessage.resolveChallengerColor(preference: pref, gameId: wire.g)
+        } else if let previous = matches[wire.g] ?? restoredSourceByGameID[wire.g] {
+            timeControl = ChessTimeControl(initialSeconds: wire.tc ?? previous.timeControl.initialSeconds, incrementSeconds: wire.inc ?? previous.timeControl.incrementSeconds)
+            localColor = previous.localColor.opposite
+        } else {
+            return
+        }
+        let initialMs = timeControl.initialSeconds * 1000
+        matches[gameID] = ChessMatchSession(
+            id: gameID,
+            peerKey: peerKey,
+            opponentName: opponentName,
+            opponentRating: Self.clampRating(wire.elo),
+            localColor: localColor,
+            timeControl: timeControl,
+            isComputerGame: false,
+            aiDifficulty: nil,
+            status: .awaitingAccept,
+            state: ChessGameState(),
+            whiteRemainingMs: initialMs,
+            blackRemainingMs: initialMs,
+            lastClockTickAt: nil,
+            incomingDrawOfferPly: nil,
+            outgoingDrawOfferPly: nil,
+            ratingApplied: false,
+            localRatingUpdate: nil,
+            updatedAt: Date()
+        )
     }
 
     /// Keeps color and peer metadata for an answered invitation so a later

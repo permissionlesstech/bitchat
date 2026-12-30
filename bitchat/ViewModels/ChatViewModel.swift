@@ -866,6 +866,10 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             guard let self else { return false }
             return !self.isRAMOnlyConversation(for: peerID)
         }
+        ChessSessionManager.shared.peerAllowsPersistedHistory = { [weak self] peerKey in
+            guard let self else { return false }
+            return !self.isRAMOnlyConversation(for: PeerID(peerKey))
+        }
         self.groupOutboxStore?.isRAMOnlyGroup = { [weak self] groupID in
             guard let self else { return true }
             return self.isRAMOnlyConversation(for: PeerID(groupID: groupID))

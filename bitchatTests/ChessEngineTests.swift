@@ -493,9 +493,11 @@ struct ChessEngineTests {
         #expect(manager.handleIncomingMessage(offer, messageID: "offer-drawtime", fromPeer: "peer-b", senderName: "bob"))
         manager.respondToDrawOffer(in: "drawtime", accept: true)
         #expect(manager.matches["drawtime"]?.state.outcome == .draw(reason: .drawAgreement))
-        let timeout = ChessWireMessage(t: .timeout, g: "drawtime", loser: "b").encode()!
+        // Invite col "w" makes the sender White, so the local player is Black.
+        // A timeout packet is accepted only when it names the opponent as loser.
+        let timeout = ChessWireMessage(t: .timeout, g: "drawtime", loser: "w").encode()!
         #expect(manager.handleIncomingMessage(timeout, messageID: "timeout-drawtime", fromPeer: "peer-b", senderName: "bob"))
-        #expect(manager.matches["drawtime"]?.state.outcome == .win(winner: .white, reason: .timeout))
+        #expect(manager.matches["drawtime"]?.state.outcome == .win(winner: .black, reason: .timeout))
     }
 
     @Test("A crossed resignation still reconciles after the process restarts")
@@ -519,5 +521,26 @@ struct ChessEngineTests {
         #expect(restarted.matches["resign01"]?.state.outcome == .draw(reason: .drawAgreement))
         #expect(restarted.ratingProfile.stats(for: .rapid).draws == 1)
         #expect(restarted.ratingProfile.stats(for: .rapid).losses == 0)
+    }
+
+    @Test("History restore rebuilds an unanswered local challenge")
+    @MainActor
+    func historyRestoreRebuildsUnansweredLocalChallenge() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.local-invite.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)] = [
+            (
+                raw: ChessWireMessage(t: .invite, g: "local001", tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+                messageID: "invite-local",
+                peerKey: "peer-a",
+                senderName: "me",
+                isLocal: true
+            )
+        ]
+        manager.restoreHistoricalPackets(packets)
+        #expect(manager.matches["local001"]?.status == .awaitingAccept)
+        let accept = ChessWireMessage(t: .accept, g: "local001", elo: 1500).encode()!
+        #expect(manager.handleIncomingMessage(accept, messageID: "accept-local", fromPeer: "peer-a", senderName: "alice"))
+        #expect(manager.matches["local001"]?.status == .active)
     }
 }

@@ -54,6 +54,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        ChessSessionManager.shared.clearPersistedCorrectionJournal()
         if isStealthMode {
             (meshService as? MeshGroupMessaging)?.discardPendingNostrRouteExchanges()
             privateConversationCoordinator.resetNostrRouteExchangesForStealth(

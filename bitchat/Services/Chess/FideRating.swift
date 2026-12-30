@@ -216,9 +216,11 @@ public struct FideRatingProfile: Codable, Hashable, Sendable {
 public final class FideRatingStore {
     private static let storageKey = "bitchat.chess.fide_rating_profile.v1"
     private let defaults: UserDefaults
+    let usesStandardDefaults: Bool
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.usesStandardDefaults = defaults === UserDefaults.standard
     }
 
     public func load() -> FideRatingProfile {
@@ -237,19 +239,23 @@ public final class FideRatingStore {
 
     public func clear() {
         defaults.removeObject(forKey: Self.storageKey)
-        defaults.removeObject(forKey: Self.correctionKey)
+        clearCorrectionJournal()
     }
 
     private static let correctionKey = "bitchat.chess.correction_journal.v1"
 
     func saveCorrectionJournal(_ journal: ChessCorrectionJournal) {
         if journal.isEmpty {
-            defaults.removeObject(forKey: Self.correctionKey)
+            clearCorrectionJournal()
             return
         }
         if let data = try? JSONEncoder().encode(journal) {
             defaults.set(data, forKey: Self.correctionKey)
         }
+    }
+
+    func clearCorrectionJournal() {
+        defaults.removeObject(forKey: Self.correctionKey)
     }
 
     func loadCorrectionJournal() -> ChessCorrectionJournal? {
