@@ -1172,15 +1172,24 @@ final class UWBRangingService {
             // A verification the user is standing next to outranks passive radar.
             // Finished or orphaned Point-to-Verify slots go before a live check.
             let liveVerify = verificationProgress?.peerID
+            let gracePeers = Set(postConfirmCleanupTasks.keys)
             if let oldest = sessions.min(by: { lhs, rhs in
-                func tier(_ peerID: PeerID, _ meta: PeerSessionMeta) -> Int {
-                    if peerID == liveVerify { return 2 }
-                    if meta.purpose != .proximityVerify { return 0 }
-                    if postConfirmCleanupTasks[peerID] != nil { return 0 }
-                    return 1
+                let left: Int
+                if lhs.key == liveVerify {
+                    left = 2
+                } else if lhs.value.purpose != .proximityVerify || gracePeers.contains(lhs.key) {
+                    left = 0
+                } else {
+                    left = 1
                 }
-                let left = tier(lhs.key, lhs.value)
-                let right = tier(rhs.key, rhs.value)
+                let right: Int
+                if rhs.key == liveVerify {
+                    right = 2
+                } else if rhs.value.purpose != .proximityVerify || gracePeers.contains(rhs.key) {
+                    right = 0
+                } else {
+                    right = 1
+                }
                 if left != right { return left < right }
                 return lhs.value.startedAt < rhs.value.startedAt
             })?.key {
