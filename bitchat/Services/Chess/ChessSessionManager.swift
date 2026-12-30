@@ -593,8 +593,13 @@ public final class ChessSessionManager {
 
         case .drawDecline:
             guard var session = matches[wire.g],
-                  session.peerKey == peerKey,
-                  session.status == .active,
+                  session.peerKey == peerKey else { return true }
+            if let offeredPly = crossedResignOfferByGameID[wire.g] {
+                if let wirePly = wire.ply, wirePly != offeredPly { return true }
+                crossedResignOfferByGameID.removeValue(forKey: wire.g)
+                return true
+            }
+            guard session.status == .active,
                   let offeredPly = session.outgoingDrawOfferPly else { return true }
             if let wirePly = wire.ply, wirePly != offeredPly { return true }
             session.outgoingDrawOfferPly = nil

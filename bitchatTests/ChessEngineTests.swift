@@ -425,6 +425,30 @@ struct ChessEngineTests {
         #expect(manager.matches["resign01"]?.state.outcome == .draw(reason: .drawAgreement))
     }
 
+    @Test("A matching draw decline after a crossed resignation lets the finished game prune")
+    @MainActor
+    func matchingDeclineClearsCrossedResignationMarker() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.decline.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        manager.onSendWireMessage = { _, _ in }
+        for index in 0..<105 {
+            let gameId = String(format: "cross%03d", index)
+            let invite = ChessWireMessage(t: .invite, g: gameId, tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+            #expect(manager.handleIncomingMessage(invite, messageID: "invite-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            manager.acceptInvite(gameId: gameId)
+            manager.offerDraw(in: gameId)
+            manager.resign(in: gameId)
+            let decline = ChessWireMessage(t: .drawDecline, g: gameId, ply: 0).encode()!
+            #expect(manager.handleIncomingMessage(decline, messageID: "decline-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            #expect(manager.matches[gameId]?.status == .finished)
+        }
+        let pending = ChessWireMessage(t: .invite, g: "keep-me", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(pending, messageID: "invite-keep", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches.count == 101)
+        #expect(manager.matches["cross000"] == nil)
+        #expect(manager.matches["keep-me"]?.status == .incomingInvite)
+    }
+
     @Test("The same chess message ID from two peers is accepted for each peer")
     @MainActor
     func duplicateMessageIDsAreScopedToThePeer() {
