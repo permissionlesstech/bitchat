@@ -126,7 +126,13 @@ final class NostrProfileStore {
     @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
     @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
     @ObservationIgnored private nonisolated(unsafe) var connectivityCancellable: AnyCancellable?
-    @ObservationIgnored private var loadUnavailable = false
+    private enum LoadState {
+        case loaded
+        case unavailable
+        case decodeFailed
+    }
+
+    @ObservationIgnored private var loadState: LoadState = .loaded
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
@@ -170,7 +176,7 @@ final class NostrProfileStore {
     }
 
     private func retryDeferredLoad() {
-        guard loadUnavailable else { return }
+        guard loadState == .unavailable else { return }
         loadOwnProfile()
     }
 
@@ -192,9 +198,12 @@ final class NostrProfileStore {
     /// enabled, signs and publishes a NIP-01 kind-0 event to default relays.
     @discardableResult
     func saveAndPublishOwnProfile(_ updated: OwnPublicProfile) -> Bool {
-        if loadUnavailable {
-            retryDeferredLoad()
+        retryDeferredLoad()
+        guard loadState != .unavailable else {
+            SecureLogger.warning("NostrProfileStore: skipping profile update while stored profile is unavailable", category: .security)
+            return false
         }
+        loadState = .loaded
         ownProfile = updated
         saveOwnProfile()
 
@@ -221,6 +230,12 @@ final class NostrProfileStore {
     }
 
     func disablePublicHandle() {
+        retryDeferredLoad()
+        guard loadState == .loaded else {
+            let reason = loadState == .decodeFailed ? "unreadable" : "unavailable"
+            SecureLogger.warning("NostrProfileStore: skipping public handle disable while stored profile is \(reason)", category: .security)
+            return
+        }
         var updated = ownProfile
         updated.isEnabled = false
         ownProfile = updated
@@ -376,7 +391,7 @@ final class NostrProfileStore {
         connectivityCancellable?.cancel()
         connectivityCancellable = nil
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
-        loadUnavailable = false
+        loadState = .loaded
         for subID in activeSubscriptionIDs {
             dependencies.unsubscribe(subID)
         }
@@ -397,26 +412,26 @@ final class NostrProfileStore {
         let data: Data
         switch keychain.loadWithResult(key: Self.storageKey, service: Self.keychainService) {
         case .success(let loadedData):
-            loadUnavailable = false
             data = loadedData
         case .itemNotFound:
-            loadUnavailable = false
+            loadState = .loaded
             return
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
+            loadState = .unavailable
             SecureLogger.warning("NostrProfileStore: keychain read unavailable at launch; deferring writes to prevent overwrite", category: .security)
             return
         }
-        if let decoded = try? JSONDecoder().decode(OwnPublicProfile.self, from: data) {
+        do {
+            let decoded = try JSONDecoder().decode(OwnPublicProfile.self, from: data)
+            loadState = .loaded
             ownProfile = decoded
+        } catch {
+            loadState = .decodeFailed
+            SecureLogger.error("NostrProfileStore: failed to decode own profile; skipping partial overwrites until saved or reset: \(type(of: error))", category: .nostr)
         }
     }
 
     private func saveOwnProfile() {
-        guard !loadUnavailable else {
-            SecureLogger.warning("NostrProfileStore: skipping keychain save while initial load is unavailable", category: .security)
-            return
-        }
         do {
             let data = try JSONEncoder().encode(ownProfile)
             keychain.save(
