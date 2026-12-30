@@ -959,6 +959,8 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
         )
     }
 
+    func recordInviteSigningKey(_ signingPublicKey: Data, fingerprint: String, noisePublicKey: Data, claimedNickname: String) {}
+
     func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity] {
         guard peerID.isShort else { return [] }
         return cryptoIdentities.values.filter { String($0.fingerprint.prefix(16)) == peerID.id }

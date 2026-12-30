@@ -214,6 +214,88 @@ struct StoredNostrBindingTests {
         }
     }
 
+    // MARK: - Signing keys from invites
+
+    /// An invite with a valid co-signature that claims `bob`'s Noise key, made
+    /// by someone who does not hold it.
+    private func forgedInvite(claiming bob: NoiseEncryptionService, by mallory: NostrIdentity) throws -> FriendInvite {
+        let mallorySigning = Curve25519.Signing.PrivateKey()
+        let invite = try #require(FriendInvite.makeSigned(
+            nickname: "Bob",
+            noisePublicKey: bob.getStaticPublicKeyData(),
+            signingPublicKey: mallorySigning.publicKey.rawRepresentation,
+            nostrIdentity: mallory,
+            signWithEd25519: { try? mallorySigning.signature(for: $0) }
+        ))
+        #expect(invite.hasVerifiedEd25519Binding)
+        return invite
+    }
+
+    /// Whether a mesh service that shares `identityManager` accepts `bob`'s own announce.
+    private func meshAcceptsAnnounce(of bob: NoiseEncryptionService, identityManager: SecureIdentityStateManager) async throws -> Bool {
+        let ble = BLEService(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+        let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let payload = try #require(AnnouncementPacket(
+            nickname: "Bob",
+            noisePublicKey: bob.getStaticPublicKeyData(),
+            signingPublicKey: bob.getSigningPublicKeyData(),
+            directNeighbors: nil
+        ).encode())
+        let announce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: try #require(Data(hexString: bobPeerID.id)),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: payload,
+            signature: nil,
+            ttl: 7
+        )
+        let signedAnnounce = try #require(bob.signPacket(announce))
+        ble._test_handlePacket(signedAnnounce, fromPeerID: bobPeerID, preseedPeer: false)
+        await ble._test_drainAllPipelines()
+        return ble.currentPeerSnapshots().contains { $0.peerID == bobPeerID }
+    }
+
+    @Test("A co-signed Nostr acceptance that claims someone's Noise key does not lock them out of the mesh")
+    func forgedAcceptanceDoesNotPinSigningKey() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, identityManager) = try makeViewModel()
+            let bob = NoiseEncryptionService(keychain: MockKeychain())
+            let mallory = try NostrIdentity.generate()
+            defer { removeContact(bob.getStaticPublicKeyData()) }
+
+            let forged = try forgedInvite(claiming: bob, by: mallory)
+            try await deliverAccountDM(
+                forged.favoriteAcceptancePayload(includeEd25519Binding: true),
+                from: mallory,
+                to: viewModel
+            )
+            // The acceptance was processed, so the check below is not vacuous.
+            #expect(viewModel.cryptoIdentity(for: forged.stablePeerID)?.signingKey == forged.signingPublicKey)
+
+            #expect(try await meshAcceptsAnnounce(of: bob, identityManager: identityManager))
+        }
+    }
+
+    @Test("An accepted invite link that claims someone's Noise key does not lock them out of the mesh")
+    func forgedInviteLinkDoesNotPinSigningKey() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, identityManager) = try makeViewModel()
+            let bob = NoiseEncryptionService(keychain: MockKeychain())
+            defer { removeContact(bob.getStaticPublicKeyData()) }
+
+            let forged = try forgedInvite(claiming: bob, by: try NostrIdentity.generate())
+            #expect(viewModel.acceptFriendInvite(forged) == .success(forged.stablePeerID))
+
+            #expect(try await meshAcceptsAnnounce(of: bob, identityManager: identityManager))
+        }
+    }
+
     // MARK: - Noise-authenticated updates
 
     @Test("Control: a signed [FAVORITED] from the Noise key's own session replaces the stored npub")
