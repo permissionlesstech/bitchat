@@ -119,9 +119,10 @@ final class MessageRenderCache {
         )
     }
 
-    /// Panic-wipe hook: drops all cached formatted strings and extracted
-    /// payment-link scans from memory immediately.
-    func resetForPanic() {
+    /// Drops all cached formatted strings and extracted payment-link scans
+    /// from memory immediately. Runs on a panic wipe, on an identity change,
+    /// and when a chat is cleared or a private message is removed or expires.
+    func reset() {
         formattedTextCache.removeAll(keepingCapacity: false)
         contentScanCache.removeAll(keepingCapacity: false)
     }

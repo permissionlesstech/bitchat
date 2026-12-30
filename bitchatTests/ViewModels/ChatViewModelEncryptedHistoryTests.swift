@@ -130,6 +130,53 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.conversations.conversationsByID[convID]?.messages.isEmpty == true)
     }
 
+    enum PrivateRemoval: CaseIterable {
+        case expiry, clearChat, deleteChat, deleteMessage
+    }
+
+    @Test("Removing a private message drops its text from the render cache", arguments: PrivateRemoval.allCases)
+    func removedPrivateMessageLeavesRenderCache(removal: PrivateRemoval) throws {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let peer = PeerID(str: "0123456789abcdef")
+        let message = BitchatMessage(
+            id: "render-cache-\(UUID().uuidString)",
+            sender: "Alice",
+            content: "private text",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peer
+        )
+        vm.appendPrivateMessage(message, to: peer)
+
+        // The cache is shared, so fill it and check it without suspending.
+        let cache = MessageRenderCache.shared
+        cache.setFormattedText(AttributedString("private text"), for: message, isDark: true, isSelf: false, variant: "test")
+        _ = message.contentScan
+        try #require(cache.formattedText(for: message, isDark: true, isSelf: false, variant: "test") != nil)
+        try #require(cache.contentScan(for: message) != nil)
+
+        switch removal {
+        case .expiry:
+            vm.setDisappearingTimer(.hours24, for: peer)
+            vm.pruneAllExpiredPrivateMessages(now: Date().addingTimeInterval(25 * 3_600))
+        case .clearChat:
+            vm.conversations.clear(.directPeer(peer))
+        case .deleteChat:
+            vm.deleteInboxConversation(peerID: peer, pinKey: peer.id, isGroup: false)
+        case .deleteMessage:
+            vm.removePrivateMessage(withID: message.id)
+        }
+
+        #expect(vm.privateMessages(for: peer).isEmpty)
+        #expect(cache.formattedText(for: message, isDark: true, isSelf: false, variant: "test") == nil)
+        #expect(cache.contentScan(for: message) == nil)
+    }
+
     @Test("Mesh disconnect preserves the open DM's disappearing timer, selection and message authors")
     func meshDisconnectMigratesPrivateConversation() {
         let (vm, _, url, defaults, suiteName) = makeViewModel()

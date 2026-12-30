@@ -265,7 +265,7 @@ struct MessageFormattingEngineTests {
         #expect(cache.contentScan(for: m2) == scan1)
         #expect(cache.contentScan(for: editedM2) == nil)
 
-        cache.resetForPanic()
+        cache.reset()
         #expect(cache.formattedText(for: m2, isDark: true, isSelf: false, variant: "v") == nil)
         #expect(cache.contentScan(for: m2) == nil)
     }
