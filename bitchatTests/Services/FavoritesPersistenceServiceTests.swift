@@ -307,4 +307,120 @@ final class FavoritesPersistenceServiceTests: XCTestCase {
         XCTAssertTrue(service.isMutualFavorite(peerKey))
         XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, npub)
     }
+
+    func test_decodeFailureAtLaunch_blocksWritesAndRetries() {
+        let keychain = MockKeychain()
+        let corruptData = Data("not-valid-favorites-json".utf8)
+        keychain.save(key: storageKey, data: corruptData, service: serviceKey, accessible: nil)
+        let savesBeforeInit = keychain.saveCallCount
+        let service = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertFalse(service.hasLoadedFavorites)
+
+        let peerKey = Data(repeating: 0x01, count: 32)
+        XCTAssertTrue(service.addFavorite(peerNoisePublicKey: peerKey, peerNickname: "Alice"))
+        XCTAssertTrue(service.isFavorite(peerKey))
+        XCTAssertEqual(keychain.saveCallCount, savesBeforeInit)
+        XCTAssertEqual(keychain.load(key: storageKey, service: serviceKey), corruptData)
+        let loadsBeforeRetry = keychain.loadCallCount
+        service.retryDeferredLoad()
+        XCTAssertEqual(keychain.loadCallCount, loadsBeforeRetry)
+    }
+
+    func test_lockedBoot_decodeFailureStopsRetriesUntilClear() {
+        let keychain = MockKeychain()
+        let corruptData = Data("{\"corrupt\":true}".utf8)
+        keychain.save(key: storageKey, data: corruptData, service: serviceKey, accessible: nil)
+        keychain.simulatedGenericReadError = .deviceLocked
+        let service = FavoritesPersistenceService(keychain: keychain)
+        service.addFavorite(peerNoisePublicKey: Data(repeating: 0x11, count: 32), peerNickname: "QueuedWhileLocked")
+
+        keychain.simulatedGenericReadError = nil
+        let loadsBeforeFirstRetry = keychain.loadCallCount
+        service.retryDeferredLoad()
+        XCTAssertEqual(keychain.loadCallCount, loadsBeforeFirstRetry + 1)
+        XCTAssertFalse(service.hasLoadedFavorites)
+        let savesBeforePostRetry = keychain.saveCallCount
+        service.addFavorite(peerNoisePublicKey: Data(repeating: 0x22, count: 32), peerNickname: "AfterDecodeFailure")
+        XCTAssertEqual(keychain.saveCallCount, savesBeforePostRetry)
+        XCTAssertEqual(keychain.load(key: storageKey, service: serviceKey), corruptData)
+        let loadsBeforeSecondRetry = keychain.loadCallCount
+        service.retryDeferredLoad()
+        XCTAssertEqual(keychain.loadCallCount, loadsBeforeSecondRetry)
+
+        service.clearAllFavorites()
+        XCTAssertTrue(service.hasLoadedFavorites)
+        let freshKey = Data(repeating: 0x33, count: 32)
+        service.addFavorite(peerNoisePublicKey: freshKey, peerNickname: "Fresh")
+        let reloaded = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertTrue(reloaded.hasLoadedFavorites)
+        XCTAssertEqual(reloaded.favorites.count, 1)
+        XCTAssertEqual(reloaded.getFavoriteStatus(for: freshKey)?.peerNickname, "Fresh")
+    }
+
+    func test_importBackupRelationships_recoversOnlyWithEligibleRecords() throws {
+        let keychain = MockKeychain()
+        let corruptData = Data("corrupt-favorites-payload".utf8)
+        keychain.save(key: storageKey, data: corruptData, service: serviceKey, accessible: nil)
+        let service = FavoritesPersistenceService(keychain: keychain)
+        let savesBeforeIneligible = keychain.saveCallCount
+        service.importBackupRelationships([])
+        service.importBackupRelationships([
+            makeRelationship(Data(repeating: 0xAA, count: 16), "ShortKey", isFavorite: true, theyFavoritedUs: false),
+            makeRelationship(Data(repeating: 0x44, count: 32), "Inactive", isFavorite: false, theyFavoritedUs: false)
+        ])
+        XCTAssertFalse(service.hasLoadedFavorites)
+        XCTAssertEqual(keychain.saveCallCount, savesBeforeIneligible)
+        XCTAssertEqual(keychain.load(key: storageKey, service: serviceKey), corruptData)
+
+        let importedKey = Data(repeating: 0x55, count: 32)
+        service.importBackupRelationships([makeRelationship(importedKey, "InboundPeer", isFavorite: false, theyFavoritedUs: true)])
+        XCTAssertTrue(service.hasLoadedFavorites)
+        let reloaded = FavoritesPersistenceService(keychain: keychain)
+        let recovered = try XCTUnwrap(reloaded.getFavoriteStatus(for: importedKey))
+        XCTAssertTrue(reloaded.hasLoadedFavorites)
+        XCTAssertEqual(recovered.peerNickname, "InboundPeer")
+        XCTAssertFalse(recovered.isFavorite)
+        XCTAssertTrue(recovered.theyFavoritedUs)
+
+        let laterKey = Data(repeating: 0x66, count: 32)
+        service.addFavorite(peerNoisePublicKey: laterKey, peerNickname: "LaterPeer")
+        let reloadedAfterMutation = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertEqual(reloadedAfterMutation.favorites.count, 2)
+        XCTAssertEqual(reloadedAfterMutation.getFavoriteStatus(for: laterKey)?.peerNickname, "LaterPeer")
+    }
+
+    func test_importBackupRelationships_retriesPendingLoadBeforeMerging() throws {
+        let keychain = MockKeychain()
+        let (keyA, keyB, keyC) = (Data(repeating: 0x0A, count: 32), Data(repeating: 0x0B, count: 32), Data(repeating: 0x0C, count: 32))
+        let durableA = makeRelationship(keyA, "DurableA", isFavorite: true, theyFavoritedUs: false)
+        keychain.save(key: storageKey, data: try JSONEncoder().encode([durableA]), service: serviceKey, accessible: nil)
+
+        keychain.simulatedGenericReadError = .deviceLocked
+        let service = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertFalse(service.hasLoadedFavorites)
+        let savesWhileLocked = keychain.saveCallCount
+        service.importBackupRelationships([makeRelationship(keyB, "ImportedB", isFavorite: true, theyFavoritedUs: true)])
+        XCTAssertEqual(keychain.saveCallCount, savesWhileLocked)
+        XCTAssertFalse(service.hasLoadedFavorites)
+        XCTAssertEqual(service.getFavoriteStatus(for: keyB)?.peerNickname, "ImportedB")
+
+        keychain.simulatedGenericReadError = nil
+        service.importBackupRelationships([makeRelationship(keyC, "ImportedC", isFavorite: false, theyFavoritedUs: true)])
+        XCTAssertTrue(service.hasLoadedFavorites)
+        XCTAssertEqual(service.favorites.count, 3)
+        XCTAssertEqual([keyA, keyB, keyC].map { service.getFavoriteStatus(for: $0)?.peerNickname }, ["DurableA", "ImportedB", "ImportedC"])
+
+        let reloaded = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertEqual(reloaded.favorites.count, 3)
+        let (reA, reB, reC) = (try XCTUnwrap(reloaded.getFavoriteStatus(for: keyA)), try XCTUnwrap(reloaded.getFavoriteStatus(for: keyB)), try XCTUnwrap(reloaded.getFavoriteStatus(for: keyC)))
+        XCTAssertTrue(reA.isFavorite && !reA.theyFavoritedUs && reB.isMutual && !reC.isFavorite && reC.theyFavoritedUs)
+    }
+
+    private func makeRelationship(_ key: Data, _ nickname: String, isFavorite: Bool, theyFavoritedUs: Bool) -> FavoritesPersistenceService.FavoriteRelationship {
+        FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: key, peerNostrPublicKey: nil, peerNickname: nickname,
+            isFavorite: isFavorite, theyFavoritedUs: theyFavoritedUs,
+            favoritedAt: Date(timeIntervalSince1970: 100), lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+    }
 }

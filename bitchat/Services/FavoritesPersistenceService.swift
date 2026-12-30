@@ -54,16 +54,21 @@ final class FavoritesPersistenceService {
         case updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String?, nostrPublicKey: String?, at: Date)
     }
 
-    /// True when the initial keychain read failed due to a transient error
-    /// (e.g. locked boot) rather than `.itemNotFound`. While true, `saveFavorites()`
-    /// refuses to overwrite the Keychain with an incomplete in-memory map so
-    /// existing favorites are never clobbered.
-    private var loadUnavailable = false
-    /// False while the saved favorites could not be read, so `favorites` may
-    /// lack peers that are saved.
-    var hasLoadedFavorites: Bool { !loadUnavailable }
-    /// Ordered log of mutations received while `loadUnavailable` was true so
-    /// `retryDeferredLoad()` can replay them directly onto the durable Keychain
+    private enum LoadState {
+        case loaded
+        case retryableFailure
+        case decodeFailure
+    }
+
+    /// Tracks whether persisted favorites have loaded from Keychain. While not
+    /// `.loaded`, `saveFavorites()` refuses to overwrite the Keychain with an
+    /// incomplete in-memory map so existing favorites are never clobbered.
+    private var loadState: LoadState = .loaded
+    /// False while saved favorites could not be read or decoded, so `favorites`
+    /// may lack peers that are saved.
+    var hasLoadedFavorites: Bool { loadState == .loaded }
+    /// Ordered log of mutations received while `loadState == .retryableFailure`
+    /// so `retryDeferredLoad()` can replay them onto the durable Keychain
     /// baseline without clobbering untouched fields (e.g. `isFavorite`).
     @ObservationIgnored private var deferredMutations: [DeferredMutation] = []
     #if os(iOS)
@@ -235,11 +240,17 @@ final class FavoritesPersistenceService {
     /// one dictionary assignment, one index rebuild, and one Keychain write.
     func importBackupRelationships(_ backups: [FavoriteRelationship]) {
         guard !backups.isEmpty else { return }
+        retryDeferredLoad()
         let now = Date()
         var merged = favorites
+        var importedAny = false
         for fav in backups {
-            guard fav.peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { continue }
-            if loadUnavailable {
+            guard fav.peerNoisePublicKey.count == Self.expectedNoiseKeyLength,
+                  fav.isFavorite || fav.theyFavoritedUs else {
+                continue
+            }
+            importedAny = true
+            if loadState == .retryableFailure {
                 if fav.isFavorite && fav.theyFavoritedUs {
                     deferredMutations.append(.establishMutualFavorite(
                         noiseKey: fav.peerNoisePublicKey,
@@ -291,6 +302,10 @@ final class FavoritesPersistenceService {
                 )
             }
         }
+        guard importedAny else { return }
+        if loadState == .decodeFailure {
+            loadState = .loaded
+        }
         favorites = merged
         saveFavorites()
         postFavoriteStatusChanged()
@@ -309,7 +324,7 @@ final class FavoritesPersistenceService {
         }
 
         let now = Date()
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             deferredMutations.append(.addFavorite(
                 noiseKey: peerNoisePublicKey,
                 nostrPublicKey: peerNostrPublicKey,
@@ -351,7 +366,7 @@ final class FavoritesPersistenceService {
         }
 
         let now = Date()
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             deferredMutations.append(.establishMutualFavorite(
                 noiseKey: peerNoisePublicKey,
                 nostrPublicKey: peerNostrPublicKey,
@@ -379,7 +394,7 @@ final class FavoritesPersistenceService {
         guard peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { return }
 
         let now = Date()
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             deferredMutations.append(.removeFavorite(noiseKey: peerNoisePublicKey, at: now))
         }
 
@@ -398,7 +413,7 @@ final class FavoritesPersistenceService {
     func clearFavoriteRelationship(peerNoisePublicKey: Data) {
         guard peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { return }
 
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             deferredMutations.append(.clearRelationship(noiseKey: peerNoisePublicKey))
         }
 
@@ -423,7 +438,7 @@ final class FavoritesPersistenceService {
         }
 
         let now = Date()
-        if loadUnavailable {
+        if loadState == .retryableFailure {
             deferredMutations.append(.updatePeerFavoritedUs(
                 noiseKey: peerNoisePublicKey,
                 favorited: favorited,
@@ -581,7 +596,7 @@ final class FavoritesPersistenceService {
     func clearAllFavorites() {
         SecureLogger.warning("🧹 Clearing all favorites (panic mode)", category: .session)
         
-        loadUnavailable = false
+        loadState = .loaded
         deferredMutations.removeAll()
         favorites.removeAll()
         
@@ -599,7 +614,7 @@ final class FavoritesPersistenceService {
     /// `.deviceLocked` / transient failure, replaying any in-session mutations
     /// in order onto the recovered durable baseline.
     func retryDeferredLoad() {
-        guard loadUnavailable else { return }
+        guard loadState == .retryableFailure else { return }
         let data: Data
         switch keychain.loadWithResult(
             key: Self.storageKey,
@@ -608,7 +623,7 @@ final class FavoritesPersistenceService {
         case .success(let loadedData):
             data = loadedData
         case .itemNotFound:
-            loadUnavailable = false
+            loadState = .loaded
             let hadDeferredMutations = !deferredMutations.isEmpty
             deferredMutations.removeAll()
             if hadDeferredMutations {
@@ -621,6 +636,9 @@ final class FavoritesPersistenceService {
         }
 
         guard let (durable, needsCleanup) = decodeAndDeduplicate(data) else {
+            loadState = .decodeFailure
+            deferredMutations.removeAll()
+            SecureLogger.warning("⚠️ Favorites payload could not be decoded after unlock; stopping retries and blocking writes", category: .security)
             return
         }
 
@@ -669,7 +687,7 @@ final class FavoritesPersistenceService {
             deferredRelationshipCleared.send(relationship)
         }
 
-        loadUnavailable = false
+        loadState = .loaded
         deferredMutations.removeAll()
         favorites = merged
         if needsCleanup || !pendingMutations.isEmpty {
@@ -682,8 +700,8 @@ final class FavoritesPersistenceService {
     // MARK: - Persistence
     
     private func saveFavorites() {
-        guard !loadUnavailable else {
-            SecureLogger.warning("⚠️ Skipping favorites save while prior keychain read was unavailable", category: .security)
+        guard loadState == .loaded else {
+            SecureLogger.warning("⚠️ Skipping favorites save while persisted favorites have not loaded", category: .security)
             return
         }
         let relationships = Array(favorites.values)
@@ -714,21 +732,23 @@ final class FavoritesPersistenceService {
             service: Self.keychainService
         ) {
         case .success(let loadedData):
-            loadUnavailable = false
             data = loadedData
         case .itemNotFound:
-            loadUnavailable = false
+            loadState = .loaded
             return
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
+            loadState = .retryableFailure
             SecureLogger.warning("⚠️ Favorites keychain read unavailable at launch; deferring writes to prevent overwrite", category: .security)
             return
         }
         
         guard let (loaded, needsCleanup) = decodeAndDeduplicate(data) else {
+            loadState = .decodeFailure
+            SecureLogger.warning("⚠️ Favorites payload could not be decoded at launch; blocking writes to prevent overwrite", category: .security)
             return
         }
 
+        loadState = .loaded
         favorites = loaded
         if needsCleanup {
             saveFavorites()

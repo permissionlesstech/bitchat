@@ -27,6 +27,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _saveIdentityKeyCallCount = 0
     private var _getIdentityKeyCallCount = 0
     private var _loadCallCount = 0
+    private var _saveCallCount = 0
 
     var simulatedReadError: KeychainReadResult? {
         get { lock.withLock { _simulatedReadError } }
@@ -62,6 +63,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     var saveIdentityKeyCallCount: Int { lock.withLock { _saveIdentityKeyCallCount } }
     var getIdentityKeyCallCount: Int { lock.withLock { _getIdentityKeyCallCount } }
     var loadCallCount: Int { lock.withLock { _loadCallCount } }
+    var saveCallCount: Int { lock.withLock { _saveCallCount } }
 
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
         lock.withLock {
@@ -152,6 +154,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
 
     func save(key: String, data: Data, service: String, accessible: CFString?) {
         lock.withLock {
+            _saveCallCount += 1
             if serviceStorage[service] == nil {
                 serviceStorage[service] = [:]
             }
