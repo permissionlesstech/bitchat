@@ -233,6 +233,42 @@ struct PeerListModelTests {
         #expect(invalidations.value == 1)
     }
 
+    /// The teleport marker follows every change, not only the first one after
+    /// the model registers with `LocationPresenceStore`.
+    @Test func teleportMarkerFollowsRepeatedPresenceChanges() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeViewModel()
+            let locationModel = LocationChannelsModel(manager: viewModel.locationManager)
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: locationModel
+            )
+            let pubkey = String(repeating: "ab", count: 32)
+            let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruy"))
+            viewModel.locationManager.select(channel)
+            #expect(await TestHelpers.waitUntil { locationModel.selectedChannel == channel })
+            await drainMainQueue()
+            viewModel.participantTracker.setActiveGeohash("u4pruy")
+            _ = viewModel.participantTracker.recordParticipant(pubkeyHex: pubkey)
+            model.refreshNow()
+            @MainActor func isTeleported() -> Bool? {
+                model.geohashPeople.first { $0.id == pubkey }?.isTeleported
+            }
+            #expect(isTeleported() == false)
+
+            for expected in [true, false, true] {
+                if expected {
+                    viewModel.locationPresenceStore.markTeleported(pubkey)
+                } else {
+                    viewModel.locationPresenceStore.clearTeleported(pubkey)
+                }
+                await drainMainQueue()
+                #expect(isTeleported() == expected)
+            }
+        }
+    }
+
     /// Someone in the location roster gets no extra chat row for their
     /// location thread there, but their account thread is a different
     /// conversation and keeps its row.
