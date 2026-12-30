@@ -9,6 +9,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import BitLogger
 import Foundation
@@ -103,6 +104,15 @@ extension ChatViewModel {
             return message.sender == currentNickname
                 || message.sender.hasPrefix(currentNickname + "#")
         }
+    }
+
+    /// Stops the delivery of cleared messages that still wait in the outbox,
+    /// under any ID that the peer's queue can have.
+    @MainActor
+    func discardQueuedDMs(_ messages: [BitchatMessage], to peerID: PeerID) {
+        let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+        let peerIDs = [peerID, aliases.noiseKeyPeerID, aliases.nostrPeerID].compactMap { $0 }
+        messageRouter.markDelivered(messages.map(\.id), for: peerIDs + peerIDs.map { $0.toShort() })
     }
 
     /// Empties the peer's chat but keeps the conversation alive (`/clear`).
@@ -313,6 +323,7 @@ extension ChatViewModel {
             // file. Only IDs with no surviving copy are removed from every
             // direct conversation and have their payload unlinked.
             let outgoingPlan = currentRemovalPlan()
+            discardQueuedDMs(messagesToClear, to: peerID)
             let removableOutgoingMedia = outgoingMedia.filter {
                 !hasRemainingCopy(of: $0.id, after: outgoingPlan)
             }

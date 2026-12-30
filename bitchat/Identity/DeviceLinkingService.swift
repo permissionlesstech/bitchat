@@ -16,10 +16,14 @@
 //
 
 import BitFoundation
-import Combine
+import BitNostrCore
 import CryptoKit
 import Foundation
+import Observation
 import Security
+#if os(iOS)
+import UIKit
+#endif
 
 struct LinkedDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     let id: String
@@ -71,8 +75,9 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
     }
 }
 
+@Observable
 @MainActor
-final class DeviceLinkingService: ObservableObject {
+final class DeviceLinkingService {
     static let shared = DeviceLinkingService()
     nonisolated static let didChangeNotification = Notification.Name("bitchat.deviceLinkingDidChange")
 
@@ -88,11 +93,11 @@ final class DeviceLinkingService: ObservableObject {
     /// that still holds the keys does not silently link it again.
     static let implicitRelinkBlockedKey = "linkedDevicesImplicitRelinkBlockedV1"
 
-    @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
-    @Published private(set) var pendingOffers: [PendingLinkOffer] = []
+    private(set) var linkedDevices: [LinkedDeviceRecord] = []
+    private(set) var pendingOffers: [PendingLinkOffer] = []
     /// The unlink block for this process, so it holds even when the Keychain
     /// write of `implicitRelinkBlockedKey` fails.
-    private var implicitRelinkBlockedInProcess = false
+    @ObservationIgnored private var implicitRelinkBlockedInProcess = false
 
     /// True only when at least one secondary/primary device has completed pairing
     /// (pending offers never activate permanent NIP-17 self-copy fanout).
@@ -178,12 +183,10 @@ final class DeviceLinkingService: ObservableObject {
             payload: syncedPayload,
             prekeysV1: resolvedPrekeys
         )
-        var plaintext = try JSONEncoder().encode(envelope)
-        defer { Self.wipe(&plaintext) }
         let normalizedSecret = Self.normalizePairingSecret(pin)
         let key = Self.deriveLinkKey(secret: normalizedSecret, salt: salt, expiresAtEpoch: expiresEpoch)
         let aad = Self.linkAAD(salt: salt, expiresAtEpoch: expiresEpoch)
-        let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: aad)
+        let sealedCombined = try SealedEnvelopeCodec.sealJSON(envelope, using: key, aad: aad)
 
         var components = URLComponents()
         components.scheme = Self.linkScheme
@@ -192,7 +195,7 @@ final class DeviceLinkingService: ObservableObject {
             URLQueryItem(name: "v", value: "2"),
             URLQueryItem(name: "e", value: String(expiresEpoch)),
             URLQueryItem(name: "s", value: Base64URLCoding.encode(salt)),
-            URLQueryItem(name: "d", value: Base64URLCoding.encode(sealed.combined))
+            URLQueryItem(name: "d", value: Base64URLCoding.encode(sealedCombined))
         ]
         guard let url = components.url else {
             throw DeviceLinkError.identityUnavailable
@@ -273,12 +276,11 @@ final class DeviceLinkingService: ObservableObject {
 
         var plaintext: Data
         do {
-            let box = try ChaChaPoly.SealedBox(combined: combined)
-            plaintext = try ChaChaPoly.open(box, using: key, authenticating: aad)
+            plaintext = try SealedEnvelopeCodec.open(combined, using: key, aad: aad)
         } catch {
             throw DeviceLinkError.wrongPin
         }
-        defer { Self.wipe(&plaintext) }
+        defer { NostrEventCrypto.zeroize(&plaintext) }
 
         guard let envelope = try? JSONDecoder().decode(LinkEnvelope.self, from: plaintext),
               envelope.expiresAtEpoch == expiresEpoch else {
@@ -468,7 +470,7 @@ final class DeviceLinkingService: ObservableObject {
         #if os(macOS)
         return Host.current().localizedName ?? "Mac"
         #else
-        return "iPhone"
+        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         #endif
     }
 
@@ -476,15 +478,6 @@ final class DeviceLinkingService: ObservableObject {
     private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
     /// 24 Crockford Base32 characters = 120 bits of cryptographic entropy.
     static let pairingSecretCharacterCount = 24
-
-    private static func wipe(_ data: inout Data) {
-        data.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress, raw.count > 0 {
-                _ = memset_s(base, raw.count, 0, raw.count)
-            }
-        }
-        data = Data()
-    }
 
     private static func generatePairingSecret() throws -> String {
         var bytes = [UInt8](repeating: 0, count: pairingSecretCharacterCount)

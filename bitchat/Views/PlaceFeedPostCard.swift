@@ -20,6 +20,7 @@ struct PlaceFeedPostCard: View {
     var onToggleReaction: ((String) -> Void)? = nil
     let onDelete: () -> Void
 
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @State private var showBlockConfirm = false
@@ -29,7 +30,7 @@ struct PlaceFeedPostCard: View {
             return authorDisplayName
         }
         if let note = item.nostrNote {
-            return NostrProfileStore.shared.displayName(for: note.pubkey, fallbackNickname: note.nickname)
+            return viewServices.nostrProfileStore.displayName(for: note.pubkey, fallbackNickname: note.nickname)
         }
         return item.author
     }
@@ -39,7 +40,7 @@ struct PlaceFeedPostCard: View {
             return authorNip05
         }
         guard let note = item.nostrNote else { return nil }
-        return NostrProfileStore.shared.profile(for: note.pubkey)?.nip05
+        return viewServices.nostrProfileStore.profile(for: note.pubkey)?.nip05
     }
 
     private var authorColor: Color {
@@ -247,7 +248,7 @@ struct PlaceFeedPostCard: View {
             return authorTrust
         }
         guard let pubkey = item.nostrNote?.pubkey else { return .none }
-        return LocalWebOfTrustService.shared.trust(forNostrPubkey: pubkey)
+        return viewServices.localWebOfTrustService.trust(forNostrPubkey: pubkey)
     }
 
     @ViewBuilder
