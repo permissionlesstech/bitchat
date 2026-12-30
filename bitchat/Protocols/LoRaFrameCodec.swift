@@ -87,17 +87,12 @@ enum LoRaRadioDiscovery {
         }
 
         let name = (advertisedName ?? "").lowercased()
-        let looksLikeMeshtastic = name.contains("meshtastic")
-        if looksLikeMeshtastic {
-            return .meshtastic
-        }
-
         let advertisesNordicUART = services.contains(LoRaHardwareUUIDs.nordicUARTService.uppercased())
         let looksLikeRNode = name.contains("rnode")
             || name.contains("reticulum")
             || name.contains("kiss tnc")
             || name.contains("kiss-tnc")
-        if looksLikeRNode && (advertisesNordicUART || services.isEmpty) {
+        if looksLikeRNode && advertisesNordicUART {
             return .rnodeKISS
         }
         return nil

@@ -609,6 +609,24 @@ struct TriBandWireProtocolTests {
                 advertisedName: "Heltec-V3"
             ) == .meshtastic
         )
+        #expect(
+            LoRaRadioDiscovery.radioProtocol(
+                advertisedServiceUUIDs: [LoRaHardwareUUIDs.nordicUARTService],
+                advertisedName: nil
+            ) == nil
+        )
+        #expect(
+            LoRaRadioDiscovery.radioProtocol(
+                advertisedServiceUUIDs: [LoRaHardwareUUIDs.meshtasticService],
+                advertisedName: nil
+            ) == .meshtastic
+        )
+        #expect(
+            LoRaRadioDiscovery.radioProtocol(
+                advertisedServiceUUIDs: [LoRaHardwareUUIDs.nordicUARTService],
+                advertisedName: "Meshtastic-Bridge"
+            ) == nil
+        )
     }
 
     @Test func meshtasticBluetoothUUIDsMatchClientAPI() {
