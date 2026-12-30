@@ -723,6 +723,43 @@ struct VouchSendingPrivacyTests {
         }
     }
 
+    /// The link layer keeps a bounded queue of notifications for a busy link,
+    /// and a backlog behind the queue when it is full. Bluetooth says that it
+    /// is ready again only after it has refused a notification, so a message
+    /// behind a queue of vouch fragments that are all dropped has to leave in
+    /// the drain that drops them.
+    @Test(
+        "A message behind a full queue of vouch fragments leaves when Bluetooth is next ready",
+        arguments: ChangeWhileWaiting.allCases
+    )
+    func messageBehindAFullQueueOfVouchFragmentsLeavesInTheNextDrain(_ change: ChangeWhileWaiting) async throws {
+        try await withMeshPair { pair in
+            try pair.completeHandshake()
+            await pair.sendVouch()
+            let vouch = try pair.takeWaitingVouch()
+            let fragments = try pair.fragments(of: vouch.packet)
+            let queueLength = TransportConfig.blePendingNotificationsCapCount
+            let filling = (0..<queueLength).map { fragments[$0 % fragments.count] }
+            let link = BusyLink.notificationsToACentral
+
+            let vouchBytes = try pair.giveToABusyLink(filling, naming: vouch.fingerprints, link)
+            let message = Data("a message that is not a vouch".utf8)
+            pair.sender.linkLayer.apply(pair.notification(of: message, onlyIf: nil))
+            pair.settleBluetoothQueue()
+            // The queue is full, so the message waits in the backlog.
+            let backlogCount = pair.sender.bleQueue.sync {
+                pair.sender.linkLayer.pendingNotifications.overflowCount
+            }
+            #expect(backlogCount == 1)
+
+            pair.make(change)
+
+            let taken = pair.bytesBluetoothTakes(from: link)
+            #expect(taken == (change == .nothing ? vouchBytes + [message] : [message]))
+            #expect(pair.holdsNothing(link))
+        }
+    }
+
     /// The link layer gives bytes to Bluetooth on a queue of its own, and
     /// Bluetooth can keep that queue busy for seconds. The mesh service has
     /// then checked the vouch, and the bytes wait for their turn.
