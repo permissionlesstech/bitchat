@@ -301,13 +301,11 @@ extension ChatViewModelBootstrapper {
                 viewModel?.isPeerBlocked(peerID) ?? false
             },
             isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
-                guard let viewModel,
-                      let fp = viewModel.getFingerprint(for: peerID),
-                      let group = viewModel.groupStore.group(withID: groupID),
-                      group.crewModeEnabled else {
-                    return false
-                }
-                return group.members.contains { $0.fingerprint == fp }
+                viewModel?.isAuthorizedCrewRangingPeer(
+                    peerID,
+                    inGroupID: groupID,
+                    locallyInitiated: TriBandRadioCoordinator.shared.hasInitiatedCrewRanging(for: groupID)
+                ) ?? false
             },
             isPeerAuthorizedForWiFiBulk: { [weak viewModel] peerID in
                 guard let viewModel else { return false }
@@ -335,10 +333,20 @@ extension ChatViewModelBootstrapper {
                     for: peerID
                 ) ?? false
             },
+            isActiveGroup: { [weak viewModel] groupID in
+                viewModel?.groupStore.group(withID: groupID) != nil
+            },
             onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
                 viewModel?.failBlockedWiFiMediaTransfers([transferID])
             }
         )
+        ObservationToken.observe({ [weak viewModel] in
+            viewModel.map { Set($0.groupStore.groups.map(\.groupID)) }
+        }) { [weak viewModel] activeGroupIDs in
+            guard viewModel != nil, let activeGroupIDs else { return }
+            TriBandRadioCoordinator.shared.pruneInitiatedCrewGroups(activeGroupIDs: activeGroupIDs)
+        }
+        .store(in: &viewModel.observations)
     }
 
     @MainActor

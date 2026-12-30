@@ -22,6 +22,7 @@ final class ChatGroupCoordinator {
     private let scheduleRetry: RetryScheduler
     private let keyDelivery: GroupKeyDelivery
     private let crewRadarStore: CrewRadarStore
+    private let triBandRadioCoordinator: TriBandRadioCoordinator
     private var wipeGeneration: UInt64 = 0
 
     private lazy var messages = GroupMessageDelivery(
@@ -47,13 +48,15 @@ final class ChatGroupCoordinator {
                 action()
             }
         },
-        crewRadarStore: CrewRadarStore? = nil
+        crewRadarStore: CrewRadarStore? = nil,
+        triBandRadioCoordinator: TriBandRadioCoordinator? = nil
     ) {
         self.context = context
         self.now = now
         self.scheduleRetry = scheduleRetry
         self.keyDelivery = GroupKeyDelivery(context: context, now: now, scheduleRetry: scheduleRetry)
         self.crewRadarStore = crewRadarStore ?? .shared
+        self.triBandRadioCoordinator = triBandRadioCoordinator ?? .shared
     }
 
     func didDisconnectNostrRelay() {
@@ -452,6 +455,7 @@ final class ChatGroupCoordinator {
         keyDelivery.removeGroup(group.groupID)
         inbox.removeGroup(group.groupID)
         crewRadarStore.removeGroup(group.groupID)
+        triBandRadioCoordinator.handleGroupRemoved(group.groupID)
         PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id])
     }
 

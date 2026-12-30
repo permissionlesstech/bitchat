@@ -508,4 +508,46 @@ extension ChatViewModel {
         return false
     }
 
+    /// Verifies that an inbound Crew Radar UWB handshake from `peerID` belongs
+    /// to an active local group `groupID` where both this device and the live
+    /// Noise-authenticated peer are current members. Rejects unsolicited
+    /// zero-click group invites from untrusted strangers (including invites that
+    /// set `crewModeEnabled` or spoof `creatorFingerprint`) unless this device
+    /// locally created/participated in the group, explicitly opened Crew Radar
+    /// or enabled Crew Radar location sharing for it, or has verified or
+    /// favorited the live sender.
+    @MainActor
+    func isAuthorizedCrewRangingPeer(
+        _ peerID: PeerID,
+        inGroupID groupID: Data,
+        locallyInitiated: Bool = false
+    ) -> Bool {
+        let shortPeer = peerID.toShort()
+        guard !isPeerBlocked(shortPeer),
+              hasEstablishedNoiseSession(with: shortPeer),
+              let sessionKey = meshService.noiseSessionPublicKeyData(for: shortPeer),
+              !sessionKey.isEmpty,
+              let group = groupStore.group(withID: groupID) else {
+            return false
+        }
+        let senderFingerprint = sessionKey.sha256Fingerprint()
+        guard !identityManager.isBlocked(fingerprint: senderFingerprint) else {
+            return false
+        }
+        let myFingerprint = myNoiseFingerprint()
+        guard !myFingerprint.isEmpty,
+              senderFingerprint != myFingerprint,
+              group.isMember(fingerprint: myFingerprint),
+              group.isMember(fingerprint: senderFingerprint) else {
+            return false
+        }
+        if locallyInitiated
+            || groupStore.isLocallyParticipated(groupID: group.groupID)
+            || CrewRadarStore.shared.isSharingLocation(for: group.groupID) {
+            return true
+        }
+        return isVerifiedFingerprint(senderFingerprint)
+            || favoriteRelationship(forNoiseKey: sessionKey)?.isFavorite == true
+    }
+
 }

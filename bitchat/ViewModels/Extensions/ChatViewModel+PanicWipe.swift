@@ -229,6 +229,7 @@ extension ChatViewModel {
         // before Keychain wipe; the pre-signed revocation request is dispatched after
         // `panicNetworkLifecycle.restart()` below.
         let registryWipeCompleted = PanicWipeRegistry.shared.wipeAll()
+        clearObservedPeerCapabilities()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)
         groupCoordinator.resetForPanic()

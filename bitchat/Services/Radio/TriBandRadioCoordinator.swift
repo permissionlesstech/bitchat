@@ -41,6 +41,11 @@ final class TriBandRadioCoordinator {
     @ObservationIgnored private var observations = Set<ObservationToken>()
     @ObservationIgnored private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID, _ confirmedFingerprint: String) -> Bool)?
     @ObservationIgnored private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
+    @ObservationIgnored private var isActiveGroup: (@MainActor (_ groupID: Data) -> Bool)?
+    /// RAM-only group IDs for which this device explicitly opened Crew Radar UWB
+    /// ranging during the current session (removed synchronously on group teardown
+    /// and cleared when UWB is disabled/stealth, on identity change, or on panic wipe).
+    @ObservationIgnored private var initiatedCrewGroupIDs: Set<Data> = []
 
     init(
         uwbService: UWBRangingService = .shared,
@@ -96,11 +101,14 @@ final class TriBandRadioCoordinator {
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
         onPeerVerifiedByUWB: @escaping @MainActor (PeerID, String) -> Bool,
+        isActiveGroup: (@MainActor (Data) -> Bool)? = nil,
         onBlockedOutboundTransferCancelled: (@MainActor (String) -> Void)? = nil
     ) {
         self.transport = transport
         self.resolveFingerprintForPeer = peerFingerprint
         self.onPeerVerifiedByUWB = onPeerVerifiedByUWB
+        self.isActiveGroup = isActiveGroup
+        self.initiatedCrewGroupIDs.removeAll()
 
         // Band 1: UWB
         uwbService.sendHandshakePayload = { [weak transport] payload, peerID in
@@ -109,6 +117,9 @@ final class TriBandRadioCoordinator {
         uwbService.localFingerprintProvider = localFingerprint
         uwbService.peerFingerprintProvider = peerFingerprint
         uwbService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
+        uwbService.peerSupportsUWB = { [weak transport] peerID in
+            transport?.peerAdvertisesCapability(.uwbRanging, peerID: peerID) ?? false
+        }
         uwbService.isPeerBlocked = isPeerBlocked
         uwbService.isPeerAuthorizedForCrewRanging = isPeerAuthorizedForCrewRanging
         uwbService.onAvailabilityChanged = { [weak self] _ in
@@ -167,6 +178,8 @@ final class TriBandRadioCoordinator {
         var next: PeerCapabilities = []
         if uwbService.shouldAdvertiseCapability {
             next.insert(.uwbRanging)
+        } else {
+            initiatedCrewGroupIDs.removeAll()
         }
         if wifiBulkService.shouldAdvertiseCapability {
             next.insert(.wifiBulk)
@@ -240,6 +253,24 @@ final class TriBandRadioCoordinator {
         return cancelledWiFiTransferIDs
     }
 
+    /// Returns whether this device explicitly opened Crew Radar for `groupID`
+    /// during the current session (and has not since left the group or disabled UWB).
+    func hasInitiatedCrewRanging(for groupID: Data) -> Bool {
+        initiatedCrewGroupIDs.contains(groupID)
+    }
+
+    /// Synchronously revokes remembered Crew Radar initiation when `groupID` is
+    /// torn down or left.
+    func handleGroupRemoved(_ groupID: Data) {
+        initiatedCrewGroupIDs.remove(groupID)
+    }
+
+    /// Drops remembered Crew Radar consent for any group no longer active in
+    /// `GroupStore`.
+    func pruneInitiatedCrewGroups(activeGroupIDs: Set<Data>) {
+        initiatedCrewGroupIDs.formIntersection(activeGroupIDs)
+    }
+
     // MARK: - High-Level Actions
 
     /// Starts UWB centimeter ranging with all currently reachable group members
@@ -250,6 +281,10 @@ final class TriBandRadioCoordinator {
               let resolveFP = resolveFingerprintForPeer else {
             return 0
         }
+        if let isActiveGroup, !isActiveGroup(group.groupID) {
+            return 0
+        }
+        initiatedCrewGroupIDs.insert(group.groupID)
         let memberFingerprints = Set(group.members.map(\.fingerprint))
         var startedCount = 0
         for peerID in reachableCapabilityPeers().uwbPeers {
@@ -283,14 +318,16 @@ final class TriBandRadioCoordinator {
     /// Tears down active UWB/Wi-Fi sessions and clears queued LoRa traffic from
     /// a replaced identity while keeping user radio preferences intact.
     func resetForIdentityChange() {
+        initiatedCrewGroupIDs.removeAll()
         uwbService.resetForIdentityChange()
         wifiBulkService.resetForIdentityChange()
         loraBridgeService.resetForIdentityChange()
-        CrewRadarStore.shared.clearUWBSamples()
+        crewRadarStore.clearUWBSamples()
         syncAdvertisedCapabilities()
     }
 
     func resetForPanic() {
+        initiatedCrewGroupIDs.removeAll()
         uwbService.resetForPanic()
         wifiBulkService.resetForPanic()
         loraBridgeService.resetForPanic()

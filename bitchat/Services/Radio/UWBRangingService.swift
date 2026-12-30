@@ -335,6 +335,8 @@ final class UWBRangingService {
         var remoteTokenData: Data?
         /// The peer's commitment that we answered with `localNonce`.
         var remoteNonceCommitment: Data?
+        var remoteTimestampMs: UInt64
+        var remoteHasMonotonicTimestamp: Bool
         let startedAt: Date
     }
 
@@ -370,6 +372,7 @@ final class UWBRangingService {
     @ObservationIgnored private var tokenExchangeTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
     @ObservationIgnored private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
+    @ObservationIgnored private var lastOutboundTimestampMs: UInt64 = 0
     /// Openings answered per peer fingerprint since our user last acted.
     @ObservationIgnored private var answeredVerifyOpenings: [String: Int] = [:]
 
@@ -383,10 +386,14 @@ final class UWBRangingService {
     @ObservationIgnored var peerFingerprintProvider: (@MainActor (_ peerID: PeerID) -> String?)?
     /// Checks whether a peer has an active Noise XX session right now.
     @ObservationIgnored var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Checks whether a peer advertises `.uwbRanging` in its mesh capabilities.
+    /// Fails closed (`false`) when unwired.
+    @ObservationIgnored var peerSupportsUWB: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Checks whether the peer is blocked.
     @ObservationIgnored var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fail-closed authorization gate for inbound `.crewRadar` handshakes: verifies
-    /// the peer is a member of `groupID` and Crew Mode is enabled on that group.
+    /// the peer is a non-blocked active member of `groupID` and that local consent
+    /// or sender trust holds.
     @ObservationIgnored var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
     /// Optional explicit authorization hook for inbound `.proximityVerify` handshakes.
     @ObservationIgnored var isPeerAuthorizedForProximityVerify: (@MainActor (_ peerID: PeerID) -> Bool)?
@@ -468,9 +475,21 @@ final class UWBRangingService {
         let shortPeer = peerID.toShort()
         guard shouldAdvertiseCapability else { return false }
         guard !(isPeerBlocked?(shortPeer) ?? false) else { return false }
+        guard peerSupportsUWB?(shortPeer) ?? false else { return false }
         guard hasEstablishedNoiseSession?(shortPeer) ?? true else { return false }
 
-        guard let prepared = prepareSession(for: shortPeer, purpose: .crewRadar, groupID: groupID, challengeNonce: nil) else {
+        // Attach a fresh 16-byte initiation nonce so reciprocal replies echo it
+        // in `inReplyToNonce`. That lets an already-awaiting peer recover a
+        // dropped/refused initial offer when this side opens Crew Radar later
+        // (without caching refused tokens) while preventing echo loops or
+        // delayed replies from reopening stopped sessions.
+        let localNonce = Self.randomNonce()
+        guard let prepared = prepareSession(
+            for: shortPeer,
+            purpose: .crewRadar,
+            groupID: groupID,
+            challengeNonce: localNonce
+        ) else {
             return false
         }
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
@@ -502,6 +521,14 @@ final class UWBRangingService {
                 localized: "verification.uwb.error.need_ble_session",
                 defaultValue: "Establish an encrypted BLE session with this peer first.",
                 comment: "Error message when UWB verification is attempted without an active Noise BLE session"
+            ))
+            return false
+        }
+        guard peerSupportsUWB?(shortPeer) ?? false else {
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.peer_unavailable",
+                defaultValue: "Peer declined or does not have Ultra Wideband enabled.",
+                comment: "Error message when the remote peer declines or has UWB disabled during proximity verification"
             ))
             return false
         }
@@ -655,7 +682,7 @@ final class UWBRangingService {
            let stopPayload = UWBHandshakePayload(
                purpose: .stop,
                discoveryTokenData: Data(),
-               timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+               timestampMs: nextOutboundTimestampMs()
            ) {
             sendHandshakePayload?(stopPayload.encode(), shortPeer)
         }
@@ -682,7 +709,7 @@ final class UWBRangingService {
     }
 
     func handlePeerDisconnected(_ peerID: PeerID) {
-        stopSession(for: peerID, notifyPeer: false)
+        stopSession(for: peerID.toShort(), notifyPeer: false)
     }
 
     func setProximityVerifySheetPeer(_ peerID: PeerID) {
@@ -749,7 +776,7 @@ final class UWBRangingService {
                let stopPayload = UWBHandshakePayload(
                    purpose: .stop,
                    discoveryTokenData: Data(),
-                   timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                   timestampMs: nextOutboundTimestampMs()
                ) {
                 sendHandshakePayload?(stopPayload.encode(), shortPeer)
             }
@@ -758,8 +785,11 @@ final class UWBRangingService {
 
         switch payload.purpose {
         case .crewRadar:
-            guard let groupID = payload.groupID,
-                  isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true else {
+            guard let groupID = payload.groupID else {
+                SecureLogger.warning("UWB: dropped crewRadar handshake missing groupID from \(shortPeer.id.prefix(8))…", category: .security)
+                return
+            }
+            guard isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true else {
                 SecureLogger.warning("UWB: dropped unauthorized crewRadar handshake from \(shortPeer.id.prefix(8))…", category: .security)
                 return
             }
@@ -787,26 +817,133 @@ final class UWBRangingService {
         }
 
         // Only Crew Radar handshakes get this far.
+        // Reciprocal `.crewRadar` replies echo `inReplyToNonce`: accept only if
+        // that exact local initiation is still live for this peer so a delayed
+        // reply arriving after teardown cannot reopen a stopped session.
+        if let replyTo = payload.inReplyToNonce {
+            let matchesLiveSession = sessions[shortPeer]?.localNonce == replyTo
+                && !(retiredAttemptNonces[shortPeer]?.contains(replyTo) ?? false)
+            guard matchesLiveSession else { return }
+        }
+
         if var existing = sessions[shortPeer] {
+            // Protect active Point-to-Verify sessions from background/reordered
+            // Crew Radar handshakes while still allowing a genuinely newer Crew
+            // Radar session to recover if the peer's `.stop` was dropped on BLE
+            // (or during the post-confirm grace window after we already confirmed).
+            if existing.purpose == .proximityVerify && payload.purpose == .crewRadar {
+                let isReadyToConfirm: Bool = {
+                    if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
+                        return true
+                    }
+                    return false
+                }()
+                let isAwaitingReply: Bool = {
+                    if existing.remoteTokenData == nil { return true }
+                    if case .awaitingToken(shortPeer) = verificationState { return true }
+                    return false
+                }()
+                // Only apply the timestamp fence when the incoming `.crewRadar`
+                // initiation carries `challengeNonce` (updated senders guaranteeing
+                // monotonic `nextOutboundTimestampMs()` across purposes). Legacy
+                // peers omit `challengeNonce` on `.crewRadar` and send raw wall-clock
+                // timestamps that can roll back before a dropped-`.stop` recovery;
+                // same-token, awaiting, and readyToConfirm guards still hold.
+                let isStaleOrSameToken = existing.remoteTokenData == payload.discoveryTokenData
+                    || (payload.challengeNonce != nil && payload.timestampMs < existing.remoteTimestampMs)
+                if isAwaitingReply || isReadyToConfirm || isStaleOrSameToken {
+                    return
+                }
+            }
+
             // Subcase A: We initiated or replaced this session (`remoteTokenData == nil`)
-            // and this is the peer's reciprocal reply -> run our session without replying
-            // again so the exchange terminates in exactly two messages.
-            if existing.remoteTokenData == nil {
+            // and the peer sent a matching-purpose token -> run our session.
+            // When the peer's `.crewRadar` message is a fresh initiation (`inReplyToNonce == nil`)
+            // (e.g. our earlier offer was refused before consent, dropped on BLE,
+            // cleared across UWB/privacy toggles, sent by a legacy peer without a
+            // nonce, or both sides started simultaneously), send one reciprocal reply
+            // echoing `payload.challengeNonce` (if present) and `payload.groupID` so
+            // the peer converges on a mutually authorized group. Reciprocal replies
+            // carry `inReplyToNonce != nil` and terminate without further echoing
+            // (and a legacy peer that already holds our token drops duplicates in
+            // Subcase B).
+            if existing.remoteTokenData == nil, existing.purpose == payload.purpose {
                 guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
                     SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
                     stopSession(for: shortPeer, notifyPeer: false)
                     return
                 }
                 existing.remoteTokenData = payload.discoveryTokenData
+                existing.remoteTimestampMs = payload.timestampMs
+                existing.remoteHasMonotonicTimestamp = (payload.challengeNonce != nil)
+                if payload.inReplyToNonce != nil {
+                    existing.localNonce = nil
+                }
+                sessions[shortPeer] = existing
+                activeSessionPeers.insert(shortPeer)
+                if payload.inReplyToNonce == nil,
+                   let reply = UWBHandshakePayload(
+                       purpose: .crewRadar,
+                       discoveryTokenData: existing.localTokenData,
+                       challengeNonce: nil,
+                       inReplyToNonce: payload.challengeNonce,
+                       groupID: payload.groupID,
+                       timestampMs: nextOutboundTimestampMs()
+                   ) {
+                    sendHandshakePayload?(reply.encode(), shortPeer)
+                }
+                return
+            }
+
+            // Subcase B: Session already had a peer token (e.g. the peer replaced
+            // its NISession, or left Point-to-Verify for Crew Radar).
+            if payload.inReplyToNonce != nil {
+                // Live-nonce-correlated `.crewRadar` reply (already verified against
+                // `existing.localNonce` above). Normally it matches the token already
+                // installed in Subcase A and is a no-op, but if a delayed obsolete
+                // initiation slipped into Subcase A first, repair to this fresher
+                // correlated reply without echoing back.
+                guard existing.purpose == .crewRadar,
+                      existing.remoteTokenData != payload.discoveryTokenData else {
+                    if existing.purpose == .crewRadar {
+                        existing.localNonce = nil
+                        sessions[shortPeer] = existing
+                    }
+                    return
+                }
+                if existing.remoteHasMonotonicTimestamp,
+                   payload.timestampMs < existing.remoteTimestampMs {
+                    existing.localNonce = nil
+                    sessions[shortPeer] = existing
+                    return
+                }
+                guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
+                    SecureLogger.warning("UWB: failed to run replacement NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
+                    stopSession(for: shortPeer, notifyPeer: false)
+                    return
+                }
+                existing.localNonce = nil
+                existing.remoteTokenData = payload.discoveryTokenData
+                existing.remoteTimestampMs = payload.timestampMs
+                existing.remoteHasMonotonicTimestamp = false
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
                 return
             }
 
-            // Subcase B: Session already had a peer token (e.g. the peer replaced
-            // its NISession, or left Point-to-Verify for Crew Radar). Only
-            // reciprocate when the peer's discovery token or purpose actually
-            // changed, never on a reciprocal reply for the same token.
+            // Fresh `.crewRadar` initiation (`inReplyToNonce == nil`):
+            // Only fence same-purpose `.crewRadar` initiations when the incoming
+            // initiation carries `challengeNonce` (updated senders guaranteeing
+            // monotonic `nextOutboundTimestampMs()` across all outbound handshakes).
+            // Legacy peers omit `challengeNonce` on `.crewRadar` and send raw
+            // wall-clock timestamps that can step backwards on NTP correction, so
+            // their replacements are not fenced.
+            if existing.purpose == .crewRadar,
+               payload.purpose == .crewRadar,
+               payload.challengeNonce != nil,
+               payload.timestampMs < existing.remoteTimestampMs {
+                return
+            }
             let tokenOrPurposeChanged = existing.remoteTokenData != payload.discoveryTokenData
                 || existing.purpose != payload.purpose
             guard tokenOrPurposeChanged else { return }
@@ -818,12 +955,21 @@ final class UWBRangingService {
             }
 
             postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
+            // Preserve our outstanding `.crewRadar` initiation nonce across uncorrelated
+            // `.crewRadar` replacements (our local `NISession` and token are unchanged),
+            // so a fresher correlated reply arriving after multiple delayed initiations
+            // can still repair `remoteTokenData`. Clear `localNonce` when leaving another
+            // purpose (e.g. `.proximityVerify`).
+            if existing.purpose != .crewRadar {
+                existing.localNonce = nil
+            }
             existing.purpose = payload.purpose
-            existing.localNonce = nil
             existing.localNonceCommitment = nil
             existing.acceptedAnswerSentAtMs = nil
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteNonceCommitment = nil
+            existing.remoteTimestampMs = payload.timestampMs
+            existing.remoteHasMonotonicTimestamp = (payload.challengeNonce != nil)
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -835,8 +981,10 @@ final class UWBRangingService {
             if let reply = UWBHandshakePayload(
                 purpose: payload.purpose,
                 discoveryTokenData: existing.localTokenData,
+                challengeNonce: nil,
+                inReplyToNonce: payload.challengeNonce,
                 groupID: payload.groupID,
-                timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                timestampMs: nextOutboundTimestampMs()
             ) {
                 sendHandshakePayload?(reply.encode(), shortPeer)
             }
@@ -848,7 +996,8 @@ final class UWBRangingService {
             for: shortPeer,
             purpose: payload.purpose,
             groupID: payload.groupID,
-            challengeNonce: nil
+            challengeNonce: nil,
+            inReplyToNonce: payload.challengeNonce
         ) else {
             return
         }
@@ -860,6 +1009,8 @@ final class UWBRangingService {
             return
         }
         meta.remoteTokenData = payload.discoveryTokenData
+        meta.remoteTimestampMs = payload.timestampMs
+        meta.remoteHasMonotonicTimestamp = (payload.purpose == .crewRadar && payload.challengeNonce != nil)
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
@@ -897,7 +1048,7 @@ final class UWBRangingService {
         if let stopPayload = UWBHandshakePayload(
             purpose: .stop,
             discoveryTokenData: Data(),
-            timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+            timestampMs: nextOutboundTimestampMs()
         ) {
             sendHandshakePayload?(stopPayload.encode(), shortPeer)
         }
@@ -932,6 +1083,8 @@ final class UWBRangingService {
             meta.localNonceCommitment = nil
             meta.acceptedAnswerSentAtMs = sentAtMs
             meta.remoteTokenData = remoteTokenData
+            meta.remoteTimestampMs = sentAtMs
+            meta.remoteHasMonotonicTimestamp = false
             sessions[shortPeer] = meta
             activeSessionPeers.insert(shortPeer)
             progress.remoteNonce = remoteNonce
@@ -940,13 +1093,13 @@ final class UWBRangingService {
             beginRangingAfterTokenExchange(with: shortPeer)
             if let reveal = UWBHandshakePayload(
                 proximityVerify: .reveal(nonce: localNonce, inReplyToNonce: remoteNonce),
-                timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                timestampMs: nextOutboundTimestampMs()
             ) {
                 sendHandshakePayload?(reveal.encode(), shortPeer)
             }
 
         case .reveal(let remoteNonce, let inReplyToNonce):
-            guard let meta = sessions[shortPeer],
+            guard var meta = sessions[shortPeer],
                   let commitment = meta.remoteNonceCommitment,
                   meta.localNonce == inReplyToNonce,
                   var progress = verificationProgress,
@@ -970,6 +1123,8 @@ final class UWBRangingService {
                 }
                 return
             }
+            meta.remoteTimestampMs = max(meta.remoteTimestampMs, sentAtMs)
+            sessions[shortPeer] = meta
             progress.remoteNonce = remoteNonce
             verificationProgress = progress
             beginRangingAfterTokenExchange(with: shortPeer)
@@ -1000,7 +1155,7 @@ final class UWBRangingService {
                    let opening = UWBHandshakePayload(
                        proximityVerify: .commit(nonceCommitment: ownCommitment),
                        discoveryTokenData: existing.localTokenData,
-                       timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                       timestampMs: nextOutboundTimestampMs()
                    ) {
                     sendHandshakePayload?(opening.encode(), shortPeer)
                 }
@@ -1039,7 +1194,7 @@ final class UWBRangingService {
             guard let answer = UWBHandshakePayload(
                 proximityVerify: .answer(nonce: localNonce, inReplyToCommitment: commitment),
                 discoveryTokenData: meta.localTokenData,
-                timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                timestampMs: nextOutboundTimestampMs()
             ) else {
                 return
             }
@@ -1054,6 +1209,8 @@ final class UWBRangingService {
             meta.localNonceCommitment = nil
             meta.remoteTokenData = remoteTokenData
             meta.remoteNonceCommitment = commitment
+            meta.remoteTimestampMs = sentAtMs
+            meta.remoteHasMonotonicTimestamp = false
             sessions[shortPeer] = meta
             localTokenData = meta.localTokenData
             answerData = answer.encode()
@@ -1074,6 +1231,8 @@ final class UWBRangingService {
                 return
             }
             meta.remoteTokenData = remoteTokenData
+            meta.remoteTimestampMs = sentAtMs
+            meta.remoteHasMonotonicTimestamp = false
             sessions[shortPeer] = meta
             localTokenData = prepared.localToken
             answerData = prepared.handshakeData
@@ -1123,6 +1282,7 @@ final class UWBRangingService {
 
     func resetForPanic() {
         retiredAttemptNonces.removeAll()
+        lastOutboundTimestampMs = 0
         answeredVerifyOpenings.removeAll()
         stopAllSessions(notifyPeers: false)
         authorizedProximityVerifyPeer = nil
@@ -1159,11 +1319,19 @@ final class UWBRangingService {
         }
     }
 
+    private func nextOutboundTimestampMs() -> UInt64 {
+        let wallMs = UInt64(max(0, now().timeIntervalSince1970) * 1000)
+        let monotonic = max(wallMs, lastOutboundTimestampMs &+ 1)
+        lastOutboundTimestampMs = monotonic
+        return monotonic
+    }
+
     private func prepareSession(
         for peerID: PeerID,
         purpose: UWBRangingPurpose,
         groupID: Data?,
         challengeNonce: Data?,
+        inReplyToNonce: Data? = nil,
         inReplyToCommitment: Data? = nil
     ) -> (localToken: Data, handshakeData: Data)? {
         postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
@@ -1187,24 +1355,28 @@ final class UWBRangingService {
             return nil
         }
 
-        // Point-to-Verify (`challengeNonce != nil`): the side that starts sends
-        // only a commitment to its nonce. The side that answers sends the
-        // nonce itself and names the commitment it answers.
-        let isAnswer = inReplyToCommitment != nil
-        let localNonceCommitment: Data? = isAnswer ? nil : challengeNonce.map {
-            UWBProximityVerificationPolicy.nonceCommitment(nonce: $0, tokenData: localToken)
-        }
+        // Point-to-Verify uses payload version 2 (commit-then-reveal): the side
+        // that starts sends only a commitment to its nonce, while the side that
+        // answers sends its nonce and names the commitment it answers. Crew Radar
+        // stays on version 1 and carries its optional `challengeNonce` /
+        // `inReplyToNonce` directly.
+        let isCommittedVerify = (purpose == .proximityVerify)
+        let isAnswer = isCommittedVerify && inReplyToCommitment != nil
+        let localNonceCommitment: Data? = (isCommittedVerify && !isAnswer)
+            ? challengeNonce.map { UWBProximityVerificationPolicy.nonceCommitment(nonce: $0, tokenData: localToken) }
+            : nil
         guard let handshake = UWBHandshakePayload(
-            version: challengeNonce == nil
-                ? UWBHandshakePayload.currentVersion
-                : UWBHandshakePayload.committedVerifyVersion,
+            version: isCommittedVerify
+                ? UWBHandshakePayload.committedVerifyVersion
+                : UWBHandshakePayload.currentVersion,
             purpose: purpose,
             discoveryTokenData: localToken,
-            challengeNonce: isAnswer ? challengeNonce : nil,
+            challengeNonce: (isCommittedVerify && !isAnswer) ? nil : challengeNonce,
+            inReplyToNonce: isCommittedVerify ? nil : inReplyToNonce,
             nonceCommitment: localNonceCommitment,
-            inReplyToCommitment: inReplyToCommitment,
+            inReplyToCommitment: isCommittedVerify ? inReplyToCommitment : nil,
             groupID: groupID,
-            timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+            timestampMs: nextOutboundTimestampMs()
         ) else {
             backend.invalidateSession(for: peerID)
             return nil
@@ -1216,7 +1388,9 @@ final class UWBRangingService {
             localNonce: challengeNonce,
             localNonceCommitment: localNonceCommitment,
             remoteTokenData: nil,
-            remoteNonceCommitment: inReplyToCommitment,
+            remoteNonceCommitment: isCommittedVerify ? inReplyToCommitment : nil,
+            remoteTimestampMs: 0,
+            remoteHasMonotonicTimestamp: false,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)

@@ -161,6 +161,58 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     /// UTF-8 byte sequence, so downstream mirrors still observe NFC/NFD updates
     /// that compare equal under `String.==`.
     private(set) var nicknameRevision: UInt64 = 0
+    /// Monotonic counter bumped whenever any observed mesh peer's advertised
+    /// capability bitmask changes (e.g. toggling `.uwbRanging` on or off while
+    /// staying connected), so `@Observable` consumers such as `VerificationModel`
+    /// refresh without full peer-roster redraws.
+    private(set) var peerCapabilitiesRevision: UInt64 = 0
+    @ObservationIgnored private var observedPeerCapabilities: [PeerID: PeerCapabilities] = [:]
+
+    func reconcilePeerCapabilities(for peers: [PeerID]) {
+        var next: [PeerID: PeerCapabilities] = [:]
+        next.reserveCapacity(peers.count)
+        for peerID in peers {
+            let shortID = peerID.toShort()
+            let capabilities = meshService.peerCapabilities(shortID)
+            if !capabilities.isEmpty {
+                next[shortID] = capabilities
+            }
+        }
+        guard next != observedPeerCapabilities else { return }
+        observedPeerCapabilities = next
+        peerCapabilitiesRevision &+= 1
+    }
+
+    func reconcilePeerCapabilities(for peerID: PeerID) {
+        let shortID = peerID.toShort()
+        let updated = meshService.peerCapabilities(shortID)
+        let previous = observedPeerCapabilities[shortID] ?? []
+        guard updated != previous else { return }
+        if updated.isEmpty {
+            observedPeerCapabilities.removeValue(forKey: shortID)
+        } else {
+            observedPeerCapabilities[shortID] = updated
+        }
+        peerCapabilitiesRevision &+= 1
+    }
+
+    private func seedObservedPeerCapabilities() {
+        var initial: [PeerID: PeerCapabilities] = [:]
+        for snapshot in meshService.currentPeerSnapshots() {
+            let shortID = snapshot.peerID.toShort()
+            let capabilities = meshService.peerCapabilities(shortID)
+            if !capabilities.isEmpty {
+                initial[shortID] = capabilities
+            }
+        }
+        observedPeerCapabilities = initial
+    }
+
+    func clearObservedPeerCapabilities() {
+        guard !observedPeerCapabilities.isEmpty else { return }
+        observedPeerCapabilities.removeAll()
+        peerCapabilitiesRevision &+= 1
+    }
     var nickname: String {
         get { canonicalNicknameStorage }
         set {
@@ -944,6 +996,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()
         }
+        seedObservedPeerCapabilities()
     }
 
     deinit {

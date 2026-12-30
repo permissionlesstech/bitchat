@@ -87,6 +87,7 @@ private final class Phone {
         service.localFingerprintProvider = { fingerprint }
         service.peerFingerprintProvider = { _ in peerFingerprint }
         service.hasEstablishedNoiseSession = { _ in true }
+        service.peerSupportsUWB = { _ in true }
         service.sendHandshakePayload = { [weak self] payload, _ in
             self?.sent.append(payload)
         }
