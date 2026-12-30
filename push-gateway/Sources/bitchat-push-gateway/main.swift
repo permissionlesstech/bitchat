@@ -223,9 +223,7 @@ let topologyGenerationProvider: (@Sendable () -> UInt64)? = cluster.map { coord 
 }
 let onTokenInvalidated: (@Sendable (String, String, Date) -> Void)? = cluster.map { coord in
     { @Sendable pubkey, token, deletedAt in
-        Task {
-            await coord.replicateUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt)
-        }
+        coord.enqueueUnregisterReplication(pubkeyHex: pubkey, token: token, deletedAt: deletedAt)
     }
 }
 let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))? = cluster.map { coord in
@@ -233,16 +231,12 @@ let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))? = clu
 }
 let onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = cluster.map { coord in
     { @Sendable pubkey, device in
-        Task {
-            await coord.replicateRegister(pubkeyHex: pubkey, device: device)
-        }
+        coord.enqueueRegisterReplication(pubkeyHex: pubkey, device: device)
     }
 }
 let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = cluster.map { coord in
     { @Sendable pubkey, token, deletedAt in
-        Task {
-            await coord.replicateUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt)
-        }
+        coord.enqueueUnregisterReplication(pubkeyHex: pubkey, token: token, deletedAt: deletedAt)
     }
 }
 

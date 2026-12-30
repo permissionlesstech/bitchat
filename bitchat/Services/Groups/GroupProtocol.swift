@@ -302,6 +302,12 @@ struct GroupStatePayload: Equatable {
         return content
     }
 
+    /// Non-usable sentinel key used exclusively for `notifyRemovedMember` payloads.
+    /// Receiving members whose fingerprint is still in `members` reject this key so a
+    /// removal notice can never install a known key or win equal-epoch tie-breaking,
+    /// while legacy clients also never prefer `0xFF...FF` under `lexicographicallyPrecedes`.
+    static let removalNoticeKey = Data(repeating: 0xFF, count: BitchatGroup.keyLength)
+
     /// Builds a signed state payload. Emits the backwards-compatible v1/v2 signature in
     /// TLV `0x07` so older clients verify seamlessly during rolling upgrades, plus a
     /// supplementary v3 signature in TLV `0x0C` binding `creatorFingerprint` and `memberRouting`.

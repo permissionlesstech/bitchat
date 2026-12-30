@@ -68,6 +68,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
     internal var signedGlobalBucket: TokenBucket?
     internal var newPubkeyIPBuckets: [String: TokenBucket] = [:]
     internal var newPubkeyGlobalBucket: TokenBucket?
+    internal var unmatchedUnregisterIPBuckets: [String: TokenBucket] = [:]
+    internal var unmatchedUnregisterGlobalBucket: TokenBucket?
     internal var healthIPBuckets: [String: TokenBucket] = [:]
     internal var healthGlobalBucket: TokenBucket?
     internal var cachedHealthCounts: (storeGen: UInt64, cachedAt: Date, registered: Int, owned: Int)?
@@ -617,10 +619,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
         // tombstone and tells the other machines, so it is charged first.
         // A request with a bad body counts too, so the limits come before the body errors.
         var removed = false
+        let clientIP = resolvedClientIP(for: request)
         if let refusal = refusalOfSignedRequest(
             eventID: verified.eventID,
             keyLimit: ("unreg:\(authPubkey)", maxRequestsPerMinutePerPubkey),
             now: now,
+            unmatchedQuotaClientIP: clientIP,
             unmeteredIf: {
                 guard let cleanToken, Self.isValidDeviceToken(cleanToken) else { return false }
                 removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, onlyIfHeld: true, now: now)
