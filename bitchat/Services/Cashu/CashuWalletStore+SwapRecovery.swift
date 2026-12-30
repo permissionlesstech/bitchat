@@ -81,6 +81,12 @@ extension CashuWalletStore {
                 SecureLogger.warning("CashuWallet: failed to persist settled pending claim swap", category: .session)
             }
             return true
+        } catch let error as ShortKeysetIDExpansionError {
+            guard wipeGeneration == gen else { return true }
+            lastSyncError = error.localizedDescription
+            // Return false so `syncPendingWithMints` splits multi-entry batches and
+            // settles healthy sibling `.pendingClaim` proofs without quarantining unspent proofs.
+            return false
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
             guard wipeGeneration == gen else { return true }
             lastSyncError = error.localizedDescription
@@ -809,7 +815,8 @@ extension CashuWalletStore {
         guard let inputTotal = Self.checkedSum(inputProofs.map(\.amount)) else {
             throw CashuWalletError.mintSwapFailed("Input proof amounts exceed maximum representable balance.")
         }
-        guard reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }) else {
+        guard Set(reservedIDs).count == reservedIDs.count,
+              reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }) else {
             throw CashuWalletError.insufficientBalance(
                 available: spendableBalance(unit: unit, mintURL: mintURL),
                 requested: inputTotal
@@ -835,13 +842,23 @@ extension CashuWalletStore {
             throw CashuWalletError.mintSwapFailed(error.localizedDescription)
         }
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-        var feeMap = cachedKeysetFees[mintURL] ?? [:]
-        for ks in keysets {
-            feeMap[ks.id] = ks.inputFeePPK
-        }
-        cachedKeysetFees[mintURL] = feeMap
+        let resolvedInputProofs = try Self.expandShortKeysetIDs(
+            in: inputProofs,
+            using: keysets,
+            unit: unit
+        )
+        try await verifyExpandedV2Keysets(
+            originalProofs: inputProofs,
+            resolvedProofs: resolvedInputProofs,
+            keysets: keysets,
+            mintURL: mintURL,
+            unit: unit,
+            generation: gen
+        )
+        mergeKeysetMetadata(keysets, for: mintURL)
+        let feeMap = cachedKeysetFees[mintURL] ?? [:]
 
-        let inputFee = Self.computeInputFee(for: inputProofs, feePPKByKeysetID: feeMap)
+        let inputFee = Self.computeInputFee(for: resolvedInputProofs, feePPKByKeysetID: feeMap)
         let outputAmounts = try outputAmountsForFee(inputFee)
         guard !outputAmounts.isEmpty,
               outputAmounts.allSatisfy({ $0 > 0 }),
@@ -856,15 +873,18 @@ extension CashuWalletStore {
         // Never fall back to an active keyset of a different unit (e.g. usd for sat inputs),
         // and verify active keyset ID is valid hex.
         guard let activeKeyset = keysets.first(where: {
-            $0.active && $0.unit == unit && !$0.id.isEmpty && $0.id.allSatisfy(\.isHexDigit)
+            $0.active && $0.unit.lowercased() == unit.lowercased()
+                && !$0.id.isEmpty
+                && $0.id.allSatisfy({ $0.isASCII && $0.isHexDigit })
         }) else {
             throw CashuMintError.invalidResponse
         }
+        let normalizedActiveKeysetID = Self.normalizedKeysetIDKey(activeKeyset.id)
         // Verify denomination key completeness (every output denomination has a valid
         // compressed secp256k1 public key) BEFORE persisting a swap intent or calling `/v1/swap`.
         let requiredDenominations = Set(outputAmounts)
         let keys: [Int: String]
-        if let cached = cachedKeysets[mintURL]?[activeKeyset.id],
+        if let cached = cachedKeysets[mintURL]?[normalizedActiveKeysetID] ?? cachedKeysets[mintURL]?[activeKeyset.id],
            Self.hasCompleteValidKeys(cached, for: requiredDenominations) {
             keys = cached
         } else {
@@ -876,7 +896,7 @@ extension CashuWalletStore {
             }
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
             guard let merged = Self.mergedValidKeys(
-                existing: cachedKeysets[mintURL]?[activeKeyset.id],
+                existing: cachedKeysets[mintURL]?[normalizedActiveKeysetID] ?? cachedKeysets[mintURL]?[activeKeyset.id],
                 fetched: fetched
             ) else {
                 throw CashuMintError.invalidResponse
@@ -884,7 +904,8 @@ extension CashuWalletStore {
             guard Self.hasCompleteValidKeys(merged, for: requiredDenominations) else {
                 throw CashuMintError.invalidResponse
             }
-            cachedKeysets[mintURL, default: [:]][activeKeyset.id] = merged
+            cachedKeysets[mintURL, default: [:]][normalizedActiveKeysetID] = merged
+            cachedKeysetUnits[mintURL, default: [:]][normalizedActiveKeysetID] = unit.lowercased()
             keys = merged
         }
 
@@ -943,7 +964,7 @@ extension CashuWalletStore {
         do {
             signatures = try await mintClient.swap(
                 mintURL: mintURL,
-                inputs: inputProofs,
+                inputs: resolvedInputProofs,
                 outputs: drafts.map(\.message)
             )
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
@@ -1110,6 +1131,257 @@ extension CashuWalletStore {
             return true
         default:
             return false
+        }
+    }
+
+    // MARK: - NUT-02 v2 Short Keyset ID Expansion & Metadata Verification
+
+    enum ShortKeysetIDResolution: Equatable, Sendable {
+        case resolved(String)
+        case notFound
+        case ambiguous
+    }
+
+    enum ShortKeysetIDExpansionError: Error, Equatable, LocalizedError, Sendable {
+        case unknownKeyset(shortID: String, unit: String)
+        case ambiguousKeyset(shortID: String, unit: String)
+        case unverifiedKeysetCommitment(keysetID: String, unit: String)
+        case unreadableKeysetMetadata(keysetID: String, unit: String)
+
+        /// Pre-swap `/v1/keys/{id}` `.invalidResponse` errors (e.g. a 64-key mint
+        /// keyset that fails local keyset validation) should still be saved as
+        /// `.pendingClaim` in `claimToken` for later retry while allowing
+        /// `swapPendingClaimEntries` to split multi-entry batches cleanly.
+        var shouldSavePendingClaim: Bool {
+            if case .unreadableKeysetMetadata = self { return true }
+            return false
+        }
+
+        var errorDescription: String? {
+            switch self {
+            case .unknownKeyset(let shortID, let unit):
+                return "Mint does not recognize short keyset ID \(shortID) for \(unit)."
+            case .ambiguousKeyset(let shortID, let unit):
+                return "Ambiguous short keyset ID \(shortID) matches multiple \(unit) keysets."
+            case .unverifiedKeysetCommitment(let keysetID, let unit):
+                return "Mint keyset \(keysetID) failed NUT-02 commitment verification for \(unit)."
+            case .unreadableKeysetMetadata(let keysetID, let unit):
+                return "Mint returned unreadable keyset metadata for \(keysetID) (\(unit))."
+            }
+        }
+    }
+
+    /// Normalizes hex keyset IDs to lowercase while preserving exact case for
+    /// legacy base64 V3 keyset IDs (which are case-sensitive).
+    nonisolated static func normalizedKeysetIDKey(_ id: String) -> String {
+        let isHex = !id.isEmpty && id.allSatisfy { $0.isASCII && $0.isHexDigit }
+        return isHex ? id.lowercased() : id
+    }
+
+    /// NUT-02 v2 short keyset IDs carry the first 8 bytes (16 ASCII hex characters)
+    /// of a 33-byte (66 hex) `"01"`-prefixed keyset ID. Keyset v1 IDs (`"00..."`,
+    /// 16 hex) and full v2 IDs (66 hex) are already complete and return `false`.
+    nonisolated static func isShortV2KeysetID(_ id: String) -> Bool {
+        id.count == 16
+            && id.lowercased().hasPrefix("01")
+            && id.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    /// Resolves a NUT-02 v2 short keyset ID against candidate full keyset IDs
+    /// from the same mint. Non-short IDs (v1 16-hex `"00..."`, full v2 66-hex,
+    /// or legacy base64) are returned unchanged.
+    nonisolated static func resolveShortKeysetID(
+        _ rawID: String,
+        matching candidateIDs: some Sequence<String>
+    ) -> ShortKeysetIDResolution {
+        guard isShortV2KeysetID(rawID) else {
+            return .resolved(rawID)
+        }
+        let prefix = rawID.lowercased()
+        var matchedFullID: String?
+        var matchedNormalized: String?
+        for candidate in candidateIDs {
+            guard candidate.count == 66,
+                  candidate.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+                continue
+            }
+            let normalized = candidate.lowercased()
+            guard normalized.hasPrefix(prefix) else { continue }
+            if let existingNormalized = matchedNormalized {
+                if existingNormalized != normalized {
+                    return .ambiguous
+                }
+            } else {
+                matchedFullID = candidate
+                matchedNormalized = normalized
+            }
+        }
+        guard let matchedFullID else {
+            return .notFound
+        }
+        return .resolved(matchedFullID)
+    }
+
+    /// Expands any NUT-02 v2 short keyset IDs in `proofs` against the mint's
+    /// `/v1/keysets` entries before fee lookup and `/v1/swap`.
+    /// Per NUT-00, ambiguity is checked across ALL known keysets of the mint
+    /// first (regardless of unit), then the unique match is verified against `unit`.
+    nonisolated static func expandShortKeysetIDs(
+        in proofs: [CashuProof],
+        using keysets: [CashuKeysetInfo],
+        unit: String
+    ) throws -> [CashuProof] {
+        guard proofs.contains(where: { isShortV2KeysetID($0.id) }) else {
+            return proofs
+        }
+        let normalizedUnit = unit.lowercased()
+        let allKeysetIDs = keysets.map(\.id)
+        return try proofs.map { proof in
+            guard isShortV2KeysetID(proof.id) else { return proof }
+            switch resolveShortKeysetID(proof.id, matching: allKeysetIDs) {
+            case .resolved(let fullID):
+                let normalizedFullID = fullID.lowercased()
+                let matchingRows = keysets.filter { $0.id.lowercased() == normalizedFullID }
+                guard !matchingRows.isEmpty,
+                      matchingRows.allSatisfy({ $0.unit.lowercased() == normalizedUnit }) else {
+                    throw ShortKeysetIDExpansionError.unknownKeyset(shortID: proof.id, unit: unit)
+                }
+                return CashuProof(
+                    id: fullID,
+                    amount: proof.amount,
+                    secret: proof.secret,
+                    C: proof.C,
+                    dleq: proof.dleq
+                )
+            case .notFound:
+                throw ShortKeysetIDExpansionError.unknownKeyset(shortID: proof.id, unit: unit)
+            case .ambiguous:
+                throw ShortKeysetIDExpansionError.ambiguousKeyset(shortID: proof.id, unit: unit)
+            }
+        }
+    }
+
+    /// Merges `/v1/keysets` fee and unit metadata into the per-mint caches,
+    /// preserving legacy base64 V3 keyset IDs while ignoring bogus short `"01"`
+    /// entries, conflicting duplicate fee/unit rows, and already-verified v2 rows.
+    func mergeKeysetMetadata(_ keysets: [CashuKeysetInfo], for mintURL: String) {
+        var feeMap = cachedKeysetFees[mintURL] ?? [:]
+        var unitMap = cachedKeysetUnits[mintURL] ?? [:]
+        var batchFeeByID: [String: Int] = [:]
+        var batchUnitByID: [String: String] = [:]
+        var conflictedIDs = Set<String>()
+
+        for ks in keysets {
+            let normalizedID = Self.normalizedKeysetIDKey(ks.id)
+            guard !normalizedID.isEmpty,
+                  !Self.isShortV2KeysetID(normalizedID) else {
+                continue
+            }
+            let normalizedUnit = ks.unit.lowercased()
+            let fee = min(CashuKeysetInfo.maxInputFeePPK, max(0, ks.inputFeePPK))
+            if let existingFee = batchFeeByID[normalizedID], existingFee != fee {
+                conflictedIDs.insert(normalizedID)
+            } else {
+                batchFeeByID[normalizedID] = fee
+            }
+            if let existingUnit = batchUnitByID[normalizedID], existingUnit != normalizedUnit {
+                conflictedIDs.insert(normalizedID)
+            } else {
+                batchUnitByID[normalizedID] = normalizedUnit
+            }
+        }
+
+        let verifiedMap = verifiedV2KeysetMetadata[mintURL] ?? [:]
+        for (id, fee) in batchFeeByID where !conflictedIDs.contains(id) && verifiedMap[id] == nil {
+            feeMap[id] = fee
+        }
+        for (id, unit) in batchUnitByID where !conflictedIDs.contains(id) && verifiedMap[id] == nil {
+            unitMap[id] = unit
+        }
+        cachedKeysetFees[mintURL] = feeMap
+        cachedKeysetUnits[mintURL] = unitMap
+    }
+
+    /// Cryptographically verifies each expanded v2 keyset ID via `/v1/keys/{id}`
+    /// (checking NUT-02 v2 commitment plus `unit` and `input_fee_ppk` agreement
+    /// with `/v1/keysets`) before computing fees or submitting `/v1/swap`.
+    /// Lets `CashuMintError.invalidResponse` pass through so callers (such as
+    /// `claimToken`) can save the token as `.pendingClaim` and retry instead of
+    /// dropping it when a mint returns an unreadable/unsupported keyset payload.
+    private func verifyExpandedV2Keysets(
+        originalProofs: [CashuProof],
+        resolvedProofs: [CashuProof],
+        keysets: [CashuKeysetInfo],
+        mintURL: String,
+        unit: String,
+        generation gen: UInt64
+    ) async throws {
+        let normalizedUnit = unit.lowercased()
+        var expandedKeysetIDs: [String] = []
+        var seen = Set<String>()
+        for (orig, resolved) in zip(originalProofs, resolvedProofs) where Self.isShortV2KeysetID(orig.id) {
+            let norm = resolved.id.lowercased()
+            if seen.insert(norm).inserted {
+                expandedKeysetIDs.append(resolved.id)
+            }
+        }
+        guard !expandedKeysetIDs.isEmpty else { return }
+
+        for fullID in expandedKeysetIDs {
+            let normalizedFullID = fullID.lowercased()
+            let matchingRows = keysets.filter {
+                $0.id.lowercased() == normalizedFullID && $0.unit.lowercased() == normalizedUnit
+            }
+            guard let expectedRow = matchingRows.first,
+                  matchingRows.allSatisfy({
+                      min(CashuKeysetInfo.maxInputFeePPK, max(0, $0.inputFeePPK))
+                          == min(CashuKeysetInfo.maxInputFeePPK, max(0, expectedRow.inputFeePPK))
+                  }) else {
+                throw ShortKeysetIDExpansionError.unverifiedKeysetCommitment(keysetID: fullID, unit: unit)
+            }
+            let expectedFee = min(CashuKeysetInfo.maxInputFeePPK, max(0, expectedRow.inputFeePPK))
+
+            // Skip network fetch ONLY when this v2 keyset's keys + unit + fee were
+            // previously verified via `fetchVerifiedKeyset` and still match `/v1/keysets`.
+            if let existingKeys = cachedKeysets[mintURL]?[normalizedFullID],
+               !existingKeys.isEmpty,
+               let verifiedMeta = verifiedV2KeysetMetadata[mintURL]?[normalizedFullID],
+               verifiedMeta.unit == normalizedUnit,
+               verifiedMeta.inputFeePPK == expectedFee {
+                continue
+            }
+
+            let verified: CashuVerifiedKeysetMetadata
+            do {
+                verified = try await mintClient.fetchVerifiedKeyset(mintURL: mintURL, keysetID: fullID)
+            } catch let error as CashuMintError where isDefinitiveRejection(error) {
+                throw ShortKeysetIDExpansionError.unverifiedKeysetCommitment(keysetID: fullID, unit: unit)
+            } catch CashuMintError.invalidResponse {
+                throw ShortKeysetIDExpansionError.unreadableKeysetMetadata(keysetID: fullID, unit: unit)
+            }
+            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+            guard verified.id.lowercased() == normalizedFullID else {
+                throw ShortKeysetIDExpansionError.unverifiedKeysetCommitment(keysetID: fullID, unit: unit)
+            }
+            guard let verifiedUnit = verified.unit, verifiedUnit.lowercased() == normalizedUnit else {
+                throw ShortKeysetIDExpansionError.unverifiedKeysetCommitment(keysetID: fullID, unit: unit)
+            }
+            guard min(CashuKeysetInfo.maxInputFeePPK, max(0, verified.inputFeePPK ?? 0)) == expectedFee else {
+                throw ShortKeysetIDExpansionError.unverifiedKeysetCommitment(keysetID: fullID, unit: unit)
+            }
+            guard let merged = Self.mergedValidKeys(
+                existing: cachedKeysets[mintURL]?[normalizedFullID],
+                fetched: verified.keys
+            ), !merged.isEmpty else {
+                throw ShortKeysetIDExpansionError.unverifiedKeysetCommitment(keysetID: fullID, unit: unit)
+            }
+            cachedKeysets[mintURL, default: [:]][normalizedFullID] = merged
+            cachedKeysetUnits[mintURL, default: [:]][normalizedFullID] = normalizedUnit
+            cachedKeysetFees[mintURL, default: [:]][normalizedFullID] = expectedFee
+            verifiedV2KeysetMetadata[mintURL, default: [:]][normalizedFullID] = VerifiedKeysetMetadata(
+                unit: normalizedUnit,
+                inputFeePPK: expectedFee
+            )
         }
     }
 

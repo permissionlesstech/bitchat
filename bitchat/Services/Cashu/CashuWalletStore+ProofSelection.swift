@@ -36,7 +36,10 @@ extension CashuWalletStore {
             return Self.selectMinimalCoverWithFees(
                 indices: Array(entries.indices),
                 amounts: { entries[$0].proof.amount },
-                feePPK: { feeMap[entries[$0].proof.id] ?? 0 },
+                feePPK: {
+                    let id = entries[$0].proof.id
+                    return feeMap[id] ?? feeMap[Self.normalizedKeysetIDKey(id)] ?? 0
+                },
                 target: amount
             ) != nil
         }
@@ -94,7 +97,7 @@ extension CashuWalletStore {
     ) -> Int {
         var totalPPK = 0
         for proof in inputs {
-            let ppk = max(0, feePPKByKeysetID[proof.id] ?? 0)
+            let ppk = max(0, feePPKByKeysetID[proof.id] ?? feePPKByKeysetID[Self.normalizedKeysetIDKey(proof.id)] ?? 0)
             let (sum, overflow) = totalPPK.addingReportingOverflow(ppk)
             if overflow { return Int.max / 1000 }
             totalPPK = sum

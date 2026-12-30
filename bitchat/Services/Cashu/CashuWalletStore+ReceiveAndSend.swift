@@ -160,11 +160,37 @@ extension CashuWalletStore {
                 uniqueHosts.append(host)
             }
             let mintKeysetsSnapshot = cachedKeysets[token.mintURL]
+            let mintKeysetUnitsSnapshot = cachedKeysetUnits[token.mintURL]
+            let normalizedTokenUnit = token.unit.lowercased()
             let entryDLEQVerified: Bool
             if let mintKeysetsSnapshot {
                 entryDLEQVerified = await Task.detached(priority: .userInitiated) {
                     newProofs.allSatisfy { proof in
-                        guard let pubHex = mintKeysetsSnapshot[proof.id]?[proof.amount],
+                        let resolvedID: String
+                        if CashuWalletStore.isShortV2KeysetID(proof.id) {
+                            // Resolve against ALL cached keysets first (NUT-00: fail on any
+                            // ambiguity across units), then require verified unit agreement.
+                            guard let units = mintKeysetUnitsSnapshot,
+                                  case .resolved(let fullID) = CashuWalletStore.resolveShortKeysetID(
+                                      proof.id,
+                                      matching: mintKeysetsSnapshot.keys
+                                  ),
+                                  let cachedUnit = units[fullID] ?? units[CashuWalletStore.normalizedKeysetIDKey(fullID)],
+                                  cachedUnit == normalizedTokenUnit else {
+                                return false
+                            }
+                            resolvedID = fullID
+                        } else {
+                            let normalizedID = CashuWalletStore.normalizedKeysetIDKey(proof.id)
+                            let directID = mintKeysetsSnapshot[proof.id] != nil ? proof.id : normalizedID
+                            guard mintKeysetsSnapshot[directID] != nil else { return false }
+                            if let cachedUnit = mintKeysetUnitsSnapshot?[directID] ?? mintKeysetUnitsSnapshot?[normalizedID],
+                               cachedUnit != normalizedTokenUnit {
+                                return false
+                            }
+                            resolvedID = directID
+                        }
+                        guard let pubHex = mintKeysetsSnapshot[resolvedID]?[proof.amount],
                               let pubData = Data(hexString: pubHex) else {
                             return false
                         }
@@ -263,6 +289,8 @@ extension CashuWalletStore {
                     handledEntry = true
                 } catch let error as CashuWalletError {
                     throw error
+                } catch let error as ShortKeysetIDExpansionError where !error.shouldSavePendingClaim {
+                    throw CashuWalletError.mintSwapFailed(error.localizedDescription)
                 } catch let error as CashuMintError where isDefinitiveRejection(error) {
                     throw CashuWalletError.mintSwapFailed(error.localizedDescription)
                 } catch {
@@ -460,18 +488,16 @@ extension CashuWalletStore {
             // Ensure keyset fees are known for all candidate proofs so we select enough
             // inputs to cover `amount + NUT-02 input_fee_ppk`.
             var activeIndices = mintProofIndices
+            let cachedFees = cachedKeysetFees[targetMint] ?? [:]
             let hasAllCachedFees = activeIndices.allSatisfy {
-                cachedKeysetFees[targetMint]?[proofs[$0].proof.id] != nil
+                let id = proofs[$0].proof.id
+                return cachedFees[id] != nil || cachedFees[Self.normalizedKeysetIDKey(id)] != nil
             }
             if !hasAllCachedFees {
                 do {
                     let keysets = try await mintClient.fetchKeysets(mintURL: targetMint)
                     guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-                    var feeMap = cachedKeysetFees[targetMint] ?? [:]
-                    for ks in keysets {
-                        feeMap[ks.id] = ks.inputFeePPK
-                    }
-                    cachedKeysetFees[targetMint] = feeMap
+                    mergeKeysetMetadata(keysets, for: targetMint)
                 } catch let error as CashuWalletError {
                     throw error
                 } catch {
@@ -494,7 +520,10 @@ extension CashuWalletStore {
             guard let cover = Self.selectMinimalCoverWithFees(
                 indices: activeIndices,
                 amounts: { proofs[$0].proof.amount },
-                feePPK: { feeMap[proofs[$0].proof.id] ?? 0 },
+                feePPK: {
+                    let id = proofs[$0].proof.id
+                    return feeMap[id] ?? feeMap[Self.normalizedKeysetIDKey(id)] ?? 0
+                },
                 target: amount
             ) else {
                 let allProofs = activeIndices.map { proofs[$0].proof }
@@ -901,24 +930,35 @@ extension CashuWalletStore {
         guard let first = entries.first else {
             throw CashuWalletError.transactionNotReclaimable
         }
+        // Reject reclaim synchronously if any proof (matching across short/full v2
+        // keyset aliases via unified `mint||secret` ID) is locked by an in-flight claim or swap.
+        let activeLockedIDs = reservedProofIDs.union(inFlightClaimProofIDs)
+        guard !entries.contains(where: { activeLockedIDs.contains($0.id) }) else {
+            throw CashuWalletError.transactionNotReclaimable
+        }
         let inputs = entries.map(\.proof)
         guard let amount = Self.checkedSum(inputs.map(\.amount)) else {
             throw CashuWalletError.mintSwapFailed("Transfer amount overflow.")
         }
-        let fresh = try await swapProofsWithMint(
-            mintURL: first.mintURL,
-            unit: first.unit,
-            inputProofs: inputs,
-            generation: gen,
-            origin: .reclaim,
-            reclaimTransactionID: txID
-        ) { fee in
-            guard amount > fee else {
-                throw CashuWalletError.mintSwapFailed(
-                    "Transfer amount (\(amount) \(first.unit)) does not cover mint fee (\(fee) \(first.unit))."
-                )
+        let fresh: [CashuProof]
+        do {
+            fresh = try await swapProofsWithMint(
+                mintURL: first.mintURL,
+                unit: first.unit,
+                inputProofs: inputs,
+                generation: gen,
+                origin: .reclaim,
+                reclaimTransactionID: txID
+            ) { fee in
+                guard amount > fee else {
+                    throw CashuWalletError.mintSwapFailed(
+                        "Transfer amount (\(amount) \(first.unit)) does not cover mint fee (\(fee) \(first.unit))."
+                    )
+                }
+                return CashuProtocol.splitAmountToDenominations(amount - fee)
             }
-            return CashuProtocol.splitAmountToDenominations(amount - fee)
+        } catch let error as ShortKeysetIDExpansionError {
+            throw CashuWalletError.mintSwapFailed(error.localizedDescription)
         }
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
 

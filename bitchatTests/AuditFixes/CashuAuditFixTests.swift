@@ -139,15 +139,26 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
         return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: 0)]
     }
 
-    func fetchKeys(mintURL _: String, keysetID requestedID: String) async throws -> [Int: String] {
+    func fetchKeys(mintURL: String, keysetID requestedID: String) async throws -> [Int: String] {
+        try await fetchVerifiedKeyset(mintURL: mintURL, keysetID: requestedID).keys
+    }
+
+    func fetchVerifiedKeyset(mintURL _: String, keysetID requestedID: String) async throws -> CashuVerifiedKeysetMetadata {
         lock.withLock { _fetchKeysCallCount += 1 }
         if isOffline { throw CashuMintError.torUnavailable }
         guard requestedID.lowercased() == keysetID.lowercased() else {
             throw CashuMintError.invalidResponse
         }
-        return lock.withLock {
+        let keys = lock.withLock {
             pubKeysByAmount.filter { !omittedKeyAmounts.contains($0.key) }
         }
+        return CashuVerifiedKeysetMetadata(
+            id: keysetID.lowercased(),
+            unit: unit.lowercased(),
+            inputFeePPK: 0,
+            finalExpiry: nil,
+            keys: keys
+        )
     }
 
     func swap(
@@ -933,7 +944,7 @@ struct CashuAuditFixTests {
         #expect(migratedStore.spendableBalance(unit: "sat", mintURL: "https://mint.example.com") == 12)
         #expect(migratedStore.cachedKeysets["https://mint.example.com"]?[mint.keysetID]?[8] != nil)
         #expect(migratedStore.cachedKeysetFees["https://mint.example.com"]?[mint.keysetID] == 100)
-        #expect(migratedStore.claimedInputProofIDs == ["https://mint.example.com|\(pA.id)|old-claimed-secret"])
+        #expect(migratedStore.claimedInputProofIDs == ["https://mint.example.com||old-claimed-secret"])
 
         let migratedSend = try await migratedStore.prepareSendToken(amount: 12, unit: "sat", allowOnlineSplit: false)
         #expect(try CashuProtocol.decodeTokens(from: migratedSend).first?.totalAmount == 12)
