@@ -221,6 +221,40 @@ struct ChessEngineTests {
         #expect(manager.matches["declined00"] == nil)
     }
 
+    @Test("History restore keeps a pending rematch after skipping the answered source invite")
+    @MainActor
+    func historyRestoreKeepsPendingRematchAfterAnsweredInvite() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.rematch.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)] = [
+            (
+                raw: ChessWireMessage(t: .invite, g: "gameaaaa", tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+                messageID: "invite-a",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            ),
+            (
+                raw: ChessWireMessage(t: .accept, g: "gameaaaa").encode()!,
+                messageID: "accept-a",
+                peerKey: "peer-a",
+                senderName: "me",
+                isLocal: true
+            ),
+            (
+                raw: ChessWireMessage(t: .rematch, g: "gameaaaa", tc: 600, inc: 0, elo: 1400, ng: "gamebbbb").encode()!,
+                messageID: "rematch-b",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            ),
+        ]
+        manager.restoreHistoricalPackets(packets)
+        #expect(manager.matches["gameaaaa"] == nil)
+        #expect(manager.matches["gamebbbb"]?.status == .incomingInvite)
+        #expect(manager.matches["gamebbbb"]?.localColor == .white)
+    }
+
     @Test("Completed local draw accepts remain prunable at the retention cap")
     @MainActor
     func completedDrawsStayPrunable() {
@@ -242,5 +276,34 @@ struct ChessEngineTests {
         #expect(manager.matches.count == 101)
         #expect(manager.matches["draw000"] == nil)
         #expect(manager.matches["keep-me"]?.status == .incomingInvite)
+    }
+
+    @Test("Unresolved crossed resignations stay available after the retention cap")
+    @MainActor
+    func unresolvedResignationsStayForReconciliation() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.resign.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        manager.onSendWireMessage = { _, _ in }
+        let resigned = ChessWireMessage(t: .invite, g: "resign01", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(resigned, messageID: "invite-resign", fromPeer: "peer-b", senderName: "bob"))
+        manager.acceptInvite(gameId: "resign01")
+        manager.offerDraw(in: "resign01")
+        manager.resign(in: "resign01")
+        #expect(manager.matches["resign01"]?.status == .finished)
+        for index in 0..<100 {
+            let gameId = String(format: "draw%03d", index)
+            let invite = ChessWireMessage(t: .invite, g: gameId, tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+            #expect(manager.handleIncomingMessage(invite, messageID: "invite-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            manager.acceptInvite(gameId: gameId)
+            let offer = ChessWireMessage(t: .drawOffer, g: gameId, ply: 0).encode()!
+            #expect(manager.handleIncomingMessage(offer, messageID: "offer-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            manager.respondToDrawOffer(in: gameId, accept: true)
+        }
+        let pending = ChessWireMessage(t: .invite, g: "keep-me", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(pending, messageID: "invite-keep", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches["resign01"]?.status == .finished)
+        let delayedAccept = ChessWireMessage(t: .drawAccept, g: "resign01", ply: 0).encode()!
+        #expect(manager.handleIncomingMessage(delayedAccept, messageID: "accept-resign", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches["resign01"]?.state.outcome == .draw(reason: .drawAgreement))
     }
 }

@@ -59,6 +59,7 @@ public final class ChessSessionManager {
     private var pendingTimeoutByGameID: [String: ChessColor] = [:]
     private var crossedResignOfferByGameID: [String: Int] = [:]
     private var localDrawAcceptByGameID: [String: Int] = [:]
+    private var restoredSourceByGameID: [String: ChessMatchSession] = [:]
     private var ratingBaseline: FideRatingProfile
     private var ratingEvents: [(gameId: String, category: ChessRatingCategory, opponentRating: Int, score: Double)] = []
 
@@ -70,24 +71,25 @@ public final class ChessSessionManager {
 
     private func pruneMatchesIfNeeded() {
         guard matches.count > Self.maxRetainedMatches else { return }
-        pruneFinishedMatches(allowingReconciliationMarkers: false)
+        pruneFinishedMatches(allowingDrawAcceptMarkers: false)
         if matches.count > Self.maxRetainedMatches {
-            pruneFinishedMatches(allowingReconciliationMarkers: true)
+            pruneFinishedMatches(allowingDrawAcceptMarkers: true)
         }
     }
 
-    private func pruneFinishedMatches(allowingReconciliationMarkers: Bool) {
+    private func pruneFinishedMatches(allowingDrawAcceptMarkers: Bool) {
         let removable = matches.values
             .filter { $0.status == .declined || $0.status == .finished }
             .filter {
-                allowingReconciliationMarkers
-                    || (crossedResignOfferByGameID[$0.id] == nil && localDrawAcceptByGameID[$0.id] == nil)
+                // Unresolved crossed resignations stay until a delayed draw
+                // accept can still rewrite the recorded loss.
+                crossedResignOfferByGameID[$0.id] == nil
+                    && (allowingDrawAcceptMarkers || localDrawAcceptByGameID[$0.id] == nil)
             }
             .sorted { $0.updatedAt < $1.updatedAt }
         var overflow = matches.count - Self.maxRetainedMatches
         for item in removable where overflow > 0 {
             matches.removeValue(forKey: item.id)
-            crossedResignOfferByGameID.removeValue(forKey: item.id)
             localDrawAcceptByGameID.removeValue(forKey: item.id)
             overflow -= 1
         }
@@ -115,6 +117,7 @@ public final class ChessSessionManager {
         pendingTimeoutByGameID.removeAll()
         crossedResignOfferByGameID.removeAll()
         localDrawAcceptByGameID.removeAll()
+        restoredSourceByGameID.removeAll()
         onSendWireMessage = nil
         ratingStore.clear()
         ratingProfile = FideRatingProfile()
@@ -614,7 +617,8 @@ public final class ChessSessionManager {
             matches[wire.g] = session
 
         case .rematch:
-            guard let existing = matches[wire.g], existing.peerKey == peerKey else { return true }
+            guard let existing = matches[wire.g] ?? restoredSourceByGameID[wire.g],
+                  existing.peerKey == peerKey else { return true }
             let pendingFromPeer = matches.values.filter { $0.peerKey == peerKey && $0.status == .incomingInvite }.count
             guard pendingFromPeer < Self.maxPendingInvitesPerPeer else { return true }
             pruneMatchesIfNeeded()
@@ -665,6 +669,12 @@ public final class ChessSessionManager {
             if let wire = ChessWireMessage.decode(packet.raw) {
                 let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
                 if (wire.t == .invite || wire.t == .rematch) && answeredGameIDs.contains(restoredID) {
+                    rememberRestoredSource(
+                        wire,
+                        gameID: restoredID,
+                        peerKey: packet.peerKey,
+                        senderName: packet.senderName
+                    )
                     continue
                 }
             }
@@ -675,6 +685,49 @@ public final class ChessSessionManager {
                 senderName: packet.senderName
             )
         }
+    }
+
+    /// Keeps color and peer metadata for an answered invitation so a later
+    /// unanswered rematch can still restore without reopening the old game.
+    private func rememberRestoredSource(
+        _ wire: ChessWireMessage,
+        gameID: String,
+        peerKey: String,
+        senderName: String
+    ) {
+        let timeControl: ChessTimeControl
+        let localColor: ChessColor
+        if wire.t == .invite {
+            timeControl = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
+            let pref = ChessColorPreference(rawValue: wire.col ?? "r") ?? .random
+            localColor = ChessWireMessage.resolveChallengerColor(preference: pref, gameId: wire.g).opposite
+        } else if let previous = matches[wire.g] ?? restoredSourceByGameID[wire.g] {
+            timeControl = ChessTimeControl(initialSeconds: wire.tc ?? 600, incrementSeconds: wire.inc ?? 0)
+            localColor = previous.localColor.opposite
+        } else {
+            return
+        }
+        let initialMs = timeControl.initialSeconds * 1000
+        restoredSourceByGameID[gameID] = ChessMatchSession(
+            id: gameID,
+            peerKey: peerKey,
+            opponentName: senderName,
+            opponentRating: Self.clampRating(wire.elo),
+            localColor: localColor,
+            timeControl: timeControl,
+            isComputerGame: false,
+            aiDifficulty: nil,
+            status: .finished,
+            state: ChessGameState(),
+            whiteRemainingMs: initialMs,
+            blackRemainingMs: initialMs,
+            lastClockTickAt: nil,
+            incomingDrawOfferPly: nil,
+            outgoingDrawOfferPly: nil,
+            ratingApplied: false,
+            localRatingUpdate: nil,
+            updatedAt: Date()
+        )
     }
 
     private func rebuildRatingsFromEvents() {
