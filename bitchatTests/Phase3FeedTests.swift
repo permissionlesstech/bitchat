@@ -11,10 +11,8 @@
 
 import BitFoundation
 import CoreGraphics
-import CryptoKit
 import Foundation
 import ImageIO
-import Observation
 import Testing
 import UniformTypeIdentifiers
 @testable import bitchat
@@ -207,484 +205,177 @@ struct Phase3FeedTests {
         #expect(vouchedOnly.map(\.id) == ["1", "2"])
     }
 
-    private struct TrustTestFixture {
-        let verifiedNoise: Data
-        let vouchedNoise: Data
-        let verifiedAuthor: NostrIdentity
-        let vouchedAuthor: NostrIdentity
-        let identity: SecureIdentityStateManager
-
-        var verifiedKey: String { verifiedAuthor.publicKeyHex.lowercased() }
-        var vouchedKey: String { vouchedAuthor.publicKeyHex.lowercased() }
-        var verifiedFingerprint: String { verifiedNoise.sha256Fingerprint() }
-        var vouchedFingerprint: String { vouchedNoise.sha256Fingerprint() }
-    }
-
-    private func makeTrustFixture(byteBase: UInt8) throws -> TrustTestFixture {
-        let verifiedNoise = Data(repeating: byteBase, count: 32)
-        let vouchedNoise = Data(repeating: byteBase + 1, count: 32)
-        let voucherNoise = Data(repeating: byteBase + 2, count: 32)
+    @Test
+    func blockedNostrAuthorSuppressesVerifiedAndVouchedTrustAcrossAliases() throws {
         let identity = SecureIdentityStateManager(MockKeychain())
-        identity.setVerified(fingerprint: verifiedNoise.sha256Fingerprint(), verified: true)
+        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
+        let wot = LocalWebOfTrustService(identityManager: identity, favoritesService: favorites)
+        let (voucherNoise, verifiedNoise, vouchedNoise) = (Data(repeating: 0xA1, count: 32), Data(repeating: 0xA2, count: 32), Data(repeating: 0xA3, count: 32))
+        let (verifiedAuthor, vouchedAuthor, unknownAuthor) = (try NostrIdentity.generate(), try NostrIdentity.generate(), try NostrIdentity.generate())
+        let now = Date()
+
         identity.setVerified(fingerprint: voucherNoise.sha256Fingerprint(), verified: true)
-        #expect(identity.recordVouch(
-            voucheeFingerprint: vouchedNoise.sha256Fingerprint(),
-            voucherFingerprint: voucherNoise.sha256Fingerprint(),
-            timestamp: Date()
-        ))
-        return TrustTestFixture(
-            verifiedNoise: verifiedNoise,
-            vouchedNoise: vouchedNoise,
-            verifiedAuthor: try NostrIdentity.generate(),
-            vouchedAuthor: try NostrIdentity.generate(),
-            identity: identity
-        )
-    }
+        identity.setVerified(fingerprint: verifiedNoise.sha256Fingerprint(), verified: true)
+        #expect(identity.recordVouch(voucheeFingerprint: vouchedNoise.sha256Fingerprint(), voucherFingerprint: voucherNoise.sha256Fingerprint(), timestamp: now))
+        favorites.addFavorite(peerNoisePublicKey: verifiedNoise, peerNostrPublicKey: verifiedAuthor.npub, peerNickname: "v")
+        favorites.addFavorite(peerNoisePublicKey: vouchedNoise, peerNostrPublicKey: vouchedAuthor.npub, peerNickname: "w")
 
-    @Test
-    func localWebOfTrustHidesTrustForNostrBlockedAuthorsAndRestoresOnUnblock() throws {
-        let fixture = try makeTrustFixture(byteBase: 0xC1)
-        let verifiedKey = fixture.verifiedKey
-        let vouchedKey = fixture.vouchedKey
-        let lookup: @MainActor (String) -> Data? = { pubkey in
-            if pubkey == verifiedKey { return fixture.verifiedNoise }
-            if pubkey == vouchedKey { return fixture.vouchedNoise }
-            return nil
-        }
-        let wot = LocalWebOfTrustService(identityManager: fixture.identity, noiseKeyLookup: lookup)
-        let overrideWot = LocalWebOfTrustService(
-            identityManager: fixture.identity,
-            noiseKeyLookup: lookup,
-            isVerifiedFingerprint: { $0 == fixture.verifiedFingerprint },
-            validVoucherCount: { $0 == fixture.vouchedFingerprint ? 3 : 0 }
-        )
-
-        #expect(wot.trust(forNostrPubkey: verifiedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: vouchedKey) == .vouched(voucherCount: 1))
-        #expect(wot.isTrustedAuthor(verifiedKey))
-        #expect(wot.isTrustedAuthor(vouchedKey))
-
-        // Block with mixed-case / whitespace hex and verify blank input is ignored.
-        wot.blockNostrAuthor("   \n")
-        #expect(wot.blockedNostrPubkeys().isEmpty)
-        let trustInvalidations = ObservationCounter()
-        withObservationTracking {
-            _ = wot.trust(forNostrPubkey: verifiedKey)
-        } onChange: {
-            trustInvalidations.increment()
-        }
-        wot.blockNostrAuthor("  \(verifiedKey.uppercased()) \n")
-        #expect(trustInvalidations.value == 1)
-        fixture.identity.setNostrBlocked(vouchedKey.uppercased(), isBlocked: true)
-
-        for candidate in [
-            verifiedKey,
-            "  \(verifiedKey.uppercased())\t",
-            fixture.verifiedAuthor.npub,
-            vouchedKey,
-            " \(vouchedKey.uppercased()) ",
-            fixture.vouchedAuthor.npub,
-            "   "
-        ] {
-            #expect(wot.trust(forNostrPubkey: candidate) == .none)
-            #expect(!wot.isTrustedAuthor(candidate))
-            #expect(overrideWot.trust(forNostrPubkey: candidate) == .none)
-            #expect(!overrideWot.isTrustedAuthor(candidate))
-        }
-
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
         let items = [
-            NoticeItem(note: .init(id: "v", pubkey: verifiedKey, content: "verified", createdAt: now, nickname: "v", geohash: "9q8yy")),
-            NoticeItem(note: .init(id: "w", pubkey: vouchedKey, content: "vouched", createdAt: now.addingTimeInterval(-10), nickname: "w", geohash: "9q8yy"))
+            NoticeItem(note: .init(id: "1", pubkey: verifiedAuthor.publicKeyHex, content: "v", createdAt: now, nickname: "v", geohash: "9q8yy")),
+            NoticeItem(note: .init(id: "2", pubkey: vouchedAuthor.publicKeyHex, content: "w", createdAt: now.addingTimeInterval(-10), nickname: "w", geohash: "9q8yy"))
         ]
-        let filtered = PlaceFeedOrganizer.organize(
-            items: items,
-            sort: .latest,
-            filter: .vouched,
-            isVouched: { item in
-                guard let note = item.nostrNote else { return false }
-                return wot.isTrustedAuthor(note.pubkey)
+        let trustedIDs = {
+            PlaceFeedOrganizer.organize(items: items, sort: .latest, filter: .vouched, isVouched: {
+                $0.nostrNote.map { wot.isTrustedAuthor($0.pubkey) } ?? false
+            }).map(\.id)
+        }
+        #expect(wot.trust(forNostrPubkey: "  \(verifiedAuthor.npub.uppercased())  ") == .verified)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.publicKeyHex.uppercased()) == .vouched(voucherCount: 1))
+        #expect(trustedIDs() == ["1", "2"])
+
+        let earlyReturnInvalidations = ObservationCounter()
+        withObservationTracking { _ = wot.trust(forNostrPubkey: unknownAuthor.publicKeyHex) } onChange: { earlyReturnInvalidations.increment() }
+        wot.blockNostrAuthor("  \(verifiedAuthor.npub.uppercased())  ")
+        wot.blockNostrAuthor("  \(vouchedAuthor.publicKeyHex.uppercased())  ")
+        #expect(earlyReturnInvalidations.value == 1)
+        #expect(wot.trust(forNostrPubkey: verifiedAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: verifiedAuthor.npub) == .none)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.npub) == .none)
+        #expect(trustedIDs().isEmpty)
+
+        wot.unblockNostrAuthor(verifiedAuthor.npub)
+        wot.unblockNostrAuthor("  \(vouchedAuthor.npub.uppercased())  ")
+        #expect(wot.trust(forNostrPubkey: verifiedAuthor.publicKeyHex) == .verified)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.publicKeyHex) == .vouched(voucherCount: 1))
+        #expect(trustedIDs() == ["1", "2"])
+    }
+
+    @Test
+    func meshBlockBeforeBindingAndMeshOnlyUnblockInvalidateTrustWithoutNostrBlock() async throws {
+        let noiseKey = Data(repeating: 0xB1, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let peerID = PeerID(publicKey: noiseKey)
+        let author = try NostrIdentity.generate()
+
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let identity = SecureIdentityStateManager(MockKeychain())
+            let wot = LocalWebOfTrustService(identityManager: identity)
+            let context = MockCommandContextProvider()
+            let transport = MockTransport()
+            context.nicknameToPeerID["meshpeer"] = peerID
+            transport.peerFingerprints[peerID] = fingerprint
+            identity.setVerified(fingerprint: fingerprint, verified: true)
+            let processor = CommandProcessor(contextProvider: context, meshService: transport, identityManager: identity)
+            let notificationCount = ObservationCounter()
+            let token = NotificationCenter.default.addObserver(forName: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil, queue: nil) { _ in
+                notificationCount.increment()
             }
-        )
-        #expect(filtered.isEmpty)
-
-        wot.resetForPanic()
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedAuthor.npub) == .none)
-        #expect(wot.trust(forNostrPubkey: vouchedKey) == .none)
-
-        wot.unblockNostrAuthor("  \(verifiedKey.uppercased())\t")
-        wot.unblockNostrAuthor(fixture.vouchedAuthor.npub)
-        wot.resetForPanic()
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedAuthor.npub) == .verified)
-        #expect(wot.trust(forNostrPubkey: vouchedKey) == .vouched(voucherCount: 1))
-        #expect(wot.isTrustedAuthor(verifiedKey))
-        #expect(wot.isTrustedAuthor(vouchedKey))
-    }
-
-    @Test
-    func localWebOfTrustHidesTrustForMeshBlockedAuthorsViaRouteStore() throws {
-        let fixture = try makeTrustFixture(byteBase: 0xD1)
-        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
-        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
-        #expect(routeStore.upsert(noisePublicKey: fixture.verifiedNoise, nostrPubkey: fixture.verifiedAuthor.npub, nickname: "alice"))
-        #expect(routeStore.upsert(noisePublicKey: fixture.vouchedNoise, nostrPubkey: fixture.vouchedAuthor.npub, nickname: "bob"))
-
-        let wot = LocalWebOfTrustService(
-            identityManager: fixture.identity,
-            nostrPeerRouteStore: routeStore,
-            favoritesService: favorites
-        )
-        let overrideWot = LocalWebOfTrustService(
-            identityManager: fixture.identity,
-            nostrPeerRouteStore: routeStore,
-            favoritesService: favorites,
-            isVerifiedFingerprint: { $0 == fixture.verifiedFingerprint },
-            validVoucherCount: { $0 == fixture.vouchedFingerprint ? 2 : 0 }
-        )
-
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: fixture.vouchedKey) == .vouched(voucherCount: 1))
-        #expect(wot.isTrustedAuthor(fixture.verifiedKey))
-        #expect(wot.isTrustedAuthor(fixture.vouchedKey))
-
-        // Block by mesh fingerprint only (without adding a Nostr blocklist entry).
-        fixture.identity.setBlocked(fixture.verifiedFingerprint, isBlocked: true)
-        fixture.identity.setBlocked(fixture.vouchedFingerprint, isBlocked: true)
-        #expect(!fixture.identity.isNostrBlocked(pubkeyHexLowercased: fixture.verifiedKey))
-        #expect(!fixture.identity.isNostrBlocked(pubkeyHexLowercased: fixture.vouchedKey))
-
-        let meshTrustInvalidations = ObservationCounter()
-        withObservationTracking {
-            _ = wot.trust(forNostrPubkey: fixture.verifiedKey)
-        } onChange: {
-            meshTrustInvalidations.increment()
-        }
-        wot.unblockNostrAuthor(fixture.verifiedKey)
-        #expect(meshTrustInvalidations.value == 1)
-
-        for candidate in [fixture.verifiedKey, fixture.vouchedKey, fixture.verifiedAuthor.npub, fixture.vouchedAuthor.npub] {
-            #expect(wot.trust(forNostrPubkey: candidate) == .none)
-            #expect(!wot.isTrustedAuthor(candidate))
-            #expect(overrideWot.trust(forNostrPubkey: candidate) == .none)
-            #expect(!overrideWot.isTrustedAuthor(candidate))
-        }
-
-        fixture.identity.setBlocked(fixture.verifiedFingerprint, isBlocked: false)
-        fixture.identity.setBlocked(fixture.vouchedFingerprint, isBlocked: false)
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: fixture.vouchedKey) == .vouched(voucherCount: 1))
-        #expect(wot.isTrustedAuthor(fixture.verifiedKey))
-        #expect(wot.isTrustedAuthor(fixture.vouchedKey))
-    }
-
-    @Test
-    func localWebOfTrustHidesTrustForBlockedSiblingPubkeysAndShadowedNoiseKeys() throws {
-        let fixture = try makeTrustFixture(byteBase: 0xE1)
-        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
-        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
-
-        let favAuthor = try NostrIdentity.generate()
-        let vouchedFavAuthor = try NostrIdentity.generate()
-        favorites.addFavorite(
-            peerNoisePublicKey: fixture.verifiedNoise,
-            peerNostrPublicKey: favAuthor.npub,
-            peerNickname: "alice-fav"
-        )
-        favorites.addFavorite(
-            peerNoisePublicKey: fixture.vouchedNoise,
-            peerNostrPublicKey: vouchedFavAuthor.npub,
-            peerNickname: "bob-fav"
-        )
-        #expect(routeStore.upsert(
-            noisePublicKey: fixture.verifiedNoise,
-            nostrPubkey: fixture.verifiedAuthor.npub,
-            nickname: "alice-route"
-        ))
-        #expect(routeStore.upsert(
-            noisePublicKey: fixture.vouchedNoise,
-            nostrPubkey: fixture.vouchedAuthor.npub,
-            nickname: "bob-route"
-        ))
-
-        let wot = LocalWebOfTrustService(
-            identityManager: fixture.identity,
-            nostrPeerRouteStore: routeStore,
-            favoritesService: favorites
-        )
-
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
-        #expect(wot.trust(forNostrPubkey: fixture.vouchedKey) == .vouched(voucherCount: 1))
-
-        // Blocking the favorites pubkey hides trust under the learned route pubkey.
-        wot.blockNostrAuthor(favAuthor.npub)
-        wot.blockNostrAuthor(vouchedFavAuthor.npub)
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedKey) == .none)
-        #expect(!wot.isTrustedAuthor(fixture.verifiedKey))
-        #expect(wot.trust(forNostrPubkey: fixture.vouchedKey) == .none)
-        #expect(!wot.isTrustedAuthor(fixture.vouchedKey))
-
-        wot.unblockNostrAuthor(favAuthor.publicKeyHex)
-        wot.unblockNostrAuthor(vouchedFavAuthor.publicKeyHex)
-        #expect(wot.trust(forNostrPubkey: fixture.verifiedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: fixture.vouchedKey) == .vouched(voucherCount: 1))
-
-        // Blocking the learned route pubkey hides trust under the favorites pubkey.
-        wot.blockNostrAuthor(fixture.verifiedAuthor.npub)
-        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .none)
-        #expect(!wot.isTrustedAuthor(favAuthor.publicKeyHex))
-
-        wot.unblockNostrAuthor(fixture.verifiedKey)
-        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
-
-        // Multi-store shadowing: favorites maps X to unblocked verified K1, routeStore maps X to blocked K2.
-        let shadowedAuthor = try NostrIdentity.generate()
-        let shadowedKey = shadowedAuthor.publicKeyHex.lowercased()
-        let primaryNoise = Data(repeating: 0xE8, count: 32)
-        let blockedRouteNoise = Data(repeating: 0xE9, count: 32)
-        fixture.identity.setVerified(fingerprint: primaryNoise.sha256Fingerprint(), verified: true)
-        favorites.addFavorite(
-            peerNoisePublicKey: primaryNoise,
-            peerNostrPublicKey: shadowedAuthor.npub,
-            peerNickname: "shadow-fav"
-        )
-        #expect(routeStore.upsert(
-            noisePublicKey: blockedRouteNoise,
-            nostrPubkey: shadowedAuthor.npub,
-            nickname: "shadow-route"
-        ))
-        let overrideWot = LocalWebOfTrustService(
-            identityManager: fixture.identity,
-            nostrPeerRouteStore: routeStore,
-            favoritesService: favorites,
-            isVerifiedFingerprint: { $0 == primaryNoise.sha256Fingerprint() }
-        )
-
-        #expect(wot.trust(forNostrPubkey: shadowedKey) == .verified)
-        fixture.identity.setBlocked(blockedRouteNoise.sha256Fingerprint(), isBlocked: true)
-        #expect(wot.trust(forNostrPubkey: shadowedKey) == .none)
-        #expect(!wot.isTrustedAuthor(shadowedKey))
-        #expect(overrideWot.trust(forNostrPubkey: shadowedKey) == .none)
-
-        fixture.identity.setBlocked(blockedRouteNoise.sha256Fingerprint(), isBlocked: false)
-        #expect(wot.trust(forNostrPubkey: shadowedKey) == .verified)
-
-        // Intra-store favorites collision: oldNoise is shadowed by mutual verified newNoise.
-        let rotatedAuthor = try NostrIdentity.generate()
-        let rotatedKey = rotatedAuthor.publicKeyHex.lowercased()
-        let oldFavoriteNoise = Data(repeating: 0xEA, count: 32)
-        let newFavoriteNoise = Data(repeating: 0xEB, count: 32)
-        let oldSiblingRouteAuthor = try NostrIdentity.generate()
-        fixture.identity.setVerified(fingerprint: newFavoriteNoise.sha256Fingerprint(), verified: true)
-        favorites.addFavorite(
-            peerNoisePublicKey: oldFavoriteNoise,
-            peerNostrPublicKey: rotatedAuthor.npub,
-            peerNickname: "rotated-old"
-        )
-        #expect(favorites.establishMutualFavorite(
-            peerNoisePublicKey: newFavoriteNoise,
-            peerNostrPublicKey: rotatedAuthor.npub,
-            peerNickname: "rotated-new"
-        ))
-        #expect(favorites.noisePublicKey(forNostrPubkey: rotatedKey) == newFavoriteNoise)
-        #expect(routeStore.upsert(
-            noisePublicKey: oldFavoriteNoise,
-            nostrPubkey: oldSiblingRouteAuthor.npub,
-            nickname: "rotated-old-route"
-        ))
-
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
-        fixture.identity.setBlocked(oldFavoriteNoise.sha256Fingerprint(), isBlocked: true)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .none)
-        #expect(!wot.isTrustedAuthor(rotatedKey))
-
-        fixture.identity.setBlocked(oldFavoriteNoise.sha256Fingerprint(), isBlocked: false)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
-
-        wot.blockNostrAuthor(oldSiblingRouteAuthor.npub)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .none)
-        #expect(!wot.isTrustedAuthor(rotatedKey))
-
-        wot.unblockNostrAuthor(oldSiblingRouteAuthor.publicKeyHex)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
-    }
-
-    @Test
-    func localWebOfTrustHidesTrustWhenMeshBlockPrecedesAcceptFriendInvite() async throws {
-        try await SharedStateTestGate.shared.withExclusiveAccess {
-            let keychain = MockKeychain()
-            let identityManager = SecureIdentityStateManager(keychain)
-            let locationSuite = "wot-invite-loc-\(UUID().uuidString)"
-            let udSuite = "wot-invite-ud-\(UUID().uuidString)"
-            let locationDefaults = UserDefaults(suiteName: locationSuite) ?? .standard
-            let userDefaults = UserDefaults(suiteName: udSuite) ?? .standard
-            locationDefaults.removePersistentDomain(forName: locationSuite)
-            userDefaults.removePersistentDomain(forName: udSuite)
             defer {
-                locationDefaults.removePersistentDomain(forName: locationSuite)
-                userDefaults.removePersistentDomain(forName: udSuite)
+                NotificationCenter.default.removeObserver(token)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
             }
 
-            let vm = ChatViewModel(
-                keychain: keychain,
-                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-                identityManager: identityManager,
-                transport: MockTransport(),
-                locationManager: LocationChannelManager(storage: locationDefaults),
-                userDefaults: userDefaults,
-                panicMediaWipe: {},
-                panicRecoveryOperations: .ephemeral(),
-                panicNetworkLifecycle: .noop
-            )
+            let revBeforeBlock = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision
+            let blockInvalidations = ObservationCounter()
+            withObservationTracking { _ = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision } onChange: { blockInvalidations.increment() }
+            _ = processor.process("/block meshpeer")
+            #expect(identity.isBlocked(fingerprint: fingerprint))
+            #expect(identity.getBlockedNostrPubkeys().isEmpty)
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeysRevision == revBeforeBlock &+ 1)
+            #expect(blockInvalidations.value == 1)
+            #expect(notificationCount.value == 0)
 
-            let aliceNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-            let aliceSigningKey = Curve25519.Signing.PrivateKey()
-            let aliceSigning = aliceSigningKey.publicKey.rawRepresentation
-            let aliceNostr = try NostrIdentity.generate()
-            let aliceHex = aliceNostr.publicKeyHex.lowercased()
-            let aliceInvite = try #require(FriendInvite.makeSigned(
-                nickname: "Alice",
-                noisePublicKey: aliceNoise,
-                signingPublicKey: aliceSigning,
-                nostrIdentity: aliceNostr,
-                signWithEd25519: { try? aliceSigningKey.signature(for: $0) }
-            ))
-            defer {
-                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoise)
-            }
+            FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: noiseKey, peerNostrPublicKey: author.npub, peerNickname: "meshpeer")
+            #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+            let revBeforeUnblock = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision
+            let unblockInvalidations = ObservationCounter()
+            withObservationTracking { _ = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision } onChange: { unblockInvalidations.increment() }
 
-            // Alice is verified on mesh, but her Nostr npub is unknown at block time.
-            identityManager.upsertCryptographicIdentity(
-                fingerprint: aliceInvite.noiseFingerprint,
-                noisePublicKey: aliceNoise,
-                signingPublicKey: aliceSigning,
-                claimedNickname: "Alice"
-            )
-            identityManager.bindAuthenticatedSigningPublicKey(aliceSigning, fingerprint: aliceInvite.noiseFingerprint)
-            identityManager.setVerified(fingerprint: aliceInvite.noiseFingerprint, verified: true)
-
-            vm.blockMeshPeer(peerID: aliceInvite.stablePeerID, displayName: "Alice")
-            #expect(identityManager.isBlocked(fingerprint: aliceInvite.noiseFingerprint))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: aliceHex))
-
-            // Later accepting Alice's invite learns her npub without adding a Nostr block.
-            #expect(vm.acceptFriendInvite(aliceInvite) == .success(aliceInvite.stablePeerID))
-            #expect(identityManager.isBlocked(fingerprint: aliceInvite.noiseFingerprint))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: aliceHex))
-
-            let wot = LocalWebOfTrustService(
-                identityManager: identityManager,
-                nostrPeerRouteStore: vm.nostrPeerRouteStore,
-                favoritesService: .shared
-            )
-            #expect(wot.trust(forNostrPubkey: aliceHex) == .none)
-            #expect(!wot.isTrustedAuthor(aliceHex))
-
-            vm.unblockMeshPeer(peerID: aliceInvite.stablePeerID, displayName: "Alice")
-            #expect(wot.trust(forNostrPubkey: aliceHex) == .verified)
-            #expect(wot.isTrustedAuthor(aliceHex))
+            _ = processor.process("/unblock meshpeer")
+            #expect(!identity.isBlocked(fingerprint: fingerprint))
+            #expect(identity.getBlockedNostrPubkeys().isEmpty)
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeysRevision == revBeforeUnblock &+ 1)
+            #expect(unblockInvalidations.value == 1)
+            #expect(notificationCount.value == 0)
+            #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
         }
     }
 
     @Test
-    func localWebOfTrustIndexesMultipleKeysAcrossMutations() async throws {
+    func siblingFavoriteAndRoutePubkeysSuppressTrustWhenEitherIsBlocked() throws {
         let identity = SecureIdentityStateManager(MockKeychain())
         let favorites = FavoritesPersistenceService(keychain: MockKeychain())
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-
-        let rotatedAuthor = try NostrIdentity.generate()
-        let rotatedKey = rotatedAuthor.publicKeyHex.lowercased()
-        let oldNoise = Data(repeating: 0xF1, count: 32)
-        let newNoise = Data(repeating: 0xF2, count: 32)
-        identity.setVerified(fingerprint: newNoise.sha256Fingerprint(), verified: true)
-        favorites.addFavorite(peerNoisePublicKey: oldNoise, peerNostrPublicKey: rotatedAuthor.npub, peerNickname: "old")
-        #expect(favorites.establishMutualFavorite(peerNoisePublicKey: newNoise, peerNostrPublicKey: rotatedAuthor.npub, peerNickname: "new"))
-        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey) == [newNoise, oldNoise])
-        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedAuthor.npub) == [newNoise, oldNoise])
-        #expect(favorites.noisePublicKeys(forNostrPubkey: "  \(rotatedKey.uppercased())\n") == [newNoise, oldNoise])
-        #expect(favorites.fingerprint(for: oldNoise) == oldNoise.sha256Fingerprint())
-        #expect(favorites.fingerprint(for: newNoise) == newNoise.sha256Fingerprint())
-
-        // Exercise async disk-merge multi-key indexing in NostrPeerRouteStore.
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("wot-routes-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let routeFileURL = tempDir.appendingPathComponent("peer_routes.sealed")
-        let routeKeychain = MockKeychain()
-        let routeAuthor = try NostrIdentity.generate()
-        let routeKey = routeAuthor.publicKeyHex.lowercased()
-        let diskRouteNoise = Data(repeating: 0xF3, count: 32)
-        let liveRouteNoise = Data(repeating: 0xF4, count: 32)
-        identity.setVerified(fingerprint: liveRouteNoise.sha256Fingerprint(), verified: true)
-        let encryptionKeyData = Data(repeating: 0x42, count: 32)
-        #expect(routeKeychain.saveIdentityKey(encryptionKeyData, forKey: "nostrPeerRoutesEncryptionKey"))
-        let seededRoutes = [
-            NostrPeerRouteStore.Route(
-                peerNoisePublicKey: diskRouteNoise,
-                nostrPubkeyHex: routeKey,
-                peerNickname: "disk",
-                updatedAt: baseDate
-            )
-        ]
-        let sealedBox = try ChaChaPoly.seal(
-            JSONEncoder().encode(seededRoutes),
-            using: SymmetricKey(data: encryptionKeyData)
-        )
-        let sealedRoutes = sealedBox.combined
-        var pendingRead: NostrPeerRouteStore.RouteReadCompletion?
-        let routeStore = NostrPeerRouteStore(
-            keychain: routeKeychain, persistsToDisk: true, fileURL: routeFileURL,
-            loadSynchronously: false, readRoutesAsync: { pendingRead = $0 }, persistenceEnabledProvider: { true }
-        )
-        #expect(routeStore.upsert(noisePublicKey: liveRouteNoise, nostrPubkey: routeAuthor.npub, nickname: "live", now: baseDate.addingTimeInterval(10)))
-        pendingRead?(.success(sealedRoutes))
-        #expect(await routeStore.waitForCompleteRouteState())
-        #expect(routeStore.noisePublicKeys(forNostrPubkey: routeKey) == [liveRouteNoise, diskRouteNoise])
-        #expect(routeStore.fingerprint(forNoiseKey: diskRouteNoise) == diskRouteNoise.sha256Fingerprint())
-
+        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
         let wot = LocalWebOfTrustService(identityManager: identity, nostrPeerRouteStore: routeStore, favoritesService: favorites)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: routeKey) == .verified)
+        let noiseKey = Data(repeating: 0xC1, count: 32)
+        let (favAuthor, routeAuthor) = (try NostrIdentity.generate(), try NostrIdentity.generate())
 
-        identity.setBlocked(oldNoise.sha256Fingerprint(), isBlocked: true)
-        identity.setBlocked(diskRouteNoise.sha256Fingerprint(), isBlocked: true)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .none)
-        #expect(wot.trust(forNostrPubkey: routeKey) == .none)
-        identity.setBlocked(oldNoise.sha256Fingerprint(), isBlocked: false)
-        routeStore.removeRoute(forFingerprint: diskRouteNoise.sha256Fingerprint())
-        #expect(routeStore.noisePublicKeys(forNostrPubkey: routeKey) == [liveRouteNoise])
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: routeKey) == .verified)
+        identity.setVerified(fingerprint: noiseKey.sha256Fingerprint(), verified: true)
+        let favInvalidations = ObservationCounter()
+        withObservationTracking { _ = wot.trust(forNostrPubkey: favAuthor.publicKeyHex) } onChange: { favInvalidations.increment() }
+        favorites.addFavorite(peerNoisePublicKey: noiseKey, peerNostrPublicKey: favAuthor.npub, peerNickname: "fav")
+        #expect(favInvalidations.value == 1)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
 
-        // Demote newNoise from mutual and promote oldNoise so primary ordering flips.
-        favorites.removeFavorite(peerNoisePublicKey: newNoise)
-        favorites.updatePeerFavoritedUs(peerNoisePublicKey: oldNoise, favorited: true)
-        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey) == [oldNoise, newNoise])
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .none)
-        identity.setVerified(fingerprint: oldNoise.sha256Fingerprint(), verified: true)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+        let routeInvalidations = ObservationCounter()
+        withObservationTracking { _ = wot.trust(forNostrPubkey: favAuthor.publicKeyHex) } onChange: { routeInvalidations.increment() }
+        #expect(routeStore.upsert(noisePublicKey: noiseKey, nostrPubkey: routeAuthor.npub, nickname: "route"))
+        #expect(routeInvalidations.value == 1)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .verified)
 
-        // Reassign newNoise to a different Nostr key and verify old reverse-index entry is pruned.
-        let reassignedAuthor = try NostrIdentity.generate()
-        let reassignedKey = reassignedAuthor.publicKeyHex.lowercased()
-        favorites.addFavorite(peerNoisePublicKey: newNoise, peerNostrPublicKey: reassignedAuthor.npub, peerNickname: "reassigned")
-        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey) == [oldNoise])
-        #expect(favorites.noisePublicKeys(forNostrPubkey: reassignedKey) == [newNoise])
-        #expect(favorites.nostrPubkeyHex(for: newNoise) == reassignedKey)
-        identity.setBlocked(newNoise.sha256Fingerprint(), isBlocked: true)
-        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
-        #expect(wot.trust(forNostrPubkey: reassignedKey) == .none)
+        wot.blockNostrAuthor(favAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .none)
+        wot.unblockNostrAuthor(favAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .verified)
 
-        // Verify removals and full wipes clear all reverse-index entries.
-        favorites.clearFavoriteRelationship(peerNoisePublicKey: newNoise)
-        #expect(favorites.noisePublicKeys(forNostrPubkey: reassignedKey).isEmpty)
-        #expect(favorites.nostrPubkeyHex(for: newNoise) == nil)
-        favorites.clearAllFavorites()
-        routeStore.wipe()
-        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey).isEmpty)
-        #expect(favorites.fingerprint(for: oldNoise) == nil)
-        #expect(routeStore.noisePublicKeys(forNostrPubkey: routeKey).isEmpty)
-        #expect(routeStore.fingerprint(forNoiseKey: liveRouteNoise) == nil)
+        wot.blockNostrAuthor(routeAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .none)
+        wot.unblockNostrAuthor(routeAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
+    }
+
+    @Test
+    func blockedSecondaryFavoriteOrDistinctRouteVetoesPrimaryAndPreservesPrecedence() throws {
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
+        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+        let wot = LocalWebOfTrustService(identityManager: identity, nostrPeerRouteStore: routeStore, favoritesService: favorites)
+        let (primaryNoise, secondaryNoise, routeNoise) = (Data(repeating: 0xD1, count: 32), Data(repeating: 0xD2, count: 32), Data(repeating: 0xD3, count: 32))
+        let (author, routeSibling) = (try NostrIdentity.generate(), try NostrIdentity.generate())
+
+        identity.setVerified(fingerprint: primaryNoise.sha256Fingerprint(), verified: true)
+        favorites.establishMutualFavorite(peerNoisePublicKey: primaryNoise, peerNostrPublicKey: author.npub, peerNickname: "primary")
+        favorites.addFavorite(peerNoisePublicKey: secondaryNoise, peerNostrPublicKey: author.npub, peerNickname: "secondary")
+        #expect(routeStore.upsert(noisePublicKey: routeNoise, nostrPubkey: author.npub, nickname: "route"))
+        #expect(favorites.noisePublicKey(forNostrPubkey: author.npub) == primaryNoise)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        identity.setBlocked(secondaryNoise.sha256Fingerprint(), isBlocked: true)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        identity.setBlocked(secondaryNoise.sha256Fingerprint(), isBlocked: false)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        identity.setBlocked(routeNoise.sha256Fingerprint(), isBlocked: true)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        identity.setBlocked(routeNoise.sha256Fingerprint(), isBlocked: false)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        favorites.addFavorite(peerNoisePublicKey: routeNoise, peerNostrPublicKey: routeSibling.npub, peerNickname: "route-sib")
+        wot.blockNostrAuthor(routeSibling.npub)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        wot.unblockNostrAuthor(routeSibling.npub)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        favorites.removeFavorite(peerNoisePublicKey: primaryNoise)
+        favorites.updatePeerFavoritedUs(peerNoisePublicKey: secondaryNoise, favorited: true)
+        #expect(favorites.noisePublicKey(forNostrPubkey: author.npub) == secondaryNoise)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        identity.setVerified(fingerprint: secondaryNoise.sha256Fingerprint(), verified: true)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
     }
 
     @Test

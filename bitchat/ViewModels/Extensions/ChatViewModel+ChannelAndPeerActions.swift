@@ -216,6 +216,7 @@ extension ChatViewModel {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
             handleTriBandPeerBlocked(peerID)
         }
+        LocalWebOfTrustService.shared.invalidateBlockedState()
         syncDirectNostrRoutes()
         addCommandOutput(
             String(
