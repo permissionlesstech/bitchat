@@ -33,6 +33,66 @@ public extension Data {
     }
 }
 
+public extension BitchatPacket {
+    /// Hex prefix of a SHA-256 over every field a relay leaves as it found
+    /// it: version, type, timestamp, sender, recipient, route, signature and
+    /// payload. Together they hold everything a signature or a Noise session
+    /// authenticates. Duplicate suppression keys on this digest, so a copy
+    /// that changes any of those fields is a different packet, and a copy
+    /// that changes none of them passes or fails authentication exactly as
+    /// the original does.
+    ///
+    /// `ttl` and `isRSR` are left out: relays change them and nothing signs
+    /// them. A signed packet contributes its payload as it arrived on the
+    /// wire, because the signature covers the compressed bytes. An unsigned
+    /// packet contributes the decoded payload, so two encodings of one
+    /// payload stay one packet.
+    func relayInvariantDigestHex(bytes byteCount: Int) -> String {
+        let clamped = Swift.max(0, Swift.min(byteCount, SHA256.byteCount))
+        guard clamped > 0 else { return "" }
+
+        // Fixed-width fields go in as they are. Every optional or
+        // variable-length field follows a presence byte and its own length,
+        // so two different packets never feed the hash the same bytes.
+        var hasher = SHA256()
+        func absorbInteger<T: FixedWidthInteger>(_ value: T) {
+            var value = value
+            Swift.withUnsafeBytes(of: &value) { hasher.update(bufferPointer: $0) }
+        }
+        func absorbField(_ field: Data?) {
+            guard let field else {
+                absorbInteger(UInt8(0))
+                return
+            }
+            absorbInteger(UInt8(1))
+            absorbInteger(UInt64(field.count))
+            hasher.update(data: field)
+        }
+
+        absorbInteger(version)
+        absorbInteger(type)
+        absorbInteger(timestamp)
+        absorbField(senderID)
+        absorbField(recipientID)
+        if let route {
+            absorbInteger(UInt8(1))
+            absorbInteger(UInt64(route.count))
+            route.forEach { absorbField($0) }
+        } else {
+            absorbInteger(UInt8(0))
+        }
+        absorbField(signature)
+        if signature != nil, case .compressed(let wireBytes)? = wirePayload {
+            absorbInteger(UInt8(1))
+            absorbField(wireBytes)
+        } else {
+            absorbInteger(UInt8(0))
+            absorbField(payload)
+        }
+        return Data.hexString(from: hasher.finalize(), byteCount: clamped)
+    }
+}
+
 internal extension Data {
     /// Returns the first `byteCount` raw bytes of SHA256(self) without hex round-tripping.
     func sha256PrefixBytes(_ byteCount: Int) -> Data {

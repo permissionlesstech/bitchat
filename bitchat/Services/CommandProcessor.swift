@@ -215,17 +215,19 @@ final class CommandProcessor {
     /// back tokens into an already-wiped wallet.
     func resetForPanic() {
         panicGeneration &+= 1
-        cancelInFlightPayTasks()
-    }
-
-    /// Cancels all in-flight async `/pay` tasks on identity change so prepared
-    /// tokens are rolled back and never sent under the restored identity.
-    func cancelInFlightPayTasks() {
-        wipeGeneration &+= 1
         for task in inFlightPayTasks.values {
             task.cancel()
         }
         inFlightPayTasks.removeAll(keepingCapacity: false)
+        invalidateInFlightPays()
+    }
+
+    /// Stops delivery of all in-flight async `/pay` tokens on identity change, so
+    /// they are rolled back and never sent under the restored identity. It does not
+    /// cancel the tasks: the wallet stays, and a cancelled mint request can lose the
+    /// outputs of a swap that the mint has already done.
+    func invalidateInFlightPays() {
+        wipeGeneration &+= 1
         recentlyBlockedPeersByNickname.removeAll(keepingCapacity: false)
     }
     
