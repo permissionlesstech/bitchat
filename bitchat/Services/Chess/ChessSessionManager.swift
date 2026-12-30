@@ -679,17 +679,34 @@ public final class ChessSessionManager {
                 answeredGameIDs.insert(wire.g)
             }
         }
+        // Cache answered sources before any rematch is dispatched. Retained
+        // history is timestamp-ordered, so a rematch can appear before the
+        // invitation it depends on when the local clock is ahead.
+        var cachedAnotherSource = true
+        while cachedAnotherSource {
+            cachedAnotherSource = false
+            for packet in packets {
+                guard let wire = ChessWireMessage.decode(packet.raw) else { continue }
+                let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
+                guard (wire.t == .invite || wire.t == .rematch),
+                      answeredGameIDs.contains(restoredID),
+                      restoredSourceByGameID[restoredID] == nil else { continue }
+                rememberRestoredSource(
+                    wire,
+                    gameID: restoredID,
+                    peerKey: packet.peerKey,
+                    senderName: packet.senderName,
+                    isLocal: packet.isLocal
+                )
+                if restoredSourceByGameID[restoredID] != nil {
+                    cachedAnotherSource = true
+                }
+            }
+        }
         for packet in packets {
             if let wire = ChessWireMessage.decode(packet.raw) {
                 let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
                 if (wire.t == .invite || wire.t == .rematch) && answeredGameIDs.contains(restoredID) {
-                    rememberRestoredSource(
-                        wire,
-                        gameID: restoredID,
-                        peerKey: packet.peerKey,
-                        senderName: packet.senderName,
-                        isLocal: packet.isLocal
-                    )
                     continue
                 }
             }

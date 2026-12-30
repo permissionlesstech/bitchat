@@ -289,6 +289,40 @@ struct ChessEngineTests {
         #expect(manager.matches["gamebbbb"]?.localColor == .black)
     }
 
+    @Test("History restore caches a local invitation before an earlier rematch")
+    @MainActor
+    func historyRestoreResolvesSourceBeforeOutOfOrderRematch() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.ooo-rematch.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        let packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)] = [
+            (
+                raw: ChessWireMessage(t: .accept, g: "gameaaaa").encode()!,
+                messageID: "accept-a",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            ),
+            (
+                raw: ChessWireMessage(t: .rematch, g: "gameaaaa", tc: 600, inc: 0, elo: 1400, ng: "gamebbbb").encode()!,
+                messageID: "rematch-b",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            ),
+            (
+                raw: ChessWireMessage(t: .invite, g: "gameaaaa", tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+                messageID: "invite-a",
+                peerKey: "peer-a",
+                senderName: "me",
+                isLocal: true
+            )
+        ]
+        manager.restoreHistoricalPackets(packets)
+        #expect(manager.matches["gameaaaa"] == nil)
+        #expect(manager.matches["gamebbbb"]?.status == .incomingInvite)
+        #expect(manager.matches["gamebbbb"]?.localColor == .black)
+    }
+
     @Test("Migrating a conversation alias keeps a cached rematch source authorized")
     @MainActor
     func migratePeerKeyUpdatesCachedRematchSource() {
