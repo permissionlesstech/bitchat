@@ -60,11 +60,20 @@ struct DeliveredAlertRemovalTests {
         let cleanUp: () -> Void
     }
 
-    /// - Parameter seedHistory: Writes the history file of an earlier session
-    ///   before the view model launches over it.
-    private func makeHarness(seedHistory: (EncryptedHistoryStore) -> Void = { _ in }) -> Harness {
+    /// - Parameters:
+    ///   - keepsIdentities: The identity manager keeps the keys of the peers
+    ///     it is told about. A verified group member is checked against them.
+    ///   - seedHistory: Writes the history file of an earlier session before
+    ///     the view model launches over it.
+    private func makeHarness(
+        keepsIdentities: Bool = false,
+        seedHistory: (EncryptedHistoryStore) -> Void = { _ in }
+    ) -> Harness {
         let removals = Removals()
         let keychain = MockKeychain()
+        let identityManager: SecureIdentityStateManagerProtocol = keepsIdentities
+            ? SecureIdentityStateManager(keychain)
+            : MockIdentityManager(keychain)
         let suiteName = "delivered-alerts-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let historyURL = FileManager.default.temporaryDirectory
@@ -78,7 +87,7 @@ struct DeliveredAlertRemovalTests {
         let viewModel = ChatViewModel(
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: keychain),
-            identityManager: MockIdentityManager(keychain),
+            identityManager: identityManager,
             transport: MockTransport(),
             locationManager: LocationChannelManager(storage: defaults),
             userDefaults: defaults,
@@ -378,7 +387,7 @@ struct DeliveredAlertRemovalTests {
 
     /// Where the app knows the Nostr key of a contact from.
     enum NostrKeySource: CaseIterable, Sendable {
-        case keyMapping, favorite, learnedRoute
+        case keyMapping, favorite, learnedRoute, verifiedGroupMember
     }
 
     /// The push extension files a sender it has no peer ID for under the
@@ -390,15 +399,16 @@ struct DeliveredAlertRemovalTests {
         "The alerts of a contact are also removed under its Nostr key",
         arguments: NostrKeySource.allCases, [false, true]
     )
-    func contactAlertsAreRemovedUnderNostrKey(knownFrom source: NostrKeySource, chatHasFullNoiseKey: Bool) async {
-        await SharedStateTestGate.shared.withSharedAccess {
-            let harness = makeHarness()
+    func contactAlertsAreRemovedUnderNostrKey(knownFrom source: NostrKeySource, chatHasFullNoiseKey: Bool) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeHarness(keepsIdentities: source == .verifiedGroupMember)
             defer { harness.cleanUp() }
             let viewModel = harness.viewModel
             let noiseKey = TestHelpers.generateRandomData(length: 32)
             let peer = chatHasFullNoiseKey ? PeerID(hexData: noiseKey) : PeerID(publicKey: noiseKey)
             let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
             let extensionThread = NotificationService.directThreadID(for: PeerID(nostr_: nostrKey).id)
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
             switch source {
             case .keyMapping:
                 viewModel.registerNostrKeyMapping(nostrKey, for: peer, syncRoutes: false)
@@ -410,10 +420,32 @@ struct DeliveredAlertRemovalTests {
                 )
             case .learnedRoute:
                 viewModel.nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrKey, nickname: "Alice")
-            }
-            defer {
-                if source == .favorite {
-                    FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            case .verifiedGroupMember:
+                let signingKey = TestHelpers.generateRandomData(length: 32)
+                let member = GroupMember(fingerprint: noiseKey.sha256Fingerprint(), signingKey: signingKey, nickname: "Alice")
+                viewModel.identityManager.upsertCryptographicIdentity(
+                    fingerprint: member.fingerprint,
+                    noisePublicKey: noiseKey,
+                    signingPublicKey: signingKey,
+                    claimedNickname: "Alice"
+                )
+                let group = try #require(viewModel.groupStore.createGroup(named: "crew", creator: member))
+                #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                    groupID: group.groupID,
+                    memberFingerprint: member.fingerprint,
+                    signingKey: signingKey,
+                    nostrPubkeyHex: nostrKey
+                ))
+                // An account message of this sender is filed under the Noise key.
+                #expect(viewModel.hybridAccountDMConversationKey(forNostrPubkey: nostrKey) == PeerID(hexData: noiseKey))
+                // The member is found by the Noise key. A short ID does not hold
+                // it; here Favorites does, with no Nostr key of its own.
+                if !chatHasFullNoiseKey {
+                    FavoritesPersistenceService.shared.addFavorite(
+                        peerNoisePublicKey: noiseKey,
+                        peerNostrPublicKey: nil,
+                        peerNickname: "Alice"
+                    )
                 }
             }
 

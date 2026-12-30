@@ -369,7 +369,13 @@ extension ChatViewModel {
                 let nostrKeys = [
                     nostrKeyMapping[peerID],
                     favorite?.peerNostrPublicKey,
-                    nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex
+                    nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex,
+                    // An account message of a verified group member is filed
+                    // under the member's Noise key, which finds the binding.
+                    // A short ID does not hold that key; a favorite has it.
+                    (peerID.noiseKey ?? favorite?.peerNoisePublicKey).flatMap {
+                        verifiedGroupMemberNostrPubkeyHex(forNoiseKey: $0)
+                    }
                 ]
                 for nostrKey in nostrKeys {
                     if let pubkey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrKey) {
