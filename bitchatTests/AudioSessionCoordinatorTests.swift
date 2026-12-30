@@ -561,6 +561,25 @@ struct AudioSessionCoordinatorTests {
         await coordinator.drain()
     }
 
+    @Test func cancelingPendingTalkLetsLaterPlaybackDropTheCaptureCategory() async throws {
+        let session = MockAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+
+        coordinator.prepareForExternalActivation(.capture)
+        let playback = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord])
+
+        coordinator.cancelPendingExternalActivationNow()
+        coordinator.release(playback)
+        await coordinator.drain()
+        #expect(session.activationCalls == [true, false])
+
+        let later = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback])
+        coordinator.release(later)
+        await coordinator.drain()
+    }
+
     @Test func externalActivationSkipsSetActiveOnAcquireAndRelease() async throws {
         let session = MockAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)

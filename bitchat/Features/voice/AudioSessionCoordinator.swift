@@ -549,16 +549,28 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// the pending latch and deactivate if nothing else holds the session.
     func cancelPendingExternalActivation() async {
         await onQueue {
-            guard self.pendingExternalActivation, !self.externallyManaged else { return }
-            self.pendingExternalActivation = false
-            guard self.holders.isEmpty, self.sessionActive else { return }
-            self.currentCategory = nil
-            self.sessionActive = false
-            do {
-                try self.session.setActive(false, notifyOthersOnDeactivation: true)
-            } catch {
-                SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .voice)
-            }
+            self.cancelPendingExternalActivationLocked()
+        }
+    }
+
+    /// Same cancel, run before return so a leave cannot race a replacement
+    /// channel's later Talk request.
+    func cancelPendingExternalActivationNow() {
+        queue.sync {
+            self.cancelPendingExternalActivationLocked()
+        }
+    }
+
+    private func cancelPendingExternalActivationLocked() {
+        guard self.pendingExternalActivation, !self.externallyManaged else { return }
+        self.pendingExternalActivation = false
+        guard self.holders.isEmpty, self.sessionActive else { return }
+        self.currentCategory = nil
+        self.sessionActive = false
+        do {
+            try self.session.setActive(false, notifyOthersOnDeactivation: true)
+        } catch {
+            SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .voice)
         }
     }
     #endif

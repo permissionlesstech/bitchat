@@ -403,6 +403,10 @@ final class SystemPTTChannelManager {
                 onSystemTransmitEnded?()
             }
         }
+        // Leave clears `activeChannel` before a failed transmit can arrive, so
+        // the pending Talk latch has to be dropped here. A later join prepares
+        // its own request after this cancel.
+        AudioSessionCoordinator.shared.cancelPendingExternalActivationNow()
         for uuid in uuidsToLeave {
             requestSystemLeave(for: uuid)
         }
@@ -611,6 +615,11 @@ final class SystemPTTChannelManager {
             if wasCapturing {
                 onSystemTransmitEnded?()
             }
+            // A delayed leave for a channel we already replaced must not clear
+            // the replacement channel's pending Talk latch.
+            #if os(iOS)
+            AudioSessionCoordinator.shared.cancelPendingExternalActivationNow()
+            #endif
         }
     }
 
