@@ -465,7 +465,9 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// block on `queue.sync` behind in-flight CoreAudio work.
     func schedulePrepareForExternalActivation(_ use: Use) {
         queue.async { [weak self] in
-            _ = self?.prepareForExternalActivationLocked(use)
+            // Join-time prewarm only sets the category. The pending latch is
+            // reserved for an actual Talk request.
+            _ = self?.prepareForExternalActivationLocked(use, marksPendingTransmission: false)
         }
     }
 
@@ -485,7 +487,8 @@ final class AudioSessionCoordinator: @unchecked Sendable {
 
     private func prepareForExternalActivationLocked(
         _ use: Use,
-        overridingPlayback: Bool = false
+        overridingPlayback: Bool = false,
+        marksPendingTransmission: Bool = true
     ) -> [Token.CallbackTicket] {
         let replacesPlayback = overridingPlayback && use == .capture && currentCategory == .playback
         guard self.holders.isEmpty || replacesPlayback else { return [] }
@@ -501,7 +504,9 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
             return []
         }
-        self.pendingExternalActivation = true
+        if marksPendingTransmission {
+            self.pendingExternalActivation = true
+        }
         return replacesPlayback
             ? holders.values.compactMap { $0.token?.record(.categoryEscalated) }
             : []
@@ -541,8 +546,8 @@ final class AudioSessionCoordinator: @unchecked Sendable {
 
     /// PushToTalk never activated after `prepareForExternalActivation`. Drop
     /// the pending latch and deactivate if nothing else holds the session.
-    func cancelPendingExternalActivation() {
-        queue.sync {
+    func cancelPendingExternalActivation() async {
+        await onQueue {
             guard self.pendingExternalActivation, !self.externallyManaged else { return }
             self.pendingExternalActivation = false
             guard self.holders.isEmpty, self.sessionActive else { return }

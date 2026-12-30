@@ -673,7 +673,9 @@ final class SystemPTTChannelManager {
                 onSystemTransmitEnded?()
             }
         }
-        AudioSessionCoordinator.shared.cancelPendingExternalActivation()
+        Task {
+            await AudioSessionCoordinator.shared.cancelPendingExternalActivation()
+        }
     }
 
     internal func handleTransmitBegan(channelUUID: UUID) {
