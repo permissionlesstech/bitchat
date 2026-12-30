@@ -19,9 +19,13 @@ final class ChatLiveVoiceCoordinator {
     /// Injectable so tests exercise Stealth Mode fetch gating without mutating
     /// shared `UserDefaults.standard`.
     var isStealthMode: () -> Bool = { PrivacyModeSettings.mode == .stealth }
-    /// Builds the speaker player for an auto-played burst. Tests return nil so
-    /// no real AVAudioEngine starts in the test host.
-    var makeBurstPlayer: () -> PTTBurstPlayer? = { PTTBurstPlayer() }
+    /// Builds the speaker player for an auto-played burst. The test host gets
+    /// none unless a test injects its own: a real `AVAudioEngine` there waits
+    /// on the simulator's audio server on the main thread, and CoreAudio
+    /// aborts the process when that wait runs long.
+    var makeBurstPlayer: () -> PTTBurstPlayer? = {
+        TestEnvironment.isRunningTests ? nil : PTTBurstPlayer()
+    }
 
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full

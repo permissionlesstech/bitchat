@@ -175,6 +175,17 @@ struct ChatLiveVoiceCoordinatorTests {
         try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
     }
 
+    /// A burst that starts while its chat is on screen asks this factory for
+    /// a speaker player. In the iOS test host the app is active, so a test
+    /// that forgets to replace the factory would otherwise build a real
+    /// `AVAudioEngine` on the main thread and wait on the simulator's audio
+    /// server; CoreAudio aborts the process when that wait runs long.
+    @Test func testHostBuildsNoBurstPlayerUnlessATestInjectsOne() {
+        let coordinator = ChatLiveVoiceCoordinator(context: MockChatLiveVoiceContext(), sweepsOnInit: false)
+
+        #expect(coordinator.makeBurstPlayer() == nil)
+    }
+
     @Test func burstCreatesBubbleAndPersistsFramesInOrder() throws {
         let context = MockChatLiveVoiceContext()
         let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
