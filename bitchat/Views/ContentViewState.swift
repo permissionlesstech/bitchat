@@ -120,6 +120,53 @@ extension View {
         conversationUIModel: ConversationUIModel?,
         destination: MediaDestination? = nil
     ) -> some View {
+        #if os(iOS)
+        let isCameraPresented = Binding<Bool>(
+            get: {
+                isActive
+                    && mode.wrappedValue == .camera
+                    && UIImagePickerController.isSourceTypeAvailable(.camera)
+            },
+            set: { newValue in
+                if !newValue && mode.wrappedValue == .camera {
+                    mode.wrappedValue = nil
+                }
+            }
+        )
+        let isPhotoLibraryPresented = Binding<Bool>(
+            get: {
+                guard isActive, let activeMode = mode.wrappedValue else { return false }
+                switch activeMode {
+                case .photoLibrary:
+                    return true
+                case .camera:
+                    return !UIImagePickerController.isSourceTypeAvailable(.camera)
+                }
+            },
+            set: { newValue in
+                if !newValue {
+                    mode.wrappedValue = nil
+                }
+            }
+        )
+        return self
+            .fullScreenCover(isPresented: isCameraPresented) {
+                let boundDestination = destination
+                ImagePickerView(sourceType: .camera) { image in
+                    mode.wrappedValue = nil
+                    conversationUIModel?.processSelectedImage(image, destination: boundDestination)
+                }
+                .ignoresSafeArea()
+            }
+            .sheet(isPresented: isPhotoLibraryPresented) {
+                let boundDestination = destination
+                PhotoLibraryPickerView { image in
+                    mode.wrappedValue = nil
+                    conversationUIModel?.processSelectedImage(image, destination: boundDestination)
+                }
+                .ignoresSafeArea()
+            }
+        #else
         let isPresented = Binding<Bool>(
             get: { mode.wrappedValue != nil && isActive },
             set: { newValue in
@@ -128,19 +175,6 @@ extension View {
                 }
             }
         )
-        #if os(iOS)
-        let requestedSourceType: UIImagePickerController.SourceType =
-            mode.wrappedValue == .camera ? .camera : .photoLibrary
-        let sourceType = ImagePickerView.resolvedSourceType(for: requestedSourceType)
-        return fullScreenCover(isPresented: isPresented) {
-            let boundDestination = destination
-            ImagePickerView(sourceType: sourceType) { image in
-                mode.wrappedValue = nil
-                conversationUIModel?.processSelectedImage(image, destination: boundDestination)
-            }
-            .ignoresSafeArea()
-        }
-        #else
         return sheet(isPresented: isPresented) {
             let boundDestination = destination
             MacImagePickerView { url in

@@ -194,8 +194,8 @@ struct PlaceFeedView: View {
             PublicProfileSheet(defaultNickname: senderNickname)
         }
         #if os(iOS)
-        .fullScreenCover(isPresented: $showPhotoPicker) {
-            ImagePickerView(sourceType: .photoLibrary) { image in
+        .sheet(isPresented: $showPhotoPicker) {
+            PhotoLibraryPickerView { image in
                 showPhotoPicker = false
                 if let image {
                     uploadSelectedImage(image)

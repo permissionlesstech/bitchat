@@ -369,6 +369,7 @@ struct ContentHeaderView: View {
                             : String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for the persistent Place Feed inside a Place room")
                     )
                     .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(isSelected ? palette.accent : Color.clear)
@@ -387,6 +388,7 @@ struct ContentHeaderView: View {
             Capsule().stroke(palette.cardBorder, lineWidth: 1)
         )
         .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(String(localized: "place_feed.accessibility.mode_picker", defaultValue: "Place view mode", comment: "Accessibility label for the Chat / Feed mode switcher in a Place room"))
     }
