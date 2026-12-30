@@ -112,12 +112,11 @@ struct BitchatApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 960, height: 680)
         .windowResizability(.contentMinSize)
-        .commands { RootTabCommands() }
         #endif
+        .commands { RootTabCommands() }
     }
 }
 
-#if os(macOS)
 private struct RootTabSelectionKey: FocusedValueKey {
     typealias Value = @MainActor (AppRootTab) -> Void
 }
@@ -168,7 +167,6 @@ private struct RootTabCommands: Commands {
         }
     }
 }
-#endif
 
 #if os(iOS)
 import BackgroundTasks

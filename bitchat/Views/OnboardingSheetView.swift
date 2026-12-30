@@ -176,6 +176,7 @@ struct OnboardingSheetView: View {
                 .padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
+            .accessibilityIdentifier("bitchat.onboarding.scroll")
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)

@@ -1229,7 +1229,7 @@ struct HistoryUnreadAndCommandFixTests {
             ))
 
             vm.conversations.clearAll()
-            vm.commandProcessor.cancelInFlightPayTasks()
+            vm.commandProcessor.invalidateInFlightPays()
             let mintedToken = "cashuB_identity_restore_token"
             tokenContinuation?.resume(returning: mintedToken)
 

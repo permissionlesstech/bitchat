@@ -108,6 +108,9 @@ extension ChatViewModelBootstrapper {
         }
         bridge.onEnabledChanged = { [weak viewModel] enabled in
             updateAdvertisement()
+            // The bridge clears only its own queues. Events that it already gave
+            // to the relay manager can still wait there for a relay.
+            if !enabled { relayManager.disconnectBridgeContexts() }
             // One switch collapses further: the bridge toggle also drives
             // the geohash-channel gateway — bridging with internet means
             // sharing it with the mesh around you, full stop.
@@ -229,6 +232,9 @@ extension ChatViewModelBootstrapper {
                 recipientNoiseKey: recipientKey,
                 completion: completion
             )
+        }
+        viewModel.messageRouter.cancelQueuedBridgeDeposit = { messageID, recipientKey in
+            BridgeCourierService.shared.cancelQueuedDrop(messageID: messageID, recipientNoiseKey: recipientKey)
         }
         // The completion flows back only after a default relay accepts the
         // event, so a rejected or unacknowledged write never becomes sent.
