@@ -691,13 +691,9 @@ final class PeerListModel {
             }
 
             let meshCounts = built.reduce(into: (reachable: 0, connected: 0)) { counts, row in
-                guard !row.isMe else { return }
-                if row.isConnected {
-                    counts.connected += 1
-                    counts.reachable += 1
-                } else if row.isReachable {
-                    counts.reachable += 1
-                }
+                guard row.isOnMesh else { return }
+                counts.reachable += 1
+                if row.isConnected { counts.connected += 1 }
             }
 
             let meshChanged = self.meshRows != built

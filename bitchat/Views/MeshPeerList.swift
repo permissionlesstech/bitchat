@@ -35,9 +35,7 @@ struct MeshPeerList: View {
         static let transportBluetooth = String(localized: "groups.transport.mesh", defaultValue: "Bluetooth", comment: "Short transport label for direct Bluetooth mesh connection")
         static let transportRelayed = String(localized: "inbox.status.mesh_relayed", defaultValue: "Reachable on mesh", comment: "Short transport label for multi-hop relayed mesh connection")
         static let transportNostr = String(localized: "groups.transport.nostr", defaultValue: "Nostr", comment: "Short transport label for Nostr reachability")
-        static let verifiedShort = String(localized: "encryption.status.verified", comment: "Short trust label for a verified mesh peer")
-        static let encryptedShort = String(localized: "encryption.status.secured", comment: "Short encryption label for an encrypted mesh peer")
-        static let securingShort = String(localized: "encryption.status.establishing", comment: "Short encryption label while a Noise handshake is in progress")
+        static let identityVerified = String(localized: "app_info.legend.verified", comment: "Tooltip and spoken label for the verified seal next to a peer")
     }
 
     private var trimmedQuery: String {
@@ -71,7 +69,9 @@ struct MeshPeerList: View {
                     }
                 }
             } else if !peers.isEmpty {
-                let peerCount = peers.filter { !$0.isMe }.count
+                // Same rule as the sheet subtitle and chat header, so friends
+                // who are offline don't read as people in range.
+                let onMeshCount = peers.count(where: \.isOnMesh)
                 let lastID = peers.last?.id
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -79,7 +79,7 @@ struct MeshPeerList: View {
                         icon: "antenna.radiowaves.left.and.right",
                         iconColor: palette.accentBlue,
                         title: "#mesh",
-                        count: peerCount > 0 ? peerCount : nil
+                        count: onMeshCount > 0 ? onMeshCount : nil
                     )
 
                     ThemedLazyCard {
@@ -109,7 +109,6 @@ struct MeshPeerList: View {
         let (base, suffix) = peer.displayName.splitSuffix()
         let assigned = peerListModel.colorForMeshPeer(id: peer.peerID, isDark: colorScheme == .dark)
         let avatarTint = isMe ? Color.orange : assigned
-        let isVerified = !isMe && (peer.encryptionStatus == .noiseVerified || (!peer.isConnected && peer.showsVerifiedBadgeWhenOffline))
 
         HStack(spacing: 6) {
             Button {
@@ -144,11 +143,11 @@ struct MeshPeerList: View {
                                 PeopleTagPill(text: Strings.you, tint: .orange)
                             } else if peer.isBlocked {
                                 PeopleTagPill(text: Strings.blocked, tint: palette.alertRed)
-                            } else if isVerified {
+                            } else if peer.showsVerifiedSeal {
                                 Image(systemName: "checkmark.seal.fill")
                                     .font(.bitchatSystem(size: 13))
                                     .foregroundColor(.green)
-                                    .help(Strings.verifiedShort)
+                                    .help(Strings.identityVerified)
                             } else if peer.showsVouchedBadge {
                                 Image(systemName: "checkmark.seal")
                                     .font(.bitchatSystem(size: 13))
@@ -157,7 +156,7 @@ struct MeshPeerList: View {
                             }
                         }
 
-                        subtitleView(for: peer, isVerified: isVerified)
+                        subtitleView(for: peer)
                     }
 
                     Spacer(minLength: 4)
@@ -193,12 +192,21 @@ struct MeshPeerList: View {
                 .accessibilityLabel(Strings.showFingerprint)
                 .accessibilityIdentifier("bitchat.peers.mesh_info.\(peer.peerID.id)")
 
-                Image(systemName: "chevron.right")
-                    .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
-                    .flipsForRightToLeftLayoutDirection(true)
-                    .foregroundColor(palette.secondary.opacity(0.6))
-                    .padding(.trailing, PeopleRowMetrics.rowHorizontalPadding)
-                    .allowsHitTesting(false)
+                // The info button splits the row, so the chevron can't sit in
+                // the main button. A tap gesture on the row isn't enough: the
+                // info button's touch area reaches over the chevron and wins.
+                Button {
+                    onTapPeer(peer.peerID)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                        .flipsForRightToLeftLayoutDirection(true)
+                        .foregroundColor(palette.secondary.opacity(0.6))
+                        .padding(.trailing, PeopleRowMetrics.rowHorizontalPadding)
+                        .frame(minHeight: PeopleRowMetrics.minRowHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .contextMenu {
@@ -232,7 +240,7 @@ struct MeshPeerList: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityDescription(for: peer))
+        .accessibilityLabel(Self.accessibilityDescription(for: peer))
         .accessibilityIdentifier("bitchat.peers.mesh_row.\(peer.peerID.id)")
         .accessibilityAddTraits(isMe ? [] : .isButton)
         .accessibilityHint(isMe ? "" : Strings.openDMHint)
@@ -263,9 +271,8 @@ struct MeshPeerList: View {
     }
 
     @ViewBuilder
-    private func subtitleView(for peer: MeshPeerRow, isVerified: Bool) -> some View {
+    private func subtitleView(for peer: MeshPeerRow) -> some View {
         let transport = transportPresentation(for: peer)
-        let trustDetail = trustDetailLabel(for: peer, isVerified: isVerified)
 
         HStack(spacing: 4) {
             Image(systemName: transport.icon)
@@ -277,20 +284,22 @@ struct MeshPeerList: View {
                 .foregroundColor(transport.color)
                 .lineLimit(1)
 
-            if let trustDetail {
+            if let session = peer.visibleSessionStatus {
+                let presentation = sessionPresentation(for: session)
+
                 Text(verbatim: "·")
                     .bitchatFont(size: 12)
                     .foregroundColor(palette.secondary.opacity(0.7))
 
-                if let detailIcon = trustDetail.icon {
-                    Image(systemName: detailIcon)
+                if let icon = presentation.icon {
+                    Image(systemName: icon)
                         .font(.bitchatSystem(size: 10, weight: .medium))
-                        .foregroundColor(trustDetail.color)
+                        .foregroundColor(presentation.color)
                 }
 
-                Text(verbatim: trustDetail.text)
+                Text(verbatim: session.description)
                     .bitchatFont(size: 12)
-                    .foregroundColor(trustDetail.color)
+                    .foregroundColor(presentation.color)
                     .lineLimit(1)
             }
         }
@@ -310,29 +319,21 @@ struct MeshPeerList: View {
         }
     }
 
-    private func trustDetailLabel(for peer: MeshPeerRow, isVerified: Bool) -> (icon: String?, text: String, color: Color)? {
-        guard !peer.isMe, !peer.isBlocked else { return nil }
-        if isVerified {
-            return (nil, Strings.verifiedShort, .green)
-        }
-        if peer.showsVouchedBadge {
-            return (nil, Strings.vouched, palette.accentBlue)
-        }
-        switch peer.encryptionStatus {
-        case .noiseSecured:
-            return ("lock.fill", Strings.encryptedShort, palette.secondary)
-        case .noiseHandshaking:
-            return ("lock.rotation", Strings.securingShort, palette.secondary)
+    private func sessionPresentation(for session: EncryptionStatus) -> (icon: String?, color: Color) {
+        switch session {
+        case .noiseVerified:
+            // No icon: the name line already carries the filled seal.
+            return (nil, .green)
         case .none:
-            return ("lock.slash", peer.encryptionStatus.description, palette.alertRed)
-        case .noHandshake, .noiseVerified:
-            return nil
+            return (session.icon, palette.alertRed)
+        case .noHandshake, .noiseHandshaking, .noiseSecured:
+            return (session.icon, palette.secondary)
         }
     }
 
-    /// One spoken sentence per row: name, how they're reachable, and any
-    /// state badges — the visual row is icon soup for VoiceOver otherwise.
-    private func accessibilityDescription(for peer: MeshPeerRow) -> String {
+    /// One spoken sentence per row: name, how they're reachable, and the same
+    /// trust, session and state details the visual row shows.
+    static func accessibilityDescription(for peer: MeshPeerRow) -> String {
         var parts: [String] = [peer.displayName]
         if !peer.isMe {
             if peer.isConnected {
@@ -345,7 +346,14 @@ struct MeshPeerList: View {
                 parts.append(Strings.offline)
             }
         }
-        if peer.showsVouchedBadge { parts.append(Strings.vouched) }
+        // A verified session already says "Encrypted and verified".
+        if peer.showsVerifiedSeal && peer.encryptionStatus != .noiseVerified {
+            parts.append(Strings.identityVerified)
+        }
+        if peer.showsVouchedBadge && !peer.isBlocked { parts.append(Strings.vouched) }
+        if let session = peer.visibleSessionStatus {
+            parts.append(session.accessibilityDescription)
+        }
         if peer.hasUnread { parts.append(Strings.unread) }
         if peer.isBlocked { parts.append(Strings.blocked) }
         return parts.joined(separator: ", ")
