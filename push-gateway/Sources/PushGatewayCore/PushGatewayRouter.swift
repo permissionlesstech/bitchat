@@ -611,19 +611,25 @@ public final class PushGatewayRouter: @unchecked Sendable {
         let cleanToken = payload?.token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // Removing a registration this machine holds never waits on the limits:
         // turning push off and the panic wipe depend on it, and every such removal needs
-        // a registration that was charged when it was made. An unregister for a pair this
-        // machine does not hold only records a tombstone and tells the other machines.
-        let holdsRegistration = store.devices(forPubkeyHex: authPubkey, now: now)
-            .contains { $0.token.lowercased() == cleanToken }
+        // a registration that was charged when it was made. Only the request that removes
+        // it passes this way. Any other request for the pair, at the same time or later,
+        // is an unregister for a pair this machine does not hold: it only records a
+        // tombstone and tells the other machines, so it is charged first.
         // A request with a bad body counts too, so the limits come before the body errors.
+        var removed = false
         if let refusal = refusalOfSignedRequest(
             eventID: verified.eventID,
-            keyLimit: holdsRegistration ? nil : ("unreg:\(authPubkey)", maxRequestsPerMinutePerPubkey),
-            now: now
+            keyLimit: ("unreg:\(authPubkey)", maxRequestsPerMinutePerPubkey),
+            now: now,
+            unmeteredIf: {
+                guard let cleanToken, Self.isValidDeviceToken(cleanToken) else { return false }
+                removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, onlyIfHeld: true, now: now)
+                return removed
+            }
         ) {
             return refusal
         }
-        if holdsRegistration {
+        if removed {
             unmeteredUnregisterForTesting?()
         }
         guard let cleanToken else {
@@ -633,7 +639,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid APNs device token format."])
         }
 
-        let removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, now: now)
+        if !removed {
+            removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, now: now)
+        }
         // Always replicate the tombstone even if this region did not yet hold the registration.
         onUnregisterReplicated?(authPubkey, cleanToken, now)
         if removed {

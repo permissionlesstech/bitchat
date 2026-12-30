@@ -328,7 +328,7 @@ struct SignedRequestAdmissionTests {
         #expect((await router.handle(try registerRequest(owner, from: "198.51.100.1"), now: Self.now)).statusCode == 200)
 
         // The first request that is let past the limits stops until every other request
-        // has its answer. So the others arrive while the registration is being removed.
+        // has its answer. So the others arrive before the first one is done.
         let unmetered = Counter()
         let othersAnswered = DispatchSemaphore(value: 0)
         router.unmeteredUnregisterForTesting = {
@@ -375,6 +375,18 @@ struct SignedRequestAdmissionTests {
         #expect((await router.handle(later, now: Self.now)).statusCode == 429)
         #expect(unmetered.value == 1)
         #expect(replications.value == 3)
+    }
+
+    @Test("A refused unregister for a pair the gateway does not hold leaves no tombstone")
+    func refusedUnregisterLeavesNoTombstone() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, sharedPerMinute: 1)
+        // The registration uses up the shared budget.
+        #expect((await router.handle(try registerRequest(makeClient(1), from: "198.51.100.1"), now: Self.now)).statusCode == 200)
+
+        let unknown = try unregisterRequest(makeClient(2), from: "198.51.100.2")
+        #expect((await router.handle(unknown, now: Self.now)).statusCode == 429)
+        #expect(store.snapshot(now: Self.now).tombstones.isEmpty)
     }
 
     @Test("An accepted request is not accepted again however many removals follow it")
@@ -436,22 +448,23 @@ struct SignedRequestAdmissionTests {
         let router = try makeRouter(store: RegistrationStore(now: { Self.now }))
         // The removal of a held registration passes no limit, so nothing but the number of
         // such removals bounds how many IDs arrive at once.
-        let count = PushGatewayRouter.nip98PruneThreshold * 3
-        let refused = (0..<count).filter {
-            router.refusalOfSignedRequest(eventID: "removal-\($0)", keyLimit: nil, now: Self.now) != nil
+        func refusalOfRemoval(_ eventID: String, at time: Date) -> HTTPResponse? {
+            router.refusalOfSignedRequest(eventID: eventID, keyLimit: ("unreg:owner", 1), now: time, unmeteredIf: { true })
         }
+        let count = PushGatewayRouter.nip98PruneThreshold * 3
+        let refused = (0..<count).filter { refusalOfRemoval("removal-\($0)", at: Self.now) != nil }
         #expect(refused.isEmpty)
         #expect(router.seenNIP98EventIDs.count == count)
 
         // Up to the end of the time the gateway keeps an ID, all of them stay.
         let lastMoment = Self.now.addingTimeInterval(PushGatewayRouter.nip98ReplayTTLSeconds)
-        #expect(router.refusalOfSignedRequest(eventID: "at-the-last-moment", keyLimit: nil, now: lastMoment) == nil)
+        #expect(refusalOfRemoval("at-the-last-moment", at: lastMoment) == nil)
         #expect(router.seenNIP98EventIDs.count == count + 1)
-        #expect(router.refusalOfSignedRequest(eventID: "removal-0", keyLimit: nil, now: lastMoment)?.statusCode == 401)
+        #expect(refusalOfRemoval("removal-0", at: lastMoment)?.statusCode == 401)
 
         // After that the next accepted request gives their room back.
         let afterwards = lastMoment.addingTimeInterval(PushGatewayRouter.nip98PruneMinIntervalSeconds)
-        #expect(router.refusalOfSignedRequest(eventID: "afterwards", keyLimit: nil, now: afterwards) == nil)
+        #expect(refusalOfRemoval("afterwards", at: afterwards) == nil)
         #expect(Set(router.seenNIP98EventIDs.keys) == ["at-the-last-moment", "afterwards"])
     }
 

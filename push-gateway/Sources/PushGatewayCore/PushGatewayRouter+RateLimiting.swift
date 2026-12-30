@@ -151,23 +151,31 @@ extension PushGatewayRouter {
     }
 
     /// Decides in one step if a request with a valid signature may go on. Returns the
-    /// answer for a request that may not. `keyLimit: nil` checks only for a replay.
+    /// answer for a request that may not.
     ///
     /// All signed `/v1/*` requests share `signedGlobalBucket`. It bounds store writes,
     /// fan-out to the other machines and test pushes. A replay and a key over its own
     /// limit do not use it up. The key and the event ID take a place in their tables only
     /// after all limits passed. Otherwise refused requests could fill the table of keys,
     /// or grow the replay cache without limit.
+    ///
+    /// `removesHeldRegistration` is the one way past the limits. It runs at most once, with
+    /// the lock held and after the replay check. It must remove the registration the
+    /// request names and return true only if there was one. Because the removal itself
+    /// decides, one request passes for each registration: any other request for the same
+    /// pair finds nothing to remove and is charged before it does anything. The store
+    /// takes its own lock inside this one. Nothing takes them in the other order.
     internal func refusalOfSignedRequest(
         eventID: String,
-        keyLimit: (bucketKey: String, perMinute: Int)?,
-        now: Date
+        keyLimit: (bucketKey: String, perMinute: Int),
+        now: Date,
+        unmeteredIf removesHeldRegistration: () -> Bool = { false }
     ) -> HTTPResponse? {
         guardLock.withLock {
             guard !hasSeenNIP98EventLocked(eventID, now: now) else {
                 return HTTPResponse(statusCode: 401, json: ["error": "Replayed NIP-98 authorization event."])
             }
-            if let keyLimit {
+            if !removesHeldRegistration() {
                 guard isWithinRateLimitLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now),
                       Self.takeToken(from: &signedGlobalBucket, capacity: signedGlobalCapacity, now: now),
                       allowRateLimitedLocked(bucketKey: keyLimit.bucketKey, limitPerMinute: keyLimit.perMinute, now: now) else {
