@@ -728,10 +728,14 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             wipeTransientContainers: livePanicRecoveryOperations.wipeTransientContainers,
             complete: livePanicRecoveryOperations.complete
         )
+        // Tests that omit a transport must not open CoreBluetooth: depending on
+        // which app launched the shell, macOS kills the whole test process,
+        // which hides every other result.
         let meshService = BLEService(
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
+            initializeBluetoothManagers: !TestEnvironment.isRunningTests,
             startSuspendedForPanicRecovery: startSuspendedForRecovery
         )
         self.init(

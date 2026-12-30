@@ -1760,6 +1760,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 dependencies: deps,
                 nostrTransport: injectedNostr
             )
+            let defaultTransport = runtime.chatViewModel.meshService as? BLEService
+            #expect(defaultTransport != nil)
+            #expect(defaultTransport?.linkLayer.centralManager == nil)
+            #expect(defaultTransport?.linkLayer.peripheralManager == nil)
             #expect(runtime.chatViewModel.messageRouter.nostrTransport === injectedNostr)
             #expect(!runtime.chatViewModel.isNostrActivationAllowed())
             allowNostr.withLock { $0 = true }
