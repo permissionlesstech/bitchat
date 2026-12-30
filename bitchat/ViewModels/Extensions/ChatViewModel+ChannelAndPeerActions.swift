@@ -60,6 +60,22 @@ extension ChatViewModel {
         peerIdentityCoordinator.isPeerBlocked(peerID)
     }
 
+    /// The same block rule as the DM composer: the mesh identity, or the Nostr
+    /// key of a `nostr_` thread.
+    @MainActor
+    func isDMRecipientBlocked(_ peerID: PeerID) -> Bool {
+        if isPeerBlocked(peerID) { return true }
+        guard peerID.isGeoDM, let pubkey = nostrKeyMapping[peerID] else { return false }
+        return isNostrBlocked(pubkeyHexLowercased: pubkey.lowercased())
+    }
+
+    /// Removes DMs to blocked peers from the geohash queue and the outbox.
+    @MainActor
+    func dropQueuedDMsToBlockedPeers() {
+        privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+        messageRouter.dropMessagesToBlockedPeers()
+    }
+
     // Helper method to update selectedPrivateChatPeer if fingerprint matches
     @MainActor
     func updatePrivateChatPeerIfNeeded() {
