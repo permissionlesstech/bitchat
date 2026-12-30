@@ -701,7 +701,8 @@ final class NoiseSessionManager: @unchecked Sendable {
             if isFreshInitiation {
                 if let cooldownUntil = slots[peerID]?.quarantineRollbackCooldownUntil {
                     if cooldownUntil > Date(),
-                       slots[peerID]?.session?.isEstablished() == true {
+                       existingAtIngress?.isEstablished() == true
+                        || slots[peerID]?.quarantinedTransport != nil {
                         SecureLogger.debug(
                             "Ignoring unauthenticated reconnect initiation during rollback cooldown for \(peerID)",
                             category: .session
