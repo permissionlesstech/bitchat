@@ -85,6 +85,8 @@ protocol ChatPeerIdentityContext: AnyObject {
     /// Originating geohash bound to a GeoDM conversation, if recorded.
     func geohashForGeoDM(_ peerID: PeerID) -> String?
     func visibleGeohashPeople() -> [GeoPerson]
+    /// Returns true if the lowercased 64-hex Nostr pubkey is blocked.
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID)
     /// Learned 1:1 Nostr DM route for either a 64-hex or 16-hex peer ID, if any.
@@ -109,7 +111,8 @@ extension ChatViewModel: ChatPeerIdentityContext {
     // `activeChannel`, `connectedPeers`, `geoNicknames`,
     // `addSystemMessage(_:)`, `peerNickname(for:)`, `meshPeerNicknames()`,
     // `unifiedPeer(for:)`, `registerNostrKeyMapping(_:for:)`,
-    // `visibleGeohashPeople()`, `markPrivateMessagesAsRead(from:)`,
+    // `visibleGeohashPeople()`, `isNostrBlocked(pubkeyHexLowercased:)`,
+    // `markPrivateMessagesAsRead(from:)`,
     // and the conversation-store sync methods are shared requirements with
     // the other contexts or satisfied by existing `ChatViewModel` members.
     // The members below flatten nested service accesses into intent-named
@@ -561,6 +564,7 @@ final class ChatPeerIdentityCoordinator {
         // Queries arrive from typed commands and message content, so bring
         // them to the same canonical (NFC) form nicknames are stored in.
         let nickname = nickname.normalizedNickname
+        guard !nickname.isEmpty else { return nil }
         switch context.activeChannel {
         case .location(let channel):
             // A location DM thread is keyed and bound to this channel's
@@ -571,33 +575,55 @@ final class ChatPeerIdentityCoordinator {
                 context.registerGeoDMGeohash(channel.geohash, for: conversationKey)
                 return conversationKey
             }
-            if nickname.contains("#") {
-                let people = context.visibleGeohashPeople().filter {
-                    $0.displayName.normalizedNickname == nickname
+
+            let queryLower = nickname.lowercased()
+            var matchedPubkey: String?
+            var matchedPubkeyLower: String?
+
+            /// Deduplicates by lowercased pubkey and returns `false` on a second distinct unblocked match.
+            func recordMatch(_ pubkey: String) -> Bool {
+                let lower = pubkey.lowercased()
+                if matchedPubkeyLower == lower { return true }
+                guard !context.isNostrBlocked(pubkeyHexLowercased: lower) else { return true }
+                if matchedPubkeyLower != nil {
+                    return false
                 }
-                if people.count == 1, let person = people.first {
-                    return locationConversationKey(for: person.id)
+                matchedPubkey = pubkey
+                matchedPubkeyLower = lower
+                return true
+            }
+
+            if queryLower.contains("#") {
+                for person in context.visibleGeohashPeople()
+                where person.displayName.normalizedNickname.lowercased() == queryLower {
+                    if !recordMatch(person.id) { return nil }
+                }
+
+                // Autocomplete builds `nick#xxxx` tokens from `geoNicknames`, which
+                // outlives the 5-minute `visibleGeohashPeople()` list. Scan both
+                // sources so idle peers still resolve and colliding suffixes fail closed.
+                for (pubkey, value) in context.geoNicknames
+                where !value.isEmpty && pubkey.count >= 4 {
+                    let hashSuffix = "#\(pubkey.suffix(4).lowercased())"
+                    guard queryLower.hasSuffix(hashSuffix),
+                          "\(value)\(hashSuffix)".normalizedNickname.lowercased() == queryLower else {
+                        continue
+                    }
+                    if !recordMatch(pubkey) { return nil }
+                }
+            } else {
+                for (pubkey, value) in context.geoNicknames
+                where !value.isEmpty && value.normalizedNickname.lowercased() == queryLower {
+                    if !recordMatch(pubkey) { return nil }
                 }
             }
 
-            let base = nickname
-                .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
-                .first
-                .map(String.init)?
-                .lowercased() ?? nickname.lowercased()
-            let geoMatches = context.geoNicknames.filter { $0.value.lowercased() == base }
-            if geoMatches.count == 1, let pubkey = geoMatches.keys.first {
-                return locationConversationKey(for: pubkey)
-            }
-            if geoMatches.count > 1 {
-                return nil
-            }
+            guard let matchedPubkey else { return nil }
+            return locationConversationKey(for: matchedPubkey)
 
         case .mesh:
-            break
+            return context.unifiedPeerID(forNickname: nickname)
         }
-
-        return context.unifiedPeerID(forNickname: nickname)
     }
 
     @MainActor

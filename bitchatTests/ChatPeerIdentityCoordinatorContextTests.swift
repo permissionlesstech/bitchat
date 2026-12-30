@@ -152,6 +152,7 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     // Geohash & Nostr
     var geoNicknames: [String: String] = [:]
+    var blockedNostrPubkeys: Set<String> = []
     var nostrKeyMapping: [PeerID: String] = [:]
     var geoDMGeohashes: [PeerID: String] = [:]
     var geohashPeople: [GeoPerson] = []
@@ -161,6 +162,10 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geoDMGeohashes[peerID] }
 
     func visibleGeohashPeople() -> [GeoPerson] { geohashPeople }
+
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
+        blockedNostrPubkeys.contains(pubkeyHexLowercased)
+    }
 
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
         nostrKeyMapping[peerID] = pubkey
@@ -491,6 +496,110 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(coordinator.getPeerIDForNickname("alice") == nil)
         #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA, geohash: "u4pruy"))
         #expect(coordinator.getPeerIDForNickname("alice#bbbb") == PeerID(nostr_: aliceB, geohash: "u4pruy"))
+    }
+
+    @Test @MainActor
+    func getPeerIDForNickname_inGeohashChannel_refusesMismatchedMalformedAndCollidingSuffixes() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let aliceA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let aliceB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbaaaa"
+        let cPubkey = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.geohashPeople = [
+            GeoPerson(id: aliceA, displayName: "alice#aaaa", lastSeen: Date()),
+            GeoPerson(id: cPubkey, displayName: "c##cccc", lastSeen: Date())
+        ]
+        context.geoNicknames[aliceA] = "alice"
+        context.geoNicknames[cPubkey] = "c#"
+        let meshPeer = PeerID(str: "1122334455667788")
+        context.peerIDsByNickname["alice"] = meshPeer
+        context.peerIDsByNickname["alice#bbbb"] = meshPeer
+        context.peerIDsByNickname[""] = meshPeer
+
+        #expect(coordinator.getPeerIDForNickname("alice#bbbb") == nil)
+        #expect(coordinator.getPeerIDForNickname("alice#12") == nil)
+        #expect(coordinator.getPeerIDForNickname("alice#12345") == nil)
+        #expect(coordinator.getPeerIDForNickname("alice#") == nil)
+        #expect(coordinator.getPeerIDForNickname("c#") == nil)
+        #expect(coordinator.getPeerIDForNickname("") == nil)
+        #expect(context.registeredNostrKeyMappings.isEmpty)
+        #expect(context.registeredGeoDMGeohashes.isEmpty)
+
+        // Full literal display name still resolves, and same pubkey in both sources dedups cleanly.
+        #expect(coordinator.getPeerIDForNickname("c##cccc") == PeerID(nostr_: cPubkey, geohash: "u4pruy"))
+        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA, geohash: "u4pruy"))
+
+        // Colliding suffix across visible and idle geoNicknames fails closed.
+        context.geoNicknames[aliceB] = "Alice"
+        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == nil)
+        #expect(coordinator.getPeerIDForNickname("Alice#aaaa") == nil)
+
+        // Colliding visible suffixed display names fail closed even when geoNicknames holds only one entry.
+        context.geoNicknames.removeValue(forKey: aliceB)
+        context.geohashPeople.append(GeoPerson(id: aliceB, displayName: "alice#aaaa", lastSeen: Date()))
+        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == nil)
+
+        // Empty queries are rejected on mesh too.
+        context.activeChannel = .mesh
+        #expect(coordinator.getPeerIDForNickname("") == nil)
+    }
+
+    @Test @MainActor
+    func getPeerIDForNickname_inGeohashChannel_neverFallsThroughToMesh() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let bobMesh = PeerID(str: "1122334455667788")
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.peerIDsByNickname["bob"] = bobMesh
+        context.peerIDsByNickname["BOB"] = bobMesh
+        context.peerIDsByNickname["bob#1122"] = bobMesh
+
+        #expect(coordinator.getPeerIDForNickname("bob") == nil)
+        #expect(coordinator.getPeerIDForNickname("BOB") == nil)
+        #expect(coordinator.getPeerIDForNickname("bob#1122") == nil)
+
+        context.activeChannel = .mesh
+        #expect(coordinator.getPeerIDForNickname("bob") == bobMesh)
+        #expect(coordinator.getPeerIDForNickname("bob#1122") == bobMesh)
+    }
+
+    @Test @MainActor
+    func getPeerIDForNickname_inGeohashChannel_resolvesIdleUnblockedSuffixAndSkipsBlocked() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let aliceA = "111111111111111111111111111111111111111111111111111111111111aaaa"
+        let aliceB = "222222222222222222222222222222222222222222222222222222222222bbbb"
+        let emptyNick = "333333333333333333333333333333333333333333333333333333333333cccc"
+        let upperBob = "444444444444444444444444444444444444444444444444444444444444DDDD"
+        let lowerBob = "555555555555555555555555555555555555555555555555555555555555dddd"
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.geoNicknames = [
+            aliceA: "Alice",
+            aliceB: "alice",
+            emptyNick: "",
+            upperBob: "bob",
+            lowerBob: "bob"
+        ]
+        context.peerIDsByNickname["alice#aaaa"] = PeerID(str: "1122334455667788")
+
+        // Idle peers (>5 min, absent from visibleGeohashPeople) resolve case-insensitively by full suffix.
+        #expect(coordinator.getPeerIDForNickname("Alice#aaaa") == PeerID(nostr_: aliceA, geohash: "u4pruy"))
+        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA, geohash: "u4pruy"))
+        #expect(coordinator.getPeerIDForNickname("Alice#AAAA") == PeerID(nostr_: aliceA, geohash: "u4pruy"))
+        #expect(coordinator.getPeerIDForNickname("#cccc") == nil)
+        #expect(coordinator.getPeerIDForNickname("alice#eeee") == nil)
+        #expect(coordinator.getPeerIDForNickname("bob#dddd") == nil)
+
+        // Blocking aliceA prevents suffixed lookup (visible or cached) and stops shadowing aliceB.
+        context.geohashPeople = [GeoPerson(id: aliceA, displayName: "Alice#aaaa", lastSeen: Date())]
+        context.blockedNostrPubkeys = [aliceA]
+        #expect(coordinator.getPeerIDForNickname("Alice#aaaa") == nil)
+        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == nil)
+        #expect(coordinator.getPeerIDForNickname("alice") == PeerID(nostr_: aliceB, geohash: "u4pruy"))
+
+        context.blockedNostrPubkeys = [aliceA, aliceB]
+        #expect(coordinator.getPeerIDForNickname("alice") == nil)
     }
 
     @Test @MainActor
