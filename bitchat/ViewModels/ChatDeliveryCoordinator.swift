@@ -56,6 +56,15 @@ protocol ChatDeliveryContext: AnyObject {
     /// Returns true only when `messageID` is one of our outgoing messages in
     /// at least one of the authenticated peer's direct-conversation aliases.
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool
+    /// True while persisted private history has not finished restoring yet
+    /// (cold launch or locked-screen wake), so authenticated receipts arriving
+    /// early for unknown message IDs are buffered and replayed once loaded.
+    var shouldBufferUnmatchedDeliveryReceipt: Bool { get }
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>
+    )
 }
 
 extension ChatViewModel: ChatDeliveryContext {
@@ -136,6 +145,12 @@ extension ChatDeliveryContext {
     func pruneStaleSentReadReceipts() -> Int {
         pruneSentReadReceipts(keeping: privateMessageIDs())
     }
+    var shouldBufferUnmatchedDeliveryReceipt: Bool { false }
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>
+    ) {}
 }
 
 /// Thin mapper from delivery events (read receipts, transport delivery
@@ -213,8 +228,17 @@ final class ChatDeliveryCoordinator {
         }
         guard !peerIDAliases.isEmpty, let context else { return false }
         context.markMessageDelivered(messageID, from: peerIDAliases)
-        guard context.isOutgoingPrivateMessage(messageID, toAny: peerIDAliases),
-              context.setDeliveryStatus(
+        guard context.isOutgoingPrivateMessage(messageID, toAny: peerIDAliases) else {
+            if context.shouldBufferUnmatchedDeliveryReceipt {
+                context.bufferPendingDeliveryReceipt(
+                    messageID: messageID,
+                    status: status,
+                    from: peerIDAliases
+                )
+            }
+            return false
+        }
+        guard context.setDeliveryStatus(
                 status,
                 forMessageID: messageID,
                 inDirectPeerAliases: peerIDAliases
