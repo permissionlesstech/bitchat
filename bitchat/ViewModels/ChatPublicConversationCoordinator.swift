@@ -133,6 +133,7 @@ extension ChatViewModel: ChatPublicConversationContext {
         identityManager.setNostrBlocked(pubkeyHexLowercased, isBlocked: isBlocked)
         if isBlocked {
             privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+            privateConversationCoordinator.discardHeldFavoriteNoticesOfBlockedPeers()
         }
     }
 

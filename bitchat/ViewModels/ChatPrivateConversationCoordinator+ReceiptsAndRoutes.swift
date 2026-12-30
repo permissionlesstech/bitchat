@@ -515,9 +515,13 @@ extension ChatPrivateConversationCoordinator {
         let myNoiseKey = context.myNoisePublicKey()
         var resolvedNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
         if !isFavorite {
+            // A Nostr sender may have no known Noise key here. A notice from
+            // the mesh is theirs when their Nostr key signed its Noise key.
             heldFavoriteNotices.removeAll {
                 $0.noiseKey == resolvedNoiseKey
-                    || (isAuthenticatedNostrSender && $0.senderNostrPubkeyHex == expectedSenderHex)
+                    || (isAuthenticatedNostrSender
+                        && ($0.senderNostrPubkeyHex == expectedSenderHex
+                            || $0.signedNostrPubkeyHex == expectedSenderHex))
             }
         }
         if resolvedNoiseKey == nil,
@@ -558,6 +562,7 @@ extension ChatPrivateConversationCoordinator {
                     content: content,
                     peerID: peerID,
                     senderNostrPubkeyHex: expectedSenderHex,
+                    signedNostrPubkeyHex: nil,
                     isFromKnownPeer: false,
                     favoritesClearGeneration: context.favoritesClearGeneration
                 ))
@@ -584,6 +589,7 @@ extension ChatPrivateConversationCoordinator {
             return
         }
 
+        var signedNostrPubkeyHex: String?
         // Over BLE mesh (no NIP-17 sender authentication), never bind a bare
         // unauthenticated npub — a mesh peer could claim a victim's unbound
         // npub. Require a valid Schnorr binding proof matching `finalNoiseKey`.
@@ -595,6 +601,7 @@ extension ChatPrivateConversationCoordinator {
             ) {
                 if verifiedInvite.noisePublicKey == finalNoiseKey {
                     nostrPubkey = verifiedInvite.nostrNpub
+                    signedNostrPubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: verifiedInvite.nostrNpub)
                     SecureLogger.info("📝 Verified signed Nostr npub over mesh: \(verifiedInvite.nostrNpub.prefix(16))…", category: .session)
                 } else {
                     SecureLogger.warning(
@@ -640,6 +647,7 @@ extension ChatPrivateConversationCoordinator {
                 content: content,
                 peerID: stablePeerID,
                 senderNostrPubkeyHex: expectedSenderHex,
+                signedNostrPubkeyHex: signedNostrPubkeyHex,
                 isFromKnownPeer: true,
                 favoritesClearGeneration: context.favoritesClearGeneration
             ))
@@ -685,6 +693,17 @@ extension ChatPrivateConversationCoordinator {
         }
         if sameRoom.count > Self.heldFavoriteNoticeCap {
             heldFavoriteNotices.remove(at: sameRoom[0])
+        }
+    }
+
+    /// Drops the held notices of everyone who is blocked now. A block ends
+    /// what a person said before it, also if the user unblocks them later.
+    func discardHeldFavoriteNoticesOfBlockedPeers() {
+        guard !heldFavoriteNotices.isEmpty, let context else { return }
+        heldFavoriteNotices.removeAll { notice in
+            let nostrKeys = [notice.senderNostrPubkeyHex, notice.signedNostrPubkeyHex].compactMap { $0 }
+            return context.isPeerBlocked(PeerID(hexData: notice.noiseKey))
+                || nostrKeys.contains { context.isNostrBlocked(pubkeyHexLowercased: $0) }
         }
     }
 

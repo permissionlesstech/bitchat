@@ -2118,6 +2118,100 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func nostrUnfavoriteRemovesOnlyTheMeshNoticeThatItsKeySigned() async throws {
+        let noiseKey = Data(repeating: 0x2D, count: 32)
+        let otherNoiseKey = Data(repeating: 0x2E, count: 32)
+        let identity = try NostrIdentity.generate()
+        let signedNotice = try makeSignedFavoriteNotice(noiseKey: noiseKey, identity: identity)
+        func heldAfterUnfavorite(
+            notice: String,
+            unfavoriteFrom peerID: PeerID,
+            prepare: (MockChatPrivateConversationContext) -> Void = { _ in }
+        ) -> [Data] {
+            let context = MockChatPrivateConversationContext()
+            let coordinator = ChatPrivateConversationCoordinator(context: context)
+            context.isStealthMode = true
+            prepare(context)
+            coordinator.handleFavoriteNotification(notice, from: PeerID(hexData: noiseKey), senderNickname: "friend")
+            #expect(coordinator.heldFavoriteNotices.map(\.noiseKey) == [noiseKey])
+            coordinator.handleFavoriteNotification(
+                "[UNFAVORITED]:\(identity.npub)",
+                from: peerID,
+                senderNickname: "friend",
+                senderNostrPubkeyHex: identity.publicKeyHex
+            )
+            return coordinator.heldFavoriteNotices.map(\.noiseKey)
+        }
+        let unknownSender = PeerID(nostr_: identity.publicKeyHex)
+
+        #expect(heldAfterUnfavorite(notice: signedNotice, unfavoriteFrom: unknownSender).isEmpty)
+        // The device ties the Nostr key to another Noise key.
+        #expect(heldAfterUnfavorite(notice: signedNotice, unfavoriteFrom: PeerID(hexData: otherNoiseKey)) {
+            $0.favoriteNoiseKeysByNostrKey[identity.npub] = otherNoiseKey
+        }.isEmpty)
+
+        // The Nostr key signed another Noise key, or signed nothing.
+        let noticeForAnotherKey = try makeSignedFavoriteNotice(noiseKey: otherNoiseKey, identity: identity)
+        #expect(heldAfterUnfavorite(notice: noticeForAnotherKey, unfavoriteFrom: unknownSender) == [noiseKey])
+        #expect(heldAfterUnfavorite(notice: "[FAVORITED]:\(identity.npub)", unfavoriteFrom: unknownSender) == [noiseKey])
+    }
+
+    @Test @MainActor
+    func blockDiscardsTheHeldNoticesOfTheBlockedPersonOnly() async throws {
+        // One notice came over the mesh, one over Nostr from a known Noise
+        // key, and one over Nostr with an invite that names the Noise key.
+        let noiseKeys = (0..<3).map { Data(repeating: 0x50 + UInt8($0), count: 32) }
+        let identities = try (0..<3).map { _ in try NostrIdentity.generate() }
+        let invites = try zip(noiseKeys, identities).map { try makeSignedFavoriteNotice(noiseKey: $0, identity: $1) }
+        func received() -> (MockChatPrivateConversationContext, ChatPrivateConversationCoordinator) {
+            let context = MockChatPrivateConversationContext()
+            let coordinator = ChatPrivateConversationCoordinator(context: context)
+            context.isStealthMode = true
+            coordinator.handleFavoriteNotification(invites[0], from: PeerID(hexData: noiseKeys[0]), senderNickname: "friend")
+            coordinator.handleFavoriteNotification(
+                "[FAVORITED]:\(identities[1].npub)",
+                from: PeerID(hexData: noiseKeys[1]),
+                senderNickname: "friend",
+                senderNostrPubkeyHex: identities[1].publicKeyHex
+            )
+            coordinator.handleFavoriteNotification(
+                invites[2],
+                from: PeerID(nostr_: identities[2].publicKeyHex),
+                senderNickname: "friend",
+                senderNostrPubkeyHex: identities[2].publicKeyHex
+            )
+            #expect(coordinator.heldFavoriteNotices.map(\.noiseKey) == noiseKeys)
+            return (context, coordinator)
+        }
+
+        for blocked in 0..<3 {
+            for byNostrKey in [false, true] {
+                let (context, coordinator) = received()
+                if byNostrKey {
+                    context.blockedNostrPubkeys = [identities[blocked].publicKeyHex]
+                } else {
+                    context.blockedPeers = [PeerID(hexData: noiseKeys[blocked])]
+                }
+                coordinator.discardHeldFavoriteNoticesOfBlockedPeers()
+                let others = noiseKeys.filter { $0 != noiseKeys[blocked] }
+                #expect(coordinator.heldFavoriteNotices.map(\.noiseKey) == others)
+
+                // The user unblocks the person and favorites all three.
+                context.blockedNostrPubkeys = []
+                context.blockedPeers = []
+                for noiseKey in noiseKeys {
+                    context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+                        noiseKey: noiseKey,
+                        isFavorite: true
+                    )
+                }
+                coordinator.applyHeldFavoriteNotices()
+                #expect(context.peerFavoritedUsUpdates.map(\.noiseKey) == others)
+            }
+        }
+    }
+
+    @Test @MainActor
     func heldNoticeIsDroppedWhenTheContactsWereErasedSince() async throws {
         let noiseKey = Data(repeating: 0x2C, count: 32)
         let identity = try NostrIdentity.generate()

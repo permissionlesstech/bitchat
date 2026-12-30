@@ -896,6 +896,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+                self?.privateConversationCoordinator.discardHeldFavoriteNoticesOfBlockedPeers()
             }
             .store(in: &cancellables)
 

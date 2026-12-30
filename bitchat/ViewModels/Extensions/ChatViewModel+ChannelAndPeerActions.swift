@@ -214,6 +214,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+            privateConversationCoordinator.discardHeldFavoriteNoticesOfBlockedPeers()
             handleTriBandPeerBlocked(peerID)
         }
         syncDirectNostrRoutes()
