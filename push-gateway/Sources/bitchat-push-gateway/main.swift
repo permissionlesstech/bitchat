@@ -254,6 +254,8 @@ let minRegisterPoWBits = env["REGISTER_MIN_POW_BITS"]
     .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     .map { max(0, min(32, $0)) }
     ?? 0
+// On unless switched off: a registration is stored only if APNs does not reject its device token.
+let verifyDeviceTokenWithAPNs = PushGatewayRouter.defaultVerifyDeviceTokenWithAPNs(environment: env)
 
 let watcher = RelayWatcher(
     relayURLs: relays,
@@ -285,7 +287,8 @@ let publicRouter = PushGatewayRouter(
     trustFlyClientIP: trustFlyClientIP,
     minRegisterPoWBits: minRegisterPoWBits,
     onRegisterReplicated: onRegisterReplicated,
-    onUnregisterReplicated: onUnregisterReplicated
+    onUnregisterReplicated: onUnregisterReplicated,
+    verifyDeviceTokenWithAPNs: verifyDeviceTokenWithAPNs
 )
 
 let internalRouter: PushGatewayRouter? = internalPort.map { _ in
