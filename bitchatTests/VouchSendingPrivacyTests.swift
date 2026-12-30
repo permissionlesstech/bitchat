@@ -7,15 +7,16 @@
 // and assert what reaches the wire: nothing in Stealth Mode, nothing while
 // the user has vouching turned off, nothing to or about a blocked contact,
 // and nothing to or about a contact whose verification was removed. The last
-// tests use real mesh services, where a vouch can wait for a handshake or for
-// a link. The exchange policy itself is covered against a mock context in
-// `ChatVouchCoordinatorContextTests`.
+// tests use real mesh services, where a vouch can wait for a handshake, for a
+// link, or in a link that is busy. The exchange policy itself is covered
+// against a mock context in `ChatVouchCoordinatorContextTests`.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
 //
 
 import BitFoundation
+@preconcurrency import CoreBluetooth
 import CryptoKit
 import Foundation
 import Testing
@@ -322,6 +323,19 @@ struct VouchSendingPrivacyTests {
         var encrypted: [BitchatPacket] {
             lock.withLock { storage.filter { $0.type == MessageType.noiseEncrypted.rawValue } }
         }
+
+        var fragments: [BitchatPacket] {
+            lock.withLock { storage.filter { $0.type == MessageType.fragment.rawValue } }
+        }
+    }
+
+    /// The two places where bytes wait when a link has them and Bluetooth is
+    /// not ready to take them.
+    enum BusyLink: CaseIterable {
+        /// This device connected to the contact, and writes to it.
+        case writesToAPeripheral
+        /// The contact connected to this device, and is notified.
+        case notificationsToACentral
     }
 
     /// Two mesh services without a radio. The sender verified the recipient
@@ -388,21 +402,154 @@ struct VouchSendingPrivacyTests {
                 .filter { $0.1 == NoisePayloadType.vouch.rawValue }
                 .map(\.0)
         }
+
+        /// Takes the vouch that waits for a link out of the mesh service,
+        /// with the fingerprints the service keeps beside it.
+        func takeWaitingVouch() throws -> (packet: BitchatPacket, fingerprints: [String]) {
+            let waiting = sender.onEngine {
+                sender.engine.pendingDirectedRelays
+                    .drainUnexpired(now: Date(), window: TransportConfig.bleDirectedSpoolWindowSeconds)
+            }
+            let vouch = try #require(waiting.first { $0.vouchFingerprints != nil })
+            return (vouch.packet, try #require(vouch.vouchFingerprints))
+        }
+
+        /// The fragments the mesh service makes of `packet` for a link that
+        /// takes less than the packet in one write.
+        func fragments(of packet: BitchatPacket) throws -> [BitchatPacket] {
+            try #require(BLEOutboundFragmentPlanner.makePlan(
+                packet: packet,
+                pad: BLEOutboundPacketPolicy.padsBLEFrame(for: packet.type),
+                maxChunk: MeshPair.smallLinkChunk,
+                directedPeer: recipient.myPeerID,
+                defaultChunkSize: MeshPair.smallLinkChunk,
+                bleMaxMTU: 512
+            )).fragmentPackets
+        }
+
+        /// The smallest chunk the mesh service cuts a packet into.
+        static let smallLinkChunk = 64
+        static let peripheralID = "busy-peripheral"
+
+        /// Gives the bytes of each packet to a link that Bluetooth does not
+        /// take them from yet, with the condition the mesh service gives the
+        /// link layer for a packet that carries these fingerprints. Returns
+        /// the bytes.
+        ///
+        /// A write to a peripheral needs a CoreBluetooth peripheral, which a
+        /// test cannot make, so those bytes go into the link layer's buffer
+        /// directly. A notification goes through the link layer: without
+        /// Bluetooth it never finds the link ready.
+        func giveToABusyLink(
+            _ packets: [BitchatPacket],
+            naming fingerprints: [String],
+            _ link: BusyLink
+        ) throws -> [Data] {
+            let linkLayer = sender.linkLayer
+            return try packets.map { packet -> Data in
+                let bytes = try #require(
+                    packet.toBinaryData(padding: BLEOutboundPacketPolicy.padsBLEFrame(for: packet.type))
+                )
+                let condition = sender.engine.vouchCondition(naming: fingerprints, in: packet)
+                switch link {
+                case .writesToAPeripheral:
+                    sender.bleQueue.sync {
+                        _ = linkLayer.pendingPeripheralWrites.enqueue(
+                            data: bytes,
+                            for: MeshPair.peripheralID,
+                            priority: BLEOutboundPacketPolicy.priority(for: packet, data: bytes),
+                            capBytes: TransportConfig.blePendingWriteBufferCapBytes,
+                            onlyIf: condition
+                        )
+                    }
+                case .notificationsToACentral:
+                    linkLayer.apply(notification(of: bytes, onlyIf: condition))
+                    settleBluetoothQueue()
+                }
+                return bytes
+            }
+        }
+
+        func notification(of bytes: Data, onlyIf condition: BLEOutboundCondition?) -> BLELinkEffect {
+            .notifyCentrals(
+                data: bytes,
+                centrals: [],
+                characteristic: CBMutableCharacteristic(
+                    type: BLEService.characteristicUUID,
+                    properties: BLELinkLayer.peripheralCharacteristicProperties,
+                    value: nil,
+                    permissions: BLELinkLayer.peripheralCharacteristicPermissions
+                ),
+                context: "encrypted",
+                onlyIf: condition
+            )
+        }
+
+        /// Returns when the link layer has done what a notification asked
+        /// for: one turn of its queue tries Bluetooth, and a second turn
+        /// keeps the bytes that Bluetooth did not take.
+        func settleBluetoothQueue() {
+            sender.bleQueue.sync {}
+            sender.bleQueue.sync {}
+        }
+
+        /// The bytes Bluetooth gets when the link becomes ready for up to
+        /// `limit` more. The link layer drains the same buffer with the same
+        /// call when CoreBluetooth reports that it is ready; where the link
+        /// layer then calls CoreBluetooth, this records the bytes.
+        func bytesBluetoothTakes(from link: BusyLink, atMost limit: Int = .max) -> [Data] {
+            let linkLayer = sender.linkLayer
+            return sender.bleQueue.sync { () -> [Data] in
+                var taken: [Data] = []
+                switch link {
+                case .writesToAPeripheral:
+                    linkLayer.pendingPeripheralWrites.drain(for: MeshPair.peripheralID) { write in
+                        guard taken.count < limit else { return false }
+                        taken.append(write.data)
+                        return true
+                    }
+                case .notificationsToACentral:
+                    linkLayer.pendingNotifications.drain { notification in
+                        guard taken.count < limit else { return false }
+                        taken.append(notification.data)
+                        return true
+                    }
+                }
+                return taken
+            }
+        }
+
+        func holdsNothing(_ link: BusyLink) -> Bool {
+            let linkLayer = sender.linkLayer
+            return sender.bleQueue.sync { () -> Bool in
+                switch link {
+                case .writesToAPeripheral: return linkLayer.pendingPeripheralWrites.isEmpty
+                case .notificationsToACentral: return linkLayer.pendingNotifications.isEmpty
+                }
+            }
+        }
     }
 
-    private func makeMeshService(identityManager: SecureIdentityStateManager) -> BLEService {
+    private func makeMeshService(
+        identityManager: SecureIdentityStateManager,
+        clock: BLEEngineScheduling = BLEEngineDispatchScheduler()
+    ) -> BLEService {
         BLEService(
             keychain: MockKeychain(),
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: identityManager,
-            initializeBluetoothManagers: false
+            initializeBluetoothManagers: false,
+            engineScheduler: clock
         )
     }
 
     /// The mesh service reads the vouching setting and the privacy mode from
     /// the app's own defaults, so these tests run one at a time and put both
     /// back.
-    private func withMeshPair(_ body: @MainActor (MeshPair) async throws -> Void) async throws {
+    private func withMeshPair(
+        senderClock: BLEEngineScheduling = BLEEngineDispatchScheduler(),
+        _ body: @MainActor (MeshPair) async throws -> Void
+    ) async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             let defaults = TestEnvironment.appUserDefaults
             let storedChoice = VouchSettings.storedEnabled()
@@ -415,7 +562,7 @@ struct VouchSendingPrivacyTests {
             defaults.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
 
             let identityManager = SecureIdentityStateManager(MockKeychain())
-            let sender = makeMeshService(identityManager: identityManager)
+            let sender = makeMeshService(identityManager: identityManager, clock: senderClock)
             let recipient = makeMeshService(identityManager: SecureIdentityStateManager(MockKeychain()))
             let recipientFingerprint = recipient.noiseStaticPublicKeyData().sha256Fingerprint()
             identityManager.setVerified(fingerprint: recipientFingerprint, verified: true)
@@ -513,6 +660,171 @@ struct VouchSendingPrivacyTests {
             let bridged = try pair.payloadTypes(of: bridgedPackets.encrypted)
             #expect(bridged.contains(NoisePayloadType.delivered.rawValue))
             #expect(!bridged.contains(NoisePayloadType.vouch.rawValue))
+        }
+    }
+
+    // MARK: - Waiting in a busy link
+
+    /// With a session and a link the mesh service gives the bytes of a vouch
+    /// to the link layer. When Bluetooth is not ready for them, the link
+    /// layer keeps them until it is. These tests make a change in that time
+    /// and read what Bluetooth is then given.
+    ///
+    /// No test can build a Bluetooth link, so the tests take the vouch from
+    /// the mesh service where it waits for one, and give it to the link
+    /// layer's own buffers as `MeshPair.giveToABusyLink` describes.
+    @Test(
+        "A vouch that waits in a busy link is checked again before Bluetooth gets it",
+        arguments: ChangeWhileWaiting.allCases, BusyLink.allCases
+    )
+    func vouchInABusyLinkFollowsALaterChange(_ change: ChangeWhileWaiting, link: BusyLink) async throws {
+        try await withMeshPair { pair in
+            try pair.completeHandshake()
+            await pair.sendVouch()
+            let vouch = try pair.takeWaitingVouch()
+
+            let bytes = try pair.giveToABusyLink([vouch.packet], naming: vouch.fingerprints, link)
+            #expect(pair.bytesBluetoothTakes(from: link, atMost: 0).isEmpty)
+
+            pair.make(change)
+
+            #expect(pair.bytesBluetoothTakes(from: link) == (change == .nothing ? bytes : []))
+            // Bytes that may not leave are dropped, not kept for later.
+            #expect(pair.holdsNothing(link))
+        }
+    }
+
+    /// A vouch that is larger than one write leaves as fragments. Bluetooth
+    /// can take some of them and then be busy.
+    @Test(
+        "The rest of a fragmented vouch in a busy link does not follow the part that left",
+        arguments: ChangeWhileWaiting.allCases, BusyLink.allCases
+    )
+    func restOfAFragmentedVouchInABusyLinkFollowsALaterChange(
+        _ change: ChangeWhileWaiting,
+        link: BusyLink
+    ) async throws {
+        try await withMeshPair { pair in
+            try pair.completeHandshake()
+            await pair.sendVouch()
+            let vouch = try pair.takeWaitingVouch()
+            let fragments = try pair.fragments(of: vouch.packet)
+            #expect(fragments.count > 2)
+
+            let bytes = try pair.giveToABusyLink(fragments, naming: vouch.fingerprints, link)
+            #expect(pair.bytesBluetoothTakes(from: link, atMost: 2) == Array(bytes.prefix(2)))
+
+            pair.make(change)
+
+            #expect(pair.bytesBluetoothTakes(from: link) == (change == .nothing ? Array(bytes.dropFirst(2)) : []))
+            #expect(pair.holdsNothing(link))
+        }
+    }
+
+    /// The link layer gives bytes to Bluetooth on a queue of its own, and
+    /// Bluetooth can keep that queue busy for seconds. The mesh service has
+    /// then checked the vouch, and the bytes wait for their turn.
+    @Test(
+        "A vouch whose turn on the Bluetooth queue comes after a change stops there",
+        arguments: ChangeWhileWaiting.allCases
+    )
+    func vouchThatWaitsForTheBluetoothQueueFollowsALaterChange(_ change: ChangeWhileWaiting) async throws {
+        try await withMeshPair { pair in
+            try pair.completeHandshake()
+            await pair.sendVouch()
+            let vouch = try pair.takeWaitingVouch()
+            let bytes = try #require(vouch.packet.toBinaryData(padding: true))
+            let notification = pair.notification(
+                of: bytes,
+                onlyIf: pair.sender.engine.vouchCondition(naming: vouch.fingerprints, in: vouch.packet)
+            )
+
+            // The queue is busy here, so the notification waits behind this.
+            pair.sender.bleQueue.sync {
+                pair.sender.linkLayer.apply(notification)
+                pair.make(change)
+            }
+            pair.settleBluetoothQueue()
+
+            // Without Bluetooth the link layer keeps what it would have sent.
+            let kept = pair.bytesBluetoothTakes(from: .notificationsToACentral)
+            #expect(kept == (change == .nothing ? [bytes] : []))
+        }
+    }
+
+    /// The mesh service sends the fragments of a large packet one at a time,
+    /// with a pause between two. This test makes a change after the second
+    /// fragment, and then gives the recipient what left.
+    @Test(
+        "The rest of a fragmented vouch does not leave after a change, and the recipient cannot read the part that left",
+        arguments: ChangeWhileWaiting.allCases
+    )
+    func restOfAFragmentedVouchFollowsALaterChange(_ change: ChangeWhileWaiting) async throws {
+        let clock = BLEEngineManualScheduler()
+        try await withMeshPair(senderClock: clock) { pair in
+            try pair.completeHandshake()
+            await pair.sendVouch()
+            let vouch = try pair.takeWaitingVouch()
+
+            // What the mesh service does with a vouch that is larger than
+            // the link to the recipient takes in one write.
+            pair.sender.onEngine {
+                _ = pair.sender.engine.sendFragmentedPacket(
+                    vouch.packet,
+                    pad: true,
+                    maxChunk: MeshPair.smallLinkChunk,
+                    directedOnlyPeer: pair.recipient.myPeerID,
+                    vouchFingerprints: vouch.fingerprints
+                )
+            }
+            // Each step of the clock lets one fragment leave.
+            let pause = Double(TransportConfig.bleFragmentSpacingDirectedMs) / 1_000.0
+            clock.advance(by: 0)
+            clock.advance(by: pause)
+            let leftBefore = pair.packets.fragments
+            #expect(leftBefore.count == 2)
+            let first = try #require(leftBefore.first)
+            let total = try #require(BLEFragmentHeader(packet: first)).total
+            #expect(total > 2)
+
+            pair.make(change)
+            for _ in 2..<total {
+                clock.advance(by: pause)
+            }
+
+            let left = pair.packets.fragments
+            #expect(left.count == (change == .nothing ? total : 2))
+
+            for fragment in left {
+                pair.recipient._test_handlePacket(fragment, fromPeerID: pair.sender.myPeerID)
+            }
+            await pair.recipient._test_drainAllPipelines()
+            // The recipient decrypts a packet once and refuses it after that,
+            // so a vouch that still decrypts here is one it has not read.
+            let unread = (try? pair.payloadTypes(of: [vouch.packet])) == [NoisePayloadType.vouch.rawValue]
+            #expect(unread == (change != .nothing))
+        }
+    }
+
+    /// No test runs the lines that give a vouch to a Bluetooth link, because
+    /// no test can build one. Those lines pass on the fingerprints they were
+    /// given, and the condition made from them. This keeps a later line from
+    /// dropping either on the way.
+    @Test("The mesh service passes the mark of a vouch on to each link and each fragment")
+    func meshServiceDoesNotDropTheMarkOfAVouch() throws {
+        let meshFiles = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // bitchatTests
+            .deletingLastPathComponent()  // repo root
+            .appendingPathComponent("bitchat/Services/BLE")
+        let names = try FileManager.default.contentsOfDirectory(atPath: meshFiles.path)
+            .filter { $0.hasPrefix("BLEMeshEngine") && $0.hasSuffix(".swift") }
+        #expect(!names.isEmpty)
+
+        for name in names {
+            let text = try String(contentsOf: meshFiles.appendingPathComponent(name), encoding: .utf8)
+            for dropped in ["onlyIf: nil", "vouchFingerprints: nil"] {
+                #expect(!text.contains(dropped), "\(name) gives bytes to a link with \"\(dropped)\"")
+            }
         }
     }
 

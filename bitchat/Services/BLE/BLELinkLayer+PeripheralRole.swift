@@ -292,6 +292,8 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
                 _ = self.pendingNotifications.promoteOverflow(
                     capCount: TransportConfig.blePendingNotificationsCapCount
                 )
+                // The buffer drops a notification whose condition no longer
+                // holds before it offers the notification here.
                 let sentCount = self.pendingNotifications.drain { notification in
                     self.peripheralManager?.updateValue(
                         notification.data,

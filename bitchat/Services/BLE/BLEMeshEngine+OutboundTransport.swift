@@ -123,7 +123,8 @@ extension BLEMeshEngine {
                 maxChunk: nil,
                 directedOnlyPeer: originatedFirstHop,
                 transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
+                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission,
+                vouchFingerprints: vouchFingerprints
             )
             return
         }
@@ -139,7 +140,8 @@ extension BLEMeshEngine {
                 maxChunk: nil,
                 directedOnlyPeer: originatedFirstHop ?? recipientPeerID,
                 transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
+                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission,
+                vouchFingerprints: vouchFingerprints
             )
             return
         }
@@ -177,7 +179,8 @@ extension BLEMeshEngine {
             directedOnlyPeer: originatedFirstHop,
             precomputedMessageID: precomputedMessageID,
             extraExcludedPeerID: extraExcludedPeerID,
-            spoolEnqueuedAt: spoolEnqueuedAt
+            spoolEnqueuedAt: spoolEnqueuedAt,
+            vouchFingerprints: vouchFingerprints
         )
     }
 
@@ -196,6 +199,9 @@ extension BLEMeshEngine {
         var sentEncrypted = false
 
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
+        // A busy link keeps the bytes until Bluetooth takes them, and the
+        // user can change a setting in that time.
+        let onlyIf = vouchCondition(naming: vouchFingerprints, in: packet)
 
         // Per-link limits for the specific peer (non-blocking lock-backed snapshot)
         let directLinks = snapshotDirectLinks(for: linkTargetPeerID)
@@ -212,14 +218,26 @@ extension BLEMeshEngine {
             let peripheralMaxLen = state.peripheral.maximumWriteValueLength(for: .withoutResponse)
             if data.count > peripheralMaxLen {
                 let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-                sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+                sendFragmentedPacket(
+                    packet,
+                    pad: pad,
+                    maxChunk: chunk,
+                    directedOnlyPeer: linkTargetPeerID,
+                    vouchFingerprints: vouchFingerprints
+                )
                 return
             }
         }
         if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
            data.count > centralMaxLen {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+            sendFragmentedPacket(
+                packet,
+                pad: pad,
+                maxChunk: chunk,
+                directedOnlyPeer: linkTargetPeerID,
+                vouchFingerprints: vouchFingerprints
+            )
             return
         }
 
@@ -231,7 +249,8 @@ extension BLEMeshEngine {
                 data: data,
                 peripheral: state.peripheral,
                 characteristic: characteristic,
-                priority: outboundPriority
+                priority: outboundPriority,
+                onlyIf: onlyIf
             ))
             sentEncrypted = true
         }
@@ -245,7 +264,8 @@ extension BLEMeshEngine {
                 centrals: [recipientCentral],
                 characteristic: localCharacteristic,
                 context: "encrypted",
-                requiredAuthenticatedPeer: nil
+                requiredAuthenticatedPeer: nil,
+                onlyIf: onlyIf
             )
             if accepted {
                 sentEncrypted = true
@@ -277,7 +297,8 @@ extension BLEMeshEngine {
         centrals: [CBCentral],
         characteristic: CBMutableCharacteristic,
         context: String,
-        requiredAuthenticatedPeer: PeerID?
+        requiredAuthenticatedPeer: PeerID?,
+        onlyIf: BLEOutboundCondition?
     ) -> Bool {
         let eligible: [CBCentral]
         if let peerID = requiredAuthenticatedPeer {
@@ -295,7 +316,8 @@ extension BLEMeshEngine {
             data: data,
             centrals: eligible,
             characteristic: characteristic,
-            context: context
+            context: context,
+            onlyIf: onlyIf
         )
     }
 
@@ -314,7 +336,7 @@ extension BLEMeshEngine {
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
         spoolEnqueuedAt: Date? = nil,
-        vouchFingerprints: [String]? = nil
+        vouchFingerprints: [String]?
     ) -> Bool {
         guard !isPanicSuspended else { return false }
 
@@ -386,6 +408,7 @@ extension BLEMeshEngine {
             excludedPeerLinks.formUnion(boundLinks.subtracting(authenticatedLinks))
         }
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
+        let onlyIf = vouchCondition(naming: vouchFingerprints, in: packet)
 
         let connectedPeripheralIDs = connectedStates.map { $0.peripheral.identifier.uuidString }
         let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
@@ -421,7 +444,8 @@ extension BLEMeshEngine {
                 maxChunk: chunk,
                 directedOnlyPeer: directedOnlyPeer,
                 requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
-                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+                vouchFingerprints: vouchFingerprints
             )
         }
 
@@ -451,14 +475,16 @@ extension BLEMeshEngine {
                         to: s.peripheral,
                         characteristic: ch,
                         priority: outboundPriority,
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
+                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil,
+                        onlyIf: onlyIf
                     ) || acceptedByPhysicalLink
                 } else {
                     emitEffect(.writePeripheral(
                         data: data,
                         peripheral: s.peripheral,
                         characteristic: ch,
-                        priority: outboundPriority
+                        priority: outboundPriority,
+                        onlyIf: onlyIf
                     ))
                 }
             }
@@ -473,7 +499,8 @@ extension BLEMeshEngine {
                         centrals: targets,
                         characteristic: ch,
                         context: "directed",
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
+                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil,
+                        onlyIf: onlyIf
                     ) || acceptedByPhysicalLink
                 } else {
                     let context = packet.type == MessageType.fragment.rawValue ? "fragment" : "broadcast"
@@ -481,7 +508,8 @@ extension BLEMeshEngine {
                         data: data,
                         centrals: targets,
                         characteristic: ch,
-                        context: context
+                        context: context,
+                        onlyIf: onlyIf
                     ))
                 }
             }
@@ -496,7 +524,8 @@ extension BLEMeshEngine {
         _ packet: BitchatPacket,
         to peerID: PeerID,
         requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false
+        requireNoiseAuthenticatedPeerLink: Bool = false,
+        vouchFingerprints: [String]? = nil
     ) -> Bool {
         #if DEBUG
         _test_onOutboundPacket?(packet)
@@ -508,7 +537,8 @@ extension BLEMeshEngine {
             pad: false,
             directedOnlyPeer: peerID,
             requireDirectPeerLink: requireDirectPeerLink,
-            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+            vouchFingerprints: vouchFingerprints
         )
     }
 

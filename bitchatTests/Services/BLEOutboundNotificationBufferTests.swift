@@ -100,6 +100,40 @@ struct BLEOutboundNotificationBufferTests {
     }
 
     @Test
+    func notificationKeepsItsConditionThroughOverflowAndTheLossOfATarget() {
+        final class Switch: @unchecked Sendable { var isOn = true }
+        let allowed = Switch()
+        let later = Date().addingTimeInterval(60)
+        var buffer = BLEOutboundNotificationBuffer<String>()
+        _ = buffer.enqueue(data: Data([1]), targets: ["gone", "live"], capCount: 1, onlyIf: { allowed.isOn })
+        // The ring is full, so these two wait in the overflow backlog.
+        buffer.enqueueOverflow(
+            data: Data([2]),
+            targets: ["gone", "live"],
+            expiresAt: later,
+            maxOverflowCount: 4,
+            onlyIf: { allowed.isOn }
+        )
+        buffer.enqueueOverflow(data: Data([3]), targets: ["live"], expiresAt: later, maxOverflowCount: 4)
+
+        // Both rebuild a waiting notification.
+        buffer.removeTarget { $0 == "gone" }
+        #expect(buffer.drain { _ in false } == 0)
+        allowed.isOn = false
+
+        var offered: [Data] = []
+        while !buffer.isEmpty {
+            buffer.promoteOverflow(capCount: 1)
+            buffer.drain { notification in
+                offered.append(notification.data)
+                return true
+            }
+        }
+
+        #expect(offered == [Data([3])])
+    }
+
+    @Test
     func unsubscribeRemovesTargetSpecificCiphertextOnlyForThatCentral() {
         var buffer = BLEOutboundNotificationBuffer<String>()
         _ = buffer.enqueue(data: Data([1]), targets: ["gone"], capCount: 4)

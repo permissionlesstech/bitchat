@@ -16,7 +16,8 @@ extension BLEMeshEngine {
         transferId: String? = nil,
         requireDirectPeerLink: Bool = false,
         requireNoiseAuthenticatedPeerLink: Bool = false,
-        requiresPrivateMediaAdmission: Bool = false
+        requiresPrivateMediaAdmission: Bool = false,
+        vouchFingerprints: [String]?
     ) -> Bool {
         let request = BLEOutboundFragmentTransferRequest(
             packet: packet,
@@ -25,7 +26,8 @@ extension BLEMeshEngine {
             directedPeer: directedOnlyPeer,
             transferId: transferId,
             requireDirectPeerLink: requireDirectPeerLink,
-            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+            requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+            vouchFingerprints: vouchFingerprints
         )
 
         let result: BLEOutboundFragmentTransferScheduler.SubmitResult? = onEngine {
@@ -165,13 +167,18 @@ extension BLEMeshEngine {
                     fragmentPacket,
                     to: directedPeer,
                     requireDirectPeerLink: true,
-                    requireNoiseAuthenticatedPeerLink: request.requireNoiseAuthenticatedPeerLink
+                    requireNoiseAuthenticatedPeerLink: request.requireNoiseAuthenticatedPeerLink,
+                    vouchFingerprints: request.vouchFingerprints
                 )
             }
             if let route = request.packet.route, !route.isEmpty, let nextHop = request.directedPeer {
-                return self.sendPacketDirected(fragmentPacket, to: nextHop)
+                return self.sendPacketDirected(
+                    fragmentPacket,
+                    to: nextHop,
+                    vouchFingerprints: request.vouchFingerprints
+                )
             }
-            self.broadcastPacket(fragmentPacket)
+            self.broadcastPacket(fragmentPacket, vouchFingerprints: request.vouchFingerprints)
             return true
         }
 
@@ -218,6 +225,16 @@ extension BLEMeshEngine {
                 if let transferId = transferIdentifier {
                     let isActive = onEngine { self.outboundFragmentTransfers.isActive(transferId) }
                     guard isActive else { return }
+                }
+                // The user can change a setting between two fragments of a
+                // vouch. The rest of the train then stays here, and the
+                // receiver cannot put together the part that left.
+                if let fingerprints = request.vouchFingerprints {
+                    guard let recipient = PeerID(hexData: request.packet.recipientID),
+                          self.isVouchAllowed(naming: fingerprints, to: recipient) else {
+                        endUntrackedScanPauseIfNeeded()
+                        return
+                    }
                 }
                 let fragmentPacket = fragments[index]
                 if request.packet.type != MessageType.requestSync.rawValue,

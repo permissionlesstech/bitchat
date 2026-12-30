@@ -92,7 +92,11 @@ through `BLELinkLayerDelegate` into [BLEMeshEngine.emitLinkEvent](../bitchat/Ser
 - **Sends.** The engine checks eligibility in
   `notifyOrEnqueueIfAccepted` and `writeOrEnqueueIfAccepted`, or emits
   `BLELinkEffect.writePeripheral` / `BLELinkEffect.notifyCentrals` for
-  physical execution on `BLELinkLayer`'s `bleQueue`.
+  physical execution on `BLELinkLayer`'s `bleQueue`. Each of the four takes
+  a `BLEOutboundCondition` from the engine, or nil. `BLELinkLayer` asks it
+  on `bleQueue` in the turn that gives the bytes to CoreBluetooth, at the
+  first attempt and again when a backpressure buffer is drained, and drops
+  the bytes when it no longer holds. A condition must not call `onEngine`.
 - **Disconnects.** `BLELinkLayer` retires the physical link first and emits
   a lifecycle `BLELinkEvent`. `BLEMeshEngine.handleLinkEvent(_:)` retires its
   identity on the engine and checks for surviving links. A binding can briefly

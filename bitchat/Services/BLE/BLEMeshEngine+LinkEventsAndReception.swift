@@ -243,7 +243,8 @@ extension BLEMeshEngine {
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
         priority: BLEOutboundWritePriority,
-        requiredAuthenticatedPeer: PeerID?
+        requiredAuthenticatedPeer: PeerID?,
+        onlyIf: BLEOutboundCondition?
     ) -> Bool {
         let uuid = peripheral.identifier.uuidString
         if let peerID = requiredAuthenticatedPeer {
@@ -257,7 +258,8 @@ extension BLEMeshEngine {
             data,
             to: peripheral,
             characteristic: characteristic,
-            priority: priority
+            priority: priority,
+            onlyIf: onlyIf
         )
     }
 

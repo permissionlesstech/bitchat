@@ -553,9 +553,35 @@ extension BLEMeshEngine {
     /// blocked, or no longer verifies, the recipient or a contact in the
     /// list. A list can wait long for its handshake, and then for a link.
     func isVouchAllowed(naming fingerprints: [String], to peerID: PeerID) -> Bool {
-        guard VouchSettings.isEnabled(), !isMeshPeerBlocked(peerID) else { return false }
+        areVouchFingerprintsAllowed(fingerprints) && !isMeshPeerBlocked(peerID)
+    }
+
+    /// The part of the rule that reads only the settings and the identity
+    /// store. Both give the new answer as soon as the call that made a change
+    /// returns, and neither waits for the engine or for the Noise service.
+    private func areVouchFingerprintsAllowed(_ fingerprints: [String]) -> Bool {
+        guard VouchSettings.isEnabled() else { return false }
         return fingerprints.allSatisfy {
             identityManager.isVerified(fingerprint: $0) && !identityManager.isBlocked(fingerprint: $0)
+        }
+    }
+
+    /// What goes to the link layer with the bytes of a vouch, or of one of
+    /// its fragments. A link can be busy, and the bytes then wait there for
+    /// Bluetooth, so the link layer asks this in the turn that gives them to
+    /// CoreBluetooth. Nil for a packet that carries no vouch.
+    ///
+    /// It runs on `bleQueue`, which must not wait for the engine or for the
+    /// Noise service. So it is `isVouchAllowed` with one difference: the
+    /// recipient's Noise key is the one the vouch was encrypted for, the
+    /// first fingerprint, not the key of the session at that moment.
+    func vouchCondition(naming fingerprints: [String]?, in packet: BitchatPacket) -> BLEOutboundCondition? {
+        guard let fingerprints else { return nil }
+        let recipient = PeerID(hexData: packet.recipientID)?.toShort()
+        return { [weak self] in
+            guard let self, let recipient else { return false }
+            return self.areVouchFingerprintsAllowed(fingerprints)
+                && !self.isMeshPeerBlockedWithoutSession(recipient)
         }
     }
 

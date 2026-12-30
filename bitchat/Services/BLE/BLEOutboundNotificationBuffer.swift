@@ -3,6 +3,7 @@ import Foundation
 struct BLEPendingNotification<Target> {
     let data: Data
     let targets: [Target]?
+    var onlyIf: BLEOutboundCondition? = nil
 }
 
 struct BLEOutboundNotificationBuffer<Target> {
@@ -62,12 +63,17 @@ struct BLEOutboundNotificationBuffer<Target> {
         overflowHead = 0
     }
 
-    mutating func enqueue(data: Data, targets: [Target]?, capCount: Int) -> EnqueueResult {
+    mutating func enqueue(
+        data: Data,
+        targets: [Target]?,
+        capCount: Int,
+        onlyIf: BLEOutboundCondition? = nil
+    ) -> EnqueueResult {
         guard count < capCount else {
             return .full(count: count)
         }
 
-        notifications.append(BLEPendingNotification(data: data, targets: targets))
+        notifications.append(BLEPendingNotification(data: data, targets: targets, onlyIf: onlyIf))
         return .enqueued(count: count)
     }
 
@@ -79,7 +85,8 @@ struct BLEOutboundNotificationBuffer<Target> {
         targets: [Target]?,
         expiresAt: Date,
         maxOverflowCount: Int,
-        now: Date = Date()
+        now: Date = Date(),
+        onlyIf: BLEOutboundCondition? = nil
     ) -> Bool {
         pruneExpiredOverflow(now: now)
         guard overflowCount < maxOverflowCount else {
@@ -87,7 +94,7 @@ struct BLEOutboundNotificationBuffer<Target> {
         }
         overflow.append(
             OverflowNotification(
-                notification: BLEPendingNotification(data: data, targets: targets),
+                notification: BLEPendingNotification(data: data, targets: targets, onlyIf: onlyIf),
                 expiresAt: expiresAt
             )
         )
@@ -118,15 +125,19 @@ struct BLEOutboundNotificationBuffer<Target> {
     }
 
     /// Pops and delivers pending notifications from `head` in O(sent) without
-    /// copying/prepending the unsent tail when CoreBluetooth backpressures.
+    /// copying/prepending the unsent tail when CoreBluetooth backpressures. A
+    /// notification whose condition no longer holds is dropped and never
+    /// offered to `send`.
     @discardableResult
     mutating func drain(while send: (BLEPendingNotification<Target>) -> Bool) -> Int {
         var sent = 0
         while head < notifications.count {
             let item = notifications[head]
-            guard send(item) else { break }
+            if item.onlyIf?() != false {
+                guard send(item) else { break }
+                sent &+= 1
+            }
             head &+= 1
-            sent &+= 1
         }
         compactIfNeeded()
         return sent
@@ -158,7 +169,11 @@ struct BLEOutboundNotificationBuffer<Target> {
                 guard let targets = notification.targets else { return notification }
                 let remaining = targets.filter { !matches($0) }
                 guard !remaining.isEmpty else { return nil }
-                return BLEPendingNotification(data: notification.data, targets: remaining)
+                return BLEPendingNotification(
+                    data: notification.data,
+                    targets: remaining,
+                    onlyIf: notification.onlyIf
+                )
             }
             head = 0
         }
@@ -168,7 +183,11 @@ struct BLEOutboundNotificationBuffer<Target> {
                 let remaining = targets.filter { !matches($0) }
                 guard !remaining.isEmpty else { return nil }
                 return OverflowNotification(
-                    notification: BLEPendingNotification(data: entry.notification.data, targets: remaining),
+                    notification: BLEPendingNotification(
+                        data: entry.notification.data,
+                        targets: remaining,
+                        onlyIf: entry.notification.onlyIf
+                    ),
                     expiresAt: entry.expiresAt
                 )
             }

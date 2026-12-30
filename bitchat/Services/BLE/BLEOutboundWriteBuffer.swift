@@ -22,6 +22,7 @@ struct BLEOutboundWritePriority: Comparable {
 struct BLEPendingWrite {
     let priority: BLEOutboundWritePriority
     let data: Data
+    var onlyIf: BLEOutboundCondition? = nil
 }
 
 struct BLEOutboundWriteBuffer {
@@ -67,13 +68,15 @@ struct BLEOutboundWriteBuffer {
         data: Data,
         for peripheralID: String,
         priority: BLEOutboundWritePriority,
-        capBytes: Int
+        capBytes: Int,
+        onlyIf: BLEOutboundCondition? = nil
     ) -> EnqueueResult {
         enqueueReportingAcceptance(
             data: data,
             for: peripheralID,
             priority: priority,
-            capBytes: capBytes
+            capBytes: capBytes,
+            onlyIf: onlyIf
         ).result
     }
 
@@ -84,7 +87,8 @@ struct BLEOutboundWriteBuffer {
         data: Data,
         for peripheralID: String,
         priority: BLEOutboundWritePriority,
-        capBytes: Int
+        capBytes: Int,
+        onlyIf: BLEOutboundCondition? = nil
     ) -> (result: EnqueueResult, accepted: Bool) {
         guard data.count <= capBytes else {
             return (.oversized(bytes: data.count), false)
@@ -92,7 +96,7 @@ struct BLEOutboundWriteBuffer {
 
         // Pop before mutating so `entry.items` stays uniquely referenced (no COW copy).
         var entry = queuesByPeripheralID.removeValue(forKey: peripheralID) ?? PeripheralWriteQueue()
-        let item = BLEPendingWrite(priority: priority, data: data)
+        let item = BLEPendingWrite(priority: priority, data: data, onlyIf: onlyIf)
 
         // Fast path: append when empty or priority >= tail (common case for fragment trains).
         let insertIndex: Int
@@ -133,7 +137,8 @@ struct BLEOutboundWriteBuffer {
     }
 
     /// Drains pending writes in place from `head` in O(sent) without removing
-    /// and re-prepending unsent items under backpressure.
+    /// and re-prepending unsent items under backpressure. A write whose
+    /// condition no longer holds is dropped and never offered to `send`.
     @discardableResult
     mutating func drain(for peripheralID: String, while send: (BLEPendingWrite) -> Bool) -> Int {
         guard var entry = queuesByPeripheralID.removeValue(forKey: peripheralID) else {
@@ -142,10 +147,12 @@ struct BLEOutboundWriteBuffer {
         var sent = 0
         while entry.head < entry.items.count {
             let item = entry.items[entry.head]
-            guard send(item) else { break }
+            if item.onlyIf?() != false {
+                guard send(item) else { break }
+                sent &+= 1
+            }
             entry.totalBytes -= item.data.count
             entry.head &+= 1
-            sent &+= 1
         }
         if !entry.isEmpty {
             entry.compactIfNeeded()
