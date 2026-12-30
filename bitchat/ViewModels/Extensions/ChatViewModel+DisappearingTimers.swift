@@ -353,6 +353,10 @@ extension ChatViewModel {
                 threads.insert(NotificationService.groupThreadID(for: peerID))
             } else {
                 threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: peerID)))
+                // A location chat has no other thread. The threads below are
+                // those of an account chat, which is another conversation even
+                // with the same sender, and every push alert is an account chat's.
+                if peerID.isGeoDM, geoDMGeohashByPeerID[peerID] != nil { continue }
                 // The push extension groups a favorite's alerts under the full Noise key.
                 let favorite = favoriteRelationship(forPeerID: peerID)
                 if let favorite {

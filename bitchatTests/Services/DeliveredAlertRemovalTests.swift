@@ -35,6 +35,11 @@ struct DeliveredAlertRemovalTests {
                 .map(\.deliveredBefore)
         }
 
+        /// The threads that the last timer pass removes alerts from.
+        var latestPastTimerThreads: Set<String> {
+            (pastTimers.last ?? []).reduce(into: Set<String>()) { $0.formUnion($1.threadIdentifiers) }
+        }
+
         func makeService(postGeneration: NotificationPostGeneration = NotificationPostGeneration()) -> NotificationService {
             var dependencies = NotificationService.Dependencies.noop
             dependencies.removeAllDelivered = { self.allDelivered += 1 }
@@ -420,6 +425,67 @@ struct DeliveredAlertRemovalTests {
         let expiries = [NotificationService.DeliveredAlertExpiry(threadIdentifiers: ownThreads, deliveredBefore: cutoff)]
         #expect(Self.timerRemoves(alert, deliveredAt: cutoff.addingTimeInterval(-1), expiries: expiries, accountKey: account.privateKey))
         #expect(!Self.timerRemoves(alert, deliveredAt: cutoff.addingTimeInterval(1), expiries: expiries, accountKey: account.privateKey))
+    }
+
+    /// One sender can have a chat in a location channel and an account chat
+    /// with the user. They are two conversations. A push alert is always the
+    /// account chat's: the gateway and the extension have the account key only.
+    @Test("Clearing a location chat or the account chat of one sender leaves the alerts of the other")
+    func locationChatAndAccountChatOfOneSenderKeepTheirOwnAlerts() throws {
+        let harness = makeHarness()
+        defer { harness.cleanUp() }
+        let viewModel = harness.viewModel
+        let removals = harness.removals
+        let sender = try NostrIdentity.generate()
+        let me = try NostrIdentity.generate()
+        let geohash = "u4pruydq"
+        let location = PeerID(nostr_: sender.publicKeyHex, geohash: geohash)
+        let account = PeerID(nostr_: sender.publicKeyHex)
+        viewModel.registerNostrKeyMapping(sender.publicKeyHex, for: location, syncRoutes: false)
+        viewModel.registerGeoDMGeohash(geohash, for: location, syncRoutes: false)
+        viewModel.registerNostrKeyMapping(sender.publicKeyHex, for: account, syncRoutes: false)
+
+        // The alerts of the account chat: a push alert with previews hidden,
+        // one with previews shown, and one that the app posted itself.
+        let hiddenPush = try Self.redactedPushAlert(from: sender, to: me)
+        let shownPush = UNMutableNotificationContent()
+        shownPush.threadIdentifier = NotificationService.directThreadID(for: account.id)
+        let accountLocal = UNMutableNotificationContent()
+        accountLocal.threadIdentifier = NotificationService.redactedPrivateThreadID
+        accountLocal.userInfo = ["peerID": account.id]
+        // A location message never arrives by push, so the app posts its alert.
+        let locationLocal = UNMutableNotificationContent()
+        locationLocal.threadIdentifier = NotificationService.redactedPrivateThreadID
+        locationLocal.userInfo = ["peerID": location.id]
+
+        func removes(_ alert: UNNotificationContent, _ threads: Set<String>) -> Bool {
+            Self.clearRemoves(alert, threads: threads, accountKey: me.privateKey)
+        }
+
+        let accountCleared = viewModel.notificationThreadIdentifiers(forConversations: [account])
+        #expect(removes(hiddenPush, accountCleared))
+        #expect(removes(shownPush, accountCleared))
+        #expect(removes(accountLocal, accountCleared))
+        #expect(!removes(locationLocal, accountCleared))
+
+        // Every way to clear the location chat.
+        var locationCleared = [("open", viewModel.notificationThreadIdentifiers(forConversations: [location]))]
+        viewModel.encryptedHistoryStore.setTimer(.hours24, for: location)
+        viewModel.pruneAllExpiredPrivateMessages()
+        locationCleared.append(("timer pass", removals.latestPastTimerThreads))
+        removals.threads.removeAll()
+        viewModel.setDisappearingTimer(.ephemeral, for: location)
+        locationCleared.append(("RAM-only", removals.removedThreads))
+        removals.threads.removeAll()
+        viewModel.deleteInboxConversation(peerID: location, pinKey: location.id, isGroup: false)
+        locationCleared.append(("delete", removals.removedThreads))
+
+        for (clear, threads) in locationCleared {
+            #expect(removes(locationLocal, threads), "\(clear)")
+            #expect(!removes(hiddenPush, threads), "\(clear)")
+            #expect(!removes(shownPush, threads), "\(clear)")
+            #expect(!removes(accountLocal, threads), "\(clear)")
+        }
     }
 
     @Test("A post that is taken back leaves a newer alert with the same identifier", arguments: [false, true])
