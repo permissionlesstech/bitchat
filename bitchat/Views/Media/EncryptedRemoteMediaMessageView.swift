@@ -120,14 +120,9 @@ struct EncryptedRemoteMediaMessageView: View {
                   let group = model.group(for: peer) else {
                 return false
             }
-            if group.creatorFingerprint == model.myNoiseFingerprint
-                || model.groupStore.isLocallyParticipated(groupID: group.groupID) {
-                return true
+            return model.groupStore.hasLocalConsent(groupID: group.groupID) { inviter in
+                viewServices.favoritesPersistenceService.favorite(forFingerprint: inviter)?.relationship.isFavorite == true
             }
-            if viewServices.favoritesPersistenceService.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
-                return true
-            }
-            return false
         }
         if let noiseKey = peer.noiseKey,
            viewServices.favoritesPersistenceService.isFavorite(noiseKey) {

@@ -59,6 +59,8 @@ enum NoiseSecurityConstants {
     // After unauthenticated responder rollback, reject another attempt long
     // enough that paced message 1 traffic cannot keep outbound paused. A
     // legitimate peer converges through the one manager-owned local retry.
+    // A retry that gets no answer waits the same time before it is tried
+    // again, because the peer may have been in this cooldown itself.
     static let ordinaryReconnectRollbackCooldown: TimeInterval = 60
     
     // Session timeout - sessions older than this should be renegotiated

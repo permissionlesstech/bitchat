@@ -190,7 +190,7 @@ extension BLEMeshEngine {
 
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
 
-        // Per-link limits for the specific peer (single bleQueue.sync hop)
+        // Per-link limits for the specific peer (non-blocking lock-backed snapshot)
         let directLinks = snapshotDirectLinks(for: linkTargetPeerID)
         let directPeripheralState = directLinks.peripheralState
         let recipientCentral = directLinks.central
