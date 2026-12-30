@@ -431,6 +431,17 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
     func getPeer(by peerID: PeerID) -> BitchatPeer? {
         return peerIndex[peerID]
     }
+
+    func hasInboxContact(for noiseKey: Data, includeRoutes: Bool) -> Bool {
+        let favorite = favoritesService.getFavoriteStatus(for: noiseKey)
+        let route = nostrPeerRouteStore?.routes[noiseKey]
+        guard favorite?.isFavorite == true || (includeRoutes && route != nil) else { return false }
+        return !isContactBlocked(
+            fingerprint: cachedFingerprint(forNoiseKey: noiseKey),
+            favorite: favorite,
+            contactRoute: route
+        )
+    }
     
     /// Get peer ID for nickname.
     ///

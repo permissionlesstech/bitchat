@@ -48,7 +48,10 @@ private final class MockChatPeerListContext: ChatPeerListContext {
     }
 
     // Peers & sessions
-    var unifiedPeers: [BitchatPeer] = []
+    let isStealthMode = false
+    var unifiedPeersByID: [PeerID: BitchatPeer] = [:]
+    func unifiedPeer(for peerID: PeerID) -> BitchatPeer? { unifiedPeersByID[peerID] }
+    func hasInboxContact(for _: Data, includeRoutes _: Bool) -> Bool { false }
     var connectedMeshPeers: Set<PeerID> = []
     var reachableMeshPeers: Set<PeerID> = []
     var activeMeshPeerCountValue = 0
@@ -156,13 +159,11 @@ struct ChatPeerListCoordinatorContextTests {
         let geoDMWithoutMessages = PeerID(str: "nostr_" + String(repeating: "cd", count: 8))
         let noiseKeyWithMessages = PeerID(str: String(repeating: "ef", count: 32))
 
-        context.unifiedPeers = [
-            BitchatPeer(
-                peerID: currentPeer,
-                noisePublicKey: Data(repeating: 0x01, count: 32),
-                nickname: "alice"
-            )
-        ]
+        context.unifiedPeersByID[currentPeer] = BitchatPeer(
+            peerID: currentPeer,
+            noisePublicKey: Data(repeating: 0x01, count: 32),
+            nickname: "alice"
+        )
         context.unreadPrivateMessages = [
             currentPeer,
             staleShortPeer,

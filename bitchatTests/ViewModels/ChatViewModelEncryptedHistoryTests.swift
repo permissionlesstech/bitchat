@@ -2858,6 +2858,206 @@ struct ChatViewModelEncryptedHistoryTests {
         asyncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
         #expect(try Data(contentsOf: fileURL) == corruptJSONSealed)
     }
+
+    private func makeDirectMessage(_ id: String, timestamp: Date, senderPeerID: PeerID) -> BitchatMessage {
+        BitchatMessage(id: id, sender: "Peer", content: id, timestamp: timestamp, isRelay: false, isPrivate: true, senderPeerID: senderPeerID)
+    }
+
+    @Test("Mark read clears authenticated aliases while keeping location GeoDMs and groups isolated")
+    func setInboxConversationUnreadMarkReadClearsAliasesWhileIsolatingGeoDMAndGroup() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
+            let aliceGeoDM = PeerID(nostr_: aliceNostr.publicKeyHex, geohash: "9q8yy")
+            let groupPeer = PeerID(str: "group_1122334455667788")
+            defer {
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: aliceFP)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            vm.nostrPeerRouteStore.upsert(noisePublicKey: aliceKey, nostrPubkey: aliceNostr.publicKeyHex, nickname: "Alice")
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceGeoDM)
+            vm.registerGeoDMGeohash("9q8yy", for: aliceGeoDM)
+            vm.markPrivateChatUnread(aliceShort)
+            vm.markPrivateChatUnread(aliceAccount)
+            vm.markPrivateChatUnread(aliceGeoDM)
+            vm.markPrivateChatUnread(groupPeer)
+            #expect(vm.hasUnreadMessages(for: aliceStable))
+
+            vm.setInboxConversationUnread(false, for: aliceStable, pinKey: aliceFP)
+            #expect(!vm.hasUnreadMessages(for: aliceStable))
+            #expect(!vm.unreadPrivateMessages.contains(aliceShort))
+            #expect(!vm.unreadPrivateMessages.contains(aliceAccount))
+            #expect(vm.unreadPrivateMessages.contains(aliceGeoDM))
+            #expect(vm.unreadPrivateMessages.contains(groupPeer))
+        }
+    }
+
+    @Test("Mark unread on empty stable row selects timed short thread with unordered live and expired history")
+    func setInboxConversationUnreadUnorderedLiveAndExpiredRetainsTimedShortThread() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: aliceKey)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: aliceKey, peerNickname: "Alice"))
+            vm.unifiedPeerService.refreshPeers()
+
+            let now = Date()
+            let expired = now.addingTimeInterval(-25 * 60 * 60)
+            _ = vm.conversations.append(makeDirectMessage("m1", timestamp: expired.addingTimeInterval(-60), senderPeerID: aliceShort), to: .directPeer(aliceShort))
+            _ = vm.conversations.append(makeDirectMessage("m2", timestamp: expired, senderPeerID: aliceShort), to: .directPeer(aliceShort))
+            vm.conversations.upsertByID(makeDirectMessage("m1", timestamp: now, senderPeerID: aliceShort), in: .directPeer(aliceShort))
+            vm.encryptedHistoryStore.setTimer(.hours24, for: aliceShort)
+
+            let messages = vm.privateMessages(for: aliceShort)
+            #expect(messages.map(\.id) == ["m1", "m2"])
+            #expect(messages.count == 2 && messages[0].timestamp == now && messages[1].timestamp == expired)
+
+            vm.setInboxConversationUnread(true, for: aliceStable, pinKey: aliceKey.sha256Fingerprint())
+            #expect(vm.unreadPrivateMessages == [aliceShort])
+            #expect(vm.hasUnreadMessages(for: aliceStable))
+            let snapshot = try #require(vm.encryptedHistoryStore.load(now: now))
+            #expect(snapshot.unreadPeerIDs == [aliceShort.id])
+        }
+    }
+
+    @Test("Mark unread skips expired-only alias for live account history and preserves ephemeral RAM-only behavior")
+    func setInboxConversationUnreadSkipsExpiredAliasAndPreservesEphemeralBehavior() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let bobKey = TestHelpers.generateRandomData(length: 32)
+            let bobStable = PeerID(hexData: bobKey)
+            let bobShort = PeerID(publicKey: bobKey)
+            let bobNostr = try NostrIdentity.generate()
+            let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
+            let carolKey = TestHelpers.generateRandomData(length: 32)
+            let carolStable = PeerID(hexData: carolKey)
+            let carolShort = PeerID(publicKey: carolKey)
+            let daveKey = TestHelpers.generateRandomData(length: 32)
+            let daveStable = PeerID(hexData: daveKey)
+            let daveShort = PeerID(publicKey: daveKey)
+            defer {
+                for key in [bobKey, carolKey, daveKey] {
+                    FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: key)
+                }
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNostrPublicKey: bobNostr.publicKeyHex, peerNickname: "Bob"))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: carolKey, peerNickname: "Carol"))
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: daveKey, peerNickname: "Dave"))
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
+            vm.unifiedPeerService.refreshPeers()
+
+            let now = Date()
+            let expired = now.addingTimeInterval(-25 * 60 * 60)
+            _ = vm.conversations.append(makeDirectMessage("b-exp", timestamp: expired, senderPeerID: bobShort), to: .directPeer(bobShort))
+            vm.encryptedHistoryStore.setTimer(.hours24, for: bobShort)
+            _ = vm.conversations.append(makeDirectMessage("b-live", timestamp: now, senderPeerID: bobAccount), to: .directPeer(bobAccount))
+            vm.encryptedHistoryStore.setTimer(.ephemeral, for: carolShort)
+            _ = vm.conversations.append(makeDirectMessage("c-ram", timestamp: now, senderPeerID: carolShort), to: .directPeer(carolShort))
+            vm.encryptedHistoryStore.setTimer(.ephemeral, for: daveStable)
+            _ = vm.conversations.append(makeDirectMessage("d-ram", timestamp: now, senderPeerID: daveStable), to: .directPeer(daveStable))
+            _ = vm.conversations.append(makeDirectMessage("d-mesh", timestamp: now, senderPeerID: daveShort), to: .directPeer(daveShort))
+
+            vm.setInboxConversationUnread(true, for: bobStable, pinKey: bobKey.sha256Fingerprint())
+            vm.setInboxConversationUnread(true, for: carolStable, pinKey: carolKey.sha256Fingerprint())
+            vm.setInboxConversationUnread(true, for: daveStable, pinKey: daveKey.sha256Fingerprint())
+
+            #expect(vm.unreadPrivateMessages == [bobAccount, carolShort, daveStable])
+            let snapshot = try #require(vm.encryptedHistoryStore.load(now: now))
+            #expect(snapshot.unreadPeerIDs == [bobAccount.id])
+        }
+    }
+
+    @Test("Empty stable unread follows live inbox eligibility", arguments: [false, true])
+    func cleanupStaleUnreadPeerIDsUsesLiveInboxContactsAndStealthMode(offline: Bool) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let transport = try #require(vm.meshService as? MockTransport)
+            let aliceKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceKey)
+            let aliceShort = PeerID(publicKey: aliceKey)
+            let aliceNostr = try NostrIdentity.generate()
+            let bobKey = TestHelpers.generateRandomData(length: 32)
+            let bobFP = bobKey.sha256Fingerprint()
+            let bobStable = PeerID(hexData: bobKey)
+            let bobShort = bobStable.toShort()
+            let isolatedCenter = NotificationCenter()
+            defer {
+                PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: isolatedCenter)
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: aliceFP)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // (a) Ordinary connected mesh peer and empty offline favorite short ID cleared; offline one-sided favorite kept.
+            #expect(FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: bobKey, peerNickname: "Bob"))
+            transport.connectedPeers = [aliceShort]
+            transport.peerFingerprints = [aliceShort: aliceFP]
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(peerID: aliceShort, nickname: "Alice", isConnected: true, noisePublicKey: aliceKey, lastSeen: Date())
+            ])
+            vm.unifiedPeerService.refreshPeers()
+            vm.setInboxConversationUnread(true, for: aliceShort, pinKey: aliceFP)
+            vm.markPrivateChatUnread(bobStable)
+            vm.markPrivateChatUnread(bobShort)
+            #expect(vm.unreadPrivateMessages == [aliceStable, bobStable, bobShort])
+            vm.peerListCoordinator.didUpdatePeerListSynchronously([aliceShort])
+            #expect(vm.unreadPrivateMessages == [bobStable])
+
+            // (b) Route contact unblocked via Nostr before peer index refresh still survives cleanup.
+            vm.nostrPeerRouteStore.upsert(noisePublicKey: aliceKey, nostrPubkey: aliceNostr.publicKeyHex, nickname: "Alice")
+            let peers: [PeerID]
+            let routeID: PeerID
+            if offline {
+                transport.connectedPeers = []
+                transport.peerFingerprints = [:]
+                transport.updatePeerSnapshots([])
+                peers = []
+                routeID = aliceStable
+            } else {
+                peers = [aliceShort]
+                routeID = aliceShort
+            }
+            vm.unifiedPeerService.refreshPeers()
+            #expect(vm.unifiedPeers.contains { $0.peerID == routeID && $0.hasDirectNostrRoute })
+            vm.setInboxConversationUnread(true, for: routeID, pinKey: aliceFP)
+            vm.identityManager.setNostrBlocked(aliceNostr.publicKeyHex, isBlocked: true)
+            vm.unifiedPeerService.refreshPeers()
+            #expect(!vm.unifiedPeers.contains { $0.peerID == routeID && $0.hasDirectNostrRoute })
+            vm.identityManager.setNostrBlocked(aliceNostr.publicKeyHex, isBlocked: false)
+            vm.peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            #expect(vm.unreadPrivateMessages == [aliceStable, bobStable])
+
+            // (c) Stealth hides Alice's route while keeping Bob's favorite.
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: isolatedCenter)
+            vm.peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            #expect(vm.unreadPrivateMessages == [bobStable])
+
+            // (d) Blocking Bob clears his empty stable unread ID immediately.
+            vm.identityManager.setBlocked(bobFP, isBlocked: true)
+            vm.peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            #expect(vm.unreadPrivateMessages.isEmpty)
+        }
+    }
 }
 
 private actor AsyncSignalGate {

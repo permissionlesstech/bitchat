@@ -60,24 +60,79 @@ extension ChatViewModel {
 
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {
         completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
-        let targetFingerprint = peerID.isGroup
-            ? nil
-            : (getFingerprint(for: peerID) ?? (pinKey != peerID.id ? pinKey : nil))
-        var targetPeerIDs: Set<PeerID> = [peerID]
-        if let targetFingerprint {
-            for (id, _) in conversations.conversationsByID {
-                guard case .direct(let handle) = id else { continue }
-                let candidate = handle.routingPeerID
-                if getFingerprint(for: candidate) == targetFingerprint {
-                    targetPeerIDs.insert(candidate)
-                }
-            }
-        }
-        for target in targetPeerIDs {
+        if peerID.isGroup {
             if unread {
-                markPrivateChatUnread(target)
+                markPrivateChatUnread(peerID)
             } else {
-                markPrivateChatRead(target)
+                markPrivateChatRead(peerID)
+            }
+        } else {
+            let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+            if unread {
+                // Flag a single conversation ID so the Chats unread badge stays at 1.
+                // Ignore expired-only threads awaiting cleanup, prefer persistable
+                // history over ephemeral-only threads, and fall back to the 64-hex
+                // Noise ID for an empty short-ID row so the badge survives disconnect.
+                let now = Date()
+                func threadState(_ candidate: PeerID) -> (persistable: Bool, ephemeral: Bool) {
+                    let messages = privateMessages(for: candidate)
+                    guard !messages.isEmpty else { return (false, false) }
+                    let timer = encryptedHistoryStore.timer(for: candidate)
+                    let candidates: [BitchatMessage]
+                    if let duration = timer.duration, duration > 0,
+                       let newest = messages.max(by: { $0.timestamp < $1.timestamp }) {
+                        candidates = [newest]
+                    } else {
+                        candidates = messages
+                    }
+                    let persistable = !EncryptedHistoryStore.filterMessages(candidates, timer: timer, now: now).isEmpty
+                    return (persistable, !persistable && timer == .ephemeral)
+                }
+                let own = threadState(peerID)
+                let targetPeerID: PeerID
+                if own.persistable || own.ephemeral {
+                    targetPeerID = peerID
+                } else {
+                    let candidates = [aliases.noiseKeyPeerID, aliases.noiseKeyPeerID?.toShort(), aliases.nostrPeerID]
+                    var firstEphemeral: PeerID?
+                    var selected: PeerID?
+                    for case let candidate? in candidates where candidate != peerID {
+                        let state = threadState(candidate)
+                        if state.persistable {
+                            selected = candidate
+                            break
+                        }
+                        if firstEphemeral == nil, state.ephemeral {
+                            firstEphemeral = candidate
+                        }
+                    }
+                    targetPeerID = selected
+                        ?? firstEphemeral
+                        ?? (peerID.prefix == .empty && peerID.isShort ? aliases.noiseKeyPeerID : nil)
+                        ?? peerID
+                }
+                markPrivateChatUnread(targetPeerID)
+            } else {
+                var targetPeerIDs: Set<PeerID> = [peerID]
+                if let noiseKeyPeerID = aliases.noiseKeyPeerID {
+                    targetPeerIDs.insert(noiseKeyPeerID)
+                    targetPeerIDs.insert(noiseKeyPeerID.toShort())
+                }
+                if let nostrPeerID = aliases.nostrPeerID {
+                    targetPeerIDs.insert(nostrPeerID)
+                }
+                if let targetFingerprint = getFingerprint(for: peerID) ?? (pinKey != peerID.id ? pinKey : nil) {
+                    for (id, _) in conversations.conversationsByID {
+                        guard case .direct(let handle) = id else { continue }
+                        let candidate = handle.routingPeerID
+                        if getFingerprint(for: candidate) == targetFingerprint {
+                            targetPeerIDs.insert(candidate)
+                        }
+                    }
+                }
+                for target in targetPeerIDs {
+                    markPrivateChatRead(target)
+                }
             }
         }
         flushPersistedPrivateHistorySynchronously()

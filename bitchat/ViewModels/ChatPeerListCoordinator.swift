@@ -22,7 +22,9 @@ protocol ChatPeerListContext: AnyObject {
     func cleanupOldReadReceipts()
 
     // MARK: Peers & sessions
-    var unifiedPeers: [BitchatPeer] { get }
+    var isStealthMode: Bool { get }
+    func unifiedPeer(for peerID: PeerID) -> BitchatPeer?
+    func hasInboxContact(for noiseKey: Data, includeRoutes: Bool) -> Bool
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
     /// Number of mesh peers currently connected or reachable, from the
@@ -51,12 +53,16 @@ extension ChatPeerListContext {
 extension ChatViewModel: ChatPeerListContext {
     // `isConnected`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `hasTrackedPrivateChatSelection`, `updatePrivateChatPeerIfNeeded()`,
-    // `cleanupOldReadReceipts()`, `unifiedPeers`, `isPeerConnected(_:)`,
+    // `cleanupOldReadReceipts()`, `isStealthMode`, `unifiedPeer(for:)`, `isPeerConnected(_:)`,
     // `isPeerReachable(_:)`, `registerEphemeralSession(peerID:)`, and
     // `updateEncryptionStatusForPeers()` are shared requirements with the
     // other contexts or satisfied by existing `ChatViewModel` members. The
     // member below flattens the nested transport access into an intent-named
     // call.
+
+    func hasInboxContact(for noiseKey: Data, includeRoutes: Bool) -> Bool {
+        unifiedPeerService.hasInboxContact(for: noiseKey, includeRoutes: includeRoutes)
+    }
 
     func activeMeshPeerCount() -> Int {
         meshService
@@ -248,31 +254,28 @@ private extension ChatPeerListCoordinator {
     @MainActor
     func cleanupStaleUnreadPeerIDs() {
         guard let context else { return }
-        let currentPeerIDs = Set(context.unifiedPeers.map(\.peerID))
-        let staleIDs = context.unreadPrivateMessages.subtracting(currentPeerIDs)
+        var includeRoutes: Bool?
+        var removedCount = 0
 
-        guard !staleIDs.isEmpty else {
-            context.cleanupOldReadReceipts()
-            return
-        }
+        for id in context.unreadPrivateMessages where !id.isGroup {
+            let isStable = id.prefix == .empty && id.isNoiseKeyHex
+            if !isStable, context.unifiedPeer(for: id) != nil { continue }
+            guard context.privateMessages(for: id).isEmpty else { continue }
 
-        var idsToRemove: [PeerID] = []
-
-        for staleID in staleIDs {
-            if staleID.isGroup {
-                continue
+            if isStable, let key = id.noiseKey {
+                let allowRoutes = includeRoutes ?? !context.isStealthMode
+                includeRoutes = allowRoutes
+                if context.hasInboxContact(for: key, includeRoutes: allowRoutes) {
+                    continue
+                }
             }
 
-            if !context.privateMessages(for: staleID).isEmpty {
-                continue
-            }
-
-            idsToRemove.append(staleID)
-            context.markPrivateChatRead(staleID)
+            context.markPrivateChatRead(id)
+            removedCount += 1
         }
 
-        if !idsToRemove.isEmpty {
-            SecureLogger.debug("🧹 Cleaned up \(idsToRemove.count) stale unread peer IDs", category: .session)
+        if removedCount > 0 {
+            SecureLogger.debug("🧹 Cleaned up \(removedCount) stale unread peer IDs", category: .session)
         }
 
         context.cleanupOldReadReceipts()

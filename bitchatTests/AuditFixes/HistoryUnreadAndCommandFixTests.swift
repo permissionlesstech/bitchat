@@ -533,7 +533,9 @@ struct HistoryUnreadAndCommandFixTests {
             var privateChats: [PeerID: [BitchatMessage]] = [:]
             var unreadPrivateMessages: Set<PeerID> = []
             var hasTrackedPrivateChatSelection = false
-            var unifiedPeers: [BitchatPeer] = []
+            let isStealthMode = false
+            func unifiedPeer(for _: PeerID) -> BitchatPeer? { nil }
+            func hasInboxContact(for _: Data, includeRoutes _: Bool) -> Bool { false }
             func privateMessages(for peerID: PeerID) -> [BitchatMessage] { privateChats[peerID] ?? [] }
             func markPrivateChatRead(_ peerID: PeerID) { unreadPrivateMessages.remove(peerID) }
             func updatePrivateChatPeerIfNeeded() {}
