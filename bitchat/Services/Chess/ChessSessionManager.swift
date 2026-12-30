@@ -72,6 +72,7 @@ public final class ChessSessionManager {
         guard matches.count > Self.maxRetainedMatches else { return }
         let removable = matches.values
             .filter { $0.status == .declined || $0.status == .finished }
+            .filter { crossedResignOfferByGameID[$0.id] == nil && localDrawAcceptByGameID[$0.id] == nil }
             .sorted { $0.updatedAt < $1.updatedAt }
         var overflow = matches.count - Self.maxRetainedMatches
         for item in removable where overflow > 0 {

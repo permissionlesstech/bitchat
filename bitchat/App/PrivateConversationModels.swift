@@ -378,6 +378,7 @@ final class PrivateConversationModel {
         } ?? false
         let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
         if didIdentityChange {
+            ChessSessionManager.shared.resetAllData()
             chatViewModel.commandProcessor.invalidateInFlightPays()
             chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()

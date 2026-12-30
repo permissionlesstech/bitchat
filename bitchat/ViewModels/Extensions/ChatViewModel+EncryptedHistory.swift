@@ -229,6 +229,16 @@ extension ChatViewModel {
             guard !retained.isEmpty else { continue }
             let convID = ConversationID.directPeer(peerID)
             conversations.mergeRestoredPrivateMessages(retained, into: convID)
+            for message in retained where ChessWireMessage.isChessWireMessage(message.content) {
+                if message.senderPeerID != meshService.myPeerID {
+                    ChessSessionManager.shared.handleIncomingMessage(
+                        message.content,
+                        messageID: message.id,
+                        fromPeer: peerID.id,
+                        senderName: message.sender
+                    )
+                }
+            }
             if unreadSet.contains(rawPeerID) {
                 restoredUnreadPeers.insert(peerID)
                 if let firstUnreadID = snapshot.firstUnreadMessageIDByPeerID[rawPeerID] {
