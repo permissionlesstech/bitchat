@@ -409,6 +409,242 @@ struct ChatViewModelFriendInviteTests {
         }
     }
 
+    // MARK: - Held notices and a restored identity
+
+    /// Puts identity keys in the device's keychain, where a restore looks for
+    /// the identity it replaces. The mock transport keeps its own keys, so
+    /// these stand for the identity that the device runs with.
+    private func storeIdentityKeys(on device: Device) -> (noise: Data, signing: Data) {
+        let noise = Curve25519.KeyAgreement.PrivateKey().rawRepresentation
+        let signing = Curve25519.Signing.PrivateKey().rawRepresentation
+        #expect(device.keychain.saveIdentityKey(noise, forKey: "noiseStaticKey"))
+        #expect(device.keychain.saveIdentityKey(signing, forKey: "ed25519SigningKey"))
+        return (noise, signing)
+    }
+
+    /// The model whose reload the app runs right after a restore.
+    private func makeConversationModel(for vm: ChatViewModel, on device: Device) -> PrivateConversationModel {
+        PrivateConversationModel(
+            chatViewModel: vm,
+            conversations: vm.conversations,
+            nostrIdentityBridge: device.idBridge,
+            hasLinkedDevicesProvider: { false }
+        )
+    }
+
+    /// Starts the app on `peer` and delivers its signed favorite notice to
+    /// `device`. Returns the peer's Nostr identity.
+    private func receiveFavoriteNotice(
+        from peer: Device,
+        on device: Device,
+        vm: ChatViewModel,
+        identities: SecureIdentityStateManager,
+        overMesh: Bool
+    ) async throws -> NostrIdentity {
+        let (peerVM, _) = launch(peer)
+        let notice = try #require(peerVM.buildMyFriendInvite())
+        let peerNostr = try #require(try peer.idBridge.getCurrentNostrIdentity())
+        if overMesh {
+            connect(peer, to: device, identities: identities)
+            deliverOverMesh(notice, to: vm)
+        } else {
+            try await deliverOverNostr(notice, from: peerNostr, to: vm)
+        }
+        return peerNostr
+    }
+
+    /// A contact as a backup lists it when the user added the person, for
+    /// example through a crew invite, and the person has not favorited the
+    /// user.
+    private func oneSidedContact(
+        _ peer: Device,
+        nostr: NostrIdentity
+    ) -> FavoritesPersistenceService.FavoriteRelationship {
+        .init(
+            peerNoisePublicKey: peer.noiseKey,
+            peerNostrPublicKey: nostr.npub,
+            peerNickname: peer.nickname,
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+    }
+
+    @Test(
+        "A favorite notice held in Stealth Mode is never applied to a contact of an identity restored later",
+        arguments: [true, false], [true, false]
+    )
+    func heldNoticeIsNotAppliedToAContactOfARestoredIdentity(
+        overMesh: Bool,
+        userAddsBeforeReload: Bool
+    ) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let listed = Device(nickname: "Listed", mode: .everyday)
+            let unlisted = Device(nickname: "Unlisted", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            let previousDrafts = ComposerDraftStore.replaceAllForTesting()
+            defer {
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: listed.noiseKey)
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: unlisted.noiseKey)
+                // The reload of a replaced identity resets these for the whole process.
+                _ = ComposerDraftStore.replaceAllForTesting(previousDrafts)
+                InboxPinnedChats.clear()
+                InboxMutedChats.clear()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+            _ = storeIdentityKeys(on: device)
+            let (vm, identities) = launch(device)
+            let model = makeConversationModel(for: vm, on: device)
+            // A notice from Nostr is handled in the same turn once these have loaded.
+            #expect(await vm.waitForNostrBindingStores())
+
+            // Two people favorite the identity that the device has now.
+            let listedNostr = try await receiveFavoriteNotice(
+                from: listed, on: device, vm: vm, identities: identities, overMesh: overMesh
+            )
+            let unlistedNostr = try await receiveFavoriteNotice(
+                from: unlisted, on: device, vm: vm, identities: identities, overMesh: overMesh
+            )
+            #expect(favorites.getFavoriteStatus(for: listed.noiseKey) == nil)
+            #expect(favorites.getFavoriteStatus(for: unlisted.noiseKey) == nil)
+            #expect(
+                vm.privateConversationCoordinator.heldFavoriteNotices.map(\.noiseKey)
+                    == [listed.noiseKey, unlisted.noiseKey]
+            )
+
+            /// Neither person favorited the restored identity.
+            @MainActor func expectNoConsentFromBefore(_ step: Comment) throws {
+                let contact = try #require(favorites.getFavoriteStatus(for: listed.noiseKey), step)
+                #expect(contact.isFavorite, step)
+                #expect(!contact.theyFavoritedUs, step)
+                #expect(favorites.getFavoriteStatus(for: unlisted.noiseKey)?.theyFavoritedUs != true, step)
+                #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: listed.noiseKey) == nil, step)
+                #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: unlisted.noiseKey) == nil, step)
+                #expect(vm.privateConversationCoordinator.heldFavoriteNotices.isEmpty, step)
+            }
+            /// The user adds the second person too, as a crew link does.
+            @MainActor func userAddsTheUnlistedPerson() throws {
+                #expect(favorites.addFavorite(
+                    peerNoisePublicKey: unlisted.noiseKey,
+                    peerNostrPublicKey: unlistedNostr.npub,
+                    peerNickname: unlisted.nickname
+                ))
+                #expect(favorites.getFavoriteStatus(for: unlisted.noiseKey)?.isFavorite == true)
+            }
+
+            // The user restores another identity. Its backup lists the first
+            // person as a contact that the user added.
+            var didReplaceIdentity = false
+            let previousNostrIdentity = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "Restored",
+                    noiseStaticPrivateKey: Curve25519.KeyAgreement.PrivateKey().rawRepresentation,
+                    ed25519SigningPrivateKey: Curve25519.Signing.PrivateKey().rawRepresentation,
+                    nostrPrivateKey: try NostrIdentity.generate().privateKey,
+                    favorites: [oneSidedContact(listed, nostr: listedNostr)]
+                ),
+                keychain: device.keychain,
+                idBridge: device.idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore,
+                onDidReplaceIdentity: { didReplaceIdentity = $0 }
+            )
+            #expect(didReplaceIdentity)
+            try expectNoConsentFromBefore("after the restore")
+
+            // A favorites notification that reaches the app late.
+            NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+            try expectNoConsentFromBefore("after a late favorites notification")
+
+            if userAddsBeforeReload {
+                try userAddsTheUnlistedPerson()
+                try expectNoConsentFromBefore("after the user added a contact before the reload")
+            }
+            model.reloadIdentityAfterRestore(
+                previousNostrIdentity: previousNostrIdentity,
+                didReplaceIdentity: didReplaceIdentity
+            )
+            try expectNoConsentFromBefore("after the app reloaded the identity")
+
+            if !userAddsBeforeReload {
+                try userAddsTheUnlistedPerson()
+                try expectNoConsentFromBefore("after the user added a contact")
+            }
+        }
+    }
+
+    @Test("A favorite notice held in Stealth Mode still counts after a backup of the same identity is restored")
+    func heldNoticeStillCountsAfterTheSameIdentityIsRestored() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let listed = Device(nickname: "Listed", mode: .everyday)
+            let unlisted = Device(nickname: "Unlisted", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer {
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: listed.noiseKey)
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: unlisted.noiseKey)
+            }
+            let keys = storeIdentityKeys(on: device)
+            let (vm, identities) = launch(device)
+            let model = makeConversationModel(for: vm, on: device)
+            let ownNostr = try #require(try device.idBridge.getCurrentNostrIdentity())
+            // A notice from Nostr is handled in the same turn once these have loaded.
+            #expect(await vm.waitForNostrBindingStores())
+
+            // One notice comes over Nostr and one over the mesh.
+            let listedNostr = try await receiveFavoriteNotice(
+                from: listed, on: device, vm: vm, identities: identities, overMesh: false
+            )
+            _ = try await receiveFavoriteNotice(
+                from: unlisted, on: device, vm: vm, identities: identities, overMesh: true
+            )
+            #expect(
+                vm.privateConversationCoordinator.heldFavoriteNotices.map(\.noiseKey)
+                    == [listed.noiseKey, unlisted.noiseKey]
+            )
+
+            // The user restores a backup of the identity that the device has.
+            var didReplaceIdentity = true
+            let previousNostrIdentity = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: device.nickname,
+                    noiseStaticPrivateKey: keys.noise,
+                    ed25519SigningPrivateKey: keys.signing,
+                    nostrPrivateKey: ownNostr.privateKey,
+                    nostrDeviceSeed: device.idBridge.exportDeviceSeedIfPresent(),
+                    favorites: [oneSidedContact(listed, nostr: listedNostr)]
+                ),
+                keychain: device.keychain,
+                idBridge: device.idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore,
+                onDidReplaceIdentity: { didReplaceIdentity = $0 }
+            )
+            #expect(!didReplaceIdentity)
+            model.reloadIdentityAfterRestore(
+                previousNostrIdentity: previousNostrIdentity,
+                didReplaceIdentity: didReplaceIdentity
+            )
+
+            // The backup lists the first person as the user's contact, and
+            // that person favorited this identity.
+            let listedContact = try #require(favorites.getFavoriteStatus(for: listed.noiseKey))
+            #expect(listedContact.isMutual)
+            #expect(listedContact.peerNostrPublicKey == listedNostr.npub)
+
+            // The other notice waits until the user adds its sender.
+            #expect(vm.privateConversationCoordinator.heldFavoriteNotices.map(\.noiseKey) == [unlisted.noiseKey])
+            #expect(favorites.addFavorite(peerNoisePublicKey: unlisted.noiseKey, peerNickname: unlisted.nickname))
+            #expect(favorites.getFavoriteStatus(for: unlisted.noiseKey)?.isMutual == true)
+            #expect(vm.privateConversationCoordinator.heldFavoriteNotices.isEmpty)
+        }
+    }
+
     @Test("Direct Nostr media, group, and friend-invite egress helpers honor injected nostrActivationAllowed and queue offline invite acceptance")
     func directNostrEgressAndFriendInviteRespectActivationGates() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
