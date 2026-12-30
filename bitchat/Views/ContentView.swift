@@ -185,6 +185,7 @@ struct ContentView: View {
                 appChromeModel.setLocalMediaWipePreparation({ [weak voiceRecordingVM] in
                     Self.prepareForLocalMediaWipe(voiceRecordingVM: voiceRecordingVM)
                 }, id: draftModel.id)
+                privateConversationModel.bindComposerDraft(draftModel)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -332,6 +333,7 @@ struct ContentView: View {
             ))
             .onDisappear {
                 draftModel.cancelAutocompleteDebounce()
+                draftModel.bindIdentityChangeReset(source: nil)
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
                 appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id)
