@@ -129,6 +129,12 @@ final class RequestSyncManager {
         }
     }
 
+    func removeAll() {
+        state.withLock { state in
+            state = State()
+        }
+    }
+
     #if DEBUG
     var debugPendingRequestCount: Int {
         state.withLock { $0.pendingRequests.count }

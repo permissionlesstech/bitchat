@@ -85,7 +85,9 @@ final class ChatNostrCoordinator {
     @MainActor
     func geohashDisplayName(for convKey: PeerID) -> String {
         guard let context else { return convKey.bare }
-        guard let full = context.nostrKeyMapping[convKey] else {
+        // A location-channel sender ID holds the sender's own key, so it has
+        // a name even when no key is recorded for it.
+        guard let full = context.nostrKeyMapping[convKey] ?? (convKey.isGeoChat ? convKey.bare : nil) else {
             return convKey.bare
         }
         return context.displayNameForNostrPubkey(full)

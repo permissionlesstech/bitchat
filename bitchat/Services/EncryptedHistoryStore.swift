@@ -112,6 +112,10 @@ final class EncryptedHistoryStore {
     /// Fallback snapshot captured when standalone callers invoke `save(...)`
     /// while `loadUnavailable` is true without a `ChatViewModel` recovery hook.
     @ObservationIgnored var pendingUnavailableSnapshot: Snapshot?
+    /// Messages that a load dropped as expired and that name a local media
+    /// file. The store cannot delete those files itself; the owner takes the
+    /// messages with `consumeMessagesDroppedAtLoad()` and deletes them.
+    @ObservationIgnored private var messagesDroppedAtLoad: [BitchatMessage] = []
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
     @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
@@ -209,18 +213,22 @@ final class EncryptedHistoryStore {
     /// holds in-memory messages (whose latest preview appears in the Chats inbox).
     /// Also `true` while persisted timers are not loaded yet: until then every
     /// timer reads `.off`, so this fails closed.
-    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+    func hasActiveEphemeralChat(
+        in conversations: ConversationStore,
+        effectiveTimer: ((PeerID) -> DisappearingTimer)? = nil
+    ) -> Bool {
         if hasPendingTimerLoad {
             return true
         }
         if let selected = conversations.selectedPrivatePeerID,
-           timer(for: selected) == .ephemeral {
+           (effectiveTimer?(selected) ?? timer(for: selected)) == .ephemeral {
             return true
         }
         for (id, conversation) in conversations.conversationsByID {
             guard !conversation.messages.isEmpty,
                   case .direct(let handle) = id else { continue }
-            if timer(for: handle.routingPeerID) == .ephemeral {
+            let peerID = handle.routingPeerID
+            if (effectiveTimer?(peerID) ?? timer(for: peerID)) == .ephemeral {
                 return true
             }
         }
@@ -361,7 +369,14 @@ final class EncryptedHistoryStore {
             return nil
         }
 
-        guard let key = resolveExistingKey() else {
+        let key: SymmetricKey
+        switch resolveExistingKey() {
+        case .available(let existing):
+            key = existing
+        case .missing:
+            discardHistoryWithLostKey()
+            return nil
+        case .unavailable:
             loadUnavailable = true
             return nil
         }
@@ -402,9 +417,10 @@ final class EncryptedHistoryStore {
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
                 case empty
-                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], SymmetricKey)
+                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], [BitchatMessage], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
+                case keyLost
                 case failed
             }
 
@@ -414,25 +430,24 @@ final class EncryptedHistoryStore {
                 case .success(nil):
                     return .empty
                 case .success(let sealedBytes?):
-                    let resolvedKey: SymmetricKey?
+                    let key: SymmetricKey
                     if let existingCachedKey {
-                        resolvedKey = existingCachedKey
+                        key = existingCachedKey
                     } else {
                         switch SealedFileStore.lookupExistingKey(in: keychainRef, key: Self.encryptionKeyName) {
-                        case .available(let key):
-                            resolvedKey = key
+                        case .available(let existing):
+                            key = existing
                         case .missing:
-                            resolvedKey = nil
+                            return .keyLost
                         case .unavailable:
                             return .keyUnavailable
                         }
                     }
-                    guard let key = resolvedKey else { return .failed }
                     do {
                         let decoded = try sealed.openJSON(Snapshot.self, from: sealedBytes, using: key)
                             .movingLocationThreadsToGeohashKeys()
-                        let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
-                        return .loaded(pruned, orphanedMedia, key)
+                        let (pruned, orphanedMedia, dropped) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
+                        return .loaded(pruned, orphanedMedia, dropped, key)
                     } catch {
                         SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
                         return .failed
@@ -451,7 +466,7 @@ final class EncryptedHistoryStore {
                     return
                 }
                 guard self.loadGate.matches(loadGeneration) else {
-                    if case .loaded(let pruned, _, _) = outcome {
+                    if case .loaded(let pruned, _, _, _) = outcome {
                         completion(pruned, false)
                     } else {
                         completion(nil, false)
@@ -481,7 +496,7 @@ final class EncryptedHistoryStore {
                     runWithTestCacheScope {
                         completion(nil, true)
                     }
-                case .loaded(let pruned, let orphanedMedia, let key):
+                case .loaded(let pruned, let orphanedMedia, let dropped, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
                     self.applyLoadedTimers(pruned.timersByPeerID)
@@ -492,6 +507,7 @@ final class EncryptedHistoryStore {
                     )
                     // Publish readiness only after installing persisted timers.
                     self.isLoadInFlight = false
+                    self.rewriteFileAfterLoadDropped(dropped, keeping: pruned)
                     runWithTestCacheScope {
                         for descriptor in orphanedMedia {
                             BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
@@ -508,6 +524,12 @@ final class EncryptedHistoryStore {
                     self.isLoadInFlight = false
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
+                case .keyLost:
+                    self.discardHistoryWithLostKey()
+                    self.isLoadInFlight = false
+                    runWithTestCacheScope {
+                        completion(nil, true)
+                    }
                 case .failed:
                     self.loadUnavailable = true
                     self.isLoadInFlight = false
@@ -569,11 +591,20 @@ final class EncryptedHistoryStore {
         }
     }
 
+    /// Without its key the file can never be opened again, so keeping it would
+    /// only block every later save. Files that fail to decrypt with a present
+    /// key are kept.
+    private func discardHistoryWithLostKey() {
+        SecureLogger.warning("Private history key is gone; removing the unreadable file and starting clean", category: .security)
+        clearDiskFileOnly()
+        loadUnavailable = false
+    }
+
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
         do {
             let decoded = try sealedStore.openJSON(Snapshot.self, from: sealedBytes, using: key)
                 .movingLocationThreadsToGeohashKeys()
-            let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
+            let (pruned, orphanedMedia, dropped) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
             for descriptor in orphanedMedia {
                 BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
             }
@@ -584,12 +615,34 @@ final class EncryptedHistoryStore {
                 threadMessages: pruned.deletedThreadMessages,
                 beforeByKey: pruned.deletedBeforeByKey
             )
+            rewriteFileAfterLoadDropped(dropped, keeping: pruned)
             return pruned
         } catch {
             loadUnavailable = true
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
             return nil
         }
+    }
+
+    /// A load drops expired messages in memory only, so the file still holds
+    /// them. Queues the rewrite at once instead of leaving it to a later save,
+    /// which may never come if the app is not opened again. The queue is
+    /// serial, so every later read and write of the file comes after it.
+    private func rewriteFileAfterLoadDropped(_ dropped: [BitchatMessage], keeping pruned: Snapshot) {
+        guard !dropped.isEmpty else { return }
+        let localMediaPrefixes = [MimeType.Category.audio, .image, .file].map(\.messagePrefix)
+        messagesDroppedAtLoad.append(contentsOf: dropped.filter { message in
+            localMediaPrefixes.contains { message.content.hasPrefix($0) }
+        })
+        persistSnapshot(pruned, synchronous: false)
+    }
+
+    /// Returns and clears the messages that loads dropped as expired and whose
+    /// local media files are still to be deleted.
+    func consumeMessagesDroppedAtLoad() -> [BitchatMessage] {
+        let dropped = messagesDroppedAtLoad
+        messagesDroppedAtLoad = []
+        return dropped
     }
 
     /// Completes any in-flight `loadAsync` synchronously on `@MainActor` so a
@@ -622,6 +675,7 @@ final class EncryptedHistoryStore {
         scopedReadReceipts: Set<ScopedReadReceipt> = [],
         scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
         pendingPushHandoffAckIDs: Set<String> = [],
+        effectiveTimer: ((PeerID) -> DisappearingTimer)? = nil,
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -642,6 +696,7 @@ final class EncryptedHistoryStore {
                     scopedReadReceipts: scopedReadReceipts,
                     scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                     pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                    effectiveTimer: effectiveTimer,
                     now: now
                 )
             }
@@ -668,6 +723,7 @@ final class EncryptedHistoryStore {
                         scopedReadReceipts: scopedReadReceipts,
                         scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                         pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                        effectiveTimer: effectiveTimer,
                         now: now
                     )
                 }
@@ -685,6 +741,7 @@ final class EncryptedHistoryStore {
                 scopedReadReceipts: scopedReadReceipts,
                 scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                 pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                effectiveTimer: effectiveTimer,
                 now: now
             )
             let merged = Self.mergeSnapshots(disk: diskSnapshot, live: liveSnapshot, timers: timers, now: now)
@@ -703,6 +760,7 @@ final class EncryptedHistoryStore {
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: effectiveTimer,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -732,6 +790,7 @@ final class EncryptedHistoryStore {
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
+        messagesDroppedAtLoad = []
         loadUnavailable = false
         cachedKey = nil
         deletedMessageIDs.removeAll()
@@ -751,6 +810,7 @@ final class EncryptedHistoryStore {
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
+        messagesDroppedAtLoad = []
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()

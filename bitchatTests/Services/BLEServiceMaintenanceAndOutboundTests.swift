@@ -54,6 +54,23 @@ struct BLEServiceMaintenanceAndOutboundTests {
         #expect(countAfterPanic == countBeforePanic)
     }
 
+    @Test("a link layer without a delegate counts as panic-suspended")
+    func linkLayerWithoutDelegateFailsClosed() {
+        let linkLayer = BLELinkLayer(
+            shouldInitializeBluetoothManagers: false,
+            recentTrafficTracker: BLERecentTrafficMonitor(),
+            logRateLimiter: BLELogRateLimiter(defaultMinimumInterval: 5)
+        )
+
+        let maintenanceCount = linkLayer.bleQueue.sync {
+            linkLayer.performMaintenance()
+            return linkLayer.maintenanceCounter
+        }
+
+        #expect(linkLayer.radioIsPanicSuspended())
+        #expect(maintenanceCount == 0)
+    }
+
     @Test("checkPeerConnectivityOnEngine disconnects unlinked peers, evicts expired peers, and keeps bound centrals")
     @MainActor
     func checkPeerConnectivityReconcilesDirectLinksAndRemovesStalePeers() async {

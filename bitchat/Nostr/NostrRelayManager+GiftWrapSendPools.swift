@@ -1,0 +1,201 @@
+//
+// NostrRelayManager+GiftWrapSendPools.swift
+// bitchat
+//
+// Keeps outgoing gift wraps off the relay connections that read an inbox.
+//
+// This is free and unencumbered software released into the public domain.
+//
+
+import BitLogger
+import Foundation
+import Tor
+
+/// A gift wrap (kind 1059) is signed by a one-time key, so the event does not
+/// name its sender. The connection it travels on can: a relay that sees a wrap
+/// arrive on the connection that asked for one key's own wraps (`#p`) knows
+/// who sent it. Wraps are therefore published in a context of their own, one
+/// per inbox context. That context opens a separate socket, and with Tor on a
+/// separate circuit, and it never carries a subscription.
+///
+/// The tokens cannot collide with the wrap context of a place: a geohash has
+/// no `-` and neither the letter `a` nor `o`.
+extension TorURLSession.IsolationContext {
+    private static let giftWrapSendPrefix = "wraps-"
+
+    /// Whether this context only publishes gift wraps.
+    var isGiftWrapSend: Bool {
+        if case .nostrGeo(let token) = self {
+            return token.hasPrefix(Self.giftWrapSendPrefix)
+        }
+        return false
+    }
+
+    /// Where a gift wrap bound for this context is published.
+    var giftWrapSend: TorURLSession.IsolationContext {
+        giftWrapContext(marker: "")
+    }
+
+    /// Where a wrap addressed to the sender's own key is published (the copy
+    /// for a linked device). Next to wraps for other people it would name the
+    /// sender: the relay would see each of them followed by a wrap to one key.
+    var ownKeyGiftWrapSend: TorURLSession.IsolationContext {
+        giftWrapContext(marker: "own-")
+    }
+
+    /// Whether a send in this context is one of the account's private
+    /// messages: the inbox context itself or one of its wrap contexts.
+    var carriesAccountDMs: Bool {
+        self == .nostrDM
+            || self == TorURLSession.IsolationContext.nostrDM.giftWrapSend
+            || self == TorURLSession.IsolationContext.nostrDM.ownKeyGiftWrapSend
+    }
+
+    private func giftWrapContext(marker: String) -> TorURLSession.IsolationContext {
+        switch self {
+        case .nostrDM:
+            return .nostrGeo(Self.giftWrapSendPrefix + marker + "account")
+        case .nostrGeo(let token) where !isGiftWrapSend:
+            return .nostrGeo(Self.giftWrapSendPrefix + marker + token)
+        default:
+            return self
+        }
+    }
+}
+
+extension NostrRelayManager {
+    /// Closes a wrap pool once it has sent nothing for one idle period. No
+    /// subscription holds such a pool open, so no unsubscribe would close it.
+    ///
+    /// The first check after the pool opens never closes it. A pool opens
+    /// because a wrap wants it, and a wrap that gave up waiting for a slow
+    /// relay is sent again later: that retry must find the pool open, or it
+    /// would wait for a new connection each time and never go out.
+    func closeGiftWrapSendPoolWhenQuiet(
+        _ poolKey: RelayPoolKey,
+        connection: NostrRelayConnectionProtocol,
+        justOpened: Bool = true
+    ) {
+        guard poolKey.context.isGiftWrapSend else { return }
+        let generation = connectionGeneration
+        let sentBefore = relayIndexByKey[poolKey].map { relayStates[$0].messagesSent } ?? 0
+        dependencies.scheduleAfter(TransportConfig.nostrIdleRelayTeardownSeconds) { [weak self, weak connection] in
+            Task { @MainActor [weak self, weak connection] in
+                guard let self,
+                      let connection,
+                      self.connectionGeneration == generation,
+                      self.connections[poolKey] === connection,
+                      let index = self.relayIndexByKey[poolKey] else {
+                    return
+                }
+                guard !justOpened,
+                      self.relayStates[index].messagesSent == sentBefore,
+                      self.isRelayPoolIdle(poolKey) else {
+                    self.closeGiftWrapSendPoolWhenQuiet(poolKey, connection: connection, justOpened: false)
+                    return
+                }
+                SecureLogger.debug("🧹 Closing quiet gift-wrap pool: \(poolKey.pipelineKey)", category: .nostr)
+                self.dropGiftWrapSendPools([poolKey])
+            }
+        }
+    }
+
+    /// Forgets wrap pools that have no connection and no wrap to send. A
+    /// reconnect of all pools would open them again together with the inbox:
+    /// the relay could link the two by time, for a pool that nobody needs.
+    func forgetUnusedGiftWrapSendPools(among candidates: Set<RelayPoolKey>? = nil) {
+        // An expired wrap still counts as waiting in `isRelayPoolIdle`.
+        removeExpiredPendingSends()
+        dropGiftWrapSendPools((candidates ?? Set(relayIndexByKey.keys)).filter {
+            $0.context.isGiftWrapSend && connections[$0] == nil && isRelayPoolIdle($0)
+        })
+    }
+
+    private func dropGiftWrapSendPools(_ poolKeys: Set<RelayPoolKey>) {
+        guard !poolKeys.isEmpty else { return }
+        dropRelayPools(poolKeys)
+        for context in Set(poolKeys.map(\.context))
+        where !relayStates.contains(where: { $0.isolationContext == context }) {
+            dependencies.evictSessionForContext?(context)
+        }
+    }
+
+    /// Sends the wraps that waited for this pool to open, one per
+    /// `nostrReadAckInterval`. Acks are spaced before they get here, but they
+    /// collect while the pool opens, and a relay can refuse a burst.
+    func sendWaitingGiftWraps(to poolKey: RelayPoolKey) {
+        guard let connection = connectedConnection(for: poolKey) else { return }
+        if flushConfirmedSendsAwaitingConnect(for: poolKey, limit: 1) == 0 {
+            guard hasPendingMessages(for: poolKey) else { return }
+            flushMessageQueue(for: poolKey, limit: 1)
+        }
+        dependencies.scheduleAfter(TransportConfig.nostrReadAckInterval) { [weak self, weak connection] in
+            Task { @MainActor [weak self, weak connection] in
+                guard let self, let connection, self.connections[poolKey] === connection else { return }
+                self.sendWaitingGiftWraps(to: poolKey)
+            }
+        }
+    }
+
+    /// Sends a wrap that one relay accepted to the relays that it did not
+    /// reach yet. Its sender is done with it, so nobody sends it again, and
+    /// its recipient may read only one of these relays.
+    ///
+    /// The send queue drops its oldest event when it is full. An accepted wrap
+    /// waits there only while half of the queue is free, so that it does not
+    /// push out an event that no relay has.
+    func sendAcceptedGiftWrap(_ wrap: NostrEvent, to poolKeys: Set<RelayPoolKey>) {
+        let reachable = poolKeys.filter { relayIndexByKey[$0] != nil && !isPermanentlyFailed($0) }
+        guard let context = reachable.first?.context else { return }
+        removeExpiredPendingSends()
+        sendEvent(
+            wrap,
+            to: reachable.map(\.url),
+            isolationContext: context,
+            queueIfDisconnected: messageQueue.count < TransportConfig.nostrPendingSendQueueCap / 2
+        )
+    }
+
+    /// Whether a wrap still waits for the first relay that accepts it. A
+    /// disconnect now would fail it.
+    var hasUnconfirmedGiftWraps: Bool {
+        confirmedSends.values.contains { $0.event.kind == NostrProtocol.EventKind.giftWrap.rawValue }
+    }
+
+    /// Wrap pools open on demand, so a send can find all of them backed off
+    /// after an outage while the inbox pools are connected. Retry them now
+    /// instead of waiting out the backoff, at most once per
+    /// `sendTriggeredRecoveryCooldownSeconds`, as a DM send does for the inbox
+    /// pools.
+    func recoverGiftWrapSendPoolsIfBackedOff(in context: TorURLSession.IsolationContext) {
+        guard context.isGiftWrapSend,
+              isInboxConnected(forSendsIn: context),
+              !connections.keys.contains(where: { $0.context == context }),
+              relayStates.contains(where: {
+                  $0.isolationContext == context && ($0.reconnectAttempts > 0 || $0.lastError != nil)
+              }) else {
+            return
+        }
+        let now = dependencies.now()
+        if let last = lastSendTriggeredRecovery[context],
+           now.timeIntervalSince(last) < Self.sendTriggeredRecoveryCooldownSeconds {
+            return
+        }
+        lastSendTriggeredRecovery[context] = now
+        recoverFailedRelays(in: context)
+    }
+
+    /// Whether a connected inbox shows that relays can be reached, so a pool
+    /// for sends in `context` may open while a message waits for it. The
+    /// account's inbox counts for every pool. The inbox of a place also counts
+    /// for the wraps of that place: it can stay connected while the account's
+    /// relays are down.
+    func isInboxConnected(forSendsIn context: TorURLSession.IsolationContext) -> Bool {
+        if isDMRelayConnected { return true }
+        guard context.isGiftWrapSend, !context.carriesAccountDMs else { return false }
+        return relayStates.contains {
+            $0.isConnected
+                && ($0.isolationContext.giftWrapSend == context || $0.isolationContext.ownKeyGiftWrapSend == context)
+        }
+    }
+}

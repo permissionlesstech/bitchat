@@ -622,6 +622,7 @@ struct ChatsInboxView: View {
 
                 Spacer(minLength: 24)
             }
+            .frame(maxWidth: 420)
             .frame(maxWidth: .infinity)
         }
     }

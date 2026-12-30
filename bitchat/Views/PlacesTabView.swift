@@ -317,6 +317,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                             : String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for Home Feed")
                     )
                     .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(isSelected ? palette.accent : Color.clear)
@@ -334,6 +335,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             Capsule().stroke(palette.cardBorder, lineWidth: 1)
         )
         .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(String(localized: "place_feed.accessibility.mode_picker", defaultValue: "Place view mode", comment: "Accessibility label for the Explore / Feed mode switcher"))
     }

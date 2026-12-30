@@ -374,4 +374,194 @@ struct GeoChannelCoordinatorContextTests {
             context.beginSamplingCalls.last == ["u4pru"]
         })
     }
+
+    @MainActor
+    private func withAuthorizedCoordinator(
+        initialMode: PrivacyMode = .everyday,
+        body: @MainActor (
+            UserDefaults,
+            NotificationCenter,
+            LocationStateManager,
+            MockGeoChannelContext
+        ) async -> Void
+    ) async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousForeground = TorManager.shared.isForeground()
+            TorManager.shared.setAppForeground(true)
+            defer { TorManager.shared.setAppForeground(previousForeground) }
+            let suiteName = "GeoChannelCoordinatorContextTests-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suiteName)!
+            storage.removePersistentDomain(forName: suiteName)
+            defer { storage.removePersistentDomain(forName: suiteName) }
+            let notificationCenter = NotificationCenter()
+            if initialMode != .everyday {
+                PrivacyModeSettings.setMode(initialMode, in: storage, notificationCenter: notificationCenter)
+            }
+            let locationManager = makeLocationManager(
+                storage: storage,
+                authorizationStatus: .authorizedAlways,
+                shouldInitializeCoreLocation: true
+            )
+            let authorized = await waitUntil { locationManager.permissionState == .authorized }
+            #expect(authorized)
+            let context = MockGeoChannelContext()
+            let coordinator = GeoChannelCoordinator(
+                locationManager: locationManager,
+                bookmarksStore: locationManager,
+                torManager: TorManager.shared,
+                notificationCenter: notificationCenter,
+                context: context
+            )
+            defer { withExtendedLifetime(coordinator) {} }
+            #expect(await waitUntil { context.endSamplingCount >= 1 })
+            await body(storage, notificationCenter, locationManager, context)
+        }
+    }
+
+    @Test @MainActor
+    func stealthMode_suppressesPassiveRegionalSamplingWhileKeepingSelectionAndBookmarks() async {
+        await withAuthorizedCoordinator(initialMode: .stealth) { _, _, locationManager, context in
+            let endCountBeforeFix = context.endSamplingCount
+            locationManager.locationManager(
+                CLLocationManager(),
+                didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+            )
+            let fixed = await waitUntil {
+                locationManager.availableChannels.contains { $0.level == .building } &&
+                context.endSamplingCount > endCountBeforeFix
+            }
+            #expect(fixed)
+
+            let city = locationManager.availableChannels.first { $0.level == .city }!
+            locationManager.select(.location(city))
+            let switchedToCity = await waitUntil { context.switchedChannels.last == .location(city) }
+            #expect(switchedToCity)
+
+            locationManager.select(.mesh)
+            let switchedToMesh = await waitUntil { context.switchedChannels.last == .mesh }
+            #expect(switchedToMesh)
+            let startedSampling = await TestHelpers.waitUntil(
+                { !context.beginSamplingCalls.isEmpty },
+                timeout: TestConstants.negativeWaitWindow
+            )
+            #expect(!startedSampling)
+            #expect(context.beginSamplingCalls.isEmpty)
+
+            locationManager.addBookmark("u4pru")
+            #expect(await waitUntil { context.beginSamplingCalls.last == ["u4pru"] })
+        }
+    }
+
+    @Test @MainActor
+    func privacyModeTransitions_updateSamplingAndKeepMatchingBookmark() async {
+        await withAuthorizedCoordinator { storage, notificationCenter, locationManager, context in
+            locationManager.locationManager(
+                CLLocationManager(),
+                didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+            )
+            #expect(await waitUntil {
+                context.beginSamplingCalls.last == ["87", "87zc", "87zc0"]
+            })
+
+            // 0 bookmarks: Stealth ends passive regional sampling; Everyday restores it.
+            let endCountBeforeStealth = context.endSamplingCount
+            PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: notificationCenter)
+            #expect(await waitUntil { context.endSamplingCount > endCountBeforeStealth })
+
+            let beginCountBeforeEveryday = context.beginSamplingCalls.count
+            PrivacyModeSettings.setMode(.everyday, in: storage, notificationCenter: notificationCenter)
+            #expect(await waitUntil {
+                context.beginSamplingCalls.count > beginCountBeforeEveryday &&
+                context.beginSamplingCalls.last == ["87", "87zc", "87zc0"]
+            })
+
+            // Bookmark matching current city ("87zc0") plus remote bookmark ("u4pru"):
+            // Stealth drops only unbookmarked regional cells; Everyday restores all 4.
+            locationManager.addBookmark("87zc0")
+            locationManager.addBookmark("u4pru")
+            #expect(await waitUntil {
+                context.beginSamplingCalls.last == ["87", "87zc", "87zc0", "u4pru"]
+            })
+
+            PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: notificationCenter)
+            #expect(await waitUntil {
+                context.beginSamplingCalls.last == ["87zc0", "u4pru"]
+            })
+
+            PrivacyModeSettings.setMode(.everyday, in: storage, notificationCenter: notificationCenter)
+            #expect(await waitUntil {
+                context.beginSamplingCalls.last == ["87", "87zc", "87zc0", "u4pru"]
+            })
+        }
+    }
+
+    @Test @MainActor
+    func releasedCoordinator_isNotRetainedByPrivacyModeObserver() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "GeoChannelCoordinatorContextTests-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suiteName)!
+            storage.removePersistentDomain(forName: suiteName)
+            defer { storage.removePersistentDomain(forName: suiteName) }
+            let notificationCenter = NotificationCenter()
+            let locationManager = makeLocationManager(storage: storage)
+            let context = MockGeoChannelContext()
+
+            var coordinator: GeoChannelCoordinator? = GeoChannelCoordinator(
+                locationManager: locationManager,
+                bookmarksStore: locationManager,
+                torManager: TorManager.shared,
+                notificationCenter: notificationCenter,
+                context: context
+            )
+            let weakCoordinator = { [weak coordinator] in coordinator }
+            #expect(weakCoordinator() != nil)
+
+            coordinator = nil
+            #expect(weakCoordinator() == nil)
+
+            let endCountBeforePost = context.endSamplingCount
+            PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: notificationCenter)
+            let changed = await TestHelpers.waitUntil(
+                { context.endSamplingCount != endCountBeforePost || !context.beginSamplingCalls.isEmpty },
+                timeout: TestConstants.negativeWaitWindow
+            )
+            #expect(!changed)
+        }
+    }
+
+    @Test @MainActor
+    func offMainPrivacyModeNotification_updatesSamplingWithoutIsolationTrap() async {
+        await withAuthorizedCoordinator { storage, notificationCenter, locationManager, context in
+            locationManager.locationManager(
+                CLLocationManager(),
+                didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+            )
+            #expect(await waitUntil {
+                context.beginSamplingCalls.last == ["87", "87zc", "87zc0"]
+            })
+
+            let endCountBeforeStealth = context.endSamplingCount
+            storage.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    notificationCenter.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+                    continuation.resume()
+                }
+            }
+            #expect(await waitUntil { context.endSamplingCount > endCountBeforeStealth })
+
+            let beginCountBeforeEveryday = context.beginSamplingCalls.count
+            storage.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    notificationCenter.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+                    continuation.resume()
+                }
+            }
+            #expect(await waitUntil {
+                context.beginSamplingCalls.count > beginCountBeforeEveryday &&
+                context.beginSamplingCalls.last == ["87", "87zc", "87zc0"]
+            })
+        }
+    }
 }

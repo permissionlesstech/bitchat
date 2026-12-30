@@ -27,6 +27,7 @@ struct BLENoisePacketHandlerTests {
         var clearedSessions: [PeerID] = []
         var authenticatedPeerStates: [(peerID: PeerID, payload: Data, generation: UUID)] = []
         var deliveries: [(peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)] = []
+        var deferredDecryptReports: [(link: BLEIngressLinkID, peerID: PeerID)] = []
         /// Ordered side-effect log to assert recovery sequencing.
         var events: [String] = []
     }
@@ -86,6 +87,9 @@ struct BLENoisePacketHandlerTests {
             },
             deliverNoisePayload: { peerID, type, payload, timestamp in
                 recorder.deliveries.append((peerID, type, payload, timestamp))
+            },
+            didDecryptDeferredPacket: { link, peerID in
+                recorder.deferredDecryptReports.append((link, peerID))
             }
         )
         return BLENoisePacketHandler(environment: environment)
@@ -159,6 +163,9 @@ struct BLENoisePacketHandlerTests {
                     recorder.deliveries.append(
                         (peerID, type, payload, timestamp)
                     )
+                },
+                didDecryptDeferredPacket: { link, peerID in
+                    recorder.deferredDecryptReports.append((link, peerID))
                 }
             )
         )
@@ -498,8 +505,14 @@ struct BLENoisePacketHandlerTests {
             recipientID: Data(hexString: localPeerID.id)
         )
 
-        handler.handleEncrypted(encrypted, from: remotePeerID)
+        let didDecryptAtOnce = handler.handleEncrypted(
+            encrypted,
+            from: remotePeerID,
+            ingressLink: .central("direct")
+        )
 
+        #expect(!didDecryptAtOnce)
+        #expect(recorder.deferredDecryptReports.isEmpty)
         #expect(recorder.decryptCalls.count == 1)
         #expect(recorder.clearedSessions.isEmpty)
         #expect(recorder.initiatedHandshakes.isEmpty)
@@ -511,6 +524,8 @@ struct BLENoisePacketHandlerTests {
         handler.handleSessionAuthenticated(remotePeerID)
         handler.handleSessionAuthenticated(remotePeerID)
 
+        #expect(recorder.deferredDecryptReports.map(\.link) == [.central("direct")])
+        #expect(recorder.deferredDecryptReports.map(\.peerID) == [remotePeerID])
         #expect(recorder.decryptCalls.count == 2)
         #expect(recorder.deliveries.count == 1)
         #expect(recorder.deliveries.first?.type == .privateMessage)
@@ -1054,11 +1069,12 @@ struct BLENoisePacketHandlerTests {
             recipientID: Data(hexString: localPeerID.id)
         )
 
-        handler.handleEncrypted(encrypted, from: remotePeerID)
+        handler.handleEncrypted(encrypted, from: remotePeerID, ingressLink: .central("direct"))
         recorder.awaitingResponderHandshake = false
         handler.handleSessionAuthenticated(remotePeerID)
 
         #expect(recorder.decryptCalls.count == 2)
+        #expect(recorder.deferredDecryptReports.isEmpty)
         #expect(recorder.deliveries.isEmpty)
         #expect(recorder.clearedSessions.isEmpty)
         #expect(recorder.initiatedHandshakes.isEmpty)

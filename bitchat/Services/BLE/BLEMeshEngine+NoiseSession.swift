@@ -9,23 +9,27 @@ extension BLEMeshEngine {
         linkBindings.links(to: peerID)
     }
 
-    /// Marks every bound physical ingress link that delivered the exact packet
-    /// completing a fresh Noise handshake. Checking all recorded ingress links
-    /// (plus the active link for fragmented handshakes) avoids a multi-link
-    /// race where a relayed copy arrives 1 ms ahead of the direct copy on the
-    /// peer's own bound link. An old session keyed only by peer ID is still
-    /// insufficient: links not bound to `peerID` are never marked.
+    /// Marks the exact physical ingress link that completed a fresh Noise
+    /// handshake (the last fragment's link for a fragmented one). An old
+    /// session keyed only by peer ID is insufficient: a replayed announce can
+    /// rebind an attacker's link to that ID. A copy that arrives later on
+    /// another link proves nothing by itself (`BLELinkAuthState.noteHandshakeCopy`).
     /// Engine-confined.
     func markNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) {
-        var candidateLinks = ingressLinks.allLinks(for: packet)
-        if let activeLink = activePacketIngressLink {
-            candidateLinks.insert(activeLink)
-        }
-        for link in candidateLinks where linkBindings.boundPeer(for: link) == peerID {
-            linkAuth.markAuthenticated(link, owner: peerID)
-        }
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
-        authenticatedHandshakePacketOwners.set(peerID.toShort(), value: messageID, now: Date())
+        let now = Date()
+        authenticatedHandshakePacketOwners.set(peerID.toShort(), value: messageID, now: now)
+        if let link = activePacketIngressLink, linkBindings.boundPeer(for: link) == peerID {
+            linkAuth.markAuthenticated(link, owner: peerID)
+            return
+        }
+        // A copy on the peer's own link can arrive before this step runs.
+        // Deduplication dropped it then, so note its link here.
+        guard !hasCurrentNoiseAuthenticatedLink(to: peerID) else { return }
+        for link in ingressLinks.allLinks(forMessageID: messageID)
+        where linkBindings.boundPeer(for: link) == peerID {
+            linkAuth.noteHandshakeCopy(on: link, from: peerID, now: now)
+        }
     }
 
     func isNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) -> Bool {

@@ -4,6 +4,8 @@ import Foundation
 import Tor
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Runtime service seams injected into `AppRuntime` so startup, lifecycle,
@@ -54,6 +56,7 @@ struct AppRuntimeDependencies {
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
     var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
     var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
+    var hasUnconfirmedGiftWraps: () -> Bool = { NostrRelayManager.shared.hasUnconfirmedGiftWraps }
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
     var configurePushExtensionSyncProviders: (
@@ -100,6 +103,8 @@ struct AppRuntimeDependencies {
     }
     #if os(iOS)
     var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
+    #elseif os(macOS)
+    var isMacApplicationActive: () -> Bool = { NSApp?.isActive ?? false }
     #endif
     var isApplicationBackgrounded: () -> Bool = {
         #if os(iOS)
@@ -112,6 +117,8 @@ struct AppRuntimeDependencies {
         PushWakeupSettings.isEnabled() && PrivacyModeSettings.mode != .stealth
     }
     var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
+    /// Limit of the whole wake. A wake that reaches it counts as failed.
+    var pushWakeupBudgetSeconds: TimeInterval = 18.0
     var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
     var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
         guard duration > 0 else { return }
@@ -199,6 +206,7 @@ struct AppRuntimeDependencies {
             connectNostrRelays: {},
             recoverFailedNostrRelays: {},
             isNostrDMRelayConnected: { false },
+            hasUnconfirmedGiftWraps: { false },
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
             configurePushExtensionSyncProviders: { _, _, _, _ in },

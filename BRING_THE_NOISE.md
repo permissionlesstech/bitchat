@@ -113,6 +113,10 @@ func removeSession(for peerID: PeerID)
 func getSessionsNeedingRekey() -> [(peerID: PeerID, needsRekey: Bool)]
 ```
 
+Handshake packets are unauthenticated until message 3 proves the sender's static key, so a packet that a waiting handshake cannot read is dropped and the handshake keeps waiting for the genuine message until its existing deadline (`NoiseHandshakeState.readMessage` leaves the transcript untouched when a read fails). The one exception is a responder that already owns a bounded retry, which fails over to that retry at once. An XX initiator already holds new keys once it has read message 2, and a responder that rolls back to its quarantined session turns the peer's next initiation away for the rollback cooldown. Every rollback therefore starts one convergence handshake itself. There are two exceptions, and both need that no earlier initiation was answered in the same rollback window. In the first, an attempt completed without proving the claimed static key: only its sender saw the answer. In the second, message 1 was rejected and got no answer. The restored keys are still shared then. A rejected message 1 also starts no rollback cooldown, so a peer that lost its session still gets an answer at once.
+
+Nothing authenticated tells a device that starts such a handshake which keys its peer holds, and a peer that is in its own rollback cooldown answers no message 1. The handshake therefore does not delete the established session it is meant to replace. The session stays behind as receive-only state, like the quarantined session of a responder, and is deleted only when the new handshake has proved the peer's static key. If the handshake reaches its deadline without an answer, the session goes back into use and the handshake is tried again after one rollback cooldown (`NoiseSecurityConstants.ordinaryReconnectRollbackCooldown`), for as long as the peer stays reachable. The same holds for the handshake that follows an initiation deferred by the completion grace period.
+
 ## Integration with BitChat
 
 ### Peer Identity & Static Peer IDs
@@ -182,7 +186,13 @@ Higher-level session lifecycle and policy checks additionally surface `NoiseSess
 
 - **Low-contention locking**: `NoiseSession` uses `OSAllocatedUnfairLock`, and `NoiseSessionManager` serializes per-peer slot state on a dedicated serial `DispatchQueue(label: "chat.bitchat.noise.manager")` while dispatching lifecycle callbacks on a separate serial `callbackQueue` (`"chat.bitchat.noise.callbacks"`).
 - **Lazy handshake initiation & collision recovery**: Sessions are created on demand, simultaneous handshakes resolve deterministically without losing an already-established session (via receive-only `QuarantinedTransport` rollback), and bounded recovery retries prevent handshake storms.
-- **DoS & rate limiting**: `NoiseRateLimiter` enforces per-peer and global handshake/message caps (`NoiseSecurityConstants`: 10 handshakes/min per peer, 30/min global; 100 messages/sec per peer, 500/sec global) alongside strict handshake (2 KiB) and message/private-file size ceilings.
+- **DoS & rate limiting**: `NoiseRateLimiter` enforces handshake and message caps (`NoiseSecurityConstants`) alongside strict handshake (2 KiB) and message/private-file size ceilings. Handshake packets name their sender in an unauthenticated field, so handshakes are counted in separate budgets that such a packet cannot choose:
+  - Handshakes this device starts: 10/min per target peer, 30/min in total. No inbound packet is charged here.
+  - Handshakes an inbound packet starts or ends (answering as a responder, planning a handshake for an initiation that it defers, initiating because the packet could not be read, or ending a handshake in flight because the packet did not authenticate): 10/min per `NoiseHandshakeIngress`, which is the physical link the packet arrived on, counted separately for the peer that link is bound to and for every other sender the link carries. The radio names the link, no packet carries it, and a relay re-sends over its own connection, so a sender several hops away is only ever charged to the relayed budget of the links its packets come in on. There is no shared inbound total for one link to exhaust; the number of links the radio keeps bounds the sum.
+  - The single retry the session manager owns after a timeout or rollback: 10/min per peer.
+  - A packet for a handshake already in flight is unauthenticated until it completes that handshake and proves the peer's static key. One that does is not counted. One that does not is charged to its ingress when it ends the handshake or starts a retry, and can do neither once that budget is used up: the handshake is then put back exactly as the packet found it (`NoiseSession.handshakeCheckpoint()`) and keeps waiting, so the packet has no effect and the genuine message still completes the handshake.
+  - Packets that are ignored are not counted: they create no state and no reply.
+  - Messages: 100/sec per peer, 500/sec global.
 
 ## Protocol Versioning & Capability Negotiation
 
