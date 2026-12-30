@@ -61,6 +61,31 @@ struct PlaceFeedMediaUploadState {
     }
 }
 
+#if !os(iOS)
+/// Reads the image file a user picked for a Place Feed upload.
+enum PlaceFeedLocalImageFile {
+    static let maxBytes: Int64 = 16 * 1024 * 1024
+
+    /// Throws `BlossomMediaError.payloadTooLarge` for a file above `maxBytes`,
+    /// and `.invalidImage` for a file that is empty or cannot be read. A file
+    /// above the limit is not read.
+    static func load(from url: URL) throws -> Data {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+              fileSize > 0 else {
+            throw BlossomMediaError.invalidImage
+        }
+        guard fileSize <= maxBytes else {
+            throw BlossomMediaError.payloadTooLarge
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            throw BlossomMediaError.invalidImage
+        }
+        return data
+    }
+}
+#endif
+
 struct PlaceFeedView: View {
     let channel: GeohashChannel
     let senderNickname: String
@@ -219,25 +244,19 @@ struct PlaceFeedView: View {
     private func uploadSelectedImage(_ image: UIImage) {
         guard !mediaUpload.isUploading else { return }
         startMediaUpload(prepareData: {
-            await Task.detached(priority: .userInitiated) {
+            let jpeg = await Task.detached(priority: .userInitiated) {
                 image.jpegData(compressionQuality: 0.9)
             }.value
+            guard let jpeg else { throw BlossomMediaError.invalidImage }
+            return jpeg
         })
     }
     #else
-    nonisolated private static let maxLocalImageFileBytes: Int64 = 16 * 1024 * 1024
-
     private func uploadSelectedImageURL(_ url: URL) {
         guard !mediaUpload.isUploading else { return }
         startMediaUpload(prepareData: {
-            await Task.detached(priority: .userInitiated) {
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                      let fileSize = attrs[.size] as? NSNumber,
-                      fileSize.int64Value > 0,
-                      fileSize.int64Value <= Self.maxLocalImageFileBytes else {
-                    return nil
-                }
-                return try? Data(contentsOf: url)
+            try await Task.detached(priority: .userInitiated) {
+                try PlaceFeedLocalImageFile.load(from: url)
             }.value
         })
     }
@@ -248,7 +267,9 @@ struct PlaceFeedView: View {
         pendingAttachments.removeAll()
     }
 
-    private func startMediaUpload(prepareData: @escaping @Sendable () async -> Data?) {
+    /// `prepareData` throws when the picked image cannot be used. The error
+    /// shows in the composer like an upload error.
+    private func startMediaUpload(prepareData: @escaping @Sendable () async throws -> Data) {
         let targetIdentityMode = identityMode
         let usePublicHandle = targetIdentityMode == .publicHandle && viewServices.nostrProfileStore.isPublicHandleEnabled
         let targetGeohash = geohash
@@ -257,20 +278,14 @@ struct PlaceFeedView: View {
         let blossomService = viewServices.blossomMediaService
 
         let task = Task {
-            let prepared = await prepareData()
-            guard !Task.isCancelled else {
-                await MainActor.run {
-                    _ = mediaUpload.finish(generation: uploadGeneration)
-                }
-                return
-            }
-            guard let rawData = prepared else {
-                await MainActor.run {
-                    _ = mediaUpload.finish(generation: uploadGeneration)
-                }
-                return
-            }
             do {
+                let rawData = try await prepareData()
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        _ = mediaUpload.finish(generation: uploadGeneration)
+                    }
+                    return
+                }
                 let identity: NostrIdentity
                 if usePublicHandle, let persistent = try identityBridge.getCurrentNostrIdentity() {
                     identity = persistent
