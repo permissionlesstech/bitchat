@@ -558,7 +558,8 @@ extension ChatPrivateConversationCoordinator {
                     content: content,
                     peerID: peerID,
                     senderNostrPubkeyHex: expectedSenderHex,
-                    isFromKnownPeer: false
+                    isFromKnownPeer: false,
+                    favoritesClearGeneration: context.favoritesClearGeneration
                 ))
                 return
             }
@@ -639,7 +640,8 @@ extension ChatPrivateConversationCoordinator {
                 content: content,
                 peerID: stablePeerID,
                 senderNostrPubkeyHex: expectedSenderHex,
-                isFromKnownPeer: true
+                isFromKnownPeer: true,
+                favoritesClearGeneration: context.favoritesClearGeneration
             ))
             return
         }
@@ -690,6 +692,11 @@ extension ChatPrivateConversationCoordinator {
     /// with the same checks as a notice that arrives now.
     func applyHeldFavoriteNotices() {
         guard !heldFavoriteNotices.isEmpty, let context else { return }
+        // A restore of another identity erases the contacts and then imports
+        // its own, before the app reloads the identity. A notice from before
+        // is not consent to that identity, so it must not reach its contacts.
+        let clearGeneration = context.favoritesClearGeneration
+        heldFavoriteNotices.removeAll { $0.favoritesClearGeneration != clearGeneration }
         let ready = heldFavoriteNotices.filter {
             context.favoriteRelationship(forNoiseKey: $0.noiseKey)?.isFavorite == true
         }

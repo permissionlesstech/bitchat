@@ -81,6 +81,11 @@ final class FavoritesPersistenceService {
         }
     }
     private(set) var mutualFavorites: Set<Data> = []
+    /// Counts the times that every relationship was erased at once: by a
+    /// panic wipe, or by a restore that replaces the identity they belong
+    /// to. What the app learned in memory for the earlier relationships must
+    /// not be applied to the later ones.
+    @ObservationIgnored private(set) var clearGeneration: UInt64 = 0
     /// Emits each durable relationship removed by a deferred `.clearRelationship`
     /// replay immediately before Keychain persistence so block state preserves its
     /// recovered Nostr key and nickname.
@@ -610,6 +615,7 @@ final class FavoritesPersistenceService {
         
         loadUnavailable = false
         deferredMutations.removeAll()
+        clearGeneration &+= 1
         favorites.removeAll()
         
         // Delete from keychain directly

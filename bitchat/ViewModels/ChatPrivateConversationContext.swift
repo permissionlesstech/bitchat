@@ -198,6 +198,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     // MARK: Favorites & notifications
     /// The persisted favorite relationship for the peer's Noise static key, if any.
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship?
+    /// How often the favorites store erased every relationship. The count
+    /// changes when the identity that the relationships belong to is replaced.
+    var favoritesClearGeneration: UInt64 { get }
     /// The persisted favorite relationship resolved from a short 16-hex mesh
     /// peer ID (matched against the IDs derived from stored noise keys).
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship?
@@ -537,6 +540,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
         FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
+    }
+
+    var favoritesClearGeneration: UInt64 {
+        FavoritesPersistenceService.shared.clearGeneration
     }
 
     // `favoriteRelationship(forPeerID:)` is shared with

@@ -66,6 +66,10 @@ final class ChatPrivateConversationCoordinator {
         /// False when only the invite inside the notice names the Noise key.
         /// Anyone can sign such an invite with a new Nostr key.
         let isFromKnownPeer: Bool
+        /// The favorites store's clear count when the notice arrived. The
+        /// notice is consent to the identity that the device had then, and
+        /// the contacts of another identity come with a new count.
+        let favoritesClearGeneration: UInt64
     }
     static let heldFavoriteNoticeCap = 64
     static let heldFavoriteNoticeMaxBytes = 1024

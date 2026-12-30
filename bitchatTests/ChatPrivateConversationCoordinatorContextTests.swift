@@ -326,6 +326,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
 
     // Favorites & notifications
     var favoriteRelationshipsByNoiseKey: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
+    var favoritesClearGeneration: UInt64 = 0
     var favoriteNoiseKeysByNostrKey: [String: Data] = [:]
     var myNoiseKey = Data(repeating: 0x01, count: 32)
     private(set) var registeredFriendInvites: [FriendInvite] = []
@@ -2114,6 +2115,60 @@ struct ChatPrivateConversationCoordinatorContextTests {
         receiveBoth()
         coordinator.resetForPanic()
         #expect(coordinator.heldFavoriteNotices.isEmpty)
+    }
+
+    @Test @MainActor
+    func heldNoticeIsDroppedWhenTheContactsWereErasedSince() async throws {
+        let noiseKey = Data(repeating: 0x2C, count: 32)
+        let identity = try NostrIdentity.generate()
+        func receiveNotice(_ coordinator: ChatPrivateConversationCoordinator) {
+            coordinator.handleFavoriteNotification(
+                "[FAVORITED]:\(identity.npub)",
+                from: PeerID(hexData: noiseKey),
+                senderNickname: "friend",
+                senderNostrPubkeyHex: identity.publicKeyHex
+            )
+        }
+
+        // The store's own notice of the erase reaches the coordinator before
+        // the contacts of the other identity arrive, or it does not.
+        for erasureIsNoticed in [true, false] {
+            let context = MockChatPrivateConversationContext()
+            let coordinator = ChatPrivateConversationCoordinator(context: context)
+            context.isStealthMode = true
+            receiveNotice(coordinator)
+            #expect(coordinator.heldFavoriteNotices.count == 1)
+
+            context.favoritesClearGeneration += 1
+            if erasureIsNoticed {
+                coordinator.applyHeldFavoriteNotices()
+                #expect(coordinator.heldFavoriteNotices.isEmpty)
+            }
+            context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+                noiseKey: noiseKey,
+                isFavorite: true
+            )
+            coordinator.applyHeldFavoriteNotices()
+
+            #expect(context.peerFavoritedUsUpdates.isEmpty)
+            #expect(context.storedNostrPeerRoutes.isEmpty)
+            #expect(coordinator.heldFavoriteNotices.isEmpty)
+        }
+
+        // A notice that arrives after the erase is for the new contacts.
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        context.isStealthMode = true
+        context.favoritesClearGeneration += 1
+        receiveNotice(coordinator)
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+            noiseKey: noiseKey,
+            isFavorite: true
+        )
+        coordinator.applyHeldFavoriteNotices()
+
+        #expect(context.peerFavoritedUsUpdates.map(\.noiseKey) == [noiseKey])
+        #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
     }
 
     @Test @MainActor
