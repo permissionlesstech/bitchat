@@ -38,6 +38,28 @@ struct PrekeyBundleTests {
         #expect(decoded == bundle)
     }
 
+    @Test func sealVersionIsOptionalOnTheWire() throws {
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let prekeys = makePrekeys(1)
+        let signature = Data(repeating: 0xAB, count: PrekeyBundle.signatureLength)
+        func bundle(_ version: UInt8) -> PrekeyBundle {
+            PrekeyBundle(noiseStaticPublicKey: key, prekeys: prekeys, generatedAt: 42, signature: signature, sealVersion: version)
+        }
+        let v1 = try #require(bundle(1).encode())
+        let v2 = try #require(bundle(2).encode())
+
+        // A v1 bundle has the bytes that released builds send, and v2 only adds
+        // a field after them, which released builds skip.
+        #expect(v2 == v1 + Data([0x05, 0x00, 0x01, 0x02]))
+        #expect(PrekeyBundle.decode(v1)?.sealVersion == 1)
+        #expect(PrekeyBundle.decode(v2)?.sealVersion == 2)
+        // Released builds must still verify the inner signature.
+        #expect(bundle(1).signableBytes() == bundle(2).signableBytes())
+
+        let owner = NoiseEncryptionService(keychain: MockKeychain())
+        #expect(owner.currentPrekeyBundle()?.sealVersion == PrekeyBundle.currentSealVersion)
+    }
+
     @Test func decodeSkipsUnknownTLVs() throws {
         let bundle = PrekeyBundle(
             noiseStaticPublicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation,

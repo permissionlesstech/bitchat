@@ -21,14 +21,40 @@ struct PrekeyBundleStoreTests {
     private func makeBundle(
         noiseKey: Data = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
         ids: [UInt32] = [0, 1, 2],
-        generatedAt: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+        generatedAt: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
+        sealVersion: UInt8 = PrekeyBundle.currentSealVersion
     ) -> PrekeyBundle {
         PrekeyBundle(
             noiseStaticPublicKey: noiseKey,
             prekeys: ids.map { PrekeyBundle.Prekey(id: $0, publicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation) },
             generatedAt: generatedAt,
-            signature: Data(count: PrekeyBundle.signatureLength)
+            signature: Data(count: PrekeyBundle.signatureLength),
+            sealVersion: sealVersion
         )
+    }
+
+    @Test func bundleFromAnOlderBuildIsNotSealedTo() {
+        let store = PrekeyBundleStore(persistsToDisk: false)
+        let noiseKey = Data(repeating: 0xB7, count: 32)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let old = makeBundle(noiseKey: noiseKey, generatedAt: nowMs, sealVersion: 1)
+        #expect(store.ingest(old))
+        // Nil makes the sender use static sealing, which every build can open.
+        #expect(store.assignPrekey(messageID: "m1", recipientNoiseKey: noiseKey) == nil)
+        #expect(!store.hasUsableBundle(for: noiseKey))
+
+        // The owner updates the app: same prekeys and `generatedAt`, new version.
+        let updated = PrekeyBundle(
+            noiseStaticPublicKey: noiseKey,
+            prekeys: old.prekeys,
+            generatedAt: nowMs,
+            signature: old.signature
+        )
+        #expect(store.ingest(updated))
+        #expect(store.assignPrekey(messageID: "m1", recipientNoiseKey: noiseKey)?.id == 0)
+        // A late copy of the old bundle does not undo that.
+        #expect(!store.ingest(old))
+        #expect(store.assignPrekey(messageID: "m2", recipientNoiseKey: noiseKey)?.id == 1)
     }
 
     @Test func ingestKeepsLatestByGeneratedAt() {
