@@ -224,6 +224,25 @@ struct ChatMessageFormatterTests {
         }
     }
 
+    @Test func hashtagDoesNotDuplicateAnOverlappingBareDomain() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-hash-domain-1",
+            sender: "bob",
+            content: "#example.com",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+        let body = formatter.formatMessageBody(message, colorScheme: .dark, theme: .liquidGlass)
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark, theme: .liquidGlass)
+        #expect(String(body.characters) == "#example.com")
+        #expect(String(text.characters).contains("#example.com"))
+        #expect(!String(body.characters).contains("#exampleexample.com"))
+        #expect(!String(text.characters).contains("#exampleexample.com"))
+    }
+
     @Test func formatMessageBodyLinkifiesCapitalizedWwwURLs() throws {
         let viewModel = makeViewModel()
         viewModel.nickname = "alice"

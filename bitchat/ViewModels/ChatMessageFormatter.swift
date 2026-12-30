@@ -213,11 +213,20 @@ final class ChatMessageFormatter {
                         return content[previous].isWhitespace || content[previous].isNewline
                     }
 
+                    let urlRanges = urlMatches.map(\.range)
+                    func overlapsURL(_ range: NSRange) -> Bool {
+                        for urlRange in urlRanges where NSIntersectionRange(range, urlRange).length > 0 {
+                            return true
+                        }
+                        return false
+                    }
+
                     var allMatches: [(range: NSRange, type: String)] = []
                     for match in hashtagMatches
                     where !overlapsMention(match.range(at: 0))
                         && !attachedToMention(match.range(at: 0))
-                        && isStandaloneHashtag(match.range(at: 0)) {
+                        && isStandaloneHashtag(match.range(at: 0))
+                        && !overlapsURL(match.range(at: 0)) {
                         allMatches.append((match.range(at: 0), "hashtag"))
                     }
                     for match in mentionMatches {
@@ -542,11 +551,20 @@ final class ChatMessageFormatter {
                     return content[previous].isWhitespace || content[previous].isNewline
                 }
 
+                let urlRanges = urlMatches.map(\.range)
+                func overlapsURL(_ range: NSRange) -> Bool {
+                    for urlRange in urlRanges where NSIntersectionRange(range, urlRange).length > 0 {
+                        return true
+                    }
+                    return false
+                }
+
                 var allMatches: [(range: NSRange, type: String)] = []
                 for match in hashtagMatches
                 where !overlapsMention(match.range(at: 0))
                     && !attachedToMention(match.range(at: 0))
-                    && isStandaloneHashtag(match.range(at: 0)) {
+                    && isStandaloneHashtag(match.range(at: 0))
+                    && !overlapsURL(match.range(at: 0)) {
                     allMatches.append((match.range(at: 0), "hashtag"))
                 }
                 for match in mentionMatches {
