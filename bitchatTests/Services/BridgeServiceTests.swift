@@ -35,6 +35,11 @@ struct BridgeServiceTests {
         var radioCopyTags: [String: String] = [:]
         var injectedPresenceOverride: ((String) -> Bool)?
         var nickname = "tester"
+        /// The mesh timeline next to the bridge. The real store: rows sit in
+        /// timestamp order, and the oldest timestamp goes first at the cap.
+        let meshTimeline = ConversationStore()
+        /// Radio rows the app has taken and not committed yet (its UI batch).
+        private(set) var rowsWaitingForTheTimeline: [BitchatMessage] = []
 
         private(set) var published: [(event: NostrEvent, cell: String)] = []
         /// Event ID -> the `fromOwnLocation` flag it was published with.
@@ -110,10 +115,13 @@ struct BridgeServiceTests {
             service.isInjectedInboundPresent = { [weak self] messageID in
                 guard let self else { return false }
                 return self.injectedPresenceOverride?(messageID)
-                    ?? self.injected.contains { $0.messageID == messageID }
+                    ?? (self.injected.contains { $0.messageID == messageID }
+                        || self.rowsWaitingForTheTimeline.contains { $0.id == messageID }
+                        || self.meshTimelineHolds(messageID))
             }
             service.isMessageSeenLocally = { [weak self] id in
-                self?.locallySeenMessageIDs.contains(id) ?? false
+                guard let self else { return false }
+                return self.locallySeenMessageIDs.contains(id) || self.meshTimelineHolds(id)
             }
             service.sentRadioCopyTag = { [weak self] id, completion in
                 completion(self?.radioCopyTags[id])
@@ -141,6 +149,59 @@ struct BridgeServiceTests {
             let due = scheduledTimers
             scheduledTimers.removeAll()
             for item in due { item.work() }
+        }
+
+        private func meshTimelineHolds(_ messageID: String) -> Bool {
+            meshTimeline.conversationsByID[.mesh]?.containsMessage(withID: messageID) ?? false
+        }
+
+        /// What became of a public message heard over the radio.
+        enum RadioRow {
+            /// Committed to the timeline.
+            case shown
+            /// Taken by the app and still in its UI batch.
+            case waiting
+            /// Hidden by the app: a blocked sender, the rate limit.
+            case hidden
+        }
+
+        /// A public message arrives over the radio, in the order the app
+        /// handles it: the bridge is told first, with the tag of the packet,
+        /// and then the app decides about the row.
+        @discardableResult
+        func hearOnRadio(
+            _ content: String,
+            sentAt: Date,
+            row: RadioRow = .shown
+        ) throws -> (messageID: String, tag: String) {
+            let messageID = MeshMessageIdentity.stableID(
+                senderIDHex: BridgeServiceTests.remoteMeshSenderID,
+                timestampMs: MeshMessageIdentity.millisecondTimestamp(sentAt),
+                content: content
+            )
+            let tag = try #require(MeshMessageIdentity.radioCopyTag(signature: Data("signature of \(content)".utf8)))
+            service.handleAuthenticatedRadioMessage(messageID: messageID, radioCopyTag: tag)
+            let message = BitchatMessage(
+                id: messageID,
+                sender: "remote",
+                content: content,
+                timestamp: sentAt,
+                isRelay: false,
+                senderPeerID: PeerID(str: BridgeServiceTests.remoteMeshSenderID)
+            )
+            switch row {
+            case .shown: meshTimeline.append(message, to: .mesh)
+            case .waiting: rowsWaitingForTheTimeline.append(message)
+            case .hidden: break
+            }
+            return (messageID, tag)
+        }
+
+        /// The app's UI batch runs: the waiting rows go to the timeline.
+        func commitWaitingRows() {
+            let rows = rowsWaitingForTheTimeline
+            rowsWaitingForTheTimeline.removeAll()
+            for row in rows { meshTimeline.append(row, to: .mesh) }
         }
     }
 
@@ -840,6 +901,122 @@ struct BridgeServiceTests {
         // The timeline knows message IDs only. It cannot answer for a tag.
         #expect(fixture.injected.isEmpty)
         #expect(fixture.broadcasts.isEmpty)
+    }
+
+    // MARK: Tags of radio messages still shown
+
+    /// More radio messages than the timeline holds, several times over, so
+    /// that whatever the bridge keeps per message has to let some go.
+    nonisolated private static let moreThanTheTimelineHolds = 3 * TransportConfig.meshTimelineCap
+
+    /// The bridged copy of a radio message this device heard arrives from a
+    /// relay, and the downlink holdoff runs out. The device already has the
+    /// message: no second row, no airtime. A copy of a message it never heard
+    /// is shown and carried once, so the bridge was listening.
+    private func expectBridgedCopyIsADuplicate(
+        of content: String,
+        tag: String,
+        on fixture: Fixture,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        fixture.service.handleRendezvousEvent(try makeTaggedEvent(content: content, radioCopyTag: tag))
+        fixture.fireScheduledTimers()
+        #expect(fixture.injected.isEmpty, "the copy became a second row", sourceLocation: sourceLocation)
+        #expect(fixture.broadcasts.isEmpty, "the copy was sent to the mesh", sourceLocation: sourceLocation)
+
+        let shownBefore = fixture.injected.count
+        let carriedBefore = fixture.broadcasts.count
+        let neverHeard = try makeTaggedEvent(
+            content: "from another island",
+            radioCopyTag: radioCopyTag(signatureByte: 0xC4)
+        )
+        fixture.service.handleRendezvousEvent(neverHeard)
+        fixture.fireScheduledTimers()
+        #expect(
+            fixture.injected.dropFirst(shownBefore).map(\.messageID) == [neverHeard.id],
+            sourceLocation: sourceLocation
+        )
+        #expect(fixture.broadcasts.count == carriedBefore + 1, sourceLocation: sourceLocation)
+    }
+
+    /// The timeline keeps the newest timestamps, not the latest arrivals. A
+    /// neighbour's sync replay hands over a room's history after a message
+    /// that was sent just now: the new message stays the last row however
+    /// much history follows it, so its bridged copy stays a duplicate.
+    @Test func shownRadioMessageKeepsItsTagThroughAReplayOfOlderMessages() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let now = Date()
+        let recent = try fixture.hearOnRadio("sent just now", sentAt: now)
+
+        // The history arrives in no particular order: each message is some
+        // number of seconds older than the recent one, every age once.
+        let count = Self.moreThanTheTimelineHolds
+        for index in 0..<count {
+            let age = (index * 7919) % count + 1
+            try fixture.hearOnRadio("history \(age)", sentAt: now.addingTimeInterval(-TimeInterval(age)))
+        }
+        let rows = fixture.meshTimeline.conversation(for: .mesh).messages
+        #expect(rows.count == TransportConfig.meshTimelineCap)
+        #expect(rows.last?.id == recent.messageID)
+
+        try expectBridgedCopyIsADuplicate(of: "sent just now", tag: recent.tag, on: fixture)
+    }
+
+    /// The bridge is told about a radio message before the app decides
+    /// whether to show it. One peer can sign message after message: the
+    /// rate limit hides them, and none of them takes the place of a row.
+    @Test func shownRadioMessageKeepsItsTagThroughAFloodOfHiddenMessages() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let now = Date()
+        let recent = try fixture.hearOnRadio("sent just now", sentAt: now)
+
+        for index in 1...Self.moreThanTheTimelineHolds {
+            try fixture.hearOnRadio("flood \(index)", sentAt: now.addingTimeInterval(TimeInterval(index)), row: .hidden)
+        }
+        #expect(fixture.meshTimeline.conversation(for: .mesh).messages.map(\.id) == [recent.messageID])
+
+        try expectBridgedCopyIsADuplicate(of: "sent just now", tag: recent.tag, on: fixture)
+    }
+
+    /// The app commits rows in batches. Between the bridge being told and
+    /// the commit the row is not in the timeline yet, and it is not gone.
+    @Test func radioMessageWaitingForTheTimelineKeepsItsTag() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let now = Date()
+        let recent = try fixture.hearOnRadio("sent just now", sentAt: now, row: .waiting)
+
+        for index in 1...Self.moreThanTheTimelineHolds {
+            try fixture.hearOnRadio("flood \(index)", sentAt: now.addingTimeInterval(TimeInterval(index)), row: .hidden)
+        }
+        #expect(fixture.rowsWaitingForTheTimeline.map(\.id) == [recent.messageID])
+
+        try expectBridgedCopyIsADuplicate(of: "sent just now", tag: recent.tag, on: fixture)
+    }
+
+    /// A message the app hides, as from a blocked sender, has no row to go
+    /// by, and its bridged copy must not bring it in through the bridge. Its
+    /// tag is kept through as many later messages as a timeline has rows,
+    /// also when each of them becomes a row and the timeline is full.
+    @Test func hiddenRadioMessageKeepsItsTagThroughATimelineOfLaterMessages() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let rowCap = TransportConfig.meshTimelineCap
+        let start = Date()
+        var sentAt = start
+        func hear(_ content: String, row: Fixture.RadioRow) throws -> String {
+            sentAt = sentAt.addingTimeInterval(1)
+            return try fixture.hearOnRadio(content, sentAt: sentAt, row: row).tag
+        }
+
+        for index in 0..<rowCap { _ = try hear("before \(index)", row: .shown) }
+        let hiddenTag = try hear("from a blocked sender", row: .hidden)
+        for index in 1..<rowCap { _ = try hear("after \(index)", row: .shown) }
+        #expect(fixture.meshTimeline.conversation(for: .mesh).messages.count == rowCap)
+
+        try expectBridgedCopyIsADuplicate(of: "from a blocked sender", tag: hiddenTag, on: fixture)
     }
 
     @Test func taggedBridgedCopyIsReplacedWhenItsRadioPacketArrives() throws {
