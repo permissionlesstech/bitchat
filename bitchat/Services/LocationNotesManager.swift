@@ -45,6 +45,19 @@ final class LocationNotesManager {
         /// Validated NIP-92 `imeta` Blossom media attachments (HTTPS + SHA-256).
         let attachments: [NostrProtocol.MediaAttachment]
 
+        /// Furthest ahead a NIP-40 expiry may lie and still count as expiring.
+        /// The value is author-chosen and notes are held in memory only, so a
+        /// later one never fades in practice.
+        static let maxExpiryHorizon: TimeInterval = 10 * 365 * 24 * 60 * 60
+
+        /// The expiry to keep for a note that came from a relay: `nil` when it
+        /// lies further ahead than `maxExpiryHorizon`. Such a note then shows
+        /// no "fades in" label and does not keep the prune timer armed.
+        static func expiryWithinHorizon(_ expiresAt: Date?, now: Date) -> Date? {
+            guard let expiresAt, expiresAt.timeIntervalSince(now) <= maxExpiryHorizon else { return nil }
+            return expiresAt
+        }
+
         init(
             id: String,
             pubkey: String,
@@ -497,7 +510,7 @@ final class LocationNotesManager {
             createdAt: ts,
             nickname: nick,
             geohash: matchedGeohash,
-            expiresAt: expiresAt,
+            expiresAt: Note.expiryWithinHorizon(expiresAt, now: now),
             isUrgent: false,
             rootEventID: threadRef?.rootEventID,
             replyToEventID: threadRef?.replyEventID,
