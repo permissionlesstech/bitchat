@@ -1656,16 +1656,18 @@ struct AppArchitectureTests {
 
     @MainActor
     private final class SamplingRefreshRecorder: GeoChannelContext {
-        var refreshCount = 0
+        var beginSamplingCalls: [[String]] = []
+        var endSamplingCount = 0
         func switchLocationChannel(to channel: ChannelID) {}
-        func beginGeohashSampling(for geohashes: [String]) { refreshCount += 1 }
-        func endGeohashSampling() { refreshCount += 1 }
+        func beginGeohashSampling(for geohashes: [String]) { beginSamplingCalls.append(geohashes) }
+        func endGeohashSampling() { endSamplingCount += 1 }
     }
 
     @Test("AppRuntime restarts geohash sampling when network activation opens in the foreground")
     @MainActor
     func appRuntimeRefreshesSamplingWhenActivationOpens() async {
         let locationManager = makeArchitectureLocationManager()
+        locationManager.addBookmark("u4pru")
         let activationSubject = PassthroughSubject<Bool, Never>()
         let nostrConnectedSubject = PassthroughSubject<Bool, Never>()
 
@@ -1695,20 +1697,26 @@ struct AppArchitectureTests {
         )
         runtime.chatViewModel.setAppActive(true)
         let sampling = SamplingRefreshRecorder()
-        runtime.chatViewModel.geoChannelCoordinator = GeoChannelCoordinator(locationManager: locationManager, context: sampling)
+        runtime.chatViewModel.geoChannelCoordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            context: sampling
+        )
         // Let the coordinator's own first updates pass.
         for _ in 0..<3 {
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async { continuation.resume() }
             }
         }
-        sampling.refreshCount = 0
+        sampling.beginSamplingCalls = []
+        sampling.endSamplingCount = 0
 
         // No relay connects, so only the activation change can refresh sampling.
         activationSubject.send(true)
-        await waitUntil { sampling.refreshCount > 0 }
+        await waitUntil { !sampling.beginSamplingCalls.isEmpty }
 
-        #expect(sampling.refreshCount == 1)
+        #expect(sampling.beginSamplingCalls.last == ["u4pru"])
+        #expect(sampling.endSamplingCount == 0)
     }
 
     @Test("AppRuntime wires startup and observers through injected AppRuntimeDependencies")
