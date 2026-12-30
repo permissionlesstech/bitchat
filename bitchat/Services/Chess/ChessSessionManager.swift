@@ -17,7 +17,7 @@ public enum ChessMatchStatus: String, Codable, Hashable, Sendable {
     case declined
 }
 
-public struct ChessMatchSession: Identifiable, Hashable, Sendable {
+public struct ChessMatchSession: Identifiable, Codable, Hashable, Sendable {
     public let id: String
     public var peerKey: String
     public var opponentName: String
@@ -97,6 +97,7 @@ public final class ChessSessionManager {
             localDrawAcceptByGameID.removeValue(forKey: item.id)
             overflow -= 1
         }
+        persistCorrectionJournal()
     }
 
     private static func clampRating(_ raw: Int?) -> Int {
@@ -129,6 +130,58 @@ public final class ChessSessionManager {
         ratingEvents.removeAll()
     }
 
+    private func restoreCorrectionJournal() {
+        guard let journal = ratingStore.loadCorrectionJournal() else { return }
+        ratingBaseline = journal.ratingBaseline
+        ratingEvents = journal.ratingEvents.map {
+            (gameId: $0.gameId, category: $0.category, opponentRating: $0.opponentRating, score: $0.score)
+        }
+        crossedResignOfferByGameID = journal.crossedResignOfferByGameID
+        localDrawAcceptByGameID = journal.localDrawAcceptByGameID
+        for session in journal.matches {
+            matches[session.id] = session
+        }
+    }
+
+    private func persistCorrectionJournal() {
+        let pendingIDs = Set(crossedResignOfferByGameID.keys).union(localDrawAcceptByGameID.keys)
+        let journal = ChessCorrectionJournal(
+            ratingBaseline: ratingBaseline,
+            ratingEvents: ratingEvents.map {
+                ChessRatingEventRecord(
+                    gameId: $0.gameId,
+                    category: $0.category,
+                    opponentRating: $0.opponentRating,
+                    score: $0.score
+                )
+            },
+            crossedResignOfferByGameID: crossedResignOfferByGameID,
+            localDrawAcceptByGameID: localDrawAcceptByGameID,
+            matches: pendingIDs.compactMap { matches[$0] }
+        )
+        ratingStore.saveCorrectionJournal(journal)
+    }
+
+    private func isProvisionalDraw(_ session: ChessMatchSession) -> Bool {
+        guard let acceptedPly = localDrawAcceptByGameID[session.id] else { return false }
+        guard case .draw(let reason) = session.state.outcome, reason == .drawAgreement else { return false }
+        return session.status == .finished && session.state.moveHistory.count == acceptedPly
+    }
+
+    private func overrideProvisionalDraw(_ session: ChessMatchSession, applyOutcome: (ChessGameState) -> ChessGameState) {
+        localDrawAcceptByGameID.removeValue(forKey: session.id)
+        var replaced = session
+        replaced.state.outcome = .ongoing
+        replaced.state = applyOutcome(replaced.state)
+        replaced.ratingApplied = false
+        replaced.localRatingUpdate = nil
+        replaced.status = .active
+        finalizeSession(&replaced)
+        matches[session.id] = replaced
+        rebuildRatingsFromEvents()
+        persistCorrectionJournal()
+    }
+
     /// Migrates chess sessions when a private chat alias changes across BLE/Nostr transports.
     public func migratePeerKey(from oldPeerKey: String, to newPeerKey: String) {
         guard oldPeerKey != newPeerKey else { return }
@@ -147,6 +200,7 @@ public final class ChessSessionManager {
             let messageID = String(key.dropFirst(oldPrefix.count))
             processedMessageIDs.insert(processedMessageKey(peerKey: newPeerKey, messageID: messageID))
         }
+        persistCorrectionJournal()
     }
 
     /// Closure wired by the app to send a private message to a peer key.
@@ -157,6 +211,7 @@ public final class ChessSessionManager {
         let loaded = ratingStore.load()
         self.ratingProfile = loaded
         self.ratingBaseline = loaded
+        restoreCorrectionJournal()
     }
 
     public func matches(forPeer peerKey: String) -> [ChessMatchSession] {
@@ -391,6 +446,7 @@ public final class ChessSessionManager {
             session.state = session.state.agreedDraw()
             finalizeSession(&session)
             matches[gameId] = session
+            persistCorrectionJournal()
             if !session.isComputerGame {
                 send(ChessWireMessage(t: .drawAccept, g: gameId, ply: offeredPly), to: session.peerKey)
             }
@@ -411,6 +467,7 @@ public final class ChessSessionManager {
         session.state = session.state.resigned(by: session.localColor)
         finalizeSession(&session)
         matches[gameId] = session
+        persistCorrectionJournal()
         if !session.isComputerGame {
             send(ChessWireMessage(t: .resign, g: gameId, ply: session.state.moveHistory.count), to: session.peerKey)
         }
@@ -580,6 +637,7 @@ public final class ChessSessionManager {
                 finalizeSession(&session)
                 matches[wire.g] = session
                 rebuildRatingsFromEvents()
+                persistCorrectionJournal()
                 return true
             }
             guard session.status == .active,
@@ -597,6 +655,7 @@ public final class ChessSessionManager {
             if let offeredPly = crossedResignOfferByGameID[wire.g] {
                 if let wirePly = wire.ply, wirePly != offeredPly { return true }
                 crossedResignOfferByGameID.removeValue(forKey: wire.g)
+                persistCorrectionJournal()
                 return true
             }
             guard session.status == .active,
@@ -631,6 +690,10 @@ public final class ChessSessionManager {
                   loser == session.localColor.opposite else { return true }
             if session.status == .awaitingAccept {
                 pendingTimeoutByGameID[wire.g] = loser
+                return true
+            }
+            if isProvisionalDraw(session) {
+                overrideProvisionalDraw(session) { $0.timedOut(loser: loser) }
                 return true
             }
             guard session.status == .active else { return true }
@@ -797,6 +860,7 @@ public final class ChessSessionManager {
         }
         ratingProfile = next
         ratingStore.save(ratingProfile)
+        persistCorrectionJournal()
     }
 
     private func applyInboundMove(_ wire: ChessWireMessage, toGameID gameId: String, peerKey: String, now: Date) {
@@ -823,6 +887,7 @@ public final class ChessSessionManager {
             finalizeSession(&finished)
             matches[gameId] = finished
             rebuildRatingsFromEvents()
+            persistCorrectionJournal()
             return
         }
         guard var session = matches[gameId],

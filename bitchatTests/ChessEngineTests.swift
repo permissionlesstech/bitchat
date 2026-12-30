@@ -479,4 +479,45 @@ struct ChessEngineTests {
         manager.migratePeerKey(from: "peer-a", to: "ble-a")
         #expect(!manager.handleIncomingMessage(alice, messageID: "shared-id", fromPeer: "ble-a", senderName: "alice"))
     }
+
+    @Test("A timeout overrides a locally accepted draw")
+    @MainActor
+    func timeoutOverridesALocallyAcceptedDraw() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.timeout.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        manager.onSendWireMessage = { _, _ in }
+        let invite = ChessWireMessage(t: .invite, g: "drawtime", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(invite, messageID: "invite-drawtime", fromPeer: "peer-b", senderName: "bob"))
+        manager.acceptInvite(gameId: "drawtime")
+        let offer = ChessWireMessage(t: .drawOffer, g: "drawtime", ply: 0).encode()!
+        #expect(manager.handleIncomingMessage(offer, messageID: "offer-drawtime", fromPeer: "peer-b", senderName: "bob"))
+        manager.respondToDrawOffer(in: "drawtime", accept: true)
+        #expect(manager.matches["drawtime"]?.state.outcome == .draw(reason: .drawAgreement))
+        let timeout = ChessWireMessage(t: .timeout, g: "drawtime", loser: "b").encode()!
+        #expect(manager.handleIncomingMessage(timeout, messageID: "timeout-drawtime", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches["drawtime"]?.state.outcome == .win(winner: .white, reason: .timeout))
+    }
+
+    @Test("A crossed resignation still reconciles after the process restarts")
+    @MainActor
+    func crossedResignationReconcilesAfterRestart() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.restart.\(UUID().uuidString)")!
+        let store = FideRatingStore(defaults: defaults)
+        let first = ChessSessionManager(ratingStore: store)
+        first.onSendWireMessage = { _, _ in }
+        let invite = ChessWireMessage(t: .invite, g: "resign01", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(first.handleIncomingMessage(invite, messageID: "invite-resign", fromPeer: "peer-b", senderName: "bob"))
+        first.acceptInvite(gameId: "resign01")
+        first.offerDraw(in: "resign01")
+        first.resign(in: "resign01")
+        #expect(first.matches["resign01"]?.status == .finished)
+
+        let restarted = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        #expect(restarted.matches["resign01"]?.status == .finished)
+        let delayedAccept = ChessWireMessage(t: .drawAccept, g: "resign01", ply: 0).encode()!
+        #expect(restarted.handleIncomingMessage(delayedAccept, messageID: "accept-resign", fromPeer: "peer-b", senderName: "bob"))
+        #expect(restarted.matches["resign01"]?.state.outcome == .draw(reason: .drawAgreement))
+        #expect(restarted.ratingProfile.stats(for: .rapid).draws == 1)
+        #expect(restarted.ratingProfile.stats(for: .rapid).losses == 0)
+    }
 }

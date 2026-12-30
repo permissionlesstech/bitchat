@@ -237,5 +237,45 @@ public final class FideRatingStore {
 
     public func clear() {
         defaults.removeObject(forKey: Self.storageKey)
+        defaults.removeObject(forKey: Self.correctionKey)
     }
+
+    private static let correctionKey = "bitchat.chess.correction_journal.v1"
+
+    func saveCorrectionJournal(_ journal: ChessCorrectionJournal) {
+        if journal.isEmpty {
+            defaults.removeObject(forKey: Self.correctionKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(journal) {
+            defaults.set(data, forKey: Self.correctionKey)
+        }
+    }
+
+    func loadCorrectionJournal() -> ChessCorrectionJournal? {
+        guard let data = defaults.data(forKey: Self.correctionKey) else { return nil }
+        return try? JSONDecoder().decode(ChessCorrectionJournal.self, from: data)
+    }
+}
+
+struct ChessCorrectionJournal: Codable {
+    var ratingBaseline: FideRatingProfile
+    var ratingEvents: [ChessRatingEventRecord]
+    var crossedResignOfferByGameID: [String: Int]
+    var localDrawAcceptByGameID: [String: Int]
+    var matches: [ChessMatchSession]
+
+    var isEmpty: Bool {
+        ratingEvents.isEmpty
+            && crossedResignOfferByGameID.isEmpty
+            && localDrawAcceptByGameID.isEmpty
+            && matches.isEmpty
+    }
+}
+
+struct ChessRatingEventRecord: Codable {
+    var gameId: String
+    var category: ChessRatingCategory
+    var opponentRating: Int
+    var score: Double
 }
