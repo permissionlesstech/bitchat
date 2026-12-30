@@ -137,7 +137,15 @@ final class BLEMeshEngine: @unchecked Sendable {
         get { serviceRefsLock.withLock { _onNostrCarrierPacket } }
         set { setServiceRef(\._onNostrCarrierPacket, to: newValue) }
     }
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    /// Tri-Band Radio bridge hook: called on the main actor when an eligible
+    /// local or relayed packet leaves the mesh so an attached LoRa radio can
+    /// relay it long-range. Lock-backed: the main actor installs and clears
+    /// it at runtime while the send path reads it for every outbound packet.
+    private var _onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? {
+        get { serviceRefsLock.withLock { _onOutboundMeshPacketForBridge } }
+        set { setServiceRef(\._onOutboundMeshPacketForBridge, to: newValue) }
+    }
     private var _onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)?
     var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? {
         get { serviceRefsLock.withLock { _onVerifiedPeerAnnounce } }

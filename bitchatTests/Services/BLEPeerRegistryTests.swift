@@ -44,6 +44,53 @@ struct BLEPeerRegistryTests {
         #expect(registry.info(for: peerID)?.nickname == "alice-renamed")
     }
 
+    @Test("a relayed announce reports a change only after the shortest reachability window lapsed")
+    func upsertVerifiedAnnounceReportsLapsedReachabilityForOfflinePeer() throws {
+        var registry = BLEPeerRegistry()
+        let peerID = PeerID(str: "1122334455667788")
+        let firstSeen = Date(timeIntervalSince1970: 100)
+        let window = TransportConfig.bleReachabilityRetentionUnverifiedSeconds
+
+        func relayedAnnounce(at date: Date) -> BLEPeerAnnounceUpdate? {
+            registry.upsertVerifiedAnnounce(
+                peerID: peerID,
+                nickname: "alice",
+                noisePublicKey: Data([1, 2, 3]),
+                signingPublicKey: Data([4, 5, 6]),
+                isConnected: false,
+                now: date
+            )
+        }
+
+        let first = try #require(relayedAnnounce(at: firstSeen))
+        #expect(first.didChangeObservableState)
+
+        // A heartbeat inside the window changes nothing the roster shows.
+        let heartbeatAt = firstSeen.addingTimeInterval(window)
+        let heartbeat = try #require(relayedAnnounce(at: heartbeatAt))
+        #expect(!heartbeat.didChangeObservableState)
+
+        // The roster may have hidden the peer once the window lapsed, so the
+        // announce that brings it back must be published.
+        let returnedAt = heartbeatAt.addingTimeInterval(window + 1)
+        let returned = try #require(relayedAnnounce(at: returnedAt))
+        #expect(returned.didChangeObservableState)
+        #expect(registry.info(for: peerID)?.lastSeen == returnedAt)
+
+        // A connected peer is reachable whatever its age.
+        registry.markConnected(peerID, now: returnedAt)
+        let connectedResult = registry.upsertVerifiedAnnounce(
+            peerID: peerID,
+            nickname: "alice",
+            noisePublicKey: Data([1, 2, 3]),
+            signingPublicKey: Data([4, 5, 6]),
+            isConnected: true,
+            now: returnedAt.addingTimeInterval(window + 1)
+        )
+        let connected = try #require(connectedResult)
+        #expect(!connected.didChangeObservableState)
+    }
+
     @Test("pinned signing key cannot be silently replaced by a later announce")
     func upsertVerifiedAnnounceRefusesToReplacePinnedSigningKey() throws {
         var registry = BLEPeerRegistry()
