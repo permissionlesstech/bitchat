@@ -119,6 +119,16 @@ final class EncryptedHistoryStore {
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
     @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
+    /// True from when a write or empty-history removal is submitted until the
+    /// latest write generation succeeds, history is cleared or wiped, or
+    /// persistence is disabled.
+    @ObservationIgnored var needsWriteRetry = false
+    /// Latest snapshot or empty-removal intent retained when no
+    /// `onPendingWriteRetry` callback is installed (standalone callers).
+    @ObservationIgnored var pendingWriteRetrySnapshot: Snapshot?
+    /// Invoked on `@MainActor` when protected data becomes available while
+    /// `needsWriteRetry` is true and readable history remains available.
+    @ObservationIgnored var onPendingWriteRetry: (@MainActor () -> Void)?
     /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     @ObservationIgnored let generationGate = GenerationGate()
     /// Load-only gate bumped when a synchronous flush supersedes an in-flight `loadAsync`.
@@ -557,7 +567,22 @@ final class EncryptedHistoryStore {
         now: Date = Date(),
         onFinished: (@MainActor @Sendable () -> Void)? = nil
     ) {
-        guard loadUnavailable, !isLoadInFlight else {
+        guard !isLoadInFlight else {
+            onFinished?()
+            return
+        }
+        guard loadUnavailable else {
+            if needsWriteRetry {
+                if !persistenceEnabledProvider() {
+                    needsWriteRetry = false
+                    pendingWriteRetrySnapshot = nil
+                    clearDiskFileOnly()
+                } else if let onPendingWriteRetry {
+                    onPendingWriteRetry()
+                } else if pendingWriteRetrySnapshot != nil {
+                    retryPendingStandaloneSnapshot(now: now)
+                }
+            }
             onFinished?()
             return
         }
@@ -565,6 +590,8 @@ final class EncryptedHistoryStore {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            needsWriteRetry = false
+            pendingWriteRetrySnapshot = nil
             clearDiskFileOnly()
             onFinished?()
             return
@@ -573,6 +600,8 @@ final class EncryptedHistoryStore {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            needsWriteRetry = false
+            pendingWriteRetrySnapshot = nil
             onFinished?()
             return
         }
@@ -589,6 +618,14 @@ final class EncryptedHistoryStore {
                 self.persistSnapshot(merged, synchronous: false)
             }
         }
+    }
+
+    private func retryPendingStandaloneSnapshot(now: Date) {
+        guard let pendingSnapshot = pendingWriteRetrySnapshot else { return }
+        let pruned = pendingSnapshot.isEmpty
+            ? pendingSnapshot
+            : Self.prunedSnapshot(pendingSnapshot, now: now)
+        persistSnapshot(pruned, synchronous: false)
     }
 
     /// Without its key the file can never be opened again, so keeping it would
@@ -680,6 +717,8 @@ final class EncryptedHistoryStore {
         synchronous: Bool = false
     ) {
         guard persistenceEnabledProvider() else {
+            needsWriteRetry = false
+            pendingWriteRetrySnapshot = nil
             clearDiskFileOnly()
             return
         }
@@ -790,6 +829,8 @@ final class EncryptedHistoryStore {
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
+        needsWriteRetry = false
+        pendingWriteRetrySnapshot = nil
         messagesDroppedAtLoad = []
         loadUnavailable = false
         cachedKey = nil
@@ -810,6 +851,8 @@ final class EncryptedHistoryStore {
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
+        needsWriteRetry = false
+        pendingWriteRetrySnapshot = nil
         messagesDroppedAtLoad = []
         loadUnavailable = false
         cachedKey = nil
