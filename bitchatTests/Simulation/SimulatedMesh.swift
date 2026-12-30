@@ -167,7 +167,17 @@ final class SimulatedMesh: @unchecked Sendable {
     /// Pumps buffered deliveries until the mesh is quiescent: no pending
     /// frames and every engine drained. Timer-deferred work stays pending
     /// until `advanceTime`.
+    ///
+    /// A Noise frame takes two engine turns: one attributes it to its link,
+    /// the next processes it. A frame the loop delivers passes two fences
+    /// before the pump can return: the one after its delivery round and the
+    /// one in the round that finds nothing pending. A frame the test ingested
+    /// itself has passed none, so every engine is fenced once up front.
+    /// Without that fence, an engine that has not started on those frames
+    /// runs every second turn behind the loop's only fence, and the pump
+    /// returns before the frames are answered.
     func pump(maxRounds: Int = 64) {
+        nodes.forEach { $0.service._test_fenceEngine() }
         for _ in 0..<maxRounds {
             lock.lock()
             let batch = pendingDeliveries
