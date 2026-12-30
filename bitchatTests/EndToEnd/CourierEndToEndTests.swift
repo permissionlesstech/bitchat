@@ -63,8 +63,10 @@ struct CourierEndToEndTests {
         }
     }
 
-    private func makeService(identityManager: MockIdentityManager? = nil) -> BLEService {
-        let keychain = MockKeychain()
+    private func makeService(
+        identityManager: MockIdentityManager? = nil,
+        keychain: MockKeychain = MockKeychain()
+    ) -> BLEService {
         let identityManager = identityManager ?? MockIdentityManager(keychain)
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
         let service = BLEService(
@@ -730,6 +732,117 @@ struct CourierEndToEndTests {
         // never reached the delegate.
         await bob._test_drainAllPipelines()
         #expect(bobDelegate.snapshot().count == 1)
+    }
+
+    enum CourierRedeliveryPath: CaseIterable, Sendable {
+        case bridgeDrop
+        case meshPacket
+    }
+
+    /// A courier seal carries no time, and the envelope's tag and expiry sit
+    /// outside the seal, so whoever holds one copy can give it a new header.
+    /// The receiver must deliver a sealed message once all the same, also
+    /// after a relaunch that keeps only the keychain (Stealth Mode, or local
+    /// history off).
+    @Test(arguments: CourierRedeliveryPath.allCases)
+    func openedCourierMailIsNotDeliveredAgainAfterRelaunch(path: CourierRedeliveryPath) async throws {
+        let alice = makeService()
+        let bobKeychain = MockKeychain()
+        let bob = makeService(keychain: bobKeychain)
+        let bobDelegate = NoiseCaptureDelegate()
+        bob.eventDelegate = bobDelegate
+        let bobKey = bob.noiseStaticPublicKeyData()
+
+        let original = try #require(alice.sealBridgeCourierEnvelope(
+            "meet at the square at six",
+            messageID: "opened-before-relaunch",
+            recipientNoiseKey: bobKey
+        ))
+        #expect(bob.openBridgedCourierEnvelope(original))
+        let delivered = await TestHelpers.waitUntil(
+            { !bobDelegate.snapshot().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(delivered)
+
+        // Relaunch: a new service on the same keychain, so the same identity.
+        let relaunched = makeService(keychain: bobKeychain)
+        let relaunchedDelegate = NoiseCaptureDelegate()
+        relaunched.eventDelegate = relaunchedDelegate
+        try #require(relaunched.noiseStaticPublicKeyData() == bobKey)
+
+        // The old ciphertext under a header that needs no secret: today's
+        // tag is keyed by Bob's public key, and the expiry is a plain field.
+        let now = Date()
+        let rewritten = CourierEnvelope(
+            recipientTag: CourierEnvelope.recipientTag(
+                noiseStaticKey: bobKey,
+                epochDay: CourierEnvelope.epochDay(for: now)
+            ),
+            expiry: UInt64((now.timeIntervalSince1970 + 3600) * 1000),
+            ciphertext: original.ciphertext
+        )
+        switch path {
+        case .bridgeDrop:
+            // A drop published again has a new event ID.
+            #expect(relaunched.openBridgedCourierEnvelope(rewritten))
+        case .meshPacket:
+            // A directed packet from a peer that is not the sender.
+            let stranger = makeService()
+            let packet = BitchatPacket(
+                type: MessageType.courierEnvelope.rawValue,
+                senderID: Data(hexString: stranger.myPeerID.id) ?? Data(),
+                recipientID: Data(hexString: relaunched.myPeerID.id),
+                timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+                payload: try #require(rewritten.encode()),
+                signature: nil,
+                ttl: 1
+            )
+            relaunched._test_handlePacket(packet, fromPeerID: stranger.myPeerID)
+        }
+        await relaunched._test_drainAllPipelines()
+
+        // Mail the device has not opened yet still arrives. It is sent after
+        // the old copy, so its delivery also bounds the wait for that copy.
+        let unopened = try #require(alice.sealBridgeCourierEnvelope(
+            "see you there",
+            messageID: "not-opened-yet",
+            recipientNoiseKey: bobKey
+        ))
+        #expect(relaunched.openBridgedCourierEnvelope(unopened))
+        let deliveredIDs: @Sendable () -> [String] = {
+            relaunchedDelegate.snapshot().compactMap {
+                PrivateMessagePacket.decode(from: $0.payload)?.messageID
+            }
+        }
+        let unopenedDelivered = await TestHelpers.waitUntil(
+            { deliveredIDs().contains("not-opened-yet") },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(unopenedDelivered)
+        await relaunched._test_drainAllPipelines()
+        #expect(deliveredIDs() == ["not-opened-yet"])
+    }
+
+    /// The record of opened courier mail is stored state, so a panic wipe
+    /// removes it together with the identity it belongs to.
+    @Test func panicResetRemovesTheRecordOfOpenedCourierMail() throws {
+        let alice = makeService()
+        let bobKeychain = MockKeychain()
+        let bob = makeService(keychain: bobKeychain)
+        let envelope = try #require(alice.sealBridgeCourierEnvelope(
+            "burn after reading",
+            messageID: "opened-before-wipe",
+            recipientNoiseKey: bob.noiseStaticPublicKeyData()
+        ))
+        #expect(bob.openBridgedCourierEnvelope(envelope))
+        #expect(bobKeychain.getIdentityKey(forKey: OpenedCourierMailStore.keychainKey) != nil)
+
+        bob.suspendForPanicReset()
+        bob.resetIdentityForPanic(currentNickname: "anon1234", restartServices: false)
+        bob.completePanicReset(restartServices: false)
+
+        #expect(bobKeychain.getIdentityKey(forKey: OpenedCourierMailStore.keychainKey) == nil)
     }
 
     /// Acks for mail from absent senders (the usual couriered/bridged case)
