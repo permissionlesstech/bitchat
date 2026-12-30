@@ -363,13 +363,17 @@ extension BLEMeshEngine {
     /// connected and republish so routing and the peer list see the healed
     /// link. The `.peerConnected` UI event already fired from the announce
     /// path (new/reconnected + direct), so only list state needs refreshing.
-    func promoteReboundPeerToConnected(_ peerID: PeerID) {
+    func promoteReboundPeerToConnected(_ peerID: PeerID, notifyPeerConnected: Bool = false) {
         let promoted = peerRegistry.mutate { $0.markConnected(peerID) }
         guard promoted else { return }
         refreshLocalTopology()
         publishFullPeerData()
         notifyUI { [weak self] in
             guard let self else { return }
+            if notifyPeerConnected {
+                self.deliverTransportEvent(.peerConnected(peerID))
+                self.gossipSyncManager?.scheduleInitialSyncToPeer(peerID, delaySeconds: 1.0)
+            }
             let currentPeerIDs = self.peerRegistry.peerIDs
             self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
         }

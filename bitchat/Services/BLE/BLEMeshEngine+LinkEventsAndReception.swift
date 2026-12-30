@@ -687,7 +687,7 @@ extension BLEMeshEngine {
                     // Before promotion, so no one sends under a cached session
                     // this link has not proven.
                     refreshNoiseSessionForVerifiedDirectLink(link: link, peerID: claimedSenderID)
-                    promoteReboundPeerToConnected(claimedSenderID)
+                    promoteReboundPeerToConnected(claimedSenderID, notifyPeerConnected: true)
                 }
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
