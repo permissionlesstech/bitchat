@@ -81,8 +81,11 @@ extension ChatViewModel {
             }
         }
         if !unread {
-            let threads = targetPeerIDs.reduce(into: Set<String>()) { threads, target in
+            var threads = targetPeerIDs.reduce(into: Set<String>()) { threads, target in
                 threads.formUnion(inboxNotificationThreadIDs(for: target))
+            }
+            if unreadPrivateMessages.isEmpty {
+                threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
             }
             notificationService.removeDeliveredNotifications(forThreadIdentifiers: threads)
         }
@@ -100,6 +103,7 @@ extension ChatViewModel {
         var threads: Set<String> = [NotificationService.directThreadID(for: canonicalMuteKey(for: peerID))]
         for id in ids.flatMap({ [$0, $0.toShort()] }) {
             threads.insert(NotificationService.directThreadID(for: id.id))
+            threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: id)))
             threads.insert(NotificationService.verificationThreadID(for: id))
         }
         return threads

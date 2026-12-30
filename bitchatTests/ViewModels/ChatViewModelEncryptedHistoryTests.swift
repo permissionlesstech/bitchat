@@ -246,7 +246,7 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(cleared.isEmpty)
         vm.setInboxConversationUnread(false, for: peer, pinKey: peer.id)
         #expect(!vm.conversations.unreadConversations.contains(convID))
-        #expect(cleared == [["dm-\(peer.id)", "verify-\(peer.id)"]])
+        #expect(cleared == [["dm-\(peer.id)", "verify-\(peer.id)", "bitchat-private"]])
 
         // A contact's alerts can be filed under its long or short ID.
         let noiseKey = Data(repeating: 0x5A, count: 32)
@@ -257,13 +257,14 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(cleared == [[
             "dm-\(contact.id)", "verify-\(contact.id)",
             "dm-\(short.id)", "verify-\(short.id)",
-            "dm-\(noiseKey.sha256Fingerprint())"
+            "dm-\(noiseKey.sha256Fingerprint())",
+            "bitchat-private"
         ]])
 
         let group = PeerID(groupID: Data(repeating: 0x42, count: 16))
         cleared = []
         vm.setInboxConversationUnread(false, for: group, pinKey: group.id)
-        #expect(cleared == [["group-\(group.id)"]])
+        #expect(cleared == [["group-\(group.id)", "bitchat-private"]])
 
         vm.selectedPrivateChatPeer = peer
         vm.deleteInboxConversation(peerID: peer, pinKey: peer.id, isGroup: false)
