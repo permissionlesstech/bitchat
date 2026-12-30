@@ -184,4 +184,63 @@ struct ChessEngineTests {
         #expect(MessageInteractionCodec.latestPreviewMessage(in: [invite])?.id == invite.id)
         #expect(MessageInteractionCodec.latestPreviewMessage(in: [invite, move])?.id == invite.id)
     }
+
+    @Test("History restore skips invitations already accepted or declined")
+    @MainActor
+    func historyRestoreSkipsAnsweredInvites() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.restore.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        var packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)] = []
+        for index in 0..<10 {
+            let gameId = String(format: "declined%02d", index)
+            packets.append((
+                raw: ChessWireMessage(t: .invite, g: gameId, tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+                messageID: "invite-\(index)",
+                peerKey: "peer-a",
+                senderName: "alice",
+                isLocal: false
+            ))
+            packets.append((
+                raw: ChessWireMessage(t: .decline, g: gameId).encode()!,
+                messageID: "decline-\(index)",
+                peerKey: "peer-a",
+                senderName: "me",
+                isLocal: true
+            ))
+        }
+        packets.append((
+            raw: ChessWireMessage(t: .invite, g: "pending01", tc: 600, inc: 0, col: "w", elo: 1400).encode()!,
+            messageID: "invite-pending",
+            peerKey: "peer-a",
+            senderName: "alice",
+            isLocal: false
+        ))
+        manager.restoreHistoricalPackets(packets)
+        #expect(manager.matches["pending01"]?.status == .incomingInvite)
+        #expect(manager.pendingInviteCount(forPeer: "peer-a") == 1)
+        #expect(manager.matches["declined00"] == nil)
+    }
+
+    @Test("Completed local draw accepts remain prunable at the retention cap")
+    @MainActor
+    func completedDrawsStayPrunable() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.prune.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        manager.onSendWireMessage = { _, _ in }
+        for index in 0..<101 {
+            let gameId = String(format: "draw%03d", index)
+            let invite = ChessWireMessage(t: .invite, g: gameId, tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+            #expect(manager.handleIncomingMessage(invite, messageID: "invite-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            manager.acceptInvite(gameId: gameId)
+            let offer = ChessWireMessage(t: .drawOffer, g: gameId, ply: 0).encode()!
+            #expect(manager.handleIncomingMessage(offer, messageID: "offer-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            manager.respondToDrawOffer(in: gameId, accept: true)
+            #expect(manager.matches[gameId]?.status == .finished)
+        }
+        let pending = ChessWireMessage(t: .invite, g: "keep-me", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(pending, messageID: "invite-keep", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches.count == 101)
+        #expect(manager.matches["draw000"] == nil)
+        #expect(manager.matches["keep-me"]?.status == .incomingInvite)
+    }
 }

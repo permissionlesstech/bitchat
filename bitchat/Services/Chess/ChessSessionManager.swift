@@ -70,13 +70,25 @@ public final class ChessSessionManager {
 
     private func pruneMatchesIfNeeded() {
         guard matches.count > Self.maxRetainedMatches else { return }
+        pruneFinishedMatches(allowingReconciliationMarkers: false)
+        if matches.count > Self.maxRetainedMatches {
+            pruneFinishedMatches(allowingReconciliationMarkers: true)
+        }
+    }
+
+    private func pruneFinishedMatches(allowingReconciliationMarkers: Bool) {
         let removable = matches.values
             .filter { $0.status == .declined || $0.status == .finished }
-            .filter { crossedResignOfferByGameID[$0.id] == nil && localDrawAcceptByGameID[$0.id] == nil }
+            .filter {
+                allowingReconciliationMarkers
+                    || (crossedResignOfferByGameID[$0.id] == nil && localDrawAcceptByGameID[$0.id] == nil)
+            }
             .sorted { $0.updatedAt < $1.updatedAt }
         var overflow = matches.count - Self.maxRetainedMatches
         for item in removable where overflow > 0 {
             matches.removeValue(forKey: item.id)
+            crossedResignOfferByGameID.removeValue(forKey: item.id)
+            localDrawAcceptByGameID.removeValue(forKey: item.id)
             overflow -= 1
         }
     }
@@ -634,6 +646,35 @@ public final class ChessSessionManager {
             matches[session.id] = session
         }
         return true
+    }
+
+    /// Rebuilds unresolved incoming invitations from retained private history.
+    /// Local accept and decline packets settle an invitation without replaying
+    /// the rest of the game, resending packets, or applying ratings again.
+    public func restoreHistoricalPackets(
+        _ packets: [(raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)]
+    ) {
+        var answeredGameIDs = Set<String>()
+        for packet in packets where packet.isLocal {
+            guard let wire = ChessWireMessage.decode(packet.raw) else { continue }
+            if wire.t == .accept || wire.t == .decline {
+                answeredGameIDs.insert(wire.g)
+            }
+        }
+        for packet in packets where !packet.isLocal {
+            if let wire = ChessWireMessage.decode(packet.raw) {
+                let restoredID = wire.t == .rematch ? (wire.ng ?? wire.g) : wire.g
+                if (wire.t == .invite || wire.t == .rematch) && answeredGameIDs.contains(restoredID) {
+                    continue
+                }
+            }
+            handleIncomingMessage(
+                packet.raw,
+                messageID: packet.messageID,
+                fromPeer: packet.peerKey,
+                senderName: packet.senderName
+            )
+        }
     }
 
     private func rebuildRatingsFromEvents() {
