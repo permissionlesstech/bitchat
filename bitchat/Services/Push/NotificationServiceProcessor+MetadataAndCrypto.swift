@@ -261,6 +261,9 @@ extension NotificationServiceProcessor {
         )
     }
 
+    /// Fields follow the magic in a fixed order. A later version may append
+    /// fields: the decoder ignores bytes after the ones it knows, so an older
+    /// reader keeps the block and mute lists. Any other change needs a new magic.
     private static let binaryMetadataMagic: [UInt8] = [0x42, 0x43, 0x4D, 0x31] // "BCM1"
 
     private static func encodeBinaryMetadata(_ metadata: SealedExtensionMetadata) -> Data {
@@ -356,10 +359,12 @@ extension NotificationServiceProcessor {
                   let peerIDs = readMap(),
                   let blockedPubkeys = readList(),
                   let mutedPubkeys = readList(),
-                  let ephemeralPubkeys = readList(),
-                  offset == total else {
+                  let ephemeralPubkeys = readList() else {
                 return nil
             }
+            // Bytes after the last known field are not an error, see
+            // `binaryMetadataMagic`. The blob is sealed with a key derived from
+            // the Nostr private key, so only the app can have written them.
             return SealedExtensionMetadata(
                 peerNames: peerNames,
                 peerIDs: peerIDs,
