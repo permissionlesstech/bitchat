@@ -270,7 +270,7 @@ final class BridgeService {
     }
 
     init(
-        defaults: UserDefaults = .standard,
+        defaults: UserDefaults = TestEnvironment.appUserDefaults,
         now: @escaping () -> Date = Date.init,
         verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() },
         notificationCenter: NotificationCenter = .default

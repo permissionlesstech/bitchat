@@ -188,7 +188,7 @@ struct WalkieTalkieSheetView: View {
         info: SystemPTTChannelInfo,
         systemPTT: SystemPTTChannelManager,
         pttPreferences: PTTPreferences? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         guard systemPTT.status != .connecting else { return }
         if systemPTT.isActive {
@@ -205,7 +205,7 @@ struct WalkieTalkieSheetView: View {
                   !PTTSettings.liveVoiceEnabled(in: defaults) else { return }
             if let pttPreferences {
                 pttPreferences.setLiveVoiceEnabled(true)
-            } else if defaults === UserDefaults.standard {
+            } else if defaults === TestEnvironment.appUserDefaults {
                 PTTPreferences.shared.setLiveVoiceEnabled(true)
             } else {
                 PTTSettings.setLiveVoiceEnabled(true, in: defaults)

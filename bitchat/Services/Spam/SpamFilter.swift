@@ -41,7 +41,7 @@ final class SpamFilter: @unchecked Sendable {
     /// from the user's saved choice.
     static let shared: SpamFilter = {
         let filter = SpamFilter()
-        filter.enabled = SpamFilterSettings.isEnabled(in: .standard)
+        filter.enabled = SpamFilterSettings.isEnabled(in: TestEnvironment.appUserDefaults)
         return filter
     }()
 

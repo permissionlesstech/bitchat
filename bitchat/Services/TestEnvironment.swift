@@ -37,6 +37,11 @@ enum TestEnvironment {
         defaults.removePersistentDomain(forName: suiteName)
         return defaults
     }()
+
+    /// Per-launch directory that replaces the app's file directories during
+    /// `--ui-testing`.
+    private static let uiTestingFilesDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bitchat-ui-tests-\(UUID().uuidString)", isDirectory: true)
     #endif
 
     /// True when running under XCTest / Swift Testing, UI tests, or in CI.
@@ -64,5 +69,30 @@ enum TestEnvironment {
         if isUITesting { return uiTestingUserDefaults }
         #endif
         return .standard
+    }
+
+    /// Base directory for app files. Production always uses the app container;
+    /// Debug `--ui-testing` launches use a fresh per-launch directory, so a UI
+    /// test never reads or deletes files saved by earlier runs of the app.
+    static func appDirectory(
+        _ directory: FileManager.SearchPathDirectory,
+        create: Bool
+    ) throws -> URL {
+        #if DEBUG
+        if isUITesting {
+            let url = uiTestingFilesDirectory
+                .appendingPathComponent("\(directory.rawValue)", isDirectory: true)
+            if create {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            }
+            return url
+        }
+        #endif
+        return try FileManager.default.url(
+            for: directory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: create
+        )
     }
 }

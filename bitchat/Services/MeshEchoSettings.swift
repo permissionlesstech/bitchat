@@ -19,20 +19,15 @@ import Foundation
 enum MeshEchoSettings {
     private static let clearedThroughKey = "meshEchoes.clearedThrough"
 
-    static var clearedThrough: Date? {
-        get { clearedThrough(in: .standard) }
-        set { setClearedThrough(newValue, in: .standard) }
-    }
-
-    static func clearedThrough(in defaults: UserDefaults = .standard) -> Date? {
+    static func clearedThrough(in defaults: UserDefaults) -> Date? {
         defaults.object(forKey: clearedThroughKey) as? Date
     }
 
-    static func setClearedThrough(_ date: Date?, in defaults: UserDefaults = .standard) {
+    static func setClearedThrough(_ date: Date?, in defaults: UserDefaults) {
         defaults.set(date, forKey: clearedThroughKey)
     }
 
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults) {
         defaults.removeObject(forKey: clearedThroughKey)
     }
 }

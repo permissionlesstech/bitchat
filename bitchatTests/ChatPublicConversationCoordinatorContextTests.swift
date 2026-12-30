@@ -31,6 +31,9 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     var nickname = "me"
     var myPeerID = PeerID(str: "0011223344556677")
 
+    // Settings
+    let userDefaultsSuite = "ChatPublicConversationContext-\(UUID().uuidString)"
+    lazy var userDefaults = UserDefaults(suiteName: userDefaultsSuite)!
 
     // Public conversation store (single-writer intents)
     var conversations: [ConversationID: [BitchatMessage]] = [:]
@@ -414,14 +417,13 @@ struct ChatPublicConversationCoordinatorContextTests {
         let context = MockChatPublicConversationContext()
         let coordinator = ChatPublicConversationCoordinator(context: context)
         context.activeChannel = .mesh
-        // Clearing the mesh timeline writes MeshEchoSettings.clearedThrough to
-        // UserDefaults.standard; don't leak that into other tests or the host app.
-        defer { MeshEchoSettings.reset() }
+        defer { context.userDefaults.removePersistentDomain(forName: context.userDefaultsSuite) }
 
         coordinator.clearCurrentPublicTimeline()
 
         #expect(context.clearedConversations == [.mesh])
         #expect(context.archivePurgeCount == 1)
+        #expect(MeshEchoSettings.clearedThrough(in: context.userDefaults) != nil)
     }
 
     /// Geohash timelines are Nostr-backed and carry no mesh gossip archive, so
@@ -436,6 +438,7 @@ struct ChatPublicConversationCoordinatorContextTests {
 
         #expect(context.clearedConversations == [.geohash("u4pruy")])
         #expect(context.archivePurgeCount == 0)
+        #expect(MeshEchoSettings.clearedThrough(in: context.userDefaults) == nil)
     }
 
     @Test @MainActor

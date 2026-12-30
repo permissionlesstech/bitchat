@@ -83,22 +83,22 @@ enum PTTSettings {
     /// panic resets (never on tone, mute, or auto-listen policy changes), so
     /// asynchronous Lock-Screen PTT activation never overwrites an explicit
     /// `liveVoiceEnabled` toggle made while joining.
-    static func liveVoiceRevision(in defaults: UserDefaults = .standard) -> UInt64 {
+    static func liveVoiceRevision(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> UInt64 {
         liveVoiceRevisions.current(for: defaults)
     }
     #endif
 
     static var liveVoiceEnabled: Bool {
-        get { liveVoiceEnabled(in: .standard) }
-        set { setLiveVoiceEnabled(newValue, in: .standard) }
+        get { liveVoiceEnabled(in: TestEnvironment.appUserDefaults) }
+        set { setLiveVoiceEnabled(newValue, in: TestEnvironment.appUserDefaults) }
     }
 
     /// Controls whether unprompted incoming live bursts in public Nearby (`#mesh`)
     /// auto-play aloud when Live Voice is enabled. Off by default so trusted DMs
     /// and groups can auto-play without strangers' voices playing out loud in public.
     static var publicAutoPlayEnabled: Bool {
-        get { publicAutoPlayEnabled(in: .standard) }
-        set { setPublicAutoPlayEnabled(newValue, in: .standard) }
+        get { publicAutoPlayEnabled(in: TestEnvironment.appUserDefaults) }
+        set { setPublicAutoPlayEnabled(newValue, in: TestEnvironment.appUserDefaults) }
     }
 
     /// Store-injecting forms, so tests can assert the default and both settings
@@ -112,7 +112,7 @@ enum PTTSettings {
         #if os(iOS)
         liveVoiceRevisions.bump(for: defaults)
         #endif
-        if defaults === UserDefaults.standard {
+        if defaults === TestEnvironment.appUserDefaults {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
         }
     }
@@ -123,7 +123,7 @@ enum PTTSettings {
 
     static func setToneCuesEnabled(_ enabled: Bool, in defaults: UserDefaults) {
         defaults.set(enabled, forKey: toneCuesEnabledKey)
-        if defaults === UserDefaults.standard {
+        if defaults === TestEnvironment.appUserDefaults {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
         }
     }
@@ -142,7 +142,7 @@ enum PTTSettings {
             return
         }
         defaults.set(enabled, forKey: publicAutoPlayEnabledKey)
-        if defaults === UserDefaults.standard {
+        if defaults === TestEnvironment.appUserDefaults {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
         }
     }
@@ -150,7 +150,7 @@ enum PTTSettings {
     static func chatAutoListenPolicy(
         for key: String,
         fallbackKeys: [String] = [],
-        in defaults: UserDefaults = .standard
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) -> PTTAutoListenPolicy {
         guard let map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String] else {
             return .automatic
@@ -170,7 +170,7 @@ enum PTTSettings {
         _ policy: PTTAutoListenPolicy,
         for key: String,
         clearingLegacyKeys legacyKeys: [String] = [],
-        in defaults: UserDefaults = .standard
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         var map = (defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
         for legacyKey in legacyKeys where legacyKey != key {
@@ -186,14 +186,14 @@ enum PTTSettings {
         } else {
             defaults.set(map, forKey: chatAutoListenPoliciesKey)
         }
-        if defaults === UserDefaults.standard {
+        if defaults === TestEnvironment.appUserDefaults {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
         }
     }
 
     static func clearChatAutoListenPolicies(
         forKeys keys: [String]? = nil,
-        in defaults: UserDefaults = .standard
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         guard var map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String],
               !map.isEmpty else {
@@ -216,7 +216,7 @@ enum PTTSettings {
         } else {
             defaults.set(map, forKey: chatAutoListenPoliciesKey)
         }
-        if defaults === UserDefaults.standard {
+        if defaults === TestEnvironment.appUserDefaults {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
         }
     }
@@ -231,7 +231,7 @@ enum PTTSettings {
         liveEnabled: Bool = PTTSettings.liveVoiceEnabled,
         publicAutoPlay: Bool = PTTSettings.publicAutoPlayEnabled,
         isSpeakerMuted: Bool,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) -> Bool {
         guard liveEnabled, !isSpeakerMuted else { return false }
         if isPublicMesh {
@@ -263,7 +263,7 @@ enum PTTSettings {
 
     /// Panic-wipe hook. Removing the key restores the off default, so a wiped
     /// device cannot come back streaming live.
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.removeObject(forKey: liveVoiceEnabledKey)
         defaults.removeObject(forKey: toneCuesEnabledKey)
         defaults.removeObject(forKey: publicAutoPlayEnabledKey)
@@ -271,7 +271,7 @@ enum PTTSettings {
         #if os(iOS)
         liveVoiceRevisions.bump(for: defaults)
         #endif
-        if defaults === UserDefaults.standard {
+        if defaults === TestEnvironment.appUserDefaults {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     isAutoListenMuted = false
@@ -319,7 +319,7 @@ final class PTTPreferences {
     @ObservationIgnored private var lastPoliciesMap: [String: String]
 
     init(
-        userDefaults: UserDefaults = .standard,
+        userDefaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         self.userDefaults = userDefaults

@@ -44,7 +44,7 @@ enum NotificationPrivacySettings {
 
     /// Panic-wipe hook. Removing the key restores the hidden default, so a
     /// wiped device cannot come back louder than a fresh install.
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.removeObject(forKey: hidePreviewsKey)
     }
 }

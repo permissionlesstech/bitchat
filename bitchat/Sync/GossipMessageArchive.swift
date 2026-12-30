@@ -137,12 +137,7 @@ final class GossipMessageArchive {
     }
 
     private static func defaultFileURL(create: Bool = true) -> URL? {
-        guard let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: create
-        ) else { return nil }
+        guard let base = try? TestEnvironment.appDirectory(.applicationSupportDirectory, create: create) else { return nil }
         return base
             .appendingPathComponent("sync", isDirectory: true)
             .appendingPathComponent("public-messages.json")

@@ -13,8 +13,8 @@ enum SpamFilterSettings {
     private static let enabledKey = "spamFilter.enabled"
 
     static var isEnabled: Bool {
-        get { isEnabled(in: .standard) }
-        set { setEnabled(newValue, in: .standard, filter: .shared) }
+        get { isEnabled(in: TestEnvironment.appUserDefaults) }
+        set { setEnabled(newValue, in: TestEnvironment.appUserDefaults, filter: .shared) }
     }
 
     /// Store-injecting forms, so tests can assert the default and both settings
@@ -33,7 +33,7 @@ enum SpamFilterSettings {
 
     /// Panic-wipe hook: restores the default and forgets the recent message
     /// text and sender keys the filter keeps for its repeat checks.
-    static func reset(in defaults: UserDefaults = .standard, filter: SpamFilter = .shared) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults, filter: SpamFilter = .shared) {
         defaults.removeObject(forKey: enabledKey)
         filter.enabled = isEnabled(in: defaults)
         filter.reset()
