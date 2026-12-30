@@ -195,7 +195,7 @@ extension ContactDetailSheet {
     func securityCard(fpState: FingerprintPresentationState, isBlocked: Bool) -> some View {
         let showsVerified = fpState.isVerified && !isBlocked
         let showsVouched = fpState.isVouched && !fpState.isVerified && !isBlocked
-        ThemedCard {
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: showsVerified ? "checkmark.shield.fill" : "lock.shield.fill")
