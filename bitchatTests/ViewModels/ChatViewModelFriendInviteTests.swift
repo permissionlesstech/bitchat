@@ -645,6 +645,227 @@ struct ChatViewModelFriendInviteTests {
         }
     }
 
+    // MARK: - Held notices that are taken back, or whose sender is blocked
+
+    /// Delivers `[UNFAVORITED]` as the app sends it over Nostr: an account
+    /// DM that names the sender's npub and carries no signature of its own.
+    private func deliverUnfavoriteOverNostr(from sender: NostrIdentity, to receiver: ChatViewModel) async throws {
+        let me = try #require(receiver.currentNostrIdentity())
+        let content = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+            content: "[UNFAVORITED]:\(sender.npub)",
+            messageID: UUID().uuidString
+        ))
+        let giftWrap = try NostrProtocol.createPrivateMessage(
+            content: content,
+            recipientPubkey: me.publicKeyHex,
+            senderIdentity: sender
+        )
+        await receiver.nostrCoordinator.inbound.processNostrMessage(giftWrap)
+    }
+
+    /// The Noise keys of the notices that `vm` holds, oldest first.
+    private func heldNoticeKeys(_ vm: ChatViewModel) -> [Data] {
+        vm.privateConversationCoordinator.heldFavoriteNotices.map(\.noiseKey)
+    }
+
+    /// The user adds `peer` without the peer's consent, as a crew link does.
+    private func addAsACrewLinkDoes(_ peer: Device, nostr: NostrIdentity) {
+        #expect(FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: peer.noiseKey,
+            peerNostrPublicKey: nostr.npub,
+            peerNickname: peer.nickname
+        ))
+    }
+
+    @Test("In Stealth Mode a favorite notice from the mesh does not count after its sender took it back over Nostr")
+    func heldMeshNoticeIsTakenBackOverNostrByItsSender() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let sender = Device(nickname: "Sender", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer { favorites.clearFavoriteRelationship(peerNoisePublicKey: sender.noiseKey) }
+            let (vm, identities) = launch(device)
+            // A notice from Nostr is handled in the same turn once these have loaded.
+            #expect(await vm.waitForNostrBindingStores())
+
+            let senderNostr = try await receiveFavoriteNotice(
+                from: sender, on: device, vm: vm, identities: identities, overMesh: true
+            )
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey])
+            // Nothing on the device ties the sender's Nostr key to its Noise key.
+            #expect(favorites.getFavoriteStatus(for: sender.noiseKey) == nil)
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: sender.noiseKey) == nil)
+
+            try await deliverUnfavoriteOverNostr(from: senderNostr, to: vm)
+            #expect(heldNoticeKeys(vm).isEmpty)
+
+            addAsACrewLinkDoes(sender, nostr: senderNostr)
+            let contact = try #require(favorites.getFavoriteStatus(for: sender.noiseKey))
+            #expect(contact.isFavorite)
+            #expect(!contact.theyFavoritedUs)
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: sender.noiseKey) == nil)
+        }
+    }
+
+    @Test("A favorite notice held from the mesh is not taken back by a Nostr key that its sender did not sign with")
+    func heldMeshNoticeIsNotTakenBackByAnotherNostrKey() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let sender = Device(nickname: "Sender", mode: .everyday)
+            let impostor = Device(nickname: "Impostor", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer {
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: sender.noiseKey)
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: impostor.noiseKey)
+            }
+            let (vm, identities) = launch(device)
+            #expect(await vm.waitForNostrBindingStores())
+            let senderNostr = try await receiveFavoriteNotice(
+                from: sender, on: device, vm: vm, identities: identities, overMesh: true
+            )
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey])
+
+            // A stranger who knows the user's npub.
+            try await deliverUnfavoriteOverNostr(from: try NostrIdentity.generate(), to: vm)
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey])
+
+            // Someone in mesh range signs the sender's Noise key with a Nostr
+            // key of their own. Anyone can do that. They send it in their own
+            // notice, and then take a favorite back with that Nostr key.
+            let impostorNostr = try NostrIdentity.generate()
+            let forged = try #require(FriendInvite.makeSigned(
+                nickname: impostor.nickname,
+                noisePublicKey: sender.noiseKey,
+                signingPublicKey: sender.signingKey,
+                nostrIdentity: impostorNostr
+            ))
+            connect(impostor, to: device, identities: identities)
+            let now = Date()
+            vm.privateConversationCoordinator.handlePrivateMessage(BitchatMessage(
+                id: UUID().uuidString,
+                sender: impostor.nickname,
+                content: forged.favoriteAcceptancePayload(includeEd25519Binding: false),
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: PeerID(hexData: impostor.noiseKey),
+                deliveryStatus: .delivered(to: vm.nickname, at: now)
+            ))
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey, impostor.noiseKey])
+            try await deliverUnfavoriteOverNostr(from: impostorNostr, to: vm)
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey, impostor.noiseKey])
+
+            // The sender's own notice still counts.
+            addAsACrewLinkDoes(sender, nostr: senderNostr)
+            let contact = try #require(favorites.getFavoriteStatus(for: sender.noiseKey))
+            #expect(contact.isMutual)
+            #expect(contact.peerNostrPublicKey == senderNostr.npub)
+        }
+    }
+
+    /// The ways in which the user blocks someone, and unblocks them again.
+    enum BlockAction: CaseIterable, CustomTestStringConvertible {
+        /// The people list or a message row: by the peer's Noise identity.
+        case meshPeer
+        /// What `/block <name>` does once it found the peer.
+        case blockCommand
+        /// A `nostr_` thread or a location-channel participant: by Nostr key.
+        case nostrSender
+        /// What `/block <name>` does for a participant known by Nostr key.
+        case blockCommandForNostrKey
+        /// Home Feed, Place Feed, a thread or an author's profile.
+        case feedAuthor
+
+        var testDescription: String {
+            switch self {
+            case .meshPeer: "from the people list"
+            case .blockCommand: "with /block"
+            case .nostrSender: "from a Nostr thread"
+            case .blockCommandForNostrKey: "with /block, by Nostr key"
+            case .feedAuthor: "from a feed"
+            }
+        }
+    }
+
+    @Test(
+        "A favorite notice held in Stealth Mode does not count after the user blocked its sender, also once unblocked",
+        arguments: BlockAction.allCases, [true, false]
+    )
+    func heldNoticeIsDroppedWhenItsSenderIsBlocked(action: BlockAction, overMesh: Bool) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let blocked = Device(nickname: "Blocked", mode: .everyday)
+            let bystander = Device(nickname: "Bystander", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer {
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: blocked.noiseKey)
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: bystander.noiseKey)
+            }
+            let (vm, identities) = launch(device)
+            let feeds = LocalWebOfTrustService(identityManager: identities)
+            #expect(await vm.waitForNostrBindingStores())
+            let blockedNostr = try await receiveFavoriteNotice(
+                from: blocked, on: device, vm: vm, identities: identities, overMesh: overMesh
+            )
+            let bystanderNostr = try await receiveFavoriteNotice(
+                from: bystander, on: device, vm: vm, identities: identities, overMesh: overMesh
+            )
+            #expect(heldNoticeKeys(vm) == [blocked.noiseKey, bystander.noiseKey])
+
+            let peerID = PeerID(hexData: blocked.noiseKey)
+            let nostrKey = blockedNostr.publicKeyHex
+            switch action {
+            case .meshPeer:
+                vm.blockMeshPeer(peerID: peerID, displayName: blocked.nickname)
+            case .blockCommand:
+                #expect(vm.blockUser(peerID, nickname: blocked.nickname) != nil)
+            case .nostrSender:
+                vm.blockGeohashUser(pubkeyHexLowercased: nostrKey, displayName: blocked.nickname)
+            case .blockCommandForNostrKey:
+                identities.setNostrBlocked(nostrKey, isBlocked: true)
+                vm.geohashBlockListDidChange()
+            case .feedAuthor:
+                feeds.blockNostrAuthor(nostrKey)
+            }
+            if action == .feedAuthor {
+                // A block from a feed reaches the app through a notification.
+                #expect(await TestHelpers.waitUntil { heldNoticeKeys(vm) == [bystander.noiseKey] })
+            } else {
+                #expect(heldNoticeKeys(vm) == [bystander.noiseKey])
+            }
+
+            switch action {
+            case .meshPeer:
+                vm.unblockMeshPeer(peerID: peerID, displayName: blocked.nickname)
+            case .blockCommand:
+                #expect(vm.unblockUser(peerID, fingerprint: blocked.noiseKey.sha256Fingerprint()))
+            case .nostrSender:
+                vm.unblockGeohashUser(pubkeyHexLowercased: nostrKey, displayName: blocked.nickname)
+            case .blockCommandForNostrKey:
+                identities.setNostrBlocked(nostrKey, isBlocked: false)
+                vm.geohashBlockListDidChange()
+            case .feedAuthor:
+                feeds.unblockNostrAuthor(nostrKey)
+            }
+            #expect(!vm.isPeerBlocked(peerID))
+            #expect(!identities.isNostrBlocked(pubkeyHexLowercased: nostrKey))
+
+            // The user adds both people. What the blocked person said before
+            // the block no longer counts, and the other notice still does.
+            addAsACrewLinkDoes(blocked, nostr: blockedNostr)
+            addAsACrewLinkDoes(bystander, nostr: bystanderNostr)
+            let blockedContact = try #require(favorites.getFavoriteStatus(for: blocked.noiseKey))
+            #expect(blockedContact.isFavorite)
+            #expect(!blockedContact.theyFavoritedUs)
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: blocked.noiseKey) == nil)
+            let bystanderContact = try #require(favorites.getFavoriteStatus(for: bystander.noiseKey))
+            #expect(bystanderContact.isMutual)
+            #expect(bystanderContact.peerNostrPublicKey == bystanderNostr.npub)
+            #expect(heldNoticeKeys(vm).isEmpty)
+        }
+    }
+
     @Test("Direct Nostr media, group, and friend-invite egress helpers honor injected nostrActivationAllowed and queue offline invite acceptance")
     func directNostrEgressAndFriendInviteRespectActivationGates() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
