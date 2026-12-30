@@ -202,6 +202,7 @@ public final class ChessSessionManager {
         )
         matches[session.id] = session
         activeMatchID = session.id
+        pruneMatchesIfNeeded()
 
         let msg = ChessWireMessage(
             t: .invite,
@@ -249,6 +250,7 @@ public final class ChessSessionManager {
         )
         matches[session.id] = session
         activeMatchID = session.id
+        pruneMatchesIfNeeded()
         ensureClockRunning()
 
         if session.localColor == .black {

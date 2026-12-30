@@ -318,6 +318,27 @@ struct ChessEngineTests {
         #expect(manager.matches["gamebbbb"]?.peerKey == "ble-a")
     }
 
+    @Test("Local computer games prune finished history at the retention cap")
+    @MainActor
+    func localComputerGamesPruneAtRetentionCap() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.localprune.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        manager.onSendWireMessage = { _, _ in }
+        var firstID: String?
+        for _ in 0..<101 {
+            let session = manager.startComputerMatch(
+                timeControl: .defaultRapid,
+                colorPreference: .white,
+                difficulty: .beginner
+            )
+            if firstID == nil { firstID = session.id }
+            manager.resign(in: session.id)
+            #expect(manager.matches[session.id]?.status == .finished)
+        }
+        #expect(manager.matches.count == 100)
+        #expect(manager.matches[firstID!] == nil)
+    }
+
     @Test("Completed local draw accepts remain prunable at the retention cap")
     @MainActor
     func completedDrawsStayPrunable() {
