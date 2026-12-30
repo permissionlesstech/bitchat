@@ -41,10 +41,39 @@ final class GroupStore {
         let epoch: UInt32
     }
 
-    /// An epoch floor without a group key, roster, or conversation history.
+    /// What stays of a group that this device left or was removed from. It has
+    /// no group key, roster, or conversation history. The optional fields are
+    /// nil in a record that an earlier version stored.
     private struct RemovedMembership: Codable, Sendable {
         let groupID: Data
+        /// No state up to this epoch brings the group back.
         let epoch: UInt32
+        /// The creator the group had.
+        let creator: CreatorDigests?
+        /// Whether the user created, managed, or sent messages in the group.
+        let wasUsed: Bool?
+    }
+
+    /// The creator entry of a group as digests that are bound to the group ID.
+    /// They are enough to compare a creator with, and they do not list who
+    /// created a group that the user is no longer in.
+    private struct CreatorDigests: Codable, Sendable {
+        /// Who the creator is: the Noise fingerprint.
+        let identity: Data
+        let signingKey: Data
+
+        init?(of group: BitchatGroup) {
+            guard let creator = group.creator else { return nil }
+            func digest(_ field: String, _ value: Data) -> Data {
+                var hasher = SHA256()
+                hasher.update(data: Data("bitchat-group-creator-\(field)-v1".utf8))
+                hasher.update(data: group.groupID)
+                hasher.update(data: value)
+                return Data(hasher.finalize())
+            }
+            identity = digest("identity", Data(creator.fingerprint.utf8))
+            signingKey = digest("signing-key", creator.signingKey)
+        }
     }
 
     private struct PersistedEnvelope: Codable, Sendable {
@@ -593,7 +622,7 @@ final class GroupStore {
             removedGroupIDsWhileUnavailable.remove(group.groupID)
             loadFromDisk()
         }
-        if isRemoved(groupID: group.groupID, throughEpoch: group.epoch) { return false }
+        guard mayReturn(group, invitedBy: inviterFingerprint) else { return false }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
         if let existingIndex {
             let existing = groups[existingIndex]
@@ -818,8 +847,14 @@ final class GroupStore {
         if loadUnavailable || isInitialLoadPending {
             removedGroupIDsWhileUnavailable.insert(groupID)
         }
-        if let epoch = removalEpoch ?? group(withID: groupID)?.epoch {
-            rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch))
+        let removed = group(withID: groupID)
+        if let epoch = removalEpoch ?? removed?.epoch {
+            rememberRemoval(RemovedMembership(
+                groupID: groupID,
+                epoch: epoch,
+                creator: removed.flatMap(CreatorDigests.init(of:)),
+                wasUsed: isLocallyParticipated(groupID: groupID)
+            ))
         }
         groups.removeAll { $0.groupID == groupID }
         keyCache.removeValue(forKey: groupID)
@@ -998,6 +1033,50 @@ final class GroupStore {
         }
     }
 
+    /// Whether `group` may be stored after this device left it or was removed
+    /// from it. True when there is no record of that.
+    ///
+    /// A group comes back with the creator it had: `hasSameCreator` compares
+    /// the creator while the group is stored, and the record of the removal
+    /// does so afterwards. Nobody can become the creator of a group ID that had
+    /// another one, because every message of a group shows its ID.
+    ///
+    /// Only the creator may bring another signing key for itself. The Noise
+    /// session shows that the sender is the creator on record, so its own entry
+    /// outranks one that somebody else gave this device.
+    ///
+    /// Without an inviter, the group comes from the user's own backup, and
+    /// only the epoch counts.
+    private func mayReturn(_ group: BitchatGroup, invitedBy inviter: String?) -> Bool {
+        guard let removal = removedMemberships.first(where: { $0.groupID == group.groupID }) else { return true }
+        let isInvitedByCreator = inviter == group.creatorFingerprint
+        if inviter != nil, let recorded = removal.creator {
+            let named = CreatorDigests(of: group)
+            let hasRecordedKey = named?.signingKey == recorded.signingKey
+            guard named?.identity == recorded.identity, hasRecordedKey || isInvitedByCreator else {
+                SecureLogger.warning(
+                    "Refusing group \(group.groupID.hexEncodedString().prefix(8))…: its invite names another creator than the group had",
+                    category: .security
+                )
+                return false
+            }
+            // The recorded epoch belongs to the entry with the other key.
+            if !hasRecordedKey { return true }
+        }
+        guard group.epoch > removal.epoch else { return false }
+        // As for a stored group, an admin cannot jump to an epoch that leaves
+        // no room for the states of the others.
+        guard inviter == nil || isInvitedByCreator
+                || group.epoch - removal.epoch <= BitchatGroup.maxEpochStep else {
+            SecureLogger.warning(
+                "Refusing group \(group.groupID.hexEncodedString().prefix(8))…: epoch \(group.epoch) is too far ahead of \(removal.epoch)",
+                category: .security
+            )
+            return false
+        }
+        return true
+    }
+
     private func rememberRemoval(_ removal: RemovedMembership) {
         guard removal.groupID.count == BitchatGroup.groupIDLength else { return }
         if let previous = removedMemberships.firstIndex(where: { $0.groupID == removal.groupID }) {
@@ -1006,7 +1085,10 @@ final class GroupStore {
         }
         removedMemberships.append(removal)
         if removedMemberships.count > BitchatGroup.maxGroups * 2 {
-            removedMemberships.removeFirst()
+            // Anyone can add this device to a group and take it out again, so
+            // the records of groups the user never used go first.
+            let oldest = removedMemberships.firstIndex { $0.wasUsed == false } ?? removedMemberships.startIndex
+            removedMemberships.remove(at: oldest)
         }
     }
 
