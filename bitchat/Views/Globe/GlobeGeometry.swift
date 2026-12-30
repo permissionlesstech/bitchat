@@ -327,7 +327,7 @@ enum GlobeGeometry {
         var inside = false
         var previousIndex = count - 1
         for index in 0..<count {
-            var start = lons[previousIndex] - lon
+            var start = lons[previousIndex] - probeLon
             if start > 180 {
                 start -= 360
                 if start > 180 { start = GlobeMath.normalizeLon(start) }
