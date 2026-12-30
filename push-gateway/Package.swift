@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 
 import PackageDescription
 
@@ -16,7 +16,10 @@ var testDependencies: [Target.Dependency] = [
 
 #if os(Linux)
 packageDependencies += [
-    .package(url: "https://github.com/apple/swift-nio.git", from: "2.65.0"),
+    // 2.101.0 has the fixes for GHSA-qcc5-f287-vgmq (a relay can stop the process with one
+    // WebSocket frame) and GHSA-rj37-6j9x-74q6. It needs Swift 6.1 or newer: with an older
+    // image, SwiftPM must fail here and not pick an older swift-nio.
+    .package(url: "https://github.com/apple/swift-nio.git", from: "2.101.0"),
     .package(url: "https://github.com/apple/swift-crypto.git", from: "3.9.0"),
     .package(url: "https://github.com/swift-server/async-http-client.git", from: "1.23.0"),
     .package(url: "https://github.com/vapor/websocket-kit.git", from: "2.16.0")
@@ -41,24 +44,15 @@ testDependencies += [
 var packageTargets: [Target] = [
     .target(
         name: "PushGatewayCore",
-        dependencies: coreDependencies,
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: coreDependencies
     ),
     .executableTarget(
         name: "bitchat-push-gateway",
-        dependencies: ["PushGatewayCore"],
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: ["PushGatewayCore"]
     ),
     .testTarget(
         name: "PushGatewayTests",
-        dependencies: testDependencies,
-        swiftSettings: [
-            .enableExperimentalFeature("StrictConcurrency")
-        ]
+        dependencies: testDependencies
     )
 ]
 
@@ -75,12 +69,13 @@ packageTargets.insert(
 let package = Package(
     name: "bitchat-push-gateway",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v15)
     ],
     products: [
         .library(name: "PushGatewayCore", targets: ["PushGatewayCore"]),
         .executable(name: "bitchat-push-gateway", targets: ["bitchat-push-gateway"])
     ],
     dependencies: packageDependencies,
-    targets: packageTargets
+    targets: packageTargets,
+    swiftLanguageModes: [.v6]
 )
