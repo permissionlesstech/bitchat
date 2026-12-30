@@ -870,6 +870,25 @@ struct UWBRangingServiceTests {
         #expect(service.activeSessionPeers.isEmpty)
     }
 
+    @Test func disablingUWBInStealthSendsNoStopNotice() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let service = UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults)
+        service.setEnabled(true)
+        service.localFingerprintProvider = { String(repeating: "1", count: 64) }
+        service.peerFingerprintProvider = { _ in String(repeating: "a", count: 64) }
+        var sentCount = 0
+        service.sendHandshakePayload = { _, _ in sentCount += 1 }
+
+        #expect(service.startProximityVerification(with: PeerID(str: "aabbccddeeff0011")))
+        #expect(sentCount == 1)
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        service.setEnabled(false)
+        #expect(sentCount == 1)
+        #expect(service.activeSessionPeers.isEmpty)
+    }
+
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
         let defaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaults)
