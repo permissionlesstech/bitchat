@@ -1546,6 +1546,71 @@ struct GossipSyncManagerTests {
         #expect(delegate.packets.allSatisfy { $0.isRSR && BLEIngressPacketGuard.isPermittedRSRPacket($0) })
     }
 
+    @Test func handleRequestSyncSkipsRequestersOwnAnnounceAndPackets() async throws {
+        var config = GossipSyncManager.Config()
+        config.seenCapacity = 10
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+
+        let requestSyncManager = RequestSyncManager()
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: requestSyncManager)
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+
+        let requesterID = PeerID(str: "aabbccddeeff0011")
+        let requesterBytes = try #require(Data(hexString: requesterID.id))
+        let otherPeerBytes = try #require(Data(hexString: "1122334455667788"))
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        manager.onPublicPacketSeen(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: requesterBytes,
+            recipientID: nil,
+            timestamp: nowMs - 10_000,
+            payload: Data([0x01]),
+            signature: nil,
+            ttl: 1
+        ))
+        manager.onPublicPacketSeen(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: requesterBytes,
+            recipientID: nil,
+            timestamp: nowMs - 5_000,
+            payload: Data([0x02]),
+            signature: nil,
+            ttl: 1
+        ))
+        manager.onPublicPacketSeen(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: otherPeerBytes,
+            recipientID: nil,
+            timestamp: nowMs - 8_000,
+            payload: Data([0x03]),
+            signature: nil,
+            ttl: 1
+        ))
+        manager.onPublicPacketSeen(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: otherPeerBytes,
+            recipientID: nil,
+            timestamp: nowMs - 4_000,
+            payload: Data([0x04]),
+            signature: nil,
+            ttl: 1
+        ))
+
+        let emptyFilterRequest = RequestSyncPacket(p: 7, m: 1, data: Data(), types: .publicMessages)
+        manager.handleRequestSync(from: requesterID, request: emptyFilterRequest)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let sent = delegate.packets
+        #expect(sent.count == 2)
+        #expect(sent.allSatisfy { $0.senderID == otherPeerBytes })
+        #expect(!sent.contains { $0.senderID == requesterBytes })
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {

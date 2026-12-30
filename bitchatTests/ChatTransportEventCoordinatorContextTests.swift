@@ -519,6 +519,43 @@ struct ChatTransportEventCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func privateTextMessageCannotCarryAReceivedMediaID() {
+        let context = MockChatTransportEventContext()
+        let coordinator = ChatTransportEventCoordinator(context: context)
+        let peerID = PeerID(str: "99aabbccddeeff00")
+        context.peersByID[peerID] = BitchatPeer(
+            peerID: peerID,
+            noisePublicKey: Data(repeating: 0x44, count: 32),
+            nickname: "alice"
+        )
+
+        // Each device derives this ID itself from a file it received. A text
+        // message that carries one is dropped: no row, no delivery ack.
+        let receivedMediaID = "media-\(String(repeating: "a", count: 32))"
+        let textWithMediaID = PrivateMessagePacket(messageID: receivedMediaID, content: "hi there")
+        coordinator.didReceiveNoisePayloadSynchronously(
+            from: peerID,
+            type: .privateMessage,
+            payload: textWithMediaID.encode() ?? Data(),
+            timestamp: Date()
+        )
+        #expect(context.handledPrivateMessages.isEmpty)
+        #expect(context.meshDeliveryAcks.isEmpty)
+
+        // The same sender's ordinary message still arrives.
+        let ordinaryID = UUID().uuidString
+        let ordinary = PrivateMessagePacket(messageID: ordinaryID, content: "hi there")
+        coordinator.didReceiveNoisePayloadSynchronously(
+            from: peerID,
+            type: .privateMessage,
+            payload: ordinary.encode() ?? Data(),
+            timestamp: Date()
+        )
+        #expect(context.handledPrivateMessages.map(\.id) == [ordinaryID])
+        #expect(context.meshDeliveryAcks.map(\.messageID) == [ordinaryID])
+    }
+
+    @Test @MainActor
     func didConnectAndDisconnect_ignoresEmptyNoiseKeyAndFallsBackToUnifiedPeerKey() {
         let context = MockChatTransportEventContext()
         let coordinator = ChatTransportEventCoordinator(context: context)

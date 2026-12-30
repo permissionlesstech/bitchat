@@ -74,7 +74,13 @@ Removal gates are independent and must not share an arbitrary calendar date:
 
 The encrypted form provides Noise confidentiality and peer authentication.
 The fallback is signed and its signature is required on receive, so relays
-cannot forge its sender or contents. It is not confidential: relays can see
+cannot forge its sender or contents. On receive the signature counts only
+under the Ed25519 key that a decrypted `0x21` bound to the sender's Noise
+identity. The key in the sender's announce is not enough: an announce is
+signed with that key alone and can name any Noise key, so a file verified
+against it could land in the private chat of a peer who never sent it. A
+client that never sends `0x21` therefore cannot deliver a raw private file
+to a current client. The fallback is not confidential: relays can see
 the raw file TLV. The UI says this explicitly and asks on every send. A peer
 without a stable Noise key from a verified registry entry cannot use the
 fallback. Keep it only for the mixed-version migration, and remove it only
@@ -82,13 +88,15 @@ after minimum-supported Android and iOS releases emit authenticated bit-8
 `0x21` state and the legacy population has aged out. Never replace it with an
 unsigned fallback, persist blanket consent, or send both forms.
 
-Incoming clients accept all three migration-era shapes:
+Incoming clients accept all three migration-era shapes, the raw one only
+from a peer whose signing key a Noise session bound:
 
 | Sender | Inbound form | Result |
 | --- | --- | --- |
 | Current Android | Noise `0x20` | Decrypt and deliver |
 | Prerelease iOS | Noise `0x09` | Decrypt, canonicalize, and deliver |
-| Older client | Signed directed `fileTransfer` | Verify signature and deliver |
+| Peer whose signing key a `0x21` bound | Signed directed `fileTransfer` | Verify against that key and deliver |
+| Peer whose signing key is known only from its announce | Signed directed `fileTransfer` | Reject |
 | Forged/unsigned raw sender | Directed `fileTransfer` | Reject |
 
 Panic wipe clears the persistent capability pins together with the rest of
