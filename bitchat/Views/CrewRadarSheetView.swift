@@ -279,7 +279,7 @@ struct CrewRadarSheetView: View {
             }
         }
         .alert(
-            sosAlertTitle,
+            String(localized: "crew.sos.confirm_title", defaultValue: "Send Emergency SOS Alert?", comment: "Title of the confirmation alert before sending an emergency SOS to the crew"),
             isPresented: $showSOSConfirmation
         ) {
             Button(
@@ -302,10 +302,6 @@ struct CrewRadarSheetView: View {
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 560)
         #endif
-    }
-
-    private var sosAlertTitle: String {
-        String(localized: "crew.sos.confirm_title", defaultValue: "Send Emergency SOS Alert?", comment: "Title of the confirmation alert before sending an emergency SOS to the crew")
     }
 
     private func radarCanvasCard(pins: [CrewMemberPin]) -> some View {
