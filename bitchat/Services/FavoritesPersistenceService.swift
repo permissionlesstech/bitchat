@@ -125,45 +125,52 @@ final class FavoritesPersistenceService {
     // MARK: - Key Validation Helpers
 
     /// Normalizes a Nostr public key (`npub1...` or 64-char hex) to a canonical
-    /// Bech32 `npub1...` string if it decodes to 32 bytes, or `nil` otherwise.
+    /// lowercase Bech32 `npub1...` string if it decodes to 32 bytes, or `nil` otherwise.
     nonisolated static func normalizeNostrNpub(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil
         }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("npub1") {
-            guard let (hrp, data) = try? Bech32.decode(lower),
-                  hrp == "npub",
-                  data.count == 32 else {
-                return nil
-            }
-            return lower
+        if trimmed.hasPrefix("npub1") {
+            return (try? Bech32.decodeNpub(trimmed)) != nil ? trimmed : nil
         }
-        if lower.count == 64, let data = Data(hexString: lower), data.count == 32 {
+        if trimmed.hasPrefix("NPUB1") {
+            return (try? Bech32.decodeNpub(trimmed)) != nil ? trimmed.lowercased() : nil
+        }
+        if trimmed.count == 64, let data = Data(hexString: trimmed), data.count == 32 {
             return try? Bech32.encode(hrp: "npub", data: data)
         }
         return nil
     }
 
+    private nonisolated static func normalizePersistedNostrNpub(_ raw: String?) -> String? {
+        if let strict = normalizeNostrNpub(raw) {
+            return strict
+        }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.utf8.count == 63,
+              let data = try? Bech32.decodeLegacyNpub(trimmed) else {
+            return nil
+        }
+        return try? Bech32.encode(hrp: "npub", data: data)
+    }
+
     /// Decodes a Nostr public key (`npub1...` or 64-char hex) into a 64-char
     /// lowercase hex string if valid (32 bytes), or `nil` otherwise.
     nonisolated static func nostrPubkeyHex(from raw: String?) -> String? {
+        decodeNostrPubkey(raw)?.hexEncodedString()
+    }
+
+    private nonisolated static func decodeNostrPubkey(_ raw: String?) -> Data? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil
         }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("npub1") {
-            guard let (hrp, data) = try? Bech32.decode(lower),
-                  hrp == "npub",
-                  data.count == 32 else {
-                return nil
-            }
-            return data.hexEncodedString().lowercased()
+        if trimmed.hasPrefix("npub1") || trimmed.hasPrefix("NPUB1") {
+            return try? Bech32.decodeNpub(trimmed)
         }
-        if lower.count == 64, let data = Data(hexString: lower), data.count == 32 {
-            return lower
+        if trimmed.count == 64, let data = Data(hexString: trimmed), data.count == 32 {
+            return data
         }
         return nil
     }
@@ -183,7 +190,13 @@ final class FavoritesPersistenceService {
     /// O(1) reverse lookup from a Nostr pubkey (either `npub1...` or 64-char hex)
     /// to the peer's Noise static public key.
     func noisePublicKey(forNostrPubkey nostrPubkey: String) -> Data? {
-        noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()]
+        if let direct = noiseKeyByNostrKey[nostrPubkey] {
+            return direct
+        }
+        guard let hex = Self.nostrPubkeyHex(from: nostrPubkey) else {
+            return nil
+        }
+        return noiseKeyByNostrKey[hex]
     }
 
     /// O(1) lookup by SHA-256 Noise identity fingerprint, avoiding per-call
@@ -216,15 +229,11 @@ final class FavoritesPersistenceService {
             if fp.count >= 16 {
                 byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
             }
-            guard let storedKey = relationship.peerNostrPublicKey, !storedKey.isEmpty else { continue }
+            guard let storedKey = relationship.peerNostrPublicKey,
+                  storedKey.hasPrefix("npub1"),
+                  let data = try? Bech32.decodeNpub(storedKey) else { continue }
+            index[data.hexEncodedString()] = noiseKey
             index[storedKey] = noiseKey
-            index[storedKey.lowercased()] = noiseKey
-            if let hex = Self.nostrPubkeyHex(from: storedKey) {
-                index[hex] = noiseKey
-                if let npub = Self.normalizeNostrNpub(storedKey) {
-                    index[npub] = noiseKey
-                }
-            }
         }
         noiseKeyByNostrKey = index
         favoriteByFingerprint = byFingerprint
@@ -748,6 +757,7 @@ final class FavoritesPersistenceService {
             loaded.reserveCapacity(relationships.count)
             var droppedInvalid = false
             var hadDuplicates = false
+            var hadNonCanonicalKey = false
 
             for relationship in relationships {
                 guard relationship.peerNoisePublicKey.count == Self.expectedNoiseKeyLength else {
@@ -755,7 +765,10 @@ final class FavoritesPersistenceService {
                     droppedInvalid = true
                     continue
                 }
-                let normalizedKey = Self.normalizeNostrNpub(relationship.peerNostrPublicKey)
+                let normalizedKey = Self.normalizePersistedNostrNpub(relationship.peerNostrPublicKey)
+                if normalizedKey != relationship.peerNostrPublicKey {
+                    hadNonCanonicalKey = true
+                }
                 let cleaned = FavoriteRelationship(
                     peerNoisePublicKey: relationship.peerNoisePublicKey,
                     peerNostrPublicKey: normalizedKey,
@@ -778,7 +791,7 @@ final class FavoritesPersistenceService {
                 }
             }
 
-            return (loaded, droppedInvalid || hadDuplicates)
+            return (loaded, droppedInvalid || hadDuplicates || hadNonCanonicalKey)
         } catch {
             SecureLogger.error("Failed to load favorites: \(error)", category: .session)
             return nil

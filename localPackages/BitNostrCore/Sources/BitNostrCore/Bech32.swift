@@ -1,19 +1,28 @@
 import Foundation
 
-/// Bech32 encoding for Nostr (minimal implementation)
+/// Bech32 encoding for Nostr (BIP-173 compliant)
 public enum Bech32 {
     private static let charsetBytes: [UInt8] = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
     private static let decodeTable: [Int8] = {
         var table = [Int8](repeating: -1, count: 128)
         for (i, byte) in charsetBytes.enumerated() {
             table[Int(byte)] = Int8(i)
+            if byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z") {
+                table[Int(byte - 32)] = Int8(i)
+            }
         }
         return table
     }()
 
     public static func encode(hrp: String, data: Data) throws -> String {
-        let values = convertBits(from: 8, to: 5, pad: true, data: data)
-        let hrpUTF8 = Array(hrp.utf8)
+        guard !hrp.isEmpty else { throw Bech32Error.invalidFormat }
+        var hrpUTF8 = [UInt8]()
+        hrpUTF8.reserveCapacity(hrp.utf8.count)
+        for b in hrp.utf8 {
+            guard b >= 33 && b <= 126 else { throw Bech32Error.invalidCharacter }
+            hrpUTF8.append(b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") ? b + 32 : b)
+        }
+        let values = convert8To5(data)
         let checksum = createChecksum(hrpUTF8: hrpUTF8, values: values)
         let totalLen = hrpUTF8.count + 1 + values.count + 6
 
@@ -37,58 +46,76 @@ public enum Bech32 {
         }
     }
 
-    public static func decode(_ bech32String: String) throws -> (hrp: String, data: Data) {
+    public static func decode(_ bech32String: String, maxLength: Int? = 90) throws -> (hrp: String, data: Data) {
+        try decode(bech32String, maxLength: maxLength, allowNonZeroPadding: false)
+    }
+
+    /// Strictly decodes a canonical 63-byte lowercase or all-uppercase `npub1...` to 32 bytes.
+    public static func decodeNpub(_ npub: String) throws -> Data {
+        guard npub.utf8.count == 63 else { throw Bech32Error.invalidFormat }
+        let (hrp, data) = try decode(npub, maxLength: 63, allowNonZeroPadding: false)
+        guard hrp == "npub", data.count == 32 else { throw Bech32Error.invalidFormat }
+        return data
+    }
+
+    /// Legacy migration only (not for untrusted ingress): accepts mixed-case or non-zero-padded checksum-valid 32-byte `npub`s.
+    public static func decodeLegacyNpub(_ npub: String) throws -> Data {
+        guard npub.utf8.count == 63, npub.utf8.allSatisfy({ $0 >= 33 && $0 <= 126 }) else {
+            throw Bech32Error.invalidFormat
+        }
+        let (hrp, data) = try decode(npub.lowercased(), maxLength: 63, allowNonZeroPadding: true)
+        guard hrp == "npub", data.count == 32 else { throw Bech32Error.invalidFormat }
+        return data
+    }
+
+    private static func decode(
+        _ bech32String: String,
+        maxLength: Int?,
+        allowNonZeroPadding: Bool
+    ) throws -> (hrp: String, data: Data) {
+        if let maxLength, bech32String.utf8.count > maxLength { throw Bech32Error.invalidFormat }
         let utf8 = Array(bech32String.utf8)
-        // Find the last occurrence of '1'
-        guard let sepIdx = utf8.lastIndex(of: UInt8(ascii: "1")) else {
+        guard let sepIdx = utf8.lastIndex(of: UInt8(ascii: "1")), sepIdx > 0 else {
             throw Bech32Error.invalidFormat
         }
 
-        // Validate HRP contains only ASCII characters
+        // Validate printable ASCII HRP (33...126) and track case per BIP-173
+        var hasLower = false
+        var hasUpper = false
         for i in 0..<sepIdx {
-            guard utf8[i] < 128 else {
-                throw Bech32Error.invalidCharacter
-            }
+            let b = utf8[i]
+            guard b >= 33 && b <= 126 else { throw Bech32Error.invalidCharacter }
+            if b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") { hasUpper = true }
+            else if b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z") { hasLower = true }
         }
 
         let dataStart = sepIdx + 1
         let dataCount = utf8.count - dataStart
-        guard dataCount >= 6 else {
-            // Still validate characters before checksum check to preserve error semantics
-            for i in dataStart..<utf8.count {
-                let b = utf8[i]
-                guard b < 128, decodeTable[Int(b)] >= 0 else {
-                    throw Bech32Error.invalidCharacter
-                }
-            }
-            throw Bech32Error.invalidChecksum
-        }
-
         var values = [UInt8]()
         values.reserveCapacity(dataCount)
         for i in dataStart..<utf8.count {
             let b = utf8[i]
-            guard b < 128 else {
-                throw Bech32Error.invalidCharacter
-            }
+            guard b < 128 else { throw Bech32Error.invalidCharacter }
             let val = decodeTable[Int(b)]
-            guard val >= 0 else {
-                throw Bech32Error.invalidCharacter
-            }
+            guard val >= 0 else { throw Bech32Error.invalidCharacter }
+            if b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") { hasUpper = true }
+            else if b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z") { hasLower = true }
             values.append(UInt8(val))
         }
 
-        // Verify checksum directly via polymod without allocating intermediate arrays
-        let hrpSlice = utf8[0..<sepIdx]
-        guard verifyChecksum(hrpUTF8: hrpSlice, values: values) else {
-            throw Bech32Error.invalidChecksum
-        }
+        guard !(hasLower && hasUpper) else { throw Bech32Error.invalidFormat }
+        guard dataCount >= 6 else { throw Bech32Error.invalidChecksum }
 
-        let payloadCount = values.count - 6
-        let bytes = convertBits(from: 5, to: 8, pad: false, data: values[0..<payloadCount])
-        guard let hrp = String(bytes: hrpSlice, encoding: .ascii) else {
-            throw Bech32Error.invalidCharacter
-        }
+        let hrpSlice = utf8[0..<sepIdx]
+        let lowerHRP = hasUpper ? hrpSlice.map { $0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z") ? $0 + 32 : $0 } : nil
+        let checksumValid = lowerHRP.map { verifyChecksum(hrpUTF8: $0, values: values) }
+            ?? verifyChecksum(hrpUTF8: hrpSlice, values: values)
+        guard checksumValid else { throw Bech32Error.invalidChecksum }
+
+        let bytes = try convert5To8(values[0..<(values.count - 6)], allowNonZeroPadding: allowNonZeroPadding)
+        let hrpString = lowerHRP.flatMap { String(bytes: $0, encoding: .ascii) }
+            ?? String(bytes: hrpSlice, encoding: .ascii)
+        guard let hrp = hrpString else { throw Bech32Error.invalidCharacter }
         return (hrp: hrp, data: Data(bytes))
     }
 
@@ -98,27 +125,39 @@ public enum Bech32 {
         case invalidChecksum
     }
 
-    private static func convertBits<C: Collection>(from: Int, to: Int, pad: Bool, data: C) -> [UInt8] where C.Element == UInt8 {
+    private static func convert8To5(_ data: Data) -> [UInt8] {
         var acc = 0
         var bits = 0
         var result = [UInt8]()
-        result.reserveCapacity((data.count * from + to - 1) / to)
-        let maxv = (1 << to) - 1
-
-        for value in data {
-            acc = (acc << from) | Int(value)
-            bits += from
-
-            while bits >= to {
-                bits -= to
-                result.append(UInt8((acc >> bits) & maxv))
+        result.reserveCapacity((data.count * 8 + 4) / 5)
+        for byte in data {
+            acc = (acc << 8) | Int(byte)
+            bits += 8
+            while bits >= 5 {
+                bits -= 5
+                result.append(UInt8((acc >> bits) & 31))
             }
         }
+        if bits > 0 { result.append(UInt8((acc << (5 - bits)) & 31)) }
+        return result
+    }
 
-        if pad && bits > 0 {
-            result.append(UInt8((acc << (to - bits)) & maxv))
+    private static func convert5To8<C: Collection>(_ data: C, allowNonZeroPadding: Bool) throws -> [UInt8] where C.Element == UInt8 {
+        var acc = 0
+        var bits = 0
+        var result = [UInt8]()
+        result.reserveCapacity((data.count * 5) / 8)
+        for value in data {
+            acc = (acc << 5) | Int(value)
+            bits += 5
+            while bits >= 8 {
+                bits -= 8
+                result.append(UInt8((acc >> bits) & 255))
+            }
         }
-
+        if bits >= 5 || (!allowNonZeroPadding && ((acc << (8 - bits)) & 255) != 0) {
+            throw Bech32Error.invalidFormat
+        }
         return result
     }
 

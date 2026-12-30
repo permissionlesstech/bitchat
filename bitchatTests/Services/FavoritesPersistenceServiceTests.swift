@@ -307,4 +307,105 @@ final class FavoritesPersistenceServiceTests: XCTestCase {
         XCTAssertTrue(service.isMutualFavorite(peerKey))
         XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, npub)
     }
+
+    private static let vectorNpub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+    private static let vectorPublicKeyHex = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
+    private static let vectorMalleatedNpub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8pl6x5k6"
+    private static let vectorWrongHRPNsec = "nsec10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qw6eqda"
+    private static let vectorShortNpub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dmup82t8f"
+
+    func test_nostrKeyHelpers_canonicalizeValidKeysAndRejectMixedCaseOrNonZeroPadding() {
+        let canonical = Self.vectorNpub
+        let canonicalHex = Self.vectorPublicKeyHex
+        let mixedHex = String(canonicalHex.prefix(32)).uppercased() + canonicalHex.suffix(32)
+
+        for valid in [canonical, "  \(canonical.uppercased())  ", canonicalHex, mixedHex] {
+            XCTAssertEqual(FavoritesPersistenceService.normalizeNostrNpub(valid), canonical)
+            XCTAssertEqual(FavoritesPersistenceService.nostrPubkeyHex(from: valid), canonicalHex)
+        }
+
+        let invalidKeys = [
+            Self.vectorMalleatedNpub,
+            "Npub" + canonical.dropFirst(4),
+            "NPUB" + canonical.dropFirst(4),
+            "npub1" + canonical.dropFirst(5).uppercased()
+        ]
+        for invalid in invalidKeys {
+            XCTAssertNil(FavoritesPersistenceService.normalizeNostrNpub(invalid))
+            XCTAssertNil(FavoritesPersistenceService.nostrPubkeyHex(from: invalid))
+        }
+    }
+
+    func test_noisePublicKey_acceptsAllUppercaseAndRejectsMixedCaseOrMalleatedNpubs() {
+        let service = FavoritesPersistenceService(keychain: MockKeychain())
+        let peerKey = Data((40..<72).map(UInt8.init))
+        let canonical = Self.vectorNpub
+        let malleated = Self.vectorMalleatedNpub
+
+        service.addFavorite(
+            peerNoisePublicKey: peerKey,
+            peerNostrPublicKey: "  \(canonical.uppercased())  ",
+            peerNickname: "Heidi"
+        )
+
+        XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, canonical)
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: canonical), peerKey)
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: "  \(canonical.uppercased())  "), peerKey)
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: Self.vectorPublicKeyHex.uppercased()), peerKey)
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: "Npub" + canonical.dropFirst(4)))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: "NPUB" + canonical.dropFirst(4)))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: malleated))
+
+        // Invalid incoming key must not overwrite the existing canonical npub.
+        service.addFavorite(peerNoisePublicKey: peerKey, peerNostrPublicKey: malleated, peerNickname: "Heidi")
+        XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, canonical)
+    }
+
+    func test_loadFavorites_migratesLegacyKeysAndClearsInvalidPersistedKeys() throws {
+        let keychain = MockKeychain()
+        let now = Date(timeIntervalSince1970: 500)
+        let idHex = try NostrIdentity.generate()
+        let idMixed = try NostrIdentity.generate()
+        let mixed = "Npub" + idMixed.npub.dropFirst(4)
+        let mixedAndPadded = "  Npub" + Self.vectorMalleatedNpub.dropFirst(4) + "  "
+        let badChecksum = String(Self.vectorNpub.dropLast()) + "q"
+        let entries: [(Data, String, String, String?)] = [
+            (Data((1..<33).map(UInt8.init)), "  \(Self.vectorNpub.uppercased())  ", "Upper", Self.vectorNpub),
+            (Data((33..<65).map(UInt8.init)), idHex.publicKeyHex.uppercased(), "Hex", idHex.npub),
+            (Data((65..<97).map(UInt8.init)), Self.vectorMalleatedNpub, "Padded", Self.vectorNpub),
+            (Data((97..<129).map(UInt8.init)), mixed, "Mixed", idMixed.npub),
+            (Data((129..<161).map(UInt8.init)), mixedAndPadded, "MixedPadded", Self.vectorNpub),
+            (Data((161..<193).map(UInt8.init)), badChecksum, "BadChecksum", nil),
+            (Data((193..<225).map(UInt8.init)), Self.vectorWrongHRPNsec, "WrongHRP", nil),
+            (Data(repeating: 0xFE, count: 32), Self.vectorShortNpub, "Short", nil)
+        ]
+        let records = entries.map { key, stored, name, _ in
+            FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: key,
+                peerNostrPublicKey: stored,
+                peerNickname: name,
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+        }
+        keychain.save(key: storageKey, data: try JSONEncoder().encode(records), service: serviceKey, accessible: nil)
+
+        let service = FavoritesPersistenceService(keychain: keychain)
+        let persistedData = try XCTUnwrap(keychain.load(key: storageKey, service: serviceKey))
+        let persisted = try JSONDecoder().decode([FavoritesPersistenceService.FavoriteRelationship].self, from: persistedData)
+        let byKey = Dictionary(uniqueKeysWithValues: persisted.map { ($0.peerNoisePublicKey, $0) })
+
+        for (key, _, _, expected) in entries {
+            let inMemory = try XCTUnwrap(service.getFavoriteStatus(for: key))
+            let stored = try XCTUnwrap(byKey[key])
+            XCTAssertEqual(inMemory.peerNostrPublicKey, expected)
+            XCTAssertEqual(stored.peerNostrPublicKey, expected)
+        }
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: idMixed.npub), Data((97..<129).map(UInt8.init)))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: Self.vectorMalleatedNpub))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: mixed))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: mixedAndPadded))
+    }
 }
