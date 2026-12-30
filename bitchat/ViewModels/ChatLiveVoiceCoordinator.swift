@@ -152,6 +152,8 @@ final class ChatLiveVoiceCoordinator {
     let fileStore: BLEIncomingFileStore
     private let blossomMediaService: BlossomMediaService
     let idleTimeoutSeconds: TimeInterval
+    static let canceledBurstsCap = 40
+    static let teardownCutoffsCap = 128
     let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
     let systemPTTSpeakerReporter: @MainActor (String?) -> Void
     private let systemPTTChannelLeaver: @MainActor () -> Void
@@ -164,8 +166,16 @@ final class ChatLiveVoiceCoordinator {
     var fileManager: FileManager { fileStore.fileManager }
     var assemblies: [AssemblyKey: Assembly] = [:]
     private var panicGeneration: UInt64 = 0
-    private var pendingRemoteUpgradeTasks: [String: Task<Void, Never>] = [:]
+    private var pendingRemoteUpgradeTasks: [String: (burstKey: AssemblyKey, upgradedMessage: BitchatMessage, task: Task<Void, Never>)] = [:]
     var finishedBursts: [AssemblyKey: FinishedBurst] = [:]
+    var canceledBursts = BoundedCache<AssemblyKey, Set<PeerID>>(
+        capacity: canceledBurstsCap,
+        ttl: TransportConfig.pttFinishedBurstRegistrySeconds
+    )
+    private var teardownCutoffs = BoundedCache<PeerID, Date>(
+        capacity: teardownCutoffsCap,
+        ttl: TimeInterval(TransportConfig.bleMaxTimestampSkewMs) / 1000
+    )
     /// Live capture filenames created by *this* coordinator instance so an
     /// asynchronous startup sweep launched during lazy initialization can never
     /// unlink an in-flight capture that started immediately after `init()`.
@@ -176,11 +186,11 @@ final class ChatLiveVoiceCoordinator {
     /// mid-tail (or mid session-acquire, killing the whole burst's audio)
     /// and its registered session token would only be reclaimed by the
     /// deinit backstop. Entries remove themselves via `onStopped`.
-    var drainingPlayers: [ObjectIdentifier: PTTBurstPlayer] = [:]
+    var drainingPlayers: [ObjectIdentifier: (key: AssemblyKey, player: PTTBurstPlayer)] = [:]
 
     deinit {
-        for task in pendingRemoteUpgradeTasks.values {
-            task.cancel()
+        for entry in pendingRemoteUpgradeTasks.values {
+            entry.task.cancel()
         }
     }
 
@@ -316,6 +326,20 @@ final class ChatLiveVoiceCoordinator {
 
         switch packet.kind {
         case .start, .frames:
+            let now = Date()
+            if isCanceledBurst(peerID: peerID, scope: resolvedScope, burstID: packet.burstID, now: now) {
+                return
+            }
+            let cutoffKey = Self.teardownCutoffKey(scope: resolvedScope, peerID: peerID)
+            if let cutoffKey, let cutoff = teardownCutoffs.value(for: cutoffKey, now: now) {
+                if timestamp <= cutoff {
+                    canceledBursts.set(key, value: [], now: now)
+                    return
+                }
+                if case .frames = packet.kind {
+                    return
+                }
+            }
             // A data packet with no prior START (lost or mid-burst join)
             // still opens the assembly with the default codec.
             guard assemblies.count < TransportConfig.pttMaxConcurrentAssemblies else {
@@ -324,6 +348,9 @@ final class ChatLiveVoiceCoordinator {
             }
             let nickname = resolveNickname()
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
+            if resolvedScope == .directMessage, let cutoffKey {
+                teardownCutoffs.remove(cutoffKey)
+            }
             assemblies[key] = assembly
             updatePublicTalkerIndicator()
             apply(packet, payloadByteCount: payloadByteCount, to: assembly)
@@ -345,10 +372,11 @@ final class ChatLiveVoiceCoordinator {
             assembly.player?.stop()
             assembly.player = nil
         }
-        for player in drainingPlayers.values {
-            player.stop()
-        }
+        let draining = Array(drainingPlayers.values)
         drainingPlayers.removeAll(keepingCapacity: false)
+        for entry in draining {
+            entry.player.stop()
+        }
     }
 
     /// Cancels active live-voice bursts, closes capture file handles, and
@@ -356,19 +384,23 @@ final class ChatLiveVoiceCoordinator {
     /// without leaving an active Everyday Mode system PTT channel.
     func cancelActiveBurstsForMediaWipe() {
         panicGeneration &+= 1
-        for task in pendingRemoteUpgradeTasks.values {
-            task.cancel()
-        }
+        let upgradeTasks = Array(pendingRemoteUpgradeTasks.values)
         pendingRemoteUpgradeTasks.removeAll(keepingCapacity: false)
+        for entry in upgradeTasks {
+            entry.task.cancel()
+        }
         quotaFence.invalidate()
         for assembly in Array(assemblies.values) {
             cancelAssembly(assembly)
         }
-        for player in drainingPlayers.values {
-            player.stop()
-        }
+        let draining = Array(drainingPlayers.values)
         drainingPlayers.removeAll(keepingCapacity: false)
+        for entry in draining {
+            entry.player.stop()
+        }
         finishedBursts.removeAll(keepingCapacity: false)
+        canceledBursts.removeAll(keepingCapacity: false)
+        teardownCutoffs.removeAll(keepingCapacity: false)
         createdCaptureFileNames.removeAll(keepingCapacity: false)
         startupSweepTask?.cancel()
         startupSweepTask = nil
@@ -383,6 +415,100 @@ final class ChatLiveVoiceCoordinator {
     func resetForPanic() {
         cancelActiveBurstsForMediaWipe()
         systemPTTChannelLeaver()
+    }
+
+    /// Cancels active bursts, draining tails, finished-burst records, pending
+    /// remote-media upgrades, and a matching pinned Lock-Screen PTT channel
+    /// for conversations that were deleted or groups the user left or lost.
+    @discardableResult
+    func cancelConversations(for peerIDs: Set<PeerID>) -> [BitchatMessage] {
+        guard !peerIDs.isEmpty else { return [] }
+        let now = Date()
+        let dmAliases: Set<PeerID> = peerIDs.contains(where: Self.isEligibleNoiseAlias)
+            ? peerIDs.filter(\.isGeoDM)
+            : []
+        var canceledUpgradeMessages: [BitchatMessage] = []
+
+        for peerID in peerIDs {
+            let scope: VoiceBurstScope = peerID.isGroup ? .group(peerID) : .directMessage
+            if let cutoffKey = Self.teardownCutoffKey(scope: scope, peerID: peerID) {
+                teardownCutoffs.set(cutoffKey, value: now, now: now)
+            }
+        }
+        // Record lowest-urgency bursts first so active assemblies stay newest
+        // under `canceledBursts`'s capacity cap.
+        for (id, entry) in pendingRemoteUpgradeTasks
+        where Self.matches(scope: entry.burstKey.scope, peerID: entry.burstKey.peerID, in: peerIDs) {
+            pendingRemoteUpgradeTasks.removeValue(forKey: id)
+            canceledBursts.set(entry.burstKey, value: entry.burstKey.scope == .directMessage ? dmAliases : [], now: now)
+            canceledUpgradeMessages.append(entry.upgradedMessage)
+            entry.task.cancel()
+        }
+        for (key, burst) in finishedBursts
+        where Self.matches(scope: burst.scope, peerID: burst.peerID, in: peerIDs) {
+            canceledBursts.set(key, value: key.scope == .directMessage ? dmAliases : [], now: now)
+            finishedBursts.removeValue(forKey: key)
+        }
+        for (id, entry) in drainingPlayers
+        where Self.matches(scope: entry.key.scope, peerID: entry.key.peerID, in: peerIDs) {
+            drainingPlayers.removeValue(forKey: id)
+            canceledBursts.set(entry.key, value: entry.key.scope == .directMessage ? dmAliases : [], now: now)
+            entry.player.stop()
+        }
+        for assembly in Array(assemblies.values)
+        where Self.matches(scope: assembly.scope, peerID: assembly.peerID, in: peerIDs) {
+            canceledBursts.set(assembly.key, value: assembly.key.scope == .directMessage ? dmAliases : [], now: now)
+            cancelAssembly(assembly)
+        }
+        if let target = pinnedSystemPTTTargetProvider(), Self.matches(target: target, in: peerIDs) {
+            systemPTTChannelLeaver()
+        }
+        return canceledUpgradeMessages
+    }
+
+    private func isCanceledBurst(peerID: PeerID, scope: VoiceBurstScope, burstID: Data, now: Date = Date()) -> Bool {
+        guard scope != .publicMesh, canceledBursts.count > 0 else { return false }
+        canceledBursts.pruneExpired(now: now)
+        return canceledBursts.allValues.contains { canceled, aliases in
+            canceled.scope == scope
+                && canceled.burstID == burstID
+                && (Self.peerMatchesRemoved(peerID, in: [canceled.peerID]) || aliases.contains(peerID))
+        }
+    }
+
+    static func matches(scope: VoiceBurstScope, peerID: PeerID, in peerIDs: Set<PeerID>) -> Bool {
+        switch scope {
+        case .publicMesh: false
+        case .group(let groupPeerID): peerIDs.contains(groupPeerID)
+        case .directMessage: peerMatchesRemoved(peerID, in: peerIDs)
+        }
+    }
+
+    static func matches(target: VoiceNoteTarget, in peerIDs: Set<PeerID>) -> Bool {
+        switch target {
+        case .publicMesh: false
+        case .privateChat(let id): id.isGroup ? peerIDs.contains(id) : peerMatchesRemoved(id, in: peerIDs)
+        }
+    }
+
+    static func peerMatchesRemoved(_ candidate: PeerID, in peerIDs: Set<PeerID>) -> Bool {
+        if peerIDs.contains(candidate) { return true }
+        guard isEligibleNoiseAlias(candidate) else { return false }
+        let shortID = candidate.toShort()
+        return peerIDs.contains { isEligibleNoiseAlias($0) && $0.toShort() == shortID }
+    }
+
+    private static func teardownCutoffKey(scope: VoiceBurstScope, peerID: PeerID) -> PeerID? {
+        switch scope {
+        case .group(let groupPeerID): groupPeerID
+        case .directMessage: isEligibleNoiseAlias(peerID) ? peerID.toShort() : nil
+        case .publicMesh: nil
+        }
+    }
+
+    private static func isEligibleNoiseAlias(_ peerID: PeerID) -> Bool {
+        (peerID.prefix == .empty || peerID.prefix == .noise)
+            && (peerID.isShort || peerID.isNoiseKeyHex)
     }
 
     /// Called for every inbound private or group message: when it is the
@@ -408,6 +534,17 @@ final class ChatLiveVoiceCoordinator {
             remoteDescriptor = nil
         }
         guard let burstID else { return false }
+
+        let resolvedScope: VoiceBurstScope
+        if let groupPeerID {
+            resolvedScope = .group(groupPeerID)
+        } else {
+            resolvedScope = message.isPrivate ? .directMessage : .publicMesh
+        }
+        if let senderPeerID = message.senderPeerID,
+           isCanceledBurst(peerID: senderPeerID, scope: resolvedScope, burstID: burstID) {
+            return true
+        }
 
         // Bind the note to the burst's authenticated sender and scope: an
         // attacker's burst reusing the same ID lives under its own key and
@@ -551,7 +688,7 @@ final class ChatLiveVoiceCoordinator {
             scheduleRemoteAudioUpgrade(
                 descriptor: remoteDescriptor,
                 upgradedMessage: finalizedRow,
-                scope: finished.scope,
+                burstKey: entry.key,
                 peerID: directTargetPeerID ?? finished.peerID,
                 liveFileURL: finished.fileURL
             )
@@ -578,13 +715,13 @@ final class ChatLiveVoiceCoordinator {
     private func scheduleRemoteAudioUpgrade(
         descriptor: EncryptedRemoteMediaDescriptor,
         upgradedMessage: BitchatMessage,
-        scope: VoiceBurstScope,
+        burstKey: AssemblyKey,
         peerID: PeerID,
         liveFileURL: URL
     ) {
         guard upgradedMessage.isPrivate else { return }
         let targetPeerID: PeerID
-        switch scope {
+        switch burstKey.scope {
         case .directMessage:
             targetPeerID = peerID
         case .group(let targetGroupPeerID):
@@ -597,8 +734,8 @@ final class ChatLiveVoiceCoordinator {
         let gen = panicGeneration
         let blossomMediaService = self.blossomMediaService
         let fileManager = self.fileManager
-        pendingRemoteUpgradeTasks[messageID]?.cancel()
-        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self] in
+        pendingRemoteUpgradeTasks[messageID]?.task.cancel()
+        pendingRemoteUpgradeTasks[messageID] = (burstKey: burstKey, upgradedMessage: upgradedMessage, task: Task { @MainActor [weak self] in
             defer { self?.pendingRemoteUpgradeTasks.removeValue(forKey: messageID) }
             do {
                 _ = try await blossomMediaService.downloadAndDecryptBlob(
@@ -632,6 +769,6 @@ final class ChatLiveVoiceCoordinator {
             context.upsertPrivateMessage(upgradedMessage, in: targetPeerID)
             WaveformCache.shared.purge(url: liveFileURL)
             try? fileManager.removeItem(at: liveFileURL)
-        }
+        })
     }
 }

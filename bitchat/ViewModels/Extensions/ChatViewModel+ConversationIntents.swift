@@ -386,8 +386,11 @@ extension ChatViewModel {
     func removePrivateChat(_ peerID: PeerID) {
         privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let removedMessages = privateMessages(for: peerID)
+        let canceledUpgrades = peerID.isGroup
+            ? liveVoiceCoordinator.cancelConversations(for: [peerID])
+            : []
         conversations.removeConversation(.directPeer(peerID))
-        cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
+        cleanupRemoteEncryptedMediaPayloads(for: removedMessages + canceledUpgrades)
     }
 
     /// Deletes cached decrypted remote-media files for `removedMessages` whose

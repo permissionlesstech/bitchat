@@ -249,7 +249,8 @@ extension ChatViewModel {
             let removedAliases = Array(peerIDsToRemove)
             _ = messageRouter.markDelivered(deletedIDs, for: removedAliases)
         }
-        invalidateEncryptedRemoteMedia(in: allRemovedMessages)
+        let canceledUpgrades = liveVoiceCoordinator.cancelConversations(for: peerIDsToRemove)
+        invalidateEncryptedRemoteMedia(in: allRemovedMessages + canceledUpgrades)
         cleanupLocalBLEMedia(in: allRemovedMessages)
         encryptedHistoryStore.recordDeletedPrivateMessages(
             messageIDs: plainDeletedIDs,
