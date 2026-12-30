@@ -169,7 +169,7 @@ final class PublicChatModel {
     }
 
     private func recordInboundMeshMessageIfUnread(_ message: BitchatMessage, now: Date = Date()) {
-        guard message.sender != "system" else { return }
+        guard !message.isSystemNotice else { return }
         guard MessageInteractionCodec.parseReaction(from: message.content) == nil else {
             return
         }

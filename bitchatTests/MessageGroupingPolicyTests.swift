@@ -14,7 +14,8 @@ final class MessageGroupingPolicyTests: XCTestCase {
         sender: String,
         senderPeerID: PeerID? = nil,
         seconds: TimeInterval,
-        isBridged: Bool = false
+        isBridged: Bool = false,
+        isSystemNotice: Bool = false
     ) -> BitchatMessage {
         BitchatMessage(
             id: id,
@@ -23,7 +24,8 @@ final class MessageGroupingPolicyTests: XCTestCase {
             timestamp: Date(timeIntervalSince1970: seconds),
             isRelay: false,
             senderPeerID: senderPeerID,
-            isBridged: isBridged
+            isBridged: isBridged,
+            isSystemNotice: isSystemNotice
         )
     }
 
@@ -112,7 +114,7 @@ final class MessageGroupingPolicyTests: XCTestCase {
         let aliceID = PeerID(str: "1111111111111111")
         let messages = [
             makeMessage(id: "1", sender: "alice", senderPeerID: aliceID, seconds: 100),
-            makeMessage(id: "2", sender: "system", seconds: 105),
+            makeMessage(id: "2", sender: "system", seconds: 105, isSystemNotice: true),
             makeMessage(id: "3", sender: "alice", senderPeerID: aliceID, seconds: 110)
         ]
 

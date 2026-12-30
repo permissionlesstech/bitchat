@@ -408,7 +408,7 @@ extension ChatPrivateConversationCoordinator {
         let aliases = Set([peerID, peerID.toShort(), PeerID(hexData: peerNoiseKey)])
         for alias in aliases {
             if context.privateMessages(for: alias).contains(where: {
-                $0.sender != "system" && $0.senderPeerID == context.myPeerID
+                !$0.isSystemNotice && $0.senderPeerID == context.myPeerID
             }) {
                 return true
             }
@@ -424,7 +424,7 @@ extension ChatPrivateConversationCoordinator {
         var hasOwnMessage = false
         var hasPeerMessage = false
         for alias in aliases {
-            for message in context.privateMessages(for: alias) where message.sender != "system" {
+            for message in context.privateMessages(for: alias) where !message.isSystemNotice {
                 if message.senderPeerID == context.myPeerID {
                     hasOwnMessage = true
                 } else {

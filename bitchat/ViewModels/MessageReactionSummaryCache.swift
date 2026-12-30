@@ -154,7 +154,7 @@ final class MessageReactionSummaryCache {
         hasIndexedStableIDs = false
 
         var reactionEntries: [(parsed: ParsedReaction, message: BitchatMessage)] = []
-        for message in messages where message.sender != "system" {
+        for message in messages where !message.isSystemNotice {
             if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
                 reactionEntries.append((parsed, message))
             }
@@ -163,7 +163,7 @@ final class MessageReactionSummaryCache {
 
         // First index only cheap message.id prefixes (zero SHA-256).
         hasIndexedTargets = true
-        for message in messages where message.sender != "system" {
+        for message in messages where !message.isSystemNotice {
             if MessageInteractionCodec.parseReaction(from: message.content) == nil {
                 let shortKey = MessageInteractionCodec.shortID(for: message.id)
                 shortIDsByTargetID[message.id] = [shortKey]
@@ -178,7 +178,7 @@ final class MessageReactionSummaryCache {
         }
         if needsStableIDs {
             hasIndexedStableIDs = true
-            for message in messages where message.sender != "system" {
+            for message in messages where !message.isSystemNotice {
                 if MessageInteractionCodec.parseReaction(from: message.content) == nil {
                     let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
                     shortIDsByTargetID[message.id] = keys
@@ -201,7 +201,7 @@ final class MessageReactionSummaryCache {
         _ message: BitchatMessage,
         isCurrentUser: (BitchatMessage) -> Bool
     ) -> Bool {
-        guard message.sender != "system" else { return false }
+        guard !message.isSystemNotice else { return false }
         if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
             if !hasIndexedTargets {
                 return true

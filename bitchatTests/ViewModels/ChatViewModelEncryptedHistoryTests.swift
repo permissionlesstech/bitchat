@@ -143,7 +143,8 @@ struct ChatViewModelEncryptedHistoryTests {
         vm.selectedPrivateChatPeer = short
         vm.setDisappearingTimer(.hours24, for: short)
         let systemRow = BitchatMessage(
-            sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true
+            sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true,
+            isSystemNotice: true
         )
         vm.appendPrivateMessage(systemRow, to: short)
         #expect(vm.conversations.selectedPrivatePeerID == short)

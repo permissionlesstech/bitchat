@@ -177,7 +177,7 @@ enum MessageInteractionCodec {
         }
 
         var counts: [ReactionKey: Int] = [:]
-        for message in messages where message.sender != "system" {
+        for message in messages where !message.isSystemNotice {
             guard let parsed = parseReaction(from: message.content) else { continue }
             let key = ReactionKey(
                 actor: actorKey(for: message),
@@ -189,7 +189,7 @@ enum MessageInteractionCodec {
 
         for message in messages.reversed() {
             if let parsed = parseReaction(from: message.content) {
-                guard message.sender != "system" else { continue }
+                guard !message.isSystemNotice else { continue }
                 let key = ReactionKey(
                     actor: actorKey(for: message),
                     targetShortID: parsed.targetShortID,
@@ -407,7 +407,7 @@ enum MessageInteractionCodec {
         guard let parsed = parseReaction(from: content) else { return false }
         let targetKey = parsed.targetShortID.lowercased()
         var count = 0
-        for message in messages where message.sender != "system" {
+        for message in messages where !message.isSystemNotice {
             guard matchingActor(message),
                   let candidate = parseReaction(from: message.content),
                   candidate.targetShortID.lowercased() == targetKey,
@@ -436,7 +436,7 @@ enum MessageInteractionCodec {
         // computing SHA-256 `MeshMessageIdentity.stableID` for every message.
         var reactionMessages: [(message: BitchatMessage, parsed: ParsedReaction, normalizedTargetShortID: String)] = []
         var neededShortIDs = Set<String>()
-        for message in messages where message.sender != "system" {
+        for message in messages where !message.isSystemNotice {
             if let parsed = parseReaction(from: message.content) {
                 let normalized = parsed.targetShortID.lowercased()
                 reactionMessages.append((message, parsed, normalized))
@@ -454,7 +454,7 @@ enum MessageInteractionCodec {
         var targetIDByShortID: [String: String] = [:]
         targetIDByShortID.reserveCapacity(neededShortIDs.count)
         var nonReactionMessages: [BitchatMessage] = []
-        for message in messages where message.sender != "system" {
+        for message in messages where !message.isSystemNotice {
             guard parseReaction(from: message.content) == nil else { continue }
             let directKey = shortID(for: message.id).lowercased()
             if neededShortIDs.contains(directKey) {
@@ -613,7 +613,7 @@ enum MessageInteractionCodec {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         return messages.compactMap { message in
-            guard message.sender != "system",
+            guard !message.isSystemNotice,
                   parseReaction(from: message.content) == nil else {
                 return nil
             }

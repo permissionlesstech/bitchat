@@ -16,7 +16,7 @@ import struct Foundation.UUID
 /// with support for mentions, replies, and delivery tracking.
 /// - Note: This is the primary data model for chat messages
 public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
-    /// Immutable heap-backed payload for the 11 fixed fields so copying,
+    /// Immutable heap-backed payload for the 12 fixed fields so copying,
     /// appending, and shifting `BitchatMessage` values in arrays retains a
     /// single reference instead of copying ~160 bytes and ~7 ARC objects per
     /// element, while keeping `deliveryStatus` inline for zero-allocation
@@ -33,6 +33,7 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
         let senderPeerID: PeerID?
         let mentions: [String]?
         let isBridged: Bool
+        let isSystemNotice: Bool
 
         init(
             id: String,
@@ -45,7 +46,8 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
             recipientNickname: String?,
             senderPeerID: PeerID?,
             mentions: [String]?,
-            isBridged: Bool
+            isBridged: Bool,
+            isSystemNotice: Bool
         ) {
             self.id = id
             self.sender = sender
@@ -58,6 +60,7 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
             self.senderPeerID = senderPeerID
             self.mentions = mentions
             self.isBridged = isBridged
+            self.isSystemNotice = isSystemNotice
         }
 
         static func == (lhs: Storage, rhs: Storage) -> Bool {
@@ -73,6 +76,7 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
                 && lhs.senderPeerID == rhs.senderPeerID
                 && lhs.mentions == rhs.mentions
                 && lhs.isBridged == rhs.isBridged
+                && lhs.isSystemNotice == rhs.isSystemNotice
         }
     }
 
@@ -92,12 +96,18 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
     /// True when this message reached us across a mesh bridge (signed by its
     /// author for an internet rendezvous) rather than over local radio.
     public var isBridged: Bool { storage.isBridged }
+    /// True when the app itself wrote this row as a notice in its own voice
+    /// (command output, status lines). Such a row is drawn without a sender
+    /// and without user actions, so only local code may set this. A row
+    /// built from received data never carries it, whatever name its sender
+    /// chose: "system" is a nickname anyone can announce.
+    public var isSystemNotice: Bool { storage.isSystemNotice }
 
     // Codable implementation
     enum CodingKeys: String, CodingKey {
         case id, sender, content, timestamp, isRelay, originalSender
         case isPrivate, recipientNickname, senderPeerID, mentions, deliveryStatus
-        case isBridged
+        case isBridged, isSystemNotice
     }
 
     public init(from decoder: any Decoder) throws {
@@ -117,6 +127,10 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
         let deliveryStatus = try container.decodeIfPresent(DeliveryStatus.self, forKey: .deliveryStatus) ?? .notSentYet
         // Absent in archives written before bridging existed.
         let isBridged = try container.decodeIfPresent(Bool.self, forKey: .isBridged) ?? false
+        // Archives written before the flag existed marked a notice by its
+        // sender name alone; keep reading those rows the way they were drawn.
+        let isSystemNotice = try container.decodeIfPresent(Bool.self, forKey: .isSystemNotice)
+            ?? (sender == "system")
         self.storage = Storage(
             id: id,
             sender: sender,
@@ -128,7 +142,8 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
             recipientNickname: recipientNickname,
             senderPeerID: senderPeerID,
             mentions: mentions,
-            isBridged: isBridged
+            isBridged: isBridged,
+            isSystemNotice: isSystemNotice
         )
         self.deliveryStatus = deliveryStatus
     }
@@ -147,6 +162,7 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
         try container.encodeIfPresent(storage.mentions, forKey: .mentions)
         try container.encode(deliveryStatus, forKey: .deliveryStatus)
         try container.encode(storage.isBridged, forKey: .isBridged)
+        try container.encode(storage.isSystemNotice, forKey: .isSystemNotice)
     }
 
     public init(
@@ -161,7 +177,8 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
         senderPeerID: PeerID? = nil,
         mentions: [String]? = nil,
         deliveryStatus: DeliveryStatus? = nil,
-        isBridged: Bool = false
+        isBridged: Bool = false,
+        isSystemNotice: Bool = false
     ) {
         self.storage = Storage(
             id: id ?? UUID().uuidString,
@@ -174,7 +191,8 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
             recipientNickname: recipientNickname,
             senderPeerID: senderPeerID,
             mentions: mentions,
-            isBridged: isBridged
+            isBridged: isBridged,
+            isSystemNotice: isSystemNotice
         )
         self.deliveryStatus = deliveryStatus ?? (isPrivate ? .sending : .notSentYet)
     }

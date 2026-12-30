@@ -114,7 +114,7 @@ final class SpamFilter: @unchecked Sendable {
             content: message.content,
             timestamp: message.timestamp,
             isText: !Self.isMeshAttachment(message),
-            allowReactionExemption: message.sender != "system"
+            allowReactionExemption: !message.isSystemNotice
         )
     }
 
@@ -233,11 +233,11 @@ final class SpamFilter: @unchecked Sendable {
 
     private static let maxReactionControlScalars = 80
 
-    /// Messages with `sender == "system"` are never collapsed into reaction
-    /// chips in the UI and render visibly as notices, so a remote peer with
-    /// that nickname must stay subject to text and content filters.
+    /// A system notice is never collapsed into reaction chips in the UI and
+    /// renders visibly, so it is not a reaction control. A peer nicknamed
+    /// "system" is an ordinary sender: its reactions collapse like any other.
     static func isReactionControl(_ message: BitchatMessage) -> Bool {
-        message.sender != "system" && isReactionControl(message.content)
+        !message.isSystemNotice && isReactionControl(message.content)
     }
 
     /// Standalone reaction control payloads (`[react:<id8>:<emoji>]`) carry no

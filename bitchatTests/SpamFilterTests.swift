@@ -711,7 +711,7 @@ import Testing
         #expect(h.send(smuggled, sender: "sybil3") == .repeatedAcrossUsers)
     }
 
-    @Test func systemSenderReactionSpoofIsStillFilteredAsText() {
+    @Test func systemNoticeReactionPayloadIsStillFilteredAsText() {
         let h = Harness()
         let payload = "[react:12345678:👍]"
         let systemMessage = BitchatMessage(
@@ -720,7 +720,8 @@ import Testing
             content: payload,
             timestamp: h.now,
             isRelay: false,
-            senderPeerID: PeerID(str: "aabbccddeeff0011")
+            senderPeerID: PeerID(str: "aabbccddeeff0011"),
+            isSystemNotice: true
         )
         let userMessage = BitchatMessage(
             id: "user-check",
@@ -730,8 +731,18 @@ import Testing
             isRelay: false,
             senderPeerID: PeerID(str: "aabbccddeeff0011")
         )
+        // A peer may call itself "system"; the name alone changes nothing.
+        let namesakeMessage = BitchatMessage(
+            id: "namesake-check",
+            sender: "system",
+            content: payload,
+            timestamp: h.now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "aabbccddeeff0011")
+        )
         #expect(!SpamFilter.isReactionControl(systemMessage))
         #expect(SpamFilter.isReactionControl(userMessage))
+        #expect(SpamFilter.isReactionControl(namesakeMessage))
 
         for i in 0..<3 {
             let spoof = BitchatMessage(
@@ -740,7 +751,8 @@ import Testing
                 content: payload,
                 timestamp: h.now,
                 isRelay: false,
-                senderPeerID: PeerID(str: String(format: "aa%014x", i + 1))
+                senderPeerID: PeerID(str: String(format: "aa%014x", i + 1)),
+                isSystemNotice: true
             )
             #expect(h.filter.check(spoof, senderKey: "mesh:\(i)") == .allowed)
         }
@@ -750,7 +762,8 @@ import Testing
             content: payload,
             timestamp: h.now,
             isRelay: false,
-            senderPeerID: PeerID(str: "aa00000000000004")
+            senderPeerID: PeerID(str: "aa00000000000004"),
+            isSystemNotice: true
         )
         #expect(h.filter.check(fourth, senderKey: "mesh:3") == .repeatedAcrossUsers)
 
@@ -762,7 +775,8 @@ import Testing
                 content: repeatPayload,
                 timestamp: h.now,
                 isRelay: false,
-                senderPeerID: PeerID(str: "bb00000000000001")
+                senderPeerID: PeerID(str: "bb00000000000001"),
+                isSystemNotice: true
             )
             #expect(h.filter.check(spoof, senderKey: "mesh:self") == .allowed)
         }
@@ -772,7 +786,8 @@ import Testing
             content: repeatPayload,
             timestamp: h.now,
             isRelay: false,
-            senderPeerID: PeerID(str: "bb00000000000001")
+            senderPeerID: PeerID(str: "bb00000000000001"),
+            isSystemNotice: true
         )
         #expect(h.filter.check(thirdCopy, senderKey: "mesh:self") == .repeatedMessage)
     }

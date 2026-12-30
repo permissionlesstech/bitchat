@@ -223,7 +223,7 @@ final class ConversationUIModel {
     func showsVerifiedSeal(for message: BitchatMessage, in privatePeer: PeerID?) -> Bool {
         _ = verifiedRenderRevision
         guard let privatePeer, privatePeer.isGroup,
-              message.sender != "system",
+              !message.isSystemNotice,
               !isSentByCurrentUser(message),
               let peerID = message.senderPeerID,
               let fingerprint = groupMemberFingerprint(for: peerID, in: privatePeer) else { return false }
@@ -261,7 +261,7 @@ final class ConversationUIModel {
         if let nickname = chatViewModel.meshService.peerNickname(peerID: peerID) {
             return nickname
         }
-        return fallbackMessages.last(where: { $0.senderPeerID == peerID && $0.sender != "system" })?.sender
+        return fallbackMessages.last(where: { $0.senderPeerID == peerID && !$0.isSystemNotice })?.sender
     }
 
     #if os(iOS)

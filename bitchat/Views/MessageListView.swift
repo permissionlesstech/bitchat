@@ -776,7 +776,7 @@ extension MessageListContentView {
     func showsAmbientFooter(messageItems: [MessageDisplayItem]) -> Bool {
         guard case .mesh = selectedPublicChannel,
               !messageItems.isEmpty else { return false }
-        return messageItems.allSatisfy { $0.message.isArchivedEcho || $0.message.sender == "system" }
+        return messageItems.allSatisfy { $0.message.isArchivedEcho || $0.message.isSystemNotice }
     }
 
     /// Terminal-styled narration for an empty public timeline: says which

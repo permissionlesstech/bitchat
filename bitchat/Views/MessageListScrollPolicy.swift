@@ -248,7 +248,7 @@ enum MessageListScrollPolicy {
         _ message: BitchatMessage,
         consumedControlMessageIDs: Set<String> = []
     ) -> Bool {
-        message.sender != "system"
+        !message.isSystemNotice
             && message.content.hasNonWhitespaceContent
             && !consumedControlMessageIDs.contains(message.id)
     }

@@ -12,7 +12,7 @@ extension BitchatMessage {
     /// Display an action under the original peer header. Routing and storage
     /// keep the original message, including its sender ID and wire text.
     var publicActionBody: String? {
-        guard !isPrivate, sender != "system", senderPeerID != nil else { return nil }
+        guard !isPrivate, !isSystemNotice, senderPeerID != nil else { return nil }
         return parsedAction?.body
     }
 

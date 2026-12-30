@@ -53,14 +53,16 @@ private func makeMessage(
     id: String,
     sender: String = "A",
     content: String,
-    timestamp: Date
+    timestamp: Date,
+    isSystemNotice: Bool = false
 ) -> BitchatMessage {
     BitchatMessage(
         id: id,
         sender: sender,
         content: content,
         timestamp: timestamp,
-        isRelay: false
+        isRelay: false,
+        isSystemNotice: isSystemNotice
     )
 }
 
@@ -167,15 +169,18 @@ struct PublicMessagePipelineTests {
     }
 
     @Test @MainActor
-    func flush_deduplicatesReactionPayloadsFromSystemSender() {
+    func flush_deduplicatesReactionPayloadsInSystemNotices() {
         let pipeline = PublicMessagePipeline()
         let delegate = TestPipelineDelegate()
         pipeline.delegate = delegate
 
         let now = Date()
         let reaction = "[react:7831339C:👍]"
-        pipeline.enqueue(makeMessage(id: "sys-1", sender: "system", content: reaction, timestamp: now), to: .mesh)
-        pipeline.enqueue(makeMessage(id: "sys-2", sender: "system", content: reaction, timestamp: now.addingTimeInterval(0.2)), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "sys-1", sender: "system", content: reaction, timestamp: now, isSystemNotice: true), to: .mesh)
+        pipeline.enqueue(
+            makeMessage(id: "sys-2", sender: "system", content: reaction, timestamp: now.addingTimeInterval(0.2), isSystemNotice: true),
+            to: .mesh
+        )
         pipeline.flushIfNeeded()
 
         #expect(delegate.messages(in: .mesh).map(\.id) == ["sys-1"])

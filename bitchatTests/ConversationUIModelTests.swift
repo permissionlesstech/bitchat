@@ -64,7 +64,8 @@ private func row(
     content: String = "hi",
     isPrivate: Bool = false,
     deliveryStatus: DeliveryStatus? = nil,
-    isBridged: Bool = false
+    isBridged: Bool = false,
+    isSystemNotice: Bool = false
 ) -> BitchatMessage {
     BitchatMessage(
         sender: sender,
@@ -74,7 +75,8 @@ private func row(
         isPrivate: isPrivate,
         senderPeerID: senderPeerID,
         deliveryStatus: deliveryStatus,
-        isBridged: isBridged
+        isBridged: isBridged,
+        isSystemNotice: isSystemNotice
     )
 }
 
@@ -233,12 +235,12 @@ struct ConversationUIModelTests {
         // (ChatViewModel.addLocalPrivateSystemMessage,
         // ChatLifecycleCoordinator.appendPrivateScreenshotNotice); counting
         // them as mine would pull a scrolled-up reader down.
-        #expect(!uiModel.isSentByCurrentUser(row("system", Self.myPeerID, isPrivate: true)))
+        #expect(!uiModel.isSentByCurrentUser(row("system", Self.myPeerID, isPrivate: true, isSystemNotice: true)))
         // A converted emote keeps its author's ID
         // (ChatPrivateConversationCoordinator.processActionMessage).
-        #expect(!uiModel.isSentByCurrentUser(row("system", PeerID(nostr: myHex))))
+        #expect(!uiModel.isSentByCurrentUser(row("system", PeerID(nostr: myHex), isSystemNotice: true)))
         // Public system lines carry no sender ID...
-        #expect(!uiModel.isSentByCurrentUser(row("system", nil)))
+        #expect(!uiModel.isSentByCurrentUser(row("system", nil, isSystemNotice: true)))
         // ...and a name alone never makes a row mine.
         #expect(!uiModel.isSentByCurrentUser(row("alice", nil)))
     }
@@ -344,7 +346,7 @@ struct ConversationUIModelTests {
         // Each row below would resolve to the verified fingerprint, or has no
         // fingerprint at all; none of them gets the seal.
         #expect(!uiModel.showsVerifiedSeal(for: row("alice", Self.myPeerID, isPrivate: true), in: group))
-        #expect(!uiModel.showsVerifiedSeal(for: row("system", Self.peerID, isPrivate: true), in: group))
+        #expect(!uiModel.showsVerifiedSeal(for: row("system", Self.peerID, isPrivate: true, isSystemNotice: true), in: group))
         #expect(!uiModel.showsVerifiedSeal(for: row("carol", PeerID(str: "1122334455667788"), isPrivate: true), in: group))
     }
 

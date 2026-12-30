@@ -164,7 +164,7 @@ struct PrivateChatManagerTests {
 
         store.append(
             BitchatMessage(id: "system-row", sender: "system", content: "notice", timestamp: Date(),
-                           isRelay: false, isPrivate: true),
+                           isRelay: false, isPrivate: true, isSystemNotice: true),
             to: .directPeer(stablePeerID)
         )
         manager.startChat(with: stablePeerID)

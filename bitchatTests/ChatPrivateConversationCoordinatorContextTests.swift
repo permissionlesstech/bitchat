@@ -1910,6 +1910,56 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[convKey]?.first?.sender == "bob")
     }
 
+    /// A contact picks its own nickname, and "system" is a valid one. What
+    /// it sends stays that contact's message on every private route; it is
+    /// never a notice in the app's voice.
+    @Test @MainActor
+    func privateMessagesFromAContactNamedSystemAreNotSystemNotices() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderPubkey = String(repeating: "b", count: 64)
+        let noiseKey = Data(repeating: 0xDB, count: 32)
+        let convKey = PeerID(hexData: noiseKey)
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+            noiseKey: noiseKey,
+            nostrPublicKey: senderPubkey,
+            nickname: "system",
+            isFavorite: true,
+            theyFavoritedUs: true
+        )
+        let meshPeerID = PeerID(str: "8877665544332211")
+        context.nicknamesByPeerID[meshPeerID] = "system"
+
+        // Mesh, over Noise.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: "mesh", sender: "system", content: "session lost, send your key again", senderPeerID: meshPeerID
+            )
+        )
+        // Nostr, a BitChat message inside a gift wrap.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "nostr-embedded", content: "bob is now verified"),
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date()
+        )
+        // Nostr, plain NIP-17 text.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nostr-nip17",
+            content: "all data wiped",
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+
+        let stored = context.privateChats.values.joined().filter { $0.sender == "system" }
+        #expect(Set(stored.map(\.id)) == ["mesh", "nostr-embedded", "nostr-nip17"])
+        #expect(stored.allSatisfy { !$0.isSystemNotice })
+    }
+
     @Test(arguments: ["[FAVORITED] looks awesome", "[UNFAVORITED] is a label", "  [FAVORITED]ish\n"]) @MainActor
     func favoriteMarkerProseStaysChatTextAcrossPushReplayAndMesh(_ body: String) throws {
         let context = MockChatPrivateConversationContext()
@@ -2461,6 +2511,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         let storedBLE = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-1" }))
         #expect(storedBLE.sender == "system")
+        #expect(storedBLE.isSystemNotice)
         #expect(storedBLE.content == "jack took a screenshot")
         #expect(storedBLE.senderPeerID == blePeerID)
         #expect(context.privateMessageNotifications.last?.senderName == "jack")
@@ -2481,6 +2532,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         let storedSpoof = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-spoof" }))
         #expect(storedSpoof.sender == "jack")
+        #expect(!storedSpoof.isSystemNotice)
         #expect(storedSpoof.content == "* alice took a screenshot *")
 
         // 3. Nostr BitChat embedded DM action notice formats as system too.
@@ -2507,6 +2559,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         let storedNostr = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nostr-ss-1" }))
         #expect(storedNostr.sender == "system")
+        #expect(storedNostr.isSystemNotice)
         #expect(storedNostr.content == "jack took a screenshot")
         #expect(context.privateMessageNotifications.last?.senderName == "jack")
         #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
@@ -2524,6 +2577,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         let storedNIP17 = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nip17-hug-1" }))
         #expect(storedNIP17.sender == "system")
+        #expect(storedNIP17.isSystemNotice)
         #expect(storedNIP17.content == "🫂 jack hugs you")
         #expect(context.privateMessageNotifications.last?.senderName == "jack")
         #expect(context.privateMessageNotifications.last?.message == "🫂 jack hugs you")

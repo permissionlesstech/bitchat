@@ -92,7 +92,7 @@ final class ChatMessageFormatter {
 
         var result = AttributedString()
 
-        if message.sender != "system" {
+        if !message.isSystemNotice {
             let (baseName, suffix) = message.sender.splitSuffix()
             let fontWeight: Font.Weight = isSelf ? .bold : .medium
             let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
@@ -685,7 +685,7 @@ final class ChatMessageFormatter {
             return cachedHeader
         }
 
-        if message.sender == "system" {
+        if message.isSystemNotice {
             let style = AttributeContainer.chatStyle(
                 foregroundColor: baseColor,
                 font: .bitchatSystem(size: 14, weight: .medium, design: design)
