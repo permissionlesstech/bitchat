@@ -23,6 +23,8 @@ protocol ChatVerificationContext: AnyObject {
     /// Updates the UI-facing verified flag in the peer identity store.
     func setStoredVerified(_ fingerprint: String, verified: Bool)
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
+    func isPeerBlocked(_ peerID: PeerID) -> Bool
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool
     func saveIdentityState()
     /// After a fingerprint becomes verified, run a transitive-vouch pass over
     /// currently connected peers (so verifying a peer you're already connected
@@ -76,6 +78,14 @@ protocol ChatVerificationContext: AnyObject {
 }
 
 extension ChatVerificationContext {
+    func isPeerBlocked(_ peerID: PeerID) -> Bool {
+        false
+    }
+
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool {
+        false
+    }
+
     func postLocalNotification(title: String, body: String, identifier: String, peerID: PeerID?) {
         postLocalNotification(title: title, body: body, identifier: identifier)
     }
@@ -458,7 +468,12 @@ final class ChatVerificationCoordinator {
 
     func handleVerifyChallengePayload(from peerID: PeerID, payload: Data) {
         guard let context,
-              let challenge = VerificationService.shared.parseVerifyChallenge(payload) else { return }
+              !context.isPeerBlocked(peerID) else { return }
+        if let fingerprint = context.getFingerprint(for: peerID),
+           context.isBlockedFingerprint(fingerprint) {
+            return
+        }
+        guard let challenge = VerificationService.shared.parseVerifyChallenge(payload) else { return }
 
         let myNoiseHex = context.noiseStaticPublicKeyData()
             .hexEncodedString()
@@ -495,7 +510,12 @@ final class ChatVerificationCoordinator {
     }
 
     func handleVerifyResponsePayload(from peerID: PeerID, payload: Data) {
-        guard let context else { return }
+        guard let context,
+              !context.isPeerBlocked(peerID) else { return }
+        if let fingerprint = context.getFingerprint(for: peerID),
+           context.isBlockedFingerprint(fingerprint) {
+            return
+        }
         let currentDate = now()
         pruneExpiredPendingVerifications(at: currentDate)
 

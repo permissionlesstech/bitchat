@@ -66,6 +66,8 @@ struct SignedRequestAdmissionTests {
         perAddressPerMinute: Int = 60,
         sharedPerMinute: Int = 1_200,
         perKeyPerMinute: Int = 30,
+        newPubkeyPerIPPerHour: Int = 20,
+        newPubkeyGlobalPerHour: Int = 600,
         maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
         onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil
     ) throws -> PushGatewayRouter {
@@ -89,6 +91,8 @@ struct SignedRequestAdmissionTests {
             maxRequestsPerMinutePerPubkey: perKeyPerMinute,
             preAuthPerIPRatePerMinute: perAddressPerMinute,
             preAuthGlobalRatePerMinute: sharedPerMinute,
+            newPubkeyPerIPRatePerHour: newPubkeyPerIPPerHour,
+            newPubkeyGlobalRatePerHour: newPubkeyGlobalPerHour,
             maxRateBuckets: maxRateBuckets,
             onUnregisterReplicated: onUnregisterReplicated
         )
@@ -487,5 +491,123 @@ struct SignedRequestAdmissionTests {
         #expect(await status(from: "::ffff:203.0.113.5") == 401)
         #expect(await status(from: "0:0:0:0:0:ffff:cb00:7105") == 429)
         #expect(await status(from: "203.0.113.6") == 401)
+    }
+
+    @Test("Throwaway /v1/unregister flood hits hourly unmatched quota without starving /v1/register")
+    func throwawayUnregisterFloodIsCappedWithoutStarvingRegister() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let replications = Counter()
+        let router = try makeRouter(
+            store: store,
+            perAddressPerMinute: 60,
+            sharedPerMinute: 100,
+            newPubkeyPerIPPerHour: 2,
+            newPubkeyGlobalPerHour: 5,
+            onUnregisterReplicated: { _, _, _ in replications.increment() }
+        )
+
+        // 20 distinct IPs spray throwaway pubkeys to /v1/unregister: capped at global hourly quota (5),
+        // never consuming the remaining 95 tokens of `signedGlobalBucket`.
+        var admitted = 0
+        var refused = 0
+        for i in 0..<20 {
+            let stranger = try makeClient(100 + i)
+            let req = try unregisterRequest(stranger, from: "198.51.100.\(i + 1)")
+            let resp = await router.handle(req, now: Self.now)
+            if resp.statusCode == 200 {
+                admitted += 1
+            } else {
+                #expect(resp.statusCode == 429)
+                refused += 1
+            }
+        }
+        #expect(admitted == 5)
+        #expect(refused == 15)
+        #expect(replications.value == 5)
+
+        // Legitimate /v1/register still succeeds because `signedGlobalBucket` was NOT drained.
+        let legit = try makeClient(999)
+        let regResp = await router.handle(try registerRequest(legit, from: "203.0.113.99"), now: Self.now)
+        #expect(regResp.statusCode == 200)
+    }
+
+    @Test("ClusterCoordinator bounded replication queue sheds excess bursts and serializes peer mutations without eviction")
+    func clusterCoordinatorBoundedReplicationQueueSerializesWithoutEviction() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let peerA = ClusterPeer(nodeID: "fdaa:0:90::1", baseURL: URL(string: "http://[fdaa:0:90::1]:8788")!)
+        let peerB = ClusterPeer(nodeID: "fdaa:0:90::2", baseURL: URL(string: "http://[fdaa:0:90::2]:8788")!)
+        final class ConcurrencyTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var active = 0
+            private var maxActive = 0
+            private var total = 0
+
+            func enter() {
+                lock.withLock {
+                    active += 1
+                    if active > maxActive { maxActive = active }
+                }
+            }
+
+            func leave() {
+                lock.withLock {
+                    active -= 1
+                    total += 1
+                }
+            }
+
+            var snapshot: (peak: Int, delivered: Int) {
+                lock.withLock { (maxActive, total) }
+            }
+        }
+        let tracker = ConcurrencyTracker()
+
+        let coord = ClusterCoordinator(
+            config: ClusterConfiguration(
+                selfPeer: peerA,
+                authToken: "queue-secret",
+                syncIntervalSeconds: 60,
+                maxConsecutiveFailures: 3,
+                peerDiscovery: { [peerA, peerB] }
+            ),
+            store: store,
+            sendRequest: { req in
+                if req.url?.path == "/internal/sync" {
+                    let ack = ClusterSyncResponse(digests: store.syncDigests())
+                    return (try JSONEncoder().encode(ack), 200)
+                }
+                tracker.enter()
+                try await Task.sleep(nanoseconds: 1_000_000)
+                tracker.leave()
+                return (Data(#"{"ok":true}"#.utf8), 200)
+            }
+        )
+        defer { coord.stop() }
+        await coord.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(coord.peerCount == 2)
+
+        // Enqueue 400 rapid unregisters (> maxQueuedReplications = 256).
+        let token = String(repeating: "a", count: 64)
+        for i in 0..<400 {
+            coord.enqueueUnregisterReplication(
+                pubkeyHex: String(format: "%064x", i + 1),
+                token: token,
+                deletedAt: Self.now
+            )
+            #expect(coord.pendingReplicationCount <= ClusterCoordinator.maxQueuedReplications)
+        }
+
+        // Wait for queue to drain cleanly.
+        let deadline = Date().addingTimeInterval(5.0)
+        while coord.pendingReplicationCount > 0 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let result = tracker.snapshot
+        #expect(result.peak == 1)
+        #expect(result.delivered > 0)
+        #expect(result.delivered <= ClusterCoordinator.maxQueuedReplications + 10)
+        #expect(coord.peerCount == 2)
     }
 }

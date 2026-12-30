@@ -1549,7 +1549,7 @@ final class NostrRelayManagerTests: XCTestCase {
         var receivedIDs: [String] = []
 
         context.manager.subscribe(
-            filter: makeFilter(),
+            filter: NostrFilter.giftWrapsFor(pubkey: recipient.publicKeyHex),
             id: "gift-wraps",
             relayUrls: [firstRelayURL, secondRelayURL]
         ) { event in

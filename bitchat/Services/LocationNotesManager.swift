@@ -438,7 +438,7 @@ final class LocationNotesManager {
         // Single pass over tags: match any of our 9 cells + extract nick/expiration/teleport.
         // Note: `["t", "urgent"]` is ignored on untrusted public Nostr events so
         // arbitrary remote authors cannot pin spam to the top of Place/Home feeds.
-        guard event.content.count <= 16_000 else { return nil }
+        guard event.content.utf8.count <= String.maxFeedContentUTF8Bytes else { return nil }
         var matchedGeohash: String?
         var nick: String?
         var expiresAt: Date?
@@ -493,7 +493,7 @@ final class LocationNotesManager {
         let note = Note(
             id: normalizedID,
             pubkey: event.pubkey.lowercased(),
-            content: event.content,
+            content: event.content.clampedCombiningMarks,
             createdAt: ts,
             nickname: nick,
             geohash: matchedGeohash,
@@ -661,9 +661,11 @@ final class LocationNotesManager {
         }
         if reactionActorsByTarget[normalizedTarget]?[emoji]?.isEmpty == true {
             reactionActorsByTarget[normalizedTarget]?.removeValue(forKey: emoji)
+            reactionEmojiOrderByTarget[normalizedTarget]?.removeAll { $0 == emoji }
         }
         if reactionActorsByTarget[normalizedTarget]?.isEmpty == true {
             reactionActorsByTarget.removeValue(forKey: normalizedTarget)
+            reactionEmojiOrderByTarget.removeValue(forKey: normalizedTarget)
         }
         rebuildAggregatedReactions(forTargetID: normalizedTarget)
     }
@@ -677,12 +679,16 @@ final class LocationNotesManager {
 
     static let maxTrackedReplyThreads = 500
     static let maxTrackedReactionTargets = 1_000
+    static let maxDistinctEmojisPerNote = 32
+    static let maxActorsPerReaction = 500
+
     var nextReplyOrphanSweepAt = maxTrackedReplyThreads
     var nextReactionOrphanSweepAt = maxTrackedReactionTargets
 
     func applyReaction(targetID: String, emoji: String, actorPubkey: String, eventID: String) {
         let normalizedTarget = targetID.lowercased()
         let normalizedActor = actorPubkey.lowercased()
+        let isOwn = isOwnPubkey(normalizedActor)
         // Cap orphan reaction maps so a relay flooding reactions to random
         // unknown event IDs cannot grow reaction dictionaries unboundedly.
         if reactionActorsByTarget[normalizedTarget] == nil,
@@ -699,11 +705,24 @@ final class LocationNotesManager {
                 nextReactionOrphanSweepAt = max(Self.maxTrackedReactionTargets, reactionActorsByTarget.count)
             }
         }
+        let existingByEmoji = reactionActorsByTarget[normalizedTarget]
+        let existingActors = existingByEmoji?[emoji]
+        let isNewEmoji = existingActors == nil
+        if isNewEmoji, !isOwn, (existingByEmoji?.count ?? 0) >= Self.maxDistinctEmojisPerNote {
+            return
+        }
+        if !isOwn,
+           let existingActors,
+           !existingActors.contains(normalizedActor),
+           existingActors.count >= Self.maxActorsPerReaction {
+            return
+        }
+
         reactionMetaByEventID[eventID] = (targetID: normalizedTarget, emoji: emoji, actorPubkey: normalizedActor)
         let inserted = reactionActorsByTarget[normalizedTarget, default: [:]][emoji, default: []]
             .insert(normalizedActor).inserted
 
-        if isOwnPubkey(normalizedActor) {
+        if isOwn {
             ownReactionEventIDs[Self.reactionTargetKey(targetID: normalizedTarget, emoji: emoji)] = eventID
         }
         guard inserted else { return }

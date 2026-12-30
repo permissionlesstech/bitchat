@@ -5,9 +5,9 @@ All notable changes to **bitchat** are documented in this file.
 ## [2.2.6] - 2026-12-29
 
 ### Native iPad Support
-- **Full iPadOS compatibility (`#3129`):**
+- **Full iPadOS compatibility (`#3129`, `#3131`):**
   - Enabled universal iPhone & iPad (`TARGETED_DEVICE_FAMILY = "1,2"`) across `bitchat_iOS`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`, and `bitchatUITests`, with all four iPad orientations (`UISupportedInterfaceOrientations~ipad`) for Split View, Slide Over, and Stage Manager.
-  - Updated `ContentSplitLayout` so regular-width iPad canvases render balanced two-column layouts in both portrait and landscape (12pt gap, 440pt leading cap) while collapsing cleanly to single-column in Slide Over and narrow Split View without affecting iPhone Duo hinge layouts.
+  - Updated `ContentSplitLayout` and top-bar chrome so wide iPad canvases (`>= 900pt` — 13" iPad Pro portrait and all iPad landscapes) render balanced two-column layouts (`12pt` gap, `410–460pt` leading pane) with adaptive non-truncating navigation (`ViewThatFits`), while portrait smaller/medium iPads (`744–834pt`), Slide Over, and narrow Split View stay in a spacious single-column layout without affecting iPhone Duo hinge layouts.
   - Enabled hardware keyboard tab shortcuts (`⌘1`–`⌘4`, `⌘,`) on iOS/iPadOS, upgraded photo library selection to `PHPickerViewController` in a native sheet, added iPad trackpad scroll-wheel and indirect-pinch zoom on the 3D globe, added dismissal safeguards on `ShareActivityView`, and made device-linking defaults/icons iPad-aware.
 
 ### Security, Privacy & Protocol Hardening
