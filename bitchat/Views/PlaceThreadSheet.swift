@@ -237,7 +237,6 @@ struct PlaceThreadSheet: View {
         )
         let replySourceGeohash = reply.geohash.trimmedOrNilIfEmpty ?? geohash
         let isFollowingReplyAuthor = followsStore.isFollowing(reply.pubkey)
-        let isExplicitlyFollowingReplyAuthor = followsStore.isExplicitlyFollowing(reply.pubkey)
         let authorTrust = webOfTrust.trust(forNostrPubkey: reply.pubkey)
         let openReplyAuthorProfile = {
             selectedAuthorProfile = FeedAuthorProfileTarget(
@@ -327,24 +326,22 @@ struct PlaceThreadSheet: View {
                                     systemImage: "person.crop.circle"
                                 )
                             }
-                            if !isFollowingReplyAuthor || isExplicitlyFollowingReplyAuthor {
-                                Button {
-                                    followsStore.toggleFollow(
-                                        reply.pubkey,
-                                        alias: resolvedAuthorName,
-                                        sourceGeohash: replySourceGeohash
-                                    )
-                                    if followsStore.isFollowing(reply.pubkey) {
-                                        profileStore.ensureProfiles(for: [reply.pubkey])
-                                    }
-                                } label: {
-                                    Label(
-                                        isExplicitlyFollowingReplyAuthor
-                                            ? String(localized: "public_profile.action.unfollow", defaultValue: "Unfollow", comment: "Unfollow reply author")
-                                            : String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Follow reply author"),
-                                        systemImage: isExplicitlyFollowingReplyAuthor ? "person.badge.minus" : "person.badge.plus"
-                                    )
+                            Button {
+                                followsStore.toggleFollow(
+                                    reply.pubkey,
+                                    alias: resolvedAuthorName,
+                                    sourceGeohash: replySourceGeohash
+                                )
+                                if followsStore.isFollowing(reply.pubkey) {
+                                    profileStore.ensureProfiles(for: [reply.pubkey])
                                 }
+                            } label: {
+                                Label(
+                                    isFollowingReplyAuthor
+                                        ? String(localized: "public_profile.action.unfollow", defaultValue: "Unfollow", comment: "Unfollow reply author")
+                                        : String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Follow reply author"),
+                                    systemImage: isFollowingReplyAuthor ? "person.badge.minus" : "person.badge.plus"
+                                )
                             }
                             Divider()
                             Button(role: .destructive) {

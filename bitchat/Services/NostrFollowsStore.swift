@@ -2,9 +2,10 @@
 // NostrFollowsStore.swift
 // bitchat
 //
-// Private, local-only follow list stored in Keychain (never published as a
-// public kind-3 graph) merged with Nostr pubkeys already exchanged with
-// favorite peers via FavoritesPersistenceService.
+// Private follow list stored in Keychain (never published as a public kind-3
+// graph). The Home Feed asks relays for these authors, so relays can see who is
+// on the list: only people the user chose to follow are in it. Favorites and
+// other contacts give local names to authors, but are never followed on their own.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -111,7 +112,6 @@ final class NostrFollowsStore {
     private static let storageKey = "followed-authors"
 
     private(set) var explicitFollows: [FollowedAuthor] = []
-    private(set) var favoriteFollowPubkeys: Set<String> = []
     private(set) var allFollowedPubkeys: [String] = []
     /// Geohash -> followed author pubkeys observed in that place, so Home Feed
     /// can subscribe on those places' geo relays in addition to default relays.
@@ -135,7 +135,7 @@ final class NostrFollowsStore {
     @ObservationIgnored private var explicitFollowByHex: [String: FollowedAuthor] = [:]
     @ObservationIgnored private var cachedLocalAliasByHex: [String: String] = [:]
     /// Observable revision bumped whenever the O(1) lookup caches mutate so
-    /// SwiftUI views reading `isFollowing`/`isExplicitlyFollowing`/`localAlias`
+    /// SwiftUI views reading `isFollowing`/`localAlias`
     /// register observation dependencies without scanning arrays.
     private var lookupRevision: UInt64 = 0
 
@@ -153,11 +153,11 @@ final class NostrFollowsStore {
             self.favoritesObservation = ObservationToken.observe { [weak service] in
                 _ = service?.favorites
             } onChange: { [weak self] in
-                self?.refreshMergedFollows()
+                self?.refreshDerivedState()
             }
         }
         loadExplicitFollows()
-        refreshMergedFollows()
+        refreshDerivedState()
         #if os(iOS)
         unlockObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
@@ -217,7 +217,7 @@ final class NostrFollowsStore {
         if mutated {
             saveExplicitFollows()
         }
-        refreshMergedFollows()
+        refreshDerivedState()
     }
 
     /// Follow a Nostr author by 64-char hex pubkey or `npub1...`.
@@ -250,7 +250,7 @@ final class NostrFollowsStore {
                 } else {
                     saveExplicitFollows()
                 }
-                refreshMergedFollows()
+                refreshDerivedState()
             }
             return true
         }
@@ -270,7 +270,7 @@ final class NostrFollowsStore {
         } else {
             saveExplicitFollows()
         }
-        refreshMergedFollows()
+        refreshDerivedState()
         return true
     }
 
@@ -290,7 +290,7 @@ final class NostrFollowsStore {
         } else {
             saveExplicitFollows()
         }
-        refreshMergedFollows()
+        refreshDerivedState()
     }
 
     /// Remove an explicitly followed pubkey.
@@ -304,37 +304,27 @@ final class NostrFollowsStore {
         if loadUnavailable {
             pendingFollows.removeValue(forKey: normalized)
             pendingUnfollows.insert(normalized)
-            refreshMergedFollows()
+            refreshDerivedState()
             return
         }
         guard explicitFollows.count != before else { return }
         saveExplicitFollows()
-        refreshMergedFollows()
+        refreshDerivedState()
     }
 
     @discardableResult
     func toggleFollow(_ pubkeyHex: String, alias: String? = nil, sourceGeohash: String? = nil) -> Bool {
         let normalized = NostrProtocol.normalizePubkeyHex(pubkeyHex) ?? pubkeyHex.lowercased()
-        if isExplicitlyFollowing(normalized) {
+        if isFollowing(normalized) {
             unfollow(normalized)
             return false
         }
         return follow(normalized, alias: alias, sourceGeohash: sourceGeohash)
     }
 
-    func isExplicitlyFollowing(_ pubkeyHex: String) -> Bool {
-        _ = lookupRevision
-        return explicitFollowByHex[pubkeyHex] != nil || explicitFollowByHex[pubkeyHex.lowercased()] != nil
-    }
-
-    /// True if followed explicitly OR via a favorited peer's exchanged Nostr pubkey.
     func isFollowing(_ pubkeyHex: String) -> Bool {
         _ = lookupRevision
-        if explicitFollowByHex[pubkeyHex] != nil || favoriteFollowPubkeys.contains(pubkeyHex) {
-            return true
-        }
-        let normalized = pubkeyHex.lowercased()
-        return explicitFollowByHex[normalized] != nil || favoriteFollowPubkeys.contains(normalized)
+        return explicitFollowByHex[pubkeyHex] != nil || explicitFollowByHex[pubkeyHex.lowercased()] != nil
     }
 
     func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
@@ -345,9 +335,9 @@ final class NostrFollowsStore {
         contactRoutesObservation = ObservationToken.observe { [weak store] in
             _ = store?.routes
         } onChange: { [weak self] in
-            self?.refreshMergedFollows()
+            self?.refreshDerivedState()
         }
-        refreshMergedFollows()
+        refreshDerivedState()
     }
 
     func localAlias(for pubkeyHex: String) -> String? {
@@ -355,7 +345,7 @@ final class NostrFollowsStore {
         return cachedLocalAliasByHex[pubkeyHex] ?? cachedLocalAliasByHex[pubkeyHex.lowercased()]
     }
 
-    func refreshMergedFollows() {
+    func refreshDerivedState() {
         var explicitIndex: [String: FollowedAuthor] = [:]
         explicitIndex.reserveCapacity(explicitFollows.count)
         var aliases: [String: String] = [:]
@@ -375,73 +365,45 @@ final class NostrFollowsStore {
             }
         }
 
-        var favSet = Set<String>()
+        // Contacts name an author in the feeds without being followed.
+        func addContactAlias(_ rawPubkey: String?, nickname: String) {
+            guard let rawPubkey,
+                  let hex = NostrProtocol.normalizePubkeyHex(rawPubkey),
+                  aliases[hex] == nil,
+                  let nick = nickname.trimmedOrNilIfEmpty,
+                  nick != "Unknown" else { return }
+            aliases[hex] = nick
+        }
         for rel in favoritesProvider() where rel.isFavorite {
-            if let raw = rel.peerNostrPublicKey,
-               let hex = NostrProtocol.normalizePubkeyHex(raw) {
-                favSet.insert(hex)
-                if aliases[hex] == nil,
-                   let nick = rel.peerNickname.trimmedOrNilIfEmpty,
-                   nick != "Unknown" {
-                    aliases[hex] = nick
-                }
-            }
+            addContactAlias(rel.peerNostrPublicKey, nickname: rel.peerNickname)
         }
         for route in contactRoutesProvider() {
-            if let hex = NostrProtocol.normalizePubkeyHex(route.nostrPubkeyHex) {
-                favSet.insert(hex)
-                if aliases[hex] == nil,
-                   let nick = route.peerNickname.trimmedOrNilIfEmpty,
-                   nick != "Unknown" {
-                    aliases[hex] = nick
-                }
-            }
+            addContactAlias(route.nostrPubkeyHex, nickname: route.peerNickname)
         }
-        var seen = Set<String>()
-        var merged: [String] = []
-        // Prioritize mutual favorites / direct contact routes first so hitting
-        // `maxExplicitFollows` never silently drops friends from Home Feed.
-        for fav in favSet.sorted() {
-            if seen.insert(fav).inserted {
-                merged.append(fav)
-            }
-        }
-        for entry in explicitFollows {
-            if seen.insert(entry.pubkeyHex).inserted {
-                merged.append(entry.pubkeyHex)
-            }
-        }
-        let maxMergedFollows = max(Self.maxExplicitFollows, favSet.count)
-        if merged.count > maxMergedFollows {
-            merged = Array(merged.prefix(maxMergedFollows))
-        }
+        let followed = explicitFollows.map(\.pubkeyHex)
 
         let aliasesChanged = cachedLocalAliasByHex != aliases
         let explicitChanged = explicitFollowByHex != explicitIndex
-        let favsChanged = favoriteFollowPubkeys != favSet
-        let mergedChanged = allFollowedPubkeys != merged
+        let followedChanged = allFollowedPubkeys != followed
         let geoChanged = followedPubkeysByGeohash != byGeohash
         explicitFollowByHex = explicitIndex
         cachedLocalAliasByHex = aliases
-        if favsChanged {
-            favoriteFollowPubkeys = favSet
-        }
-        if mergedChanged {
-            allFollowedPubkeys = merged
+        if followedChanged {
+            allFollowedPubkeys = followed
         }
         if geoChanged {
             followedPubkeysByGeohash = byGeohash
         }
-        if aliasesChanged || explicitChanged || favsChanged || mergedChanged || geoChanged {
+        if aliasesChanged || explicitChanged || followedChanged || geoChanged {
             lookupRevision &+= 1
         }
     }
 
-    /// Clears explicitly followed authors on identity replacement while keeping
-    /// merged follows synchronized with the restored identity's favorites.
+    /// Clears followed authors on identity replacement while keeping the local
+    /// names synchronized with the restored identity's favorites.
     func clearExplicitFollows() {
         resetExplicitStorage()
-        refreshMergedFollows()
+        refreshDerivedState()
     }
 
     /// Panic-wipe hook: erase all explicitly followed pubkeys from memory and Keychain.
@@ -449,7 +411,6 @@ final class NostrFollowsStore {
         resetExplicitStorage()
         explicitFollowByHex.removeAll(keepingCapacity: false)
         cachedLocalAliasByHex.removeAll(keepingCapacity: false)
-        favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1

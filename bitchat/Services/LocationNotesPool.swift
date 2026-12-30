@@ -15,7 +15,7 @@ import Foundation
 final class LocationNotesPool {
     static let shared = LocationNotesPool()
 
-    private var entries: [String: (manager: LocationNotesManager, refs: Int)] = [:]
+    private var entries: [String: (manager: LocationNotesManager, refs: Int, viewers: Int)] = [:]
     private let makeManager: @MainActor (String) -> LocationNotesManager
 
     /// The factory is injectable so tests can pool managers built over stub
@@ -27,25 +27,31 @@ final class LocationNotesPool {
     /// Returns the shared manager for `geohash` (case-insensitive), creating
     /// it on first acquire and reviving a cancelled one on re-acquire.
     /// Callers must never `cancel` a pooled manager — release it and acquire
-    /// the new geohash instead.
-    func acquire(_ geohash: String) -> LocationNotesManager {
+    /// the new geohash instead. Pass `forViewing` when the place itself is on
+    /// screen (see `LocationNotesManager.isBeingViewed`), and again on release.
+    func acquire(_ geohash: String, forViewing: Bool = false) -> LocationNotesManager {
         let key = geohash.lowercased()
+        let viewers = forViewing ? 1 : 0
         if let entry = entries[key] {
-            entries[key] = (entry.manager, entry.refs + 1)
+            entries[key] = (entry.manager, entry.refs + 1, entry.viewers + viewers)
             if entry.manager.state == .idle {
                 entry.manager.refresh()
+            }
+            if forViewing {
+                entry.manager.isBeingViewed = true
             }
             return entry.manager
         }
         let manager = makeManager(key)
-        entries[key] = (manager, 1)
+        entries[key] = (manager, 1, viewers)
+        manager.isBeingViewed = forViewing
         return manager
     }
 
     /// Balances `acquire`: the last release cancels the subscription and
     /// drops the entry. Releasing an instance the pool doesn't own (a
     /// test-injected manager) degrades to a plain `cancel()`.
-    func release(_ manager: LocationNotesManager?) {
+    func release(_ manager: LocationNotesManager?, forViewing: Bool = false) {
         guard let manager else { return }
         guard let entry = entries[manager.geohash], entry.manager === manager else {
             manager.cancel()
@@ -53,9 +59,12 @@ final class LocationNotesPool {
         }
         if entry.refs <= 1 {
             entries[manager.geohash] = nil
+            manager.isBeingViewed = false
             manager.cancel()
         } else {
-            entries[manager.geohash] = (entry.manager, entry.refs - 1)
+            let viewers = entry.viewers - (forViewing ? 1 : 0)
+            entries[manager.geohash] = (entry.manager, entry.refs - 1, viewers)
+            manager.isBeingViewed = viewers > 0
         }
     }
 

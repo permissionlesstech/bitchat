@@ -92,8 +92,6 @@ final class GatewayService {
 
     /// Publishes a verified event to the geo relays for a geohash.
     @ObservationIgnored var publishToRelays: (@MainActor (NostrEvent, String) -> Void)?
-    /// Publishes a held own event to the default relays as well.
-    @ObservationIgnored var publishToDefaultRelays: (@MainActor (NostrEvent) -> Void)?
     /// Broadcasts an encoded `fromGateway` carrier payload on the mesh.
     @ObservationIgnored var broadcastToMesh: (@MainActor (Data) -> Void)?
     /// Sends an encoded `toGateway` carrier payload directed to a gateway
@@ -133,7 +131,7 @@ final class GatewayService {
 
     /// This device's own feed events that only a mesh gateway took, held
     /// until the network gate opens (see `uplinkViaMesh`). Memory only.
-    @ObservationIgnored private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
+    @ObservationIgnored private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String)] = []
 
     init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
@@ -273,9 +271,6 @@ final class GatewayService {
             // `publish` also records the ID, so the relay echo of this event
             // is not rebroadcast onto the mesh (loop rule 2).
             publish(item.event, geohash: item.geohash)
-            if item.mirrorToDefaultRelays {
-                publishToDefaultRelays?(item.event)
-            }
         }
     }
 
@@ -370,13 +365,16 @@ final class GatewayService {
     /// queued the event in `NostrRelayManager`. When the gate is closed,
     /// nothing is queued there, so a kind-1 or kind-7 event is held here
     /// until the gate opens (`publishHeldOwnUplinks`). Relays dedup the
-    /// duplicate publish by event ID. `mirrorToDefaultRelays` makes the held
-    /// copy go to the default relays too, as an online post would.
+    /// duplicate publish by event ID.
+    ///
+    /// The packet shows our persistent mesh ID next to the event, so callers
+    /// pass only events signed with the per-geohash identity, never with the
+    /// public handle.
     ///
     /// Loop rule 3: call sites only pass freshly composed events (see
     /// `GeohashSubscriptionManager.sendGeohash`); received carrier events
     /// never reach this path, and the mesh-carried guard below backstops it.
-    func uplinkViaMesh(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool = false) -> Bool {
+    func uplinkViaMesh(event: NostrEvent, geohash: String) -> Bool {
         if relaysConnected?() ?? true { return false }
         guard Geohash.isValidGeohash(geohash) else { return false }
         let canonicalGeohash = geohash.lowercased()
@@ -394,7 +392,7 @@ final class GatewayService {
         guard sendToGatewayPeer?(payload, gateway) ?? false else { return false }
         SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(canonicalGeohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
         if Self.relayHeldKinds.contains(event.kind), networkActivationAllowed?() != true {
-            heldOwnUplinks.append((event, canonicalGeohash, mirrorToDefaultRelays))
+            heldOwnUplinks.append((event, canonicalGeohash))
             if heldOwnUplinks.count > Limits.maxHeldOwnUplinks {
                 heldOwnUplinks.removeFirst(heldOwnUplinks.count - Limits.maxHeldOwnUplinks)
             }
@@ -403,6 +401,15 @@ final class GatewayService {
     }
 
     // MARK: - Validation
+
+    /// Whether `rebroadcastRelayEvent` could send `event` at `now`: of a carried
+    /// kind, dated close to now, tagged with the place and small enough.
+    nonisolated static func canRebroadcast(_ event: NostrEvent, geohash: String, now: Date) -> Bool {
+        supportedCarriedKinds.contains(event.kind)
+            && abs(now.timeIntervalSince1970 - TimeInterval(event.created_at)) <= Limits.maxEventAgeSeconds
+            && event.tags.contains(where: { $0.count >= 2 && $0[0] == "g" && $0[1] == geohash })
+            && NostrCarrierPacket(direction: .fromGateway, geohash: geohash, event: event) != nil
+    }
 
     /// Event kinds permitted across the BLE <-> Nostr gateway carrier:
     /// kind 20000 (ephemeral geohash chat), kind 1 (Place Feed posts & NIP-10

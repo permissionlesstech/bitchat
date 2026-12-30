@@ -103,8 +103,6 @@ extension ContactDetailSheet {
         let profileStore = viewServices.nostrProfileStore
         let normalizedHex = pubkeyHex.flatMap { NostrProtocol.normalizePubkeyHex($0) }
         let isFollowing = normalizedHex.map { followsStore.isFollowing($0) } ?? false
-        let isExplicitlyFollowing = normalizedHex.map { followsStore.isExplicitlyFollowing($0) } ?? false
-        let isContactOnlyFollow = isFollowing && !isExplicitlyFollowing
 
         return ThemedCard {
             VStack(alignment: .leading, spacing: 10) {
@@ -155,7 +153,7 @@ extension ContactDetailSheet {
 
                 if let normalizedHex {
                     Button {
-                        if isExplicitlyFollowing {
+                        if isFollowing {
                             followsStore.unfollow(normalizedHex)
                         } else if followsStore.follow(
                             normalizedHex,
@@ -186,7 +184,6 @@ extension ContactDetailSheet {
                         .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(isContactOnlyFollow)
                 }
             }
         }

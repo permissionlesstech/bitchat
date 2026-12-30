@@ -324,15 +324,15 @@ struct PlaceFeedView: View {
                 }
                 return
             }
-            viewServices.locationNotesPool.release(existing)
+            viewServices.locationNotesPool.release(existing, forViewing: true)
             liveManager = nil
         }
-        liveManager = viewServices.locationNotesPool.acquire(geohash)
+        liveManager = viewServices.locationNotesPool.acquire(geohash, forViewing: true)
     }
 
     private func releaseLiveManager() {
         guard injectedNotesManager == nil, let existing = liveManager else { return }
-        viewServices.locationNotesPool.release(existing)
+        viewServices.locationNotesPool.release(existing, forViewing: true)
         liveManager = nil
     }
 }

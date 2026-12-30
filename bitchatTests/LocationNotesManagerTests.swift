@@ -806,6 +806,84 @@ struct LocationNotesManagerTests {
         #expect(unsubscribeCount == 2)
     }
 
+    /// The Home Feed keeps every saved place open. Relay posts for a place go to
+    /// the mesh only while its own feed is on screen, or nearby peers could read
+    /// the list of saved places from what a gateway passes on.
+    @Test
+    func pool_passesRelayPostsToMeshOnlyWhileThePlaceIsViewed() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        var passedToMesh: [String] = []
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var now = start
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { now }
+        )
+        deps.rebroadcastToMesh = { event, geohash in
+            #expect(geohash == "u4pruydq")
+            passedToMesh.append(event.content)
+        }
+        let author = try NostrIdentity.generate()
+        func receive(_ content: String, secondsAgo: TimeInterval = 0, expiresAt: Date? = nil) throws -> NostrEvent {
+            let event = try NostrProtocol.createGeohashTextNote(
+                content: content,
+                geohash: "u4pruydq",
+                senderIdentity: author,
+                expiresAt: expiresAt,
+                createdAt: now.addingTimeInterval(-secondsAgo)
+            )
+            storedHandler?(event)
+            return event
+        }
+        let pool = LocationNotesPool(makeManager: { LocationNotesManager(geohash: $0, dependencies: deps) })
+
+        let homeFeed = pool.acquire("u4pruydq")
+        let deleted = try receive("deleted")
+        pool.retractEvent(id: deleted.id, geohash: "u4pruydq")
+        // These expire before the place is opened, the first ones while others arrive.
+        for index in 1...5 {
+            _ = try receive("expires soon \(index)", expiresAt: start.addingTimeInterval(30))
+        }
+        _ = try receive("expires later", expiresAt: start.addingTimeInterval(90))
+        now = start.addingTimeInterval(60)
+        // Relays send stored posts newest first, and more of them than are kept.
+        _ = try receive("before")
+        for index in 1...40 {
+            _ = try receive("history \(index)", secondsAgo: TimeInterval(index) * 20)
+        }
+        // The gateway does not pass these on, so they must not push out the others.
+        for index in 1...33 {
+            _ = try receive("future \(index)", secondsAgo: -3_600)
+            _ = try receive("old \(index)", secondsAgo: 3_600)
+            _ = try receive("\(index) " + String(repeating: "😀", count: 5_000), secondsAgo: -1)
+        }
+        #expect(homeFeed.notes.filter { !$0.content.hasPrefix("expires") }.count == 140)
+        #expect(passedToMesh.isEmpty)
+        now = start.addingTimeInterval(120)
+
+        // Opening the place passes on the newest of what arrived before, once:
+        // 32 posts are kept, of which one has expired. The deleted one took no place.
+        let placeFeed = pool.acquire("u4pruydq", forViewing: true)
+        let secondWindow = pool.acquire("u4pruydq", forViewing: true)
+        #expect(passedToMesh == ["before"] + (1...30).map { "history \($0)" })
+        passedToMesh = ["before"]
+        _ = try receive("viewed")
+        #expect(passedToMesh == ["before", "viewed"])
+
+        pool.release(secondWindow, forViewing: true)
+        _ = try receive("still viewed")
+        #expect(passedToMesh == ["before", "viewed", "still viewed"])
+
+        pool.release(placeFeed, forViewing: true)
+        _ = try receive("after")
+        #expect(passedToMesh == ["before", "viewed", "still viewed"])
+        pool.release(homeFeed)
+    }
+
     @Test
     func poolRetractEvent_removesBridgedNoteFromCoveringManagers() throws {
         var storedHandler: ((NostrEvent) -> Void)?

@@ -215,7 +215,7 @@ struct UnifiedPeerServiceTests {
     }
 
     @Test @MainActor
-    func contactsUnification_learnedNostrRoutePowersOfflinePeerFollowsAndWoTWithoutFavorite() async throws {
+    func contactsUnification_learnedNostrRoutePowersOfflinePeerNameAndWoTWithoutFavorite() async throws {
         let transport = MockTransport()
         let identity = TestIdentityManager()
         let service = UnifiedPeerService(meshService: transport, identityManager: identity)
@@ -255,10 +255,10 @@ struct UnifiedPeerServiceTests {
         #expect(liveRows.first?.connectionState == .bluetoothConnected)
         #expect(liveRows.first?.hasDirectNostrRoute == true)
 
-        // Feed follows automatically include learned contact routes without a favorite.
+        // The route names the contact in the feeds, but the user does not follow them.
         let followsStore = NostrFollowsStore(keychain: MockKeychain(), favoritesProvider: { [] })
         followsStore.configureContactRoutesStore(routeStore)
-        #expect(followsStore.isFollowing(nostrHex))
+        #expect(!followsStore.isFollowing(nostrHex))
         #expect(followsStore.localAlias(for: nostrHex) == "erin")
 
         // Local Web of Trust resolves verified status via learned contact routes without a favorite.

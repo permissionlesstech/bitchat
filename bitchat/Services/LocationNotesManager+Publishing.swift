@@ -11,8 +11,10 @@ extension LocationNotesManager {
     /// Signs synchronously and publishes a kind-1 Place Feed post or NIP-10
     /// reply. Supports dual-posture identity: `.placePersona` (unlinkable
     /// per-geohash key, default) or `.publicHandle` (persistent primary key,
-    /// published to both geo relays and default relays), with automatic BLE
-    /// gateway uplink when internet relays are unreachable.
+    /// published to both geo relays and default relays). A persona post goes to
+    /// a nearby BLE gateway when internet relays are unreachable. A public handle
+    /// post never does: the carrier packet shows our persistent mesh ID next to
+    /// the event, which would tie this device to our Nostr key for every peer.
     @discardableResult
     func sendFeedPost(
         content: String,
@@ -46,8 +48,6 @@ extension LocationNotesManager {
             return false
         }
 
-        let mirrorToDefaultRelays = (identityMode == .publicHandle)
-
         do {
             let event = try NostrProtocol.createGeohashTextNote(
                 content: trimmed,
@@ -64,13 +64,14 @@ extension LocationNotesManager {
             let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
             let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
             let uplinked = !hasConnectedRelays
-                && dependencies.uplinkViaMesh(event, geohash, mirrorToDefaultRelays)
+                && identityMode == .placePersona
+                && dependencies.uplinkViaMesh(event, geohash)
             guard canSendToRelays || uplinked else {
                 state = relays.isEmpty ? .noRelays : .connecting
                 errorMessage = Strings.noRelays
                 return false
             }
-            if canSendToRelays && mirrorToDefaultRelays {
+            if canSendToRelays && identityMode == .publicHandle {
                 dependencies.sendToDefaultRelays(event)
             }
             publishAndEcho(
@@ -201,8 +202,7 @@ extension LocationNotesManager {
                 )
                 let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
                 let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
-                // Reactions are signed per geohash and never mirrored.
-                let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash, false)
+                let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash)
                 guard canSendToRelays || uplinked else {
                     state = relays.isEmpty ? .noRelays : .connecting
                     errorMessage = Strings.noRelays

@@ -224,7 +224,7 @@ private struct PrivateFollowingSection: View {
             )
 
             ThemedCard(spacing: 12) {
-                Text(String(localized: "public_profile.following.privacy_note", defaultValue: "Stored only in your device Keychain and never published as a public follow list. Contacts with Nostr keys are included automatically.", comment: "Privacy explanation for local-only following list"))
+                Text(String(localized: "public_profile.following.privacy_note", defaultValue: "Stored only in your device Keychain and never published as a public follow list. The Nostr relays you use can see which accounts you follow.", comment: "Privacy explanation for local-only following list"))
                     .bitchatFont(size: 12)
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -241,22 +241,10 @@ private struct PrivateFollowingSection: View {
                             followedRow(entry)
                         }
                     }
-                } else if followsStore.favoriteFollowPubkeys.isEmpty {
+                } else {
                     Text(String(localized: "public_profile.following.empty", defaultValue: "No followed accounts yet.", comment: "Empty state when user follows zero Nostr pubkeys"))
                         .bitchatFont(size: 13)
                         .foregroundColor(palette.secondary)
-                }
-
-                if !followsStore.favoriteFollowPubkeys.isEmpty {
-                    Text(
-                        String(
-                            format: String(localized: "public_profile.following.favorites_included", defaultValue: "+ %lld contacts with Nostr keys", comment: "Caption showing count of contacts automatically included in Following"),
-                            locale: .current,
-                            followsStore.favoriteFollowPubkeys.count
-                        )
-                    )
-                    .bitchatFont(size: 11)
-                    .foregroundColor(palette.secondary)
                 }
             }
         }
