@@ -1370,68 +1370,6 @@ struct GroupRemovedAdminStateTests {
         #expect(disk.open().stateLineage(forGroupID: groupID) == nil)
     }
 
-    @Test("A record from before earlier runs were kept still loads, and that version reads a long record as its latest steps")
-    func recordStoredByAnEarlierVersionStillLoads() throws {
-        // The stored form before: the floor and the steps.
-        struct StoredRecord: Codable, Equatable {
-            let floorEpoch: UInt32
-            let steps: [Step]
-        }
-        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
-        let stored = StoredRecord(floorEpoch: joinedEpoch, steps: [
-            Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: admins),
-            Step(epoch: joinedEpoch + 3, signer: nil, admins: admins),
-            Step(epoch: joinedEpoch + 4, signer: newcomer.fingerprint, admins: admins)
-        ])
-        var loaded = try JSONDecoder().decode(GroupStore.StateLineage.self, from: JSONEncoder().encode(stored))
-        var expected = GroupStore.StateLineage(floorEpoch: joinedEpoch)
-        stored.steps.forEach { expected.record($0) }
-        #expect(loaded == expected)
-        #expect(loaded.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [coAdmin.fingerprint], localSigner: me.fingerprint))
-        #expect(!loaded.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [formerAdmin.fingerprint], localSigner: me.fingerprint))
-
-        // A record that fits in the steps is still stored in that form.
-        let savedKeys = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(loaded)) as? [String: Any]).keys
-        #expect(Set(savedKeys) == ["floorEpoch", "steps"])
-
-        // A longer one keeps its latest steps where that version looks for
-        // them. What it keeps of the earlier ones, that version does not
-        // read.
-        for ahead in 1...UInt32(longRun) {
-            loaded.record(Step(epoch: joinedEpoch + 4 + ahead, signer: newcomer.fingerprint, admins: admins))
-        }
-        #expect(loaded.earlierRuns?.isEmpty == false)
-        let readByEarlierVersion = try JSONDecoder().decode(StoredRecord.self, from: JSONEncoder().encode(loaded))
-        #expect(readByEarlierVersion == StoredRecord(floorEpoch: joinedEpoch, steps: loaded.steps))
-        #expect(readByEarlierVersion.steps.count == GroupStore.StateLineage.maxSteps)
-    }
-
-    @Test("A full record keeps the step before the last one, which another state can still replace")
-    func fullRecordKeepsTheStepBeforeTheLast() {
-        let first = creator.fingerprint
-        let second = coAdmin.fingerprint
-        var lineage = GroupStore.StateLineage(floorEpoch: 0)
-        func record(epoch: UInt32, signer: String) {
-            lineage.record(.init(epoch: epoch, signer: signer, admins: [first, second]))
-        }
-        // The signers alternate, so only the last two steps have the same one.
-        let full = UInt32(GroupStore.StateLineage.maxSteps)
-        for epoch in 1...full {
-            record(epoch: epoch, signer: epoch.isMultiple(of: 2) ? second : first)
-        }
-        record(epoch: full + 1, signer: second)
-        // The first admin's state of the same epoch wins the key order.
-        record(epoch: full + 1, signer: first)
-
-        #expect(lineage.steps.count == GroupStore.StateLineage.maxSteps)
-        // The first admin signed the stored state. When the creator's state
-        // names only the second one, the step before the last is what gives
-        // the first admin the role.
-        #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [second], localSigner: me.fingerprint))
-        #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [first], localSigner: me.fingerprint))
-        #expect(!lineage.stands(againstCreatorStateAt: full - 1, naming: [newcomer.fingerprint], localSigner: me.fingerprint))
-    }
-
     @Test("A state the creator signed before I joined never replaces my state")
     func creatorStateFromBeforeMyInviteIsIgnored() throws {
         let (device, coordinator) = try makeJoinedDevice()
@@ -1632,629 +1570,716 @@ struct GroupRemovedAdminStateTests {
 
         expectCreatorsState(on: device, epoch: joinedEpoch + 1)
     }
+}
 
-    // MARK: - A record longer than a device keeps in full
+extension GroupRemovedAdminStateTests {
+    /// What a device keeps of who signed a group's states, read next to a
+    /// record that keeps everything. The record is a plain value, and these
+    /// tests drive nothing but the record, so they are not on the main actor.
+    /// The tests above hold the main actor while they run, and these are the
+    /// long ones.
+    @Suite("What a device keeps of who signed a group's states answers like a complete record")
+    struct SignerRecord {
 
-    private typealias Step = GroupStore.StateLineage.Step
+        // MARK: - Fixtures
 
-    /// A record that keeps every step, read the way `StateLineage.stands`
-    /// reads a record that has lost nothing.
-    private struct CompleteRecord {
-        var floorEpoch: UInt32
-        var steps: [Step] = []
-        /// The states that arrived too late to be applied, as they arrived.
-        var unapplied: [Step] = []
+        private let creator = Identity(seed: 0xC1, nickname: "creator")
+        /// The co-admin the creator removes or demotes.
+        private let formerAdmin = Identity(seed: 0xA2, nickname: "former admin")
+        /// A co-admin the creator keeps.
+        private let coAdmin = Identity(seed: 0xB3, nickname: "co-admin")
+        private let me = Identity(seed: 0x0E, nickname: "me")
+        private let newcomer = Identity(seed: 0xD4, nickname: "newcomer")
+        private let joinedEpoch: UInt32 = 3
 
-        var currentEpoch: UInt32 { steps.last?.epoch ?? floorEpoch }
+        // MARK: - A record longer than a device keeps in full
 
-        /// Keeps a state that arrived too late to be applied, unless the
-        /// device applied a state of that epoch.
-        mutating func recordUnapplied(_ step: Step) -> Bool {
-            guard step.epoch > floorEpoch,
-                  step.epoch < currentEpoch,
-                  !steps.contains(where: { $0.epoch == step.epoch }) else { return false }
-            unapplied.append(step)
-            return true
-        }
+        private typealias Step = GroupStore.StateLineage.Step
 
-        mutating func record(_ step: Step) {
-            steps.removeAll { $0.epoch == step.epoch }
-            steps.append(step)
-        }
+        /// A record that keeps every step, read the way `StateLineage.stands`
+        /// reads a record that has lost nothing.
+        private struct CompleteRecord {
+            var floorEpoch: UInt32
+            var steps: [Step] = []
+            /// The states that arrived too late to be applied, as they arrived.
+            var unapplied: [Step] = []
 
-        mutating func raiseFloor(below epoch: UInt32) {
-            guard epoch > floorEpoch, epoch <= currentEpoch else { return }
-            floorEpoch = epoch - 1
-            steps.removeAll { $0.epoch < epoch }
-        }
+            var currentEpoch: UInt32 { steps.last?.epoch ?? floorEpoch }
 
-        func stands(againstCreatorStateAt epoch: UInt32, naming admins: [String], localSigner: String) -> Bool {
-            guard epoch > floorEpoch, epoch <= currentEpoch else { return true }
-            var authorized = Set(admins)
-            if epoch == currentEpoch, let stored = steps.last {
-                return authorized.contains(stored.signer ?? localSigner)
+            /// Keeps a state that arrived too late to be applied, unless the
+            /// device applied a state of that epoch.
+            mutating func recordUnapplied(_ step: Step) -> Bool {
+                guard step.epoch > floorEpoch,
+                      step.epoch < currentEpoch,
+                      !steps.contains(where: { $0.epoch == step.epoch }) else { return false }
+                unapplied.append(step)
+                return true
             }
-            var storedSignerHoldsRole = false
-            let late = unapplied.filter { $0.epoch > epoch }.sorted { $0.epoch < $1.epoch }
-            var read = 0
-            for step in steps where step.epoch > epoch {
-                // The unapplied states below this step give the role to
-                // the admins they name, epoch by epoch, when their signer
-                // holds it before that epoch.
-                while read < late.count, late[read].epoch < step.epoch {
-                    let lateEpoch = late[read].epoch
-                    let holders = authorized
-                    while read < late.count, late[read].epoch == lateEpoch {
-                        if holders.contains(late[read].signer ?? localSigner) {
-                            authorized.formUnion(late[read].admins)
+
+            mutating func record(_ step: Step) {
+                steps.removeAll { $0.epoch == step.epoch }
+                steps.append(step)
+            }
+
+            mutating func raiseFloor(below epoch: UInt32) {
+                guard epoch > floorEpoch, epoch <= currentEpoch else { return }
+                floorEpoch = epoch - 1
+                steps.removeAll { $0.epoch < epoch }
+            }
+
+            func stands(againstCreatorStateAt epoch: UInt32, naming admins: [String], localSigner: String) -> Bool {
+                guard epoch > floorEpoch, epoch <= currentEpoch else { return true }
+                var authorized = Set(admins)
+                if epoch == currentEpoch, let stored = steps.last {
+                    return authorized.contains(stored.signer ?? localSigner)
+                }
+                var storedSignerHoldsRole = false
+                let late = unapplied.filter { $0.epoch > epoch }.sorted { $0.epoch < $1.epoch }
+                var read = 0
+                for step in steps where step.epoch > epoch {
+                    // The unapplied states below this step give the role to
+                    // the admins they name, epoch by epoch, when their signer
+                    // holds it before that epoch.
+                    while read < late.count, late[read].epoch < step.epoch {
+                        let lateEpoch = late[read].epoch
+                        let holders = authorized
+                        while read < late.count, late[read].epoch == lateEpoch {
+                            if holders.contains(late[read].signer ?? localSigner) {
+                                authorized.formUnion(late[read].admins)
+                            }
+                            read += 1
                         }
-                        read += 1
+                    }
+                    storedSignerHoldsRole = authorized.contains(step.signer ?? localSigner)
+                    if storedSignerHoldsRole {
+                        authorized = Set(step.admins)
                     }
                 }
-                storedSignerHoldsRole = authorized.contains(step.signer ?? localSigner)
-                if storedSignerHoldsRole {
-                    authorized = Set(step.admins)
-                }
+                return storedSignerHoldsRole
             }
-            return storedSignerHoldsRole
-        }
-    }
-
-    /// What a device keeps of a sequence of states, next to the complete
-    /// record of the same sequence.
-    private struct RecordPair {
-        private(set) var kept: GroupStore.StateLineage
-        private(set) var complete: CompleteRecord
-        /// The fingerprint of the device that keeps the record.
-        let localSigner: String
-
-        init(floorEpoch: UInt32, localSigner: String) {
-            kept = GroupStore.StateLineage(floorEpoch: floorEpoch)
-            complete = CompleteRecord(floorEpoch: floorEpoch)
-            self.localSigner = localSigner
         }
 
-        /// Records a state `epochsAhead` above the stored one. With zero it
-        /// takes the place of the stored state at its epoch, as a state
-        /// with a smaller key does. A nil `signer` is this device.
-        mutating func record(signedBy signer: String?, naming admins: [String], epochsAhead: UInt32 = 1) {
-            let step = Step(epoch: complete.currentEpoch + epochsAhead, signer: signer, admins: admins)
-            kept.record(step)
-            complete.record(step)
-        }
+        /// What a device keeps of a sequence of states, next to the complete
+        /// record of the same sequence.
+        private struct RecordPair {
+            private(set) var kept: GroupStore.StateLineage
+            private(set) var complete: CompleteRecord
+            /// The fingerprint of the device that keeps the record.
+            let localSigner: String
 
-        /// Notes that the stored state stood against a state from the
-        /// creator at `epoch`.
-        mutating func raiseFloor(below epoch: UInt32) {
-            kept.raiseFloor(below: epoch)
-            complete.raiseFloor(below: epoch)
-        }
+            init(floorEpoch: UInt32, localSigner: String) {
+                kept = GroupStore.StateLineage(floorEpoch: floorEpoch)
+                complete = CompleteRecord(floorEpoch: floorEpoch)
+                self.localSigner = localSigner
+            }
 
-        /// Notes a state of an earlier epoch that arrived too late to be
-        /// applied. Returns whether the kept record takes it. The complete
-        /// record then takes it too, so the two are compared on the late
-        /// states that a device keeps.
-        @discardableResult
-        mutating func recordUnapplied(atEpoch epoch: UInt32, signedBy signer: String, naming admins: [String]) -> Bool {
-            let step = Step(epoch: epoch, signer: signer, admins: admins)
-            guard kept.recordUnapplied(step) else { return false }
-            let takenByTheCompleteRecord = complete.recordUnapplied(step)
-            #expect(takenByTheCompleteRecord, "the kept record took a late state at epoch \(epoch), which has an applied state")
-            return true
-        }
+            /// Records a state `epochsAhead` above the stored one. With zero it
+            /// takes the place of the stored state at its epoch, as a state
+            /// with a smaller key does. A nil `signer` is this device.
+            mutating func record(signedBy signer: String?, naming admins: [String], epochsAhead: UInt32 = 1) {
+                let step = Step(epoch: complete.currentEpoch + epochsAhead, signer: signer, admins: admins)
+                kept.record(step)
+                complete.record(step)
+            }
 
-        /// The creator states that the two records answer differently, out
-        /// of one for each of `adminLists` at every epoch up to one above
-        /// the stored state. The epochs start at `lowest`, or below the
-        /// floor.
-        func differences(naming adminLists: [[String]], fromEpoch lowest: UInt32? = nil) -> [String] {
-            var differences: [String] = []
-            let lowest = lowest ?? (complete.floorEpoch == 0 ? 0 : complete.floorEpoch - 1)
-            for epoch in lowest...(complete.currentEpoch + 1) {
-                for admins in adminLists {
-                    let expected = complete.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: localSigner)
-                    let answer = kept.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: localSigner)
-                    if answer != expected {
-                        differences.append("epoch \(epoch) naming \(admins): \(answer) instead of \(expected)")
+            /// Notes that the stored state stood against a state from the
+            /// creator at `epoch`.
+            mutating func raiseFloor(below epoch: UInt32) {
+                kept.raiseFloor(below: epoch)
+                complete.raiseFloor(below: epoch)
+            }
+
+            /// Notes a state of an earlier epoch that arrived too late to be
+            /// applied. Returns whether the kept record takes it. The complete
+            /// record then takes it too, so the two are compared on the late
+            /// states that a device keeps.
+            @discardableResult
+            mutating func recordUnapplied(atEpoch epoch: UInt32, signedBy signer: String, naming admins: [String]) -> Bool {
+                let step = Step(epoch: epoch, signer: signer, admins: admins)
+                guard kept.recordUnapplied(step) else { return false }
+                let takenByTheCompleteRecord = complete.recordUnapplied(step)
+                #expect(takenByTheCompleteRecord, "the kept record took a late state at epoch \(epoch), which has an applied state")
+                return true
+            }
+
+            /// The creator states that the two records answer differently, out
+            /// of one for each of `adminLists` at every epoch up to one above
+            /// the stored state. The epochs start at `lowest`, or below the
+            /// floor. The comparison is long, so it gives up its thread after
+            /// every epoch: the tests that run next to this one need it too.
+            func differences(naming adminLists: [[String]], fromEpoch lowest: UInt32? = nil) async -> [String] {
+                var differences: [String] = []
+                let lowest = lowest ?? (complete.floorEpoch == 0 ? 0 : complete.floorEpoch - 1)
+                for epoch in lowest...(complete.currentEpoch + 1) {
+                    for admins in adminLists {
+                        let expected = complete.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: localSigner)
+                        let answer = kept.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: localSigner)
+                        if answer != expected {
+                            differences.append("epoch \(epoch) naming \(admins): \(answer) instead of \(expected)")
+                        }
                     }
+                    await Task.yield()
                 }
-            }
-            return differences
-        }
-    }
-
-    /// More states than a device keeps in full.
-    private var longRun: Int { GroupStore.StateLineage.maxSteps + 8 }
-
-    /// Expects the kept record to answer like the complete one for creator
-    /// states that name no admin, each of `names` alone, each next to the
-    /// one after it, and all of them.
-    private func expectSameAnswers(
-        _ pair: RecordPair,
-        naming names: [String],
-        sourceLocation: SourceLocation = #_sourceLocation
-    ) {
-        #expect(pair.kept.floorEpoch == pair.complete.floorEpoch, sourceLocation: sourceLocation)
-        #expect(pair.kept.currentEpoch == pair.complete.currentEpoch, sourceLocation: sourceLocation)
-        var adminLists: [[String]] = [[], names]
-        adminLists += names.map { [$0] }
-        adminLists += zip(names, names.dropFirst()).map { [$0, $1] }
-        let differences = pair.differences(naming: adminLists)
-        #expect(
-            differences.isEmpty,
-            "\(differences.count) creator states at epoch \(pair.complete.currentEpoch), first: \(differences.prefix(3))",
-            sourceLocation: sourceLocation
-        )
-    }
-
-    @Test("A long record answers like the complete one when an admin that a co-admin named makes every change")
-    func longRecordOfOnePromotedAdminAnswersLikeTheCompleteOne() {
-        let named = [creator, coAdmin, newcomer].map(\.fingerprint)
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        // The gap leaves room for a creator state from before the promotion.
-        pair.record(signedBy: coAdmin.fingerprint, naming: named, epochsAhead: 2)
-        for _ in 0..<longRun {
-            pair.record(signedBy: newcomer.fingerprint, naming: named)
-            expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
-        }
-    }
-
-    @Test("A long record answers like the complete one when two admins that a co-admin named change the group in turn")
-    func longRecordOfTwoPromotedAdminsInTurnAnswersLikeTheCompleteOne() {
-        let second = "second newcomer"
-        let named = [creator, coAdmin, newcomer].map(\.fingerprint) + [second]
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        pair.record(signedBy: coAdmin.fingerprint, naming: named, epochsAhead: 2)
-        for turn in 0..<longRun {
-            pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: named)
-            expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
-        }
-    }
-
-    @Test(
-        "A long record answers like the complete one when each admin names the next one",
-        arguments: [true, false]
-    )
-    func longRecordOfAdminsThatEachNameTheNextAnswersLikeTheCompleteOne(earlierAdminsKeepTheRole: Bool) {
-        // The co-admin names the first admin of the chain, that one names
-        // the second, and so on. Each of them signs one state.
-        let chain = [coAdmin.fingerprint] + (1...longRun).map { "admin \($0)" }
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        for (index, signer) in chain.dropLast().enumerated() {
-            let named = earlierAdminsKeepTheRole ? Array(chain[...(index + 1)]) : [chain[index + 1]]
-            pair.record(signedBy: signer, naming: [creator.fingerprint] + named, epochsAhead: index == 0 ? 2 : 1)
-            if index + 2 >= GroupStore.StateLineage.maxSteps {
-                expectSameAnswers(pair, naming: [creator.fingerprint] + chain)
+                return differences
             }
         }
-    }
 
-    @Test("A long record answers like the complete one when the admin that named the others is removed on the way")
-    func longRecordWithARemovedAdminInTheChainAnswersLikeTheCompleteOne() {
-        let second = "second newcomer"
-        let everyAdmin = [creator, coAdmin, formerAdmin, newcomer].map(\.fingerprint) + [second]
-        let withoutFormerAdmin = everyAdmin.filter { $0 != formerAdmin.fingerprint }
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        // The co-admin names the former admin, who names the two newcomers.
-        pair.record(signedBy: coAdmin.fingerprint, naming: [creator, coAdmin, formerAdmin].map(\.fingerprint), epochsAhead: 2)
-        pair.record(signedBy: formerAdmin.fingerprint, naming: everyAdmin, epochsAhead: 2)
-        for turn in 0..<longRun {
-            pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: everyAdmin)
-            expectSameAnswers(pair, naming: everyAdmin)
-        }
-        // The co-admin takes the former admin out again.
-        pair.record(signedBy: coAdmin.fingerprint, naming: withoutFormerAdmin, epochsAhead: 2)
-        for turn in 0..<longRun {
-            pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: withoutFormerAdmin)
-            expectSameAnswers(pair, naming: everyAdmin)
-        }
-    }
+        /// More states than a device keeps in full.
+        private var longRun: Int { GroupStore.StateLineage.maxSteps + 8 }
 
-    @Test("A long record answers like the complete one when this device makes most of the changes")
-    func longRecordOfMyOwnChangesAnswersLikeTheCompleteOne() {
-        let base = [creator, coAdmin, me].map(\.fingerprint)
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        pair.record(signedBy: coAdmin.fingerprint, naming: base, epochsAhead: 2)
-        for change in 0..<(2 * longRun) {
-            // Every fifth change gives the newcomer the role or takes it
-            // away, and every seventh one comes from the co-admin.
-            let named = (change / 5).isMultiple(of: 2) ? base : base + [newcomer.fingerprint]
-            pair.record(signedBy: change.isMultiple(of: 7) ? coAdmin.fingerprint : nil, naming: named)
-            expectSameAnswers(pair, naming: base + [newcomer.fingerprint, formerAdmin.fingerprint])
+        /// Expects the kept record to answer like the complete one for creator
+        /// states that name no admin, each of `names` alone, each next to the
+        /// one after it, and all of them.
+        private func expectSameAnswers(
+            _ pair: RecordPair,
+            naming names: [String],
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async {
+            #expect(pair.kept.floorEpoch == pair.complete.floorEpoch, sourceLocation: sourceLocation)
+            #expect(pair.kept.currentEpoch == pair.complete.currentEpoch, sourceLocation: sourceLocation)
+            var adminLists: [[String]] = [[], names]
+            adminLists += names.map { [$0] }
+            adminLists += zip(names, names.dropFirst()).map { [$0, $1] }
+            let differences = await pair.differences(naming: adminLists)
+            #expect(
+                differences.isEmpty,
+                "\(differences.count) creator states at epoch \(pair.complete.currentEpoch), first: \(differences.prefix(3))",
+                sourceLocation: sourceLocation
+            )
         }
-    }
 
-    @Test("A long record answers like the complete one when states take the place of others at their epoch")
-    func longRecordWithStatesReplacedAtTheirEpochAnswersLikeTheCompleteOne() {
-        let second = "second newcomer"
-        let withoutSecond = [creator, coAdmin, newcomer].map(\.fingerprint)
-        let withSecond = withoutSecond + [second]
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        pair.record(signedBy: coAdmin.fingerprint, naming: withoutSecond, epochsAhead: 2)
-        for turn in 0..<longRun {
-            // The newcomer names the second one, whose state with a smaller
-            // key then takes that epoch. Every third time the second one
-            // gives the role up there, so that no step names the signer of
-            // its next state.
-            pair.record(signedBy: newcomer.fingerprint, naming: withSecond)
-            expectSameAnswers(pair, naming: withSecond + [formerAdmin.fingerprint])
-            pair.record(signedBy: second, naming: turn.isMultiple(of: 3) ? withoutSecond : withSecond, epochsAhead: 0)
-            expectSameAnswers(pair, naming: withSecond + [formerAdmin.fingerprint])
+        @Test("A long record answers like the complete one when an admin that a co-admin named makes every change")
+        func longRecordOfOnePromotedAdminAnswersLikeTheCompleteOne() async {
+            let named = [creator, coAdmin, newcomer].map(\.fingerprint)
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            // The gap leaves room for a creator state from before the promotion.
+            pair.record(signedBy: coAdmin.fingerprint, naming: named, epochsAhead: 2)
+            for _ in 0..<longRun {
+                pair.record(signedBy: newcomer.fingerprint, naming: named)
+                await expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
+            }
         }
-    }
 
-    @Test("A long record answers like the complete one after creator states that the stored state stood against")
-    func longRecordAnswersLikeTheCompleteOneAfterCreatorStatesItStoodAgainst() {
-        let second = "second newcomer"
-        let named = [creator, coAdmin, newcomer].map(\.fingerprint) + [second]
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        pair.record(signedBy: coAdmin.fingerprint, naming: named, epochsAhead: 2)
-        // The first creator state is older than some of the states that no
-        // longer fit in full, the second one is newer than all of them.
-        for creatorStateBehind in [UInt32(longRun) - 4, 10] {
+        @Test("A long record answers like the complete one when two admins that a co-admin named change the group in turn")
+        func longRecordOfTwoPromotedAdminsInTurnAnswersLikeTheCompleteOne() async {
+            let second = "second newcomer"
+            let named = [creator, coAdmin, newcomer].map(\.fingerprint) + [second]
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            pair.record(signedBy: coAdmin.fingerprint, naming: named, epochsAhead: 2)
             for turn in 0..<longRun {
                 pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: named)
-                expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
-            }
-            pair.raiseFloor(below: pair.complete.currentEpoch - creatorStateBehind)
-            expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
-        }
-        for turn in 0..<longRun {
-            pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: named)
-            expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
-        }
-    }
-
-    @Test("A record with no room left gives way to the creator's earlier states, and answers its later ones like the complete record")
-    func fullRecordGivesWayToTheCreatorsEarlierStates() throws {
-        // Two admins of a full group take the role from each other with
-        // every state. No state then names the signer of the next one or
-        // the same admins, so each one starts a run of its own, as large as
-        // a run can be.
-        let others = (0..<(BitchatGroup.maxMembers - 2)).map { "member \($0)" }
-        let signers = [coAdmin.fingerprint, newcomer.fingerprint]
-        let runsThatFit = GroupStore.StateLineage.maxEarlierFingerprints / (BitchatGroup.maxMembers + 1)
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        func recordNextState() {
-            let signer = signers[pair.complete.steps.count % 2]
-            pair.record(signedBy: signer, naming: [creator.fingerprint, signer] + others)
-        }
-
-        // Up to here the record has room.
-        for _ in 0..<(GroupStore.StateLineage.maxSteps + runsThatFit) {
-            recordNextState()
-        }
-        #expect(pair.kept.earlierRuns?.count == runsThatFit)
-        #expect(pair.kept.incompleteBelowEpoch == nil)
-        expectSameAnswers(pair, naming: signers)
-
-        for _ in 0..<8 {
-            recordNextState()
-        }
-        #expect(pair.kept.earlierRuns?.count == runsThatFit)
-        let incompleteBelow = try #require(pair.kept.incompleteBelowEpoch)
-        #expect(incompleteBelow == joinedEpoch + 8)
-
-        // The complete record lets the stored state stand against some of
-        // the creator's states from before that epoch. The kept one lets it
-        // stand against none of them, whichever admins they name.
-        let adminLists = [[], signers, [signers[0]], [signers[1]]]
-        var standsInTheCompleteRecord = false
-        for epoch in (joinedEpoch + 1)..<incompleteBelow {
-            for admins in adminLists {
-                #expect(!pair.kept.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: me.fingerprint))
-                if pair.complete.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: me.fingerprint) {
-                    standsInTheCompleteRecord = true
-                }
+                await expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
             }
         }
-        #expect(standsInTheCompleteRecord)
-        // From that epoch on, the two records agree.
-        #expect(pair.differences(naming: adminLists, fromEpoch: incompleteBelow).isEmpty)
 
-        // A creator state that the stored state stands against ends that.
-        #expect(pair.kept.stands(againstCreatorStateAt: incompleteBelow, naming: signers, localSigner: me.fingerprint))
-        pair.raiseFloor(below: incompleteBelow)
-        #expect(pair.kept.incompleteBelowEpoch == nil)
-        expectSameAnswers(pair, naming: signers)
-    }
-
-    // MARK: - States that arrive too late to be applied
-
-    @Test(
-        "A record answers like the complete one when the promotion arrives after the promoted admin's states, however many those are",
-        arguments: [1, GroupStore.StateLineage.maxSteps - 1, GroupStore.StateLineage.maxSteps + 8]
-    )
-    func recordWithALatePromotionAnswersLikeTheCompleteOne(arrivesAfter: Int) {
-        let named = [creator, coAdmin, newcomer].map(\.fingerprint)
-        let kept = [creator, coAdmin].map(\.fingerprint)
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        // The creator's state is one epoch above the floor and the
-        // promotion one above that. The newcomer's states start after it.
-        for count in 1...(longRun + 8) {
-            pair.record(signedBy: newcomer.fingerprint, naming: named, epochsAhead: count == 1 ? 3 : 1)
-            if count == arrivesAfter {
-                #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: kept, localSigner: me.fingerprint))
-                let taken = pair.recordUnapplied(atEpoch: joinedEpoch + 2, signedBy: coAdmin.fingerprint, naming: named)
-                #expect(taken)
-            }
-            if count >= arrivesAfter {
-                expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
-                #expect(pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: kept, localSigner: me.fingerprint))
-                // The late state gives the role only through its signer.
-                #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [formerAdmin.fingerprint], localSigner: me.fingerprint))
-                // A creator state from after the promotion finds no one
-                // that it names.
-                #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 2, naming: kept, localSigner: me.fingerprint))
-            }
-        }
-    }
-
-    @Test("A late state gives the role and takes it from no one")
-    func lateStateTakesTheRoleFromNoOne() {
-        let withNewcomer = [creator, coAdmin, newcomer].map(\.fingerprint)
-        var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
-        // The co-admin names the newcomer, and the device then takes the
-        // newcomer's state three epochs later.
-        pair.record(signedBy: coAdmin.fingerprint, naming: withNewcomer, epochsAhead: 2)
-        pair.record(signedBy: newcomer.fingerprint, naming: withNewcomer, epochsAhead: 3)
-        // A state from in between, in which the co-admin no longer names
-        // the newcomer. The device never held it, so the stored state need
-        // not come after it: another state may have named the newcomer
-        // again before it signed.
-        let taken = pair.recordUnapplied(
-            atEpoch: joinedEpoch + 3,
-            signedBy: coAdmin.fingerprint,
-            naming: [creator, coAdmin].map(\.fingerprint)
+        @Test(
+            "A long record answers like the complete one when each admin names the next one",
+            arguments: [true, false]
         )
-        #expect(taken)
-        #expect(pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [coAdmin.fingerprint], localSigner: me.fingerprint))
-        expectSameAnswers(pair, naming: withNewcomer + [formerAdmin.fingerprint])
-    }
+        func longRecordOfAdminsThatEachNameTheNextAnswersLikeTheCompleteOne(earlierAdminsKeepTheRole: Bool) async {
+            // The co-admin names the first admin of the chain, that one names
+            // the second, and so on. Each of them signs one state.
+            let chain = [coAdmin.fingerprint] + (1...longRun).map { "admin \($0)" }
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            for (index, signer) in chain.dropLast().enumerated() {
+                let named = earlierAdminsKeepTheRole ? Array(chain[...(index + 1)]) : [chain[index + 1]]
+                pair.record(signedBy: signer, naming: [creator.fingerprint] + named, epochsAhead: index == 0 ? 2 : 1)
+                if index + 2 >= GroupStore.StateLineage.maxSteps {
+                    await expectSameAnswers(pair, naming: [creator.fingerprint] + chain)
+                }
+            }
+        }
 
-    @Test("Late states leave the same record in every order of arrival")
-    func lateStatesLeaveTheSameRecordInEveryOrder() {
-        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
-        let late = [
-            Step(epoch: joinedEpoch + 4, signer: coAdmin.fingerprint, admins: admins),
-            Step(epoch: joinedEpoch + 2, signer: newcomer.fingerprint, admins: Array(admins.reversed())),
-            Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: [creator.fingerprint, coAdmin.fingerprint]),
-            // The same signer and epoch again, naming one more admin.
-            Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: [formerAdmin.fingerprint, creator.fingerprint])
-        ]
-        var records: [GroupStore.StateLineage] = []
-        for order in [late, Array(late.reversed()), [late[2], late[0], late[3], late[1]]] {
+        @Test("A long record answers like the complete one when the admin that named the others is removed on the way")
+        func longRecordWithARemovedAdminInTheChainAnswersLikeTheCompleteOne() async {
+            let second = "second newcomer"
+            let everyAdmin = [creator, coAdmin, formerAdmin, newcomer].map(\.fingerprint) + [second]
+            let withoutFormerAdmin = everyAdmin.filter { $0 != formerAdmin.fingerprint }
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            // The co-admin names the former admin, who names the two newcomers.
+            pair.record(signedBy: coAdmin.fingerprint, naming: [creator, coAdmin, formerAdmin].map(\.fingerprint), epochsAhead: 2)
+            pair.record(signedBy: formerAdmin.fingerprint, naming: everyAdmin, epochsAhead: 2)
+            for turn in 0..<longRun {
+                pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: everyAdmin)
+                await expectSameAnswers(pair, naming: everyAdmin)
+            }
+            // The co-admin takes the former admin out again.
+            pair.record(signedBy: coAdmin.fingerprint, naming: withoutFormerAdmin, epochsAhead: 2)
+            for turn in 0..<longRun {
+                pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: withoutFormerAdmin)
+                await expectSameAnswers(pair, naming: everyAdmin)
+            }
+        }
+
+        @Test("A long record answers like the complete one when this device makes most of the changes")
+        func longRecordOfMyOwnChangesAnswersLikeTheCompleteOne() async {
+            let base = [creator, coAdmin, me].map(\.fingerprint)
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            pair.record(signedBy: coAdmin.fingerprint, naming: base, epochsAhead: 2)
+            for change in 0..<(2 * longRun) {
+                // Every fifth change gives the newcomer the role or takes it
+                // away, and every seventh one comes from the co-admin.
+                let named = (change / 5).isMultiple(of: 2) ? base : base + [newcomer.fingerprint]
+                pair.record(signedBy: change.isMultiple(of: 7) ? coAdmin.fingerprint : nil, naming: named)
+                await expectSameAnswers(pair, naming: base + [newcomer.fingerprint, formerAdmin.fingerprint])
+            }
+        }
+
+        @Test("A long record answers like the complete one when states take the place of others at their epoch")
+        func longRecordWithStatesReplacedAtTheirEpochAnswersLikeTheCompleteOne() async {
+            let second = "second newcomer"
+            let withoutSecond = [creator, coAdmin, newcomer].map(\.fingerprint)
+            let withSecond = withoutSecond + [second]
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            pair.record(signedBy: coAdmin.fingerprint, naming: withoutSecond, epochsAhead: 2)
+            for turn in 0..<longRun {
+                // The newcomer names the second one, whose state with a smaller
+                // key then takes that epoch. Every third time the second one
+                // gives the role up there, so that no step names the signer of
+                // its next state.
+                pair.record(signedBy: newcomer.fingerprint, naming: withSecond)
+                await expectSameAnswers(pair, naming: withSecond + [formerAdmin.fingerprint])
+                pair.record(signedBy: second, naming: turn.isMultiple(of: 3) ? withoutSecond : withSecond, epochsAhead: 0)
+                await expectSameAnswers(pair, naming: withSecond + [formerAdmin.fingerprint])
+            }
+        }
+
+        @Test("A long record answers like the complete one after creator states that the stored state stood against")
+        func longRecordAnswersLikeTheCompleteOneAfterCreatorStatesItStoodAgainst() async {
+            let second = "second newcomer"
+            let named = [creator, coAdmin, newcomer].map(\.fingerprint) + [second]
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            pair.record(signedBy: coAdmin.fingerprint, naming: named, epochsAhead: 2)
+            // The first creator state is older than some of the states that no
+            // longer fit in full, the second one is newer than all of them.
+            for creatorStateBehind in [UInt32(longRun) - 4, 10] {
+                for turn in 0..<longRun {
+                    pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: named)
+                    await expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
+                }
+                pair.raiseFloor(below: pair.complete.currentEpoch - creatorStateBehind)
+                await expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
+            }
+            for turn in 0..<longRun {
+                pair.record(signedBy: turn.isMultiple(of: 2) ? newcomer.fingerprint : second, naming: named)
+                await expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
+            }
+        }
+
+        @Test("A record with no room left gives way to the creator's earlier states, and answers its later ones like the complete record")
+        func fullRecordGivesWayToTheCreatorsEarlierStates() async throws {
+            // Two admins of a full group take the role from each other with
+            // every state. No state then names the signer of the next one or
+            // the same admins, so each one starts a run of its own, as large as
+            // a run can be.
+            let others = (0..<(BitchatGroup.maxMembers - 2)).map { "member \($0)" }
+            let signers = [coAdmin.fingerprint, newcomer.fingerprint]
+            let runsThatFit = GroupStore.StateLineage.maxEarlierFingerprints / (BitchatGroup.maxMembers + 1)
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            func recordNextState() {
+                let signer = signers[pair.complete.steps.count % 2]
+                pair.record(signedBy: signer, naming: [creator.fingerprint, signer] + others)
+            }
+
+            // Up to here the record has room.
+            for _ in 0..<(GroupStore.StateLineage.maxSteps + runsThatFit) {
+                recordNextState()
+            }
+            #expect(pair.kept.earlierRuns?.count == runsThatFit)
+            #expect(pair.kept.incompleteBelowEpoch == nil)
+            await expectSameAnswers(pair, naming: signers)
+
+            for _ in 0..<8 {
+                recordNextState()
+            }
+            #expect(pair.kept.earlierRuns?.count == runsThatFit)
+            let incompleteBelow = try #require(pair.kept.incompleteBelowEpoch)
+            #expect(incompleteBelow == joinedEpoch + 8)
+
+            // The complete record lets the stored state stand against some of
+            // the creator's states from before that epoch. The kept one lets it
+            // stand against none of them, whichever admins they name.
+            let adminLists = [[], signers, [signers[0]], [signers[1]]]
+            var standsInTheCompleteRecord = false
+            for epoch in (joinedEpoch + 1)..<incompleteBelow {
+                for admins in adminLists {
+                    #expect(!pair.kept.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: me.fingerprint))
+                    if pair.complete.stands(againstCreatorStateAt: epoch, naming: admins, localSigner: me.fingerprint) {
+                        standsInTheCompleteRecord = true
+                    }
+                }
+            }
+            #expect(standsInTheCompleteRecord)
+            // From that epoch on, the two records agree.
+            let differencesFromThere = await pair.differences(naming: adminLists, fromEpoch: incompleteBelow)
+            #expect(differencesFromThere.isEmpty)
+
+            // A creator state that the stored state stands against ends that.
+            #expect(pair.kept.stands(againstCreatorStateAt: incompleteBelow, naming: signers, localSigner: me.fingerprint))
+            pair.raiseFloor(below: incompleteBelow)
+            #expect(pair.kept.incompleteBelowEpoch == nil)
+            await expectSameAnswers(pair, naming: signers)
+        }
+
+        @Test("A record from before earlier runs were kept still loads, and that version reads a long record as its latest steps")
+        func recordStoredByAnEarlierVersionStillLoads() throws {
+            // The stored form before: the floor and the steps.
+            struct StoredRecord: Codable, Equatable {
+                let floorEpoch: UInt32
+                let steps: [Step]
+            }
+            let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+            let stored = StoredRecord(floorEpoch: joinedEpoch, steps: [
+                Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: admins),
+                Step(epoch: joinedEpoch + 3, signer: nil, admins: admins),
+                Step(epoch: joinedEpoch + 4, signer: newcomer.fingerprint, admins: admins)
+            ])
+            var loaded = try JSONDecoder().decode(GroupStore.StateLineage.self, from: JSONEncoder().encode(stored))
+            var expected = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+            stored.steps.forEach { expected.record($0) }
+            #expect(loaded == expected)
+            #expect(loaded.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [coAdmin.fingerprint], localSigner: me.fingerprint))
+            #expect(!loaded.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [formerAdmin.fingerprint], localSigner: me.fingerprint))
+
+            // A record that fits in the steps is still stored in that form.
+            let savedKeys = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(loaded)) as? [String: Any]).keys
+            #expect(Set(savedKeys) == ["floorEpoch", "steps"])
+
+            // A longer one keeps its latest steps where that version looks for
+            // them. What it keeps of the earlier ones, that version does not
+            // read.
+            for ahead in 1...UInt32(longRun) {
+                loaded.record(Step(epoch: joinedEpoch + 4 + ahead, signer: newcomer.fingerprint, admins: admins))
+            }
+            #expect(loaded.earlierRuns?.isEmpty == false)
+            let readByEarlierVersion = try JSONDecoder().decode(StoredRecord.self, from: JSONEncoder().encode(loaded))
+            #expect(readByEarlierVersion == StoredRecord(floorEpoch: joinedEpoch, steps: loaded.steps))
+            #expect(readByEarlierVersion.steps.count == GroupStore.StateLineage.maxSteps)
+        }
+
+        @Test("A full record keeps the step before the last one, which another state can still replace")
+        func fullRecordKeepsTheStepBeforeTheLast() {
+            let first = creator.fingerprint
+            let second = coAdmin.fingerprint
+            var lineage = GroupStore.StateLineage(floorEpoch: 0)
+            func record(epoch: UInt32, signer: String) {
+                lineage.record(.init(epoch: epoch, signer: signer, admins: [first, second]))
+            }
+            // The signers alternate, so only the last two steps have the same one.
+            let full = UInt32(GroupStore.StateLineage.maxSteps)
+            for epoch in 1...full {
+                record(epoch: epoch, signer: epoch.isMultiple(of: 2) ? second : first)
+            }
+            record(epoch: full + 1, signer: second)
+            // The first admin's state of the same epoch wins the key order.
+            record(epoch: full + 1, signer: first)
+
+            #expect(lineage.steps.count == GroupStore.StateLineage.maxSteps)
+            // The first admin signed the stored state. When the creator's state
+            // names only the second one, the step before the last is what gives
+            // the first admin the role.
+            #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [second], localSigner: me.fingerprint))
+            #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [first], localSigner: me.fingerprint))
+            #expect(!lineage.stands(againstCreatorStateAt: full - 1, naming: [newcomer.fingerprint], localSigner: me.fingerprint))
+        }
+
+        // MARK: - States that arrive too late to be applied
+
+        @Test(
+            "A record answers like the complete one when the promotion arrives after the promoted admin's states, however many those are",
+            arguments: [1, GroupStore.StateLineage.maxSteps - 1, GroupStore.StateLineage.maxSteps + 8]
+        )
+        func recordWithALatePromotionAnswersLikeTheCompleteOne(arrivesAfter: Int) async {
+            let named = [creator, coAdmin, newcomer].map(\.fingerprint)
+            let kept = [creator, coAdmin].map(\.fingerprint)
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            // The creator's state is one epoch above the floor and the
+            // promotion one above that. The newcomer's states start after it.
+            for count in 1...(longRun + 8) {
+                pair.record(signedBy: newcomer.fingerprint, naming: named, epochsAhead: count == 1 ? 3 : 1)
+                if count == arrivesAfter {
+                    #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: kept, localSigner: me.fingerprint))
+                    let taken = pair.recordUnapplied(atEpoch: joinedEpoch + 2, signedBy: coAdmin.fingerprint, naming: named)
+                    #expect(taken)
+                }
+                if count >= arrivesAfter {
+                    await expectSameAnswers(pair, naming: named + [formerAdmin.fingerprint])
+                    #expect(pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: kept, localSigner: me.fingerprint))
+                    // The late state gives the role only through its signer.
+                    #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [formerAdmin.fingerprint], localSigner: me.fingerprint))
+                    // A creator state from after the promotion finds no one
+                    // that it names.
+                    #expect(!pair.kept.stands(againstCreatorStateAt: joinedEpoch + 2, naming: kept, localSigner: me.fingerprint))
+                }
+            }
+        }
+
+        @Test("A late state gives the role and takes it from no one")
+        func lateStateTakesTheRoleFromNoOne() async {
+            let withNewcomer = [creator, coAdmin, newcomer].map(\.fingerprint)
+            var pair = RecordPair(floorEpoch: joinedEpoch, localSigner: me.fingerprint)
+            // The co-admin names the newcomer, and the device then takes the
+            // newcomer's state three epochs later.
+            pair.record(signedBy: coAdmin.fingerprint, naming: withNewcomer, epochsAhead: 2)
+            pair.record(signedBy: newcomer.fingerprint, naming: withNewcomer, epochsAhead: 3)
+            // A state from in between, in which the co-admin no longer names
+            // the newcomer. The device never held it, so the stored state need
+            // not come after it: another state may have named the newcomer
+            // again before it signed.
+            let taken = pair.recordUnapplied(
+                atEpoch: joinedEpoch + 3,
+                signedBy: coAdmin.fingerprint,
+                naming: [creator, coAdmin].map(\.fingerprint)
+            )
+            #expect(taken)
+            #expect(pair.kept.stands(againstCreatorStateAt: joinedEpoch + 1, naming: [coAdmin.fingerprint], localSigner: me.fingerprint))
+            await expectSameAnswers(pair, naming: withNewcomer + [formerAdmin.fingerprint])
+        }
+
+        @Test("Late states leave the same record in every order of arrival")
+        func lateStatesLeaveTheSameRecordInEveryOrder() {
+            let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+            let late = [
+                Step(epoch: joinedEpoch + 4, signer: coAdmin.fingerprint, admins: admins),
+                Step(epoch: joinedEpoch + 2, signer: newcomer.fingerprint, admins: Array(admins.reversed())),
+                Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: [creator.fingerprint, coAdmin.fingerprint]),
+                // The same signer and epoch again, naming one more admin.
+                Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: [formerAdmin.fingerprint, creator.fingerprint])
+            ]
+            var records: [GroupStore.StateLineage] = []
+            for order in [late, Array(late.reversed()), [late[2], late[0], late[3], late[1]]] {
+                var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+                record.record(Step(epoch: joinedEpoch + 9, signer: newcomer.fingerprint, admins: admins))
+                for step in order {
+                    let taken = record.recordUnapplied(step)
+                    // A state that arrives twice changes nothing.
+                    let before = record
+                    let takenAgain = record.recordUnapplied(step)
+                    #expect(taken && takenAgain)
+                    #expect(record == before)
+                }
+                records.append(record)
+            }
+            #expect(records[0].unappliedSteps?.count == 3)
+            #expect(records[0] == records[1])
+            #expect(records[0] == records[2])
+        }
+
+        @Test("A late state adds nothing where the device applied a state of its epoch, or where the record has no exact place for it")
+        func lateStateAddsNothingWithoutAnExactPlace() throws {
+            let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+            let coAdminFingerprint = coAdmin.fingerprint
+            /// Offers `record` a late state at each of `epochs` and returns the
+            /// epochs of the ones it takes.
+            func taken(_ epochs: [UInt32], by record: inout GroupStore.StateLineage) -> [UInt32] {
+                epochs.filter { record.recordUnapplied(Step(epoch: $0, signer: coAdminFingerprint, admins: admins)) }
+            }
+            // The device takes a state at every second epoch, more of them than
+            // it keeps in full.
             var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
-            record.record(Step(epoch: joinedEpoch + 9, signer: newcomer.fingerprint, admins: admins))
-            for step in order {
-                let taken = record.recordUnapplied(step)
-                // A state that arrives twice changes nothing.
-                let before = record
-                let takenAgain = record.recordUnapplied(step)
-                #expect(taken && takenAgain)
-                #expect(record == before)
+            let count = UInt32(longRun)
+            for index in 1...count {
+                record.record(Step(epoch: joinedEpoch + 2 * index, signer: newcomer.fingerprint, admins: admins))
             }
-            records.append(record)
+            let firstKeptInFull = try #require(record.steps.first?.epoch)
+            let lastEarlier = try #require(record.earlierRuns?.last?.signers.last?.lastEpoch)
+            #expect(record.earlierRuns?.first?.firstEpoch == joinedEpoch + 2)
+            #expect(lastEarlier == firstKeptInFull - 2)
+
+            // At or below the floor, and at or above the stored state.
+            let stored = record.currentEpoch
+            #expect(taken([joinedEpoch, stored, stored + 1], by: &record).isEmpty)
+            // At an epoch whose state the device applied.
+            #expect(taken([firstKeptInFull, lastEarlier], by: &record).isEmpty)
+            // Between two steps of an earlier run.
+            #expect(taken([joinedEpoch + 3, lastEarlier - 1], by: &record).isEmpty)
+            #expect(record.unappliedSteps == nil)
+            // Before the first earlier run, after the last one, and between
+            // two steps that are kept in full.
+            let withAPlace = [joinedEpoch + 1, lastEarlier + 1, firstKeptInFull + 1]
+            #expect(taken(withAPlace, by: &record) == withAPlace)
+            #expect(record.unappliedSteps?.map(\.epoch) == withAPlace)
+
+            // A run that was stored before runs kept their first epoch has no
+            // exact place for a late state below its last step.
+            var storedEarlier = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+            for index in 1...count {
+                storedEarlier.record(Step(epoch: joinedEpoch + 2 * index, signer: newcomer.fingerprint, admins: admins))
+            }
+            storedEarlier.earlierRuns?[0].firstEpoch = nil
+            #expect(taken([joinedEpoch + 1, lastEarlier + 1], by: &storedEarlier) == [lastEarlier + 1])
         }
-        #expect(records[0].unappliedSteps?.count == 3)
-        #expect(records[0] == records[1])
-        #expect(records[0] == records[2])
-    }
 
-    @Test("A late state adds nothing where the device applied a state of its epoch, or where the record has no exact place for it")
-    func lateStateAddsNothingWithoutAnExactPlace() throws {
-        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
-        let coAdminFingerprint = coAdmin.fingerprint
-        /// Offers `record` a late state at each of `epochs` and returns the
-        /// epochs of the ones it takes.
-        func taken(_ epochs: [UInt32], by record: inout GroupStore.StateLineage) -> [UInt32] {
-            epochs.filter { record.recordUnapplied(Step(epoch: $0, signer: coAdminFingerprint, admins: admins)) }
+        @Test("Of more late states than a record keeps, those of the lowest epochs go")
+        func recordKeepsTheLateStatesOfTheHighestEpochs() {
+            let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+            let limit = UInt32(GroupStore.StateLineage.maxUnappliedSteps)
+            var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+            record.record(Step(epoch: joinedEpoch + limit + 10, signer: newcomer.fingerprint, admins: admins))
+            func lateState(ahead: UInt32) -> Step {
+                Step(epoch: joinedEpoch + ahead, signer: coAdmin.fingerprint, admins: admins)
+            }
+            // They arrive from the highest epoch down. Once the record is
+            // full, it has no use for a state of a lower epoch.
+            for ahead in (1...(limit + 4)).reversed() {
+                let taken = record.recordUnapplied(lateState(ahead: ahead))
+                #expect(taken == (ahead > 4))
+            }
+            #expect(record.unappliedSteps?.count == Int(limit))
+            #expect(record.unappliedSteps?.first?.epoch == joinedEpoch + 5)
+            #expect(record.unappliedSteps?.last?.epoch == joinedEpoch + limit + 4)
+
+            // One of a higher epoch takes the place of the lowest.
+            let taken = record.recordUnapplied(lateState(ahead: limit + 5))
+            #expect(taken)
+            #expect(record.unappliedSteps?.count == Int(limit))
+            #expect(record.unappliedSteps?.first?.epoch == joinedEpoch + 6)
+            #expect(record.unappliedSteps?.last?.epoch == joinedEpoch + limit + 5)
         }
-        // The device takes a state at every second epoch, more of them than
-        // it keeps in full.
-        var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
-        let count = UInt32(longRun)
-        for index in 1...count {
-            record.record(Step(epoch: joinedEpoch + 2 * index, signer: newcomer.fingerprint, admins: admins))
+
+        @Test("Late states are stored with the record, and an earlier version reads the record without them")
+        func lateStatesAreStoredWithTheRecord() throws {
+            struct StoredRecord: Codable, Equatable {
+                let floorEpoch: UInt32
+                let steps: [Step]
+            }
+            let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
+            var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
+            record.record(Step(epoch: joinedEpoch + 3, signer: newcomer.fingerprint, admins: admins))
+            let taken = record.recordUnapplied(Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: admins))
+            #expect(taken)
+
+            let saved = try JSONEncoder().encode(record)
+            #expect(try JSONDecoder().decode(GroupStore.StateLineage.self, from: saved) == record)
+            let savedKeys = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any]).keys
+            #expect(Set(savedKeys) == ["floorEpoch", "steps", "unappliedSteps"])
+            #expect(try JSONDecoder().decode(StoredRecord.self, from: saved) == StoredRecord(floorEpoch: joinedEpoch, steps: record.steps))
+
+            // A creator state that the stored state stands against ends their
+            // use, and the record is stored as before.
+            record.raiseFloor(below: joinedEpoch + 2)
+            let savedAfter = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any]).keys
+            #expect(Set(savedAfter) == ["floorEpoch", "steps"])
         }
-        let firstKeptInFull = try #require(record.steps.first?.epoch)
-        let lastEarlier = try #require(record.earlierRuns?.last?.signers.last?.lastEpoch)
-        #expect(record.earlierRuns?.first?.firstEpoch == joinedEpoch + 2)
-        #expect(lastEarlier == firstKeptInFull - 2)
 
-        // At or below the floor, and at or above the stored state.
-        let stored = record.currentEpoch
-        #expect(taken([joinedEpoch, stored, stored + 1], by: &record).isEmpty)
-        // At an epoch whose state the device applied.
-        #expect(taken([firstKeptInFull, lastEarlier], by: &record).isEmpty)
-        // Between two steps of an earlier run.
-        #expect(taken([joinedEpoch + 3, lastEarlier - 1], by: &record).isEmpty)
-        #expect(record.unappliedSteps == nil)
-        // Before the first earlier run, after the last one, and between
-        // two steps that are kept in full.
-        let withAPlace = [joinedEpoch + 1, lastEarlier + 1, firstKeptInFull + 1]
-        #expect(taken(withAPlace, by: &record) == withAPlace)
-        #expect(record.unappliedSteps?.map(\.epoch) == withAPlace)
+        /// The same numbers on every run, so that a failing sequence can be run
+        /// again.
+        private struct SeededNumbers: RandomNumberGenerator {
+            private var state: UInt64
 
-        // A run that was stored before runs kept their first epoch has no
-        // exact place for a late state below its last step.
-        var storedEarlier = GroupStore.StateLineage(floorEpoch: joinedEpoch)
-        for index in 1...count {
-            storedEarlier.record(Step(epoch: joinedEpoch + 2 * index, signer: newcomer.fingerprint, admins: admins))
-        }
-        storedEarlier.earlierRuns?[0].firstEpoch = nil
-        #expect(taken([joinedEpoch + 1, lastEarlier + 1], by: &storedEarlier) == [lastEarlier + 1])
-    }
+            init(seed: UInt64) { state = seed }
 
-    @Test("Of more late states than a record keeps, those of the lowest epochs go")
-    func recordKeepsTheLateStatesOfTheHighestEpochs() {
-        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
-        let limit = UInt32(GroupStore.StateLineage.maxUnappliedSteps)
-        var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
-        record.record(Step(epoch: joinedEpoch + limit + 10, signer: newcomer.fingerprint, admins: admins))
-        func lateState(ahead: UInt32) -> Step {
-            Step(epoch: joinedEpoch + ahead, signer: coAdmin.fingerprint, admins: admins)
-        }
-        // They arrive from the highest epoch down. Once the record is
-        // full, it has no use for a state of a lower epoch.
-        for ahead in (1...(limit + 4)).reversed() {
-            let taken = record.recordUnapplied(lateState(ahead: ahead))
-            #expect(taken == (ahead > 4))
-        }
-        #expect(record.unappliedSteps?.count == Int(limit))
-        #expect(record.unappliedSteps?.first?.epoch == joinedEpoch + 5)
-        #expect(record.unappliedSteps?.last?.epoch == joinedEpoch + limit + 4)
-
-        // One of a higher epoch takes the place of the lowest.
-        let taken = record.recordUnapplied(lateState(ahead: limit + 5))
-        #expect(taken)
-        #expect(record.unappliedSteps?.count == Int(limit))
-        #expect(record.unappliedSteps?.first?.epoch == joinedEpoch + 6)
-        #expect(record.unappliedSteps?.last?.epoch == joinedEpoch + limit + 5)
-    }
-
-    @Test("Late states are stored with the record, and an earlier version reads the record without them")
-    func lateStatesAreStoredWithTheRecord() throws {
-        struct StoredRecord: Codable, Equatable {
-            let floorEpoch: UInt32
-            let steps: [Step]
-        }
-        let admins = [creator, coAdmin, newcomer].map(\.fingerprint)
-        var record = GroupStore.StateLineage(floorEpoch: joinedEpoch)
-        record.record(Step(epoch: joinedEpoch + 3, signer: newcomer.fingerprint, admins: admins))
-        let taken = record.recordUnapplied(Step(epoch: joinedEpoch + 2, signer: coAdmin.fingerprint, admins: admins))
-        #expect(taken)
-
-        let saved = try JSONEncoder().encode(record)
-        #expect(try JSONDecoder().decode(GroupStore.StateLineage.self, from: saved) == record)
-        let savedKeys = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any]).keys
-        #expect(Set(savedKeys) == ["floorEpoch", "steps", "unappliedSteps"])
-        #expect(try JSONDecoder().decode(StoredRecord.self, from: saved) == StoredRecord(floorEpoch: joinedEpoch, steps: record.steps))
-
-        // A creator state that the stored state stands against ends their
-        // use, and the record is stored as before.
-        record.raiseFloor(below: joinedEpoch + 2)
-        let savedAfter = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any]).keys
-        #expect(Set(savedAfter) == ["floorEpoch", "steps"])
-    }
-
-    /// The same numbers on every run, so that a failing sequence can be run
-    /// again.
-    private struct SeededNumbers: RandomNumberGenerator {
-        private var state: UInt64
-
-        init(seed: UInt64) { state = seed }
-
-        mutating func next() -> UInt64 {
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            return z ^ (z >> 31)
-        }
-    }
-
-    /// `named` after one or two of `admins` were given the role or lost it.
-    /// At least one admin holds the role and at most three do, so that the
-    /// admins that sign early are not among the latest signers.
-    private func renamed(_ named: [String], from admins: [String], using numbers: inout SeededNumbers) -> [String] {
-        var result = named
-        for _ in 0..<Int.random(in: 1...2, using: &numbers) {
-            guard let admin = admins.randomElement(using: &numbers) else { continue }
-            if let index = result.firstIndex(of: admin) {
-                if result.count > 1 {
-                    result.remove(at: index)
-                }
-            } else {
-                if result.count == 3 {
-                    result.removeFirst()
-                }
-                result.append(admin)
+            mutating func next() -> UInt64 {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                return z ^ (z >> 31)
             }
         }
-        return result
-    }
 
-    @Test("A long record answers like the complete one for mixed sequences of states", arguments: [UInt64](1...8))
-    func longRecordOfMixedStatesAnswersLikeTheCompleteOne(seed: UInt64) {
-        expectSameAnswersForMixedStates(seed: seed, changes: 110, withLateStates: false)
-    }
-
-    @Test(
-        "A long record answers like the complete one for mixed sequences of states, some of which arrive too late to be applied",
-        arguments: [UInt64](1...5)
-    )
-    func longRecordOfMixedStatesWithLateOnesAnswersLikeTheCompleteOne(seed: UInt64) {
-        expectSameAnswersForMixedStates(seed: seed, changes: 90, withLateStates: true)
-    }
-
-    private func expectSameAnswersForMixedStates(seed: UInt64, changes: Int, withLateStates: Bool) {
-        var numbers = SeededNumbers(seed: seed)
-        let admins = (1...8).map { "admin \($0)" }
-        let local = admins[0]
-        var pair = RecordPair(floorEpoch: UInt32.random(in: 0...3, using: &numbers), localSigner: local)
-        // The admins that the stored state names.
-        var named = [admins[1], admins[2]]
-        var lastSigner: String?
-        var lateStatesKept = 0
-        for change in 0..<changes {
-            switch Int.random(in: 0..<60, using: &numbers) {
-            case 0:
-                // A creator state from the older part of the record. When
-                // the stored state stands against it, the device notes that.
-                let floor = pair.complete.floorEpoch
-                let epoch = UInt32.random(in: floor...(floor + (pair.complete.currentEpoch - floor) / 3 + 1), using: &numbers)
-                let creatorNames = admins.filter { _ in Bool.random(using: &numbers) }
-                if pair.complete.stands(againstCreatorStateAt: epoch, naming: creatorNames, localSigner: local) {
-                    pair.raiseFloor(below: epoch)
+        /// `named` after one or two of `admins` were given the role or lost it.
+        /// At least one admin holds the role and at most three do, so that the
+        /// admins that sign early are not among the latest signers.
+        private func renamed(_ named: [String], from admins: [String], using numbers: inout SeededNumbers) -> [String] {
+            var result = named
+            for _ in 0..<Int.random(in: 1...2, using: &numbers) {
+                guard let admin = admins.randomElement(using: &numbers) else { continue }
+                if let index = result.firstIndex(of: admin) {
+                    if result.count > 1 {
+                        result.remove(at: index)
+                    }
+                } else {
+                    if result.count == 3 {
+                        result.removeFirst()
+                    }
+                    result.append(admin)
                 }
-            case 1, 2:
-                // An admin signs the stored state again with other admins.
-                // That leaves no step.
-                named = renamed(named, from: admins, using: &numbers)
-            default:
-                // Most states come from an admin that the stored state
-                // names, a few from another one, and no admin signs two in
-                // a row when another one can. Some states change the
-                // admins, some take the place of the stored state at its
-                // epoch, and this device makes some of its own. With late
-                // states, some states skip an epoch, which a late state
-                // can then have.
-                let candidates = Int.random(in: 0..<10, using: &numbers) > 0 ? named : admins
-                let signer = candidates.filter { $0 != lastSigner }.randomElement(using: &numbers)
-                    ?? candidates.randomElement(using: &numbers)
-                    ?? local
-                lastSigner = signer
-                if Int.random(in: 0..<3, using: &numbers) == 0 {
+            }
+            return result
+        }
+
+        @Test("A long record answers like the complete one for mixed sequences of states", arguments: [UInt64](1...8))
+        func longRecordOfMixedStatesAnswersLikeTheCompleteOne(seed: UInt64) async {
+            await expectSameAnswersForMixedStates(seed: seed, changes: 110, withLateStates: false)
+        }
+
+        @Test(
+            "A long record answers like the complete one for mixed sequences of states, some of which arrive too late to be applied",
+            arguments: [UInt64](1...5)
+        )
+        func longRecordOfMixedStatesWithLateOnesAnswersLikeTheCompleteOne(seed: UInt64) async {
+            await expectSameAnswersForMixedStates(seed: seed, changes: 90, withLateStates: true)
+        }
+
+        private func expectSameAnswersForMixedStates(seed: UInt64, changes: Int, withLateStates: Bool) async {
+            var numbers = SeededNumbers(seed: seed)
+            let admins = (1...8).map { "admin \($0)" }
+            let local = admins[0]
+            var pair = RecordPair(floorEpoch: UInt32.random(in: 0...3, using: &numbers), localSigner: local)
+            // The admins that the stored state names.
+            var named = [admins[1], admins[2]]
+            var lastSigner: String?
+            var lateStatesKept = 0
+            for change in 0..<changes {
+                switch Int.random(in: 0..<60, using: &numbers) {
+                case 0:
+                    // A creator state from the older part of the record. When
+                    // the stored state stands against it, the device notes that.
+                    let floor = pair.complete.floorEpoch
+                    let epoch = UInt32.random(in: floor...(floor + (pair.complete.currentEpoch - floor) / 3 + 1), using: &numbers)
+                    let creatorNames = admins.filter { _ in Bool.random(using: &numbers) }
+                    if pair.complete.stands(againstCreatorStateAt: epoch, naming: creatorNames, localSigner: local) {
+                        pair.raiseFloor(below: epoch)
+                    }
+                case 1, 2:
+                    // An admin signs the stored state again with other admins.
+                    // That leaves no step.
                     named = renamed(named, from: admins, using: &numbers)
+                default:
+                    // Most states come from an admin that the stored state
+                    // names, a few from another one, and no admin signs two in
+                    // a row when another one can. Some states change the
+                    // admins, some take the place of the stored state at its
+                    // epoch, and this device makes some of its own. With late
+                    // states, some states skip an epoch, which a late state
+                    // can then have.
+                    let candidates = Int.random(in: 0..<10, using: &numbers) > 0 ? named : admins
+                    let signer = candidates.filter { $0 != lastSigner }.randomElement(using: &numbers)
+                        ?? candidates.randomElement(using: &numbers)
+                        ?? local
+                    lastSigner = signer
+                    if Int.random(in: 0..<3, using: &numbers) == 0 {
+                        named = renamed(named, from: admins, using: &numbers)
+                    }
+                    let takesTheStoredEpoch = Int.random(in: 0..<6, using: &numbers) == 0
+                    let skipsAnEpoch = withLateStates && Int.random(in: 0..<3, using: &numbers) == 0
+                    pair.record(
+                        signedBy: signer == local && Bool.random(using: &numbers) ? nil : signer,
+                        naming: named,
+                        epochsAhead: takesTheStoredEpoch ? 0 : (skipsAnEpoch ? 2 : 1)
+                    )
                 }
-                let takesTheStoredEpoch = Int.random(in: 0..<6, using: &numbers) == 0
-                let skipsAnEpoch = withLateStates && Int.random(in: 0..<3, using: &numbers) == 0
-                pair.record(
-                    signedBy: signer == local && Bool.random(using: &numbers) ? nil : signer,
-                    naming: named,
-                    epochsAhead: takesTheStoredEpoch ? 0 : (skipsAnEpoch ? 2 : 1)
-                )
-            }
-            let hasRoomForLateStates = (pair.kept.unappliedSteps?.count ?? 0) < GroupStore.StateLineage.maxUnappliedSteps
-            if withLateStates, hasRoomForLateStates, change % 2 == 1, pair.complete.currentEpoch > pair.complete.floorEpoch + 1 {
-                // A state of an earlier epoch arrives from another admin,
-                // naming any admins. Mostly it is of a recent epoch.
-                let current = pair.complete.currentEpoch
-                let lowest = Bool.random(using: &numbers) ? max(pair.complete.floorEpoch + 1, current - min(current, 12)) : pair.complete.floorEpoch + 1
-                let epoch = UInt32.random(in: lowest..<current, using: &numbers)
-                let signer = admins.dropFirst().randomElement(using: &numbers) ?? admins[1]
-                let lateNames = renamed(named, from: admins, using: &numbers)
-                if pair.recordUnapplied(atEpoch: epoch, signedBy: signer, naming: lateNames) {
-                    lateStatesKept += 1
+                let hasRoomForLateStates = (pair.kept.unappliedSteps?.count ?? 0) < GroupStore.StateLineage.maxUnappliedSteps
+                if withLateStates, hasRoomForLateStates, change % 2 == 1, pair.complete.currentEpoch > pair.complete.floorEpoch + 1 {
+                    // A state of an earlier epoch arrives from another admin,
+                    // naming any admins. Mostly it is of a recent epoch.
+                    let current = pair.complete.currentEpoch
+                    let lowest = Bool.random(using: &numbers) ? max(pair.complete.floorEpoch + 1, current - min(current, 12)) : pair.complete.floorEpoch + 1
+                    let epoch = UInt32.random(in: lowest..<current, using: &numbers)
+                    let signer = admins.dropFirst().randomElement(using: &numbers) ?? admins[1]
+                    let lateNames = renamed(named, from: admins, using: &numbers)
+                    if pair.recordUnapplied(atEpoch: epoch, signedBy: signer, naming: lateNames) {
+                        lateStatesKept += 1
+                    }
+                }
+                if change % 10 == 9 {
+                    await expectSameAnswers(pair, naming: admins)
                 }
             }
-            if change % 10 == 9 {
-                expectSameAnswers(pair, naming: admins)
+            if withLateStates {
+                #expect(lateStatesKept >= 3, "only \(lateStatesKept) late states were kept")
             }
-        }
-        if withLateStates {
-            #expect(lateStatesKept >= 3, "only \(lateStatesKept) late states were kept")
         }
     }
 }
