@@ -17,7 +17,8 @@ extension CashuWalletStore {
     /// Claims a V3/V4 Cashu bearer token (including multi-mint V3 tokens) into the pocket wallet.
     /// - When offline (or when `attemptOnlineSwap` is false / mint unreachable),
     ///   saves proofs immediately as `.pendingClaim` and verifies NUT-12 DLEQ offline
-    ///   against cached mint keys if available.
+    ///   against cached mint keys if available. A saved proof is pending, not claimed:
+    ///   only the mint can say that it is worth anything.
     /// - When online, immediately executes a NUT-03 swap over Tor so the funds
     ///   are locked to fresh secrets that only this device knows.
     func claimToken(

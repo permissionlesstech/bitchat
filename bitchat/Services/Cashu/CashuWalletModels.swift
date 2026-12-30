@@ -4,6 +4,8 @@ enum StoredProofStatus: String, Codable, Equatable, Sendable {
     /// Confirmed unspent proof owned exclusively by this wallet (freshly swapped or minted).
     case unspent
     /// Received offline; bearer proof saved locally and awaiting online NUT-03 swap to lock ownership.
+    /// Nothing has confirmed its value yet: the mint may never have issued it, or may have
+    /// seen it spent already. It is never shown or counted as claimed.
     case pendingClaim
     /// Sent as a bearer token; can be reclaimed via NUT-07 + NUT-03 if recipient hasn't redeemed it.
     case pendingSend

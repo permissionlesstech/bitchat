@@ -556,7 +556,7 @@ struct CashuWalletSheetView: View {
                             host
                         )
                     case .alreadyClaimed:
-                        self.statusBanner = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
+                        self.statusBanner = PaymentChipView.walletStatusText(wallet.isTokenClaimed(raw) ? .claimed : .pending)
                     }
                 } catch CashuWalletError.untrustedMint(let mintURL) {
                     guard let self, self.isPresented, self.activeActionID == actionID else { return }
