@@ -569,6 +569,9 @@ final class BLEMeshEngine: @unchecked Sendable {
             linkAuth.removeAll()
             announceThrottle.reset()
             privateMediaSessions.panicReset()
+            privateMediaTransferAdmissions.removeAll()
+            requestSyncManager.removeAll()
+            logRateLimiter.removeAll()
             lastPrekeyBundleSentAt = nil
             reconnectLogDebouncer.removeAll()
             return transfers

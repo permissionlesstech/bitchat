@@ -21,6 +21,51 @@ struct BLELinkAuthStateTests {
     }
 
     @Test
+    func handshakeCopyHoldsRefreshButOnlyAFreshMessageProvesTheLink() {
+        var auth = BLELinkAuthState()
+        let start = Date(timeIntervalSince1970: 1_000)
+        auth.noteHandshakeCopy(on: link, from: peerID, now: start)
+        #expect(!auth.isAuthenticated(link, for: peerID))
+
+        func refreshes(after seconds: TimeInterval) -> Bool {
+            auth.shouldRevalidate(
+                on: link,
+                for: peerID,
+                hasEstablishedSession: true,
+                hasAuthenticatedPeerLink: false,
+                now: start.addingTimeInterval(seconds)
+            )
+        }
+        let duringHold = refreshes(after: BLENoiseReconnectPolicy.minimumRetryInterval - 1)
+        #expect(!duringHold)
+        // Without a fresh message, the hold ends and the session is refreshed.
+        let afterHold = refreshes(after: BLENoiseReconnectPolicy.minimumRetryInterval)
+        #expect(afterHold)
+
+        auth.noteFreshMessage(on: link, from: PeerID(str: "8899aabbccddeeff"))
+        #expect(auth.links(ownedBy: PeerID(str: "8899aabbccddeeff")).isEmpty)
+        auth.noteFreshMessage(on: link, from: peerID)
+        #expect(auth.isAuthenticated(link, for: peerID))
+    }
+
+    @Test
+    func freshMessageProvesNothingWithoutAHandshakeCopyOnTheSameLinkEpoch() {
+        var auth = BLELinkAuthState()
+        auth.noteFreshMessage(on: link, from: peerID)
+        #expect(!auth.isAuthenticated(link, for: peerID))
+
+        auth.noteHandshakeCopy(on: link, from: peerID, now: Date())
+        auth.retireLink(link)
+        auth.noteFreshMessage(on: link, from: peerID)
+        #expect(!auth.isAuthenticated(link, for: peerID))
+
+        auth.noteHandshakeCopy(on: link, from: peerID, now: Date())
+        auth.removeAll()
+        auth.noteFreshMessage(on: link, from: peerID)
+        #expect(!auth.isAuthenticated(link, for: peerID))
+    }
+
+    @Test
     func retireLinksOwnedByPeerReturnsAndRetiresThemAll() {
         var auth = BLELinkAuthState()
         auth.markAuthenticated(.peripheral("periph-a"), owner: peerID)
