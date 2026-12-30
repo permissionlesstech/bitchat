@@ -1175,11 +1175,16 @@ struct LocationNotesManagerTests {
         let note = try #require(manager.notes.first)
         #expect(note.content.unicodeScalars.count == 1 + String.maxCombiningMarksPerCluster)
 
-        // 3. Combining-mark-stuffed emoji reactions are rejected, while `❤️` and keycap `1️⃣` remain allowed.
+        // 3. Combining-mark-stuffed emoji reactions are rejected, while `❤️`, keycap `1️⃣`,
+        //    and multi-component ZWJ emoji like `🏳️‍⚧️` remain allowed.
         #expect(NostrProtocol.normalizeReactionContent("❤️\u{0301}") == nil)
         #expect(NostrProtocol.normalizeReactionContent("❤️\u{FE0F}") == nil)
+        #expect(NostrProtocol.normalizeReactionContent("❤️\u{200D}\u{FE0F}") == nil)
+        #expect(NostrProtocol.normalizeReactionContent("❤️\u{200D}") == nil)
         #expect(NostrProtocol.normalizeReactionContent("❤️") == "❤️")
         #expect(NostrProtocol.normalizeReactionContent("1️⃣") == "1️⃣")
+        #expect(NostrProtocol.normalizeReactionContent("🏳️‍⚧️") == "🏳️‍⚧️")
+        #expect(NostrProtocol.normalizeReactionContent("❤️‍🔥") == "❤️‍🔥")
 
         // 4. applyReaction enforces per-note distinct-emoji and per-emoji actor caps.
         let emojiScalars: [UInt32] = Array(0x1F600...(0x1F600 + 49))
