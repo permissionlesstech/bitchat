@@ -79,6 +79,9 @@ final class EncryptedHistoryStore {
     @ObservationIgnored private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
     @ObservationIgnored private let readData: (@Sendable (URL) throws -> Data)?
     @ObservationIgnored var cachedKey: SymmetricKey?
+    /// True when the keychain refused to delete the key. New history is not
+    /// saved under that key; every later save and unlock tries the delete again.
+    @ObservationIgnored private(set) var keyScrubPending = false
     /// True when a transient Keychain or disk failure prevented reading durable
     /// data at launch (e.g. `.completeFileProtection` EPERM or locked Keychain).
     /// Refuses to overwrite durable history until protected data is available.
@@ -399,7 +402,15 @@ final class EncryptedHistoryStore {
         now: Date = Date(),
         completion: @escaping @MainActor @Sendable (Snapshot?, _ shouldPruneOrphans: Bool) -> Void
     ) {
-        guard persistenceEnabledProvider(), let fileURL = fileStore.fileURL else {
+        guard let fileURL = fileStore.fileURL else {
+            completion(nil, false)
+            return
+        }
+        guard persistenceEnabledProvider() else {
+            // Versions up to 2.2.3 kept the key when the user chose Stealth Mode
+            // or turned local history off, and a delete can have failed.
+            clearDiskFileOnly()
+            scrubKey()
             completion(nil, false)
             return
         }
@@ -557,6 +568,7 @@ final class EncryptedHistoryStore {
         now: Date = Date(),
         onFinished: (@MainActor @Sendable () -> Void)? = nil
     ) {
+        retryKeyScrubIfPending()
         guard loadUnavailable, !isLoadInFlight else {
             onFinished?()
             return
@@ -681,6 +693,7 @@ final class EncryptedHistoryStore {
     ) {
         guard persistenceEnabledProvider() else {
             clearDiskFileOnly()
+            retryKeyScrubIfPending()
             return
         }
         guard !loadUnavailable else {
@@ -792,14 +805,13 @@ final class EncryptedHistoryStore {
         pendingUnavailableSnapshot = nil
         messagesDroppedAtLoad = []
         loadUnavailable = false
-        cachedKey = nil
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedThreadMessages.removeAll()
         deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         clearDiskFileOnly()
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
+        scrubKey()
     }
 
     /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
@@ -812,7 +824,6 @@ final class EncryptedHistoryStore {
         pendingUnavailableSnapshot = nil
         messagesDroppedAtLoad = []
         loadUnavailable = false
-        cachedKey = nil
         timers.removeAll()
         activePositiveTimerCount = 0
         deletedMessageIDs.removeAll()
@@ -821,7 +832,20 @@ final class EncryptedHistoryStore {
         deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         fileStore.removeIgnoringErrors()
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
+        scrubKey()
+    }
+
+    private func scrubKey() {
+        cachedKey = nil
+        keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
+        if keyScrubPending {
+            SecureLogger.warning("Private history key could not be deleted; trying again later", category: .security)
+        }
+    }
+
+    func retryKeyScrubIfPending() {
+        guard keyScrubPending else { return }
+        scrubKey()
     }
 
     private func applyLoadedTombstones(
