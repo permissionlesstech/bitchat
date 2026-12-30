@@ -513,17 +513,26 @@ struct AudioSessionCoordinatorTests {
         let session = MockAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
 
-        coordinator.prepareForExternalActivation(.capture)
+        coordinator.schedulePrepareForExternalActivation(.capture)
+        await coordinator.drain()
         let playback = try await coordinator.acquire(.playback) {}
         #expect(session.categoryCalls == [.playAndRecord, .playback])
         coordinator.release(playback)
+        await coordinator.drain()
+
+        // Talk has started but Push to Talk has not activated yet. Playback
+        // must not drop the exclusive category in that window.
+        coordinator.prepareForExternalActivation(.capture)
+        let pendingTalk = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback, .playAndRecord])
+        coordinator.release(pendingTalk)
         await coordinator.drain()
 
         // An active Push to Talk session keeps the capture category.
         coordinator.prepareForExternalActivation(.capture)
         coordinator.handleExternalActivation()
         let duringTalk = try await coordinator.acquire(.playback) {}
-        #expect(session.categoryCalls == [.playAndRecord, .playback, .playAndRecord])
+        #expect(session.categoryCalls.last == .playAndRecord)
         coordinator.release(duringTalk)
         await coordinator.drain()
     }

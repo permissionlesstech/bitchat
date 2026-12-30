@@ -362,12 +362,13 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Returns callback tickets for pre-existing live holders whose engines
     /// must restart because this acquire escalated the category.
     private func activateOnQueue(_ use: Use, registering token: Token) throws -> [Token.CallbackTicket] {
-        // Only a live holder or an active Push to Talk session may keep the
-        // capture category. `prepareForExternalActivation` sets it in advance,
-        // and playback must not inherit it when no transmission followed.
+        // A live holder, an active Push to Talk session, or a Talk request
+        // that has not activated yet may keep the capture category. Join-time
+        // prewarm leaves the pending latch unset, so later playback can still
+        // drop back to `.playback` when no transmission followed.
         let captureInUse: Bool
         #if os(iOS)
-        captureInUse = !holders.isEmpty || externallyManaged
+        captureInUse = !holders.isEmpty || externallyManaged || pendingExternalActivation
         #else
         captureInUse = !holders.isEmpty
         #endif
