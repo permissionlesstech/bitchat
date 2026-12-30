@@ -652,7 +652,9 @@ final class UWBRangingService {
                 verificationState = .idle
             }
         }
-        if existed && notifyPeer,
+        let shouldNotify = notifyPeer
+            && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+        if existed && shouldNotify,
            let stopPayload = UWBHandshakePayload(
                purpose: .stop,
                discoveryTokenData: Data(),
