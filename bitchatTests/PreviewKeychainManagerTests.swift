@@ -32,6 +32,50 @@ struct PreviewKeychainManagerTests {
         ) == .clearStaleKeys)
     }
 
+    @Test("An unlock between the two marker reads does not look like a reinstall")
+    func unlockBetweenMarkerReadsKeepsEstablishedInstall() {
+        let phone = EstablishedInstall(locked: true)
+        phone.unlocksAfterNextRead = true
+
+        let duringUnlock = phone.evaluate()
+        #expect(duringUnlock.action == .retryLater)
+        #expect(duringUnlock.containerKnowsMarker)
+        #expect(phone.evaluate().action == .markerPresent)
+    }
+
+    @Test("Defaults that stay empty after an early launch never clear the keychain")
+    func emptyDefaultsAfterEarlyLaunchKeepEstablishedInstall() {
+        let phone = EstablishedInstall(locked: true)
+        let whileLocked = phone.evaluate()
+        #expect(whileLocked.action == .retryLater)
+        #expect(!whileLocked.containerKnowsMarker)
+
+        phone.locked = false
+        phone.defaultsReadEmpty = true
+        let afterUnlock = phone.evaluate()
+        #expect(afterUnlock.action == .retryLater)
+        #expect(!afterUnlock.containerKnowsMarker)
+
+        phone.defaultsReadEmpty = false
+        #expect(phone.evaluate().action == .markerPresent)
+    }
+
+    @Test("A reinstall and an unfinished cleanup still clear the keychain")
+    func reinstallAndPendingCleanupStillClear() {
+        // The container is new and the first marker read succeeds.
+        let reinstalled = EstablishedInstall(locked: false)
+        reinstalled.defaultsReadEmpty = true
+        #expect(reinstalled.evaluate().action == .clearStaleKeys)
+
+        // The latch can only be read from readable defaults, so it wins even
+        // after an early launch.
+        let unfinished = EstablishedInstall(locked: true)
+        #expect(unfinished.evaluate().action == .retryLater)
+        unfinished.locked = false
+        unfinished.cleanupPending = true
+        #expect(unfinished.evaluate().action == .clearStaleKeys)
+    }
+
     @Test("Accessibility migration covers custom services, excludes sharedContent, and retries after any incomplete update")
     func accessibilityMigrationCoversEveryApplicationOwnedService() {
         let primaryService = "chat.bitchat.test-primary"
@@ -461,5 +505,39 @@ private final class GateReconcileRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return storedMaxConcurrent
+    }
+}
+
+/// An install with a marker in both places. While locked, the keychain reports
+/// the lock and the defaults silently read as empty.
+private final class EstablishedInstall {
+    var locked: Bool
+    var defaultsReadEmpty = false
+    var cleanupPending = false
+    var unlocksAfterNextRead = false
+    private let check = KeychainInstallLifecycleCheck()
+
+    init(locked: Bool) {
+        self.locked = locked
+    }
+
+    func evaluate() -> (action: KeychainInstallLifecycleAction, containerKnowsMarker: Bool) {
+        check.evaluate(
+            readKeychainMarker: {
+                defer { finishRead() }
+                return locked ? .deviceLocked : .success(Data([1]))
+            },
+            readContainer: {
+                defer { finishRead() }
+                let readable = !locked && !defaultsReadEmpty
+                return (knowsMarker: readable, cleanupPending: readable && cleanupPending)
+            }
+        )
+    }
+
+    private func finishRead() {
+        guard unlocksAfterNextRead else { return }
+        unlocksAfterNextRead = false
+        locked = false
     }
 }

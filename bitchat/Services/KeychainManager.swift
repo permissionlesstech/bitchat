@@ -72,6 +72,36 @@ final class KeychainInstallAccessGate: Sendable {
     }
 }
 
+/// Reads both install markers and picks the lifecycle action.
+///
+/// Before the first unlock after a restart, `UserDefaults` reads as empty
+/// without an error. An established container then looks like a new one, and
+/// treating it as a reinstall would delete the user's identity and keys.
+final class KeychainInstallLifecycleCheck: Sendable {
+    private let sawLockedMarker = Mutex(false)
+
+    func evaluate(
+        readKeychainMarker: () -> KeychainReadResult,
+        readContainer: () -> (knowsMarker: Bool, cleanupPending: Bool)
+    ) -> (action: KeychainInstallLifecycleAction, containerKnowsMarker: Bool) {
+        // The keychain marker must be read first. Once it is readable the
+        // device has been unlocked, so the container read that follows does
+        // not come from before the unlock.
+        let markerRead = readKeychainMarker()
+        if case .deviceLocked = markerRead {
+            sawLockedMarker.withLock { $0 = true }
+        }
+        let container = readContainer()
+        let action = KeychainManager.installLifecycleAction(
+            containerKnowsMarker: container.knowsMarker,
+            cleanupPending: container.cleanupPending,
+            launchedWhileLocked: sawLockedMarker.withLock { $0 },
+            markerRead: markerRead
+        )
+        return (action, container.knowsMarker)
+    }
+}
+
 /// Internal tri-state for the reconciliation decision.
 private enum KeychainAccessDecision {
     case allowed
@@ -111,6 +141,7 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
     private let appGroup = "group.\(BitchatApp.bundleID)"
     #if os(iOS)
     private let installAccessGate = KeychainInstallAccessGate()
+    private let installLifecycleCheck = KeychainInstallLifecycleCheck()
     /// Caches whether the app has a keychain-access-group entitlement matching
     /// `appGroup`. Once a SecItem call returns -34018 (errSecMissingEntitlement),
     /// subsequent reads/writes/deletes skip the doomed access-group XPC roundtrip.
@@ -187,6 +218,7 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
     static func installLifecycleAction(
         containerKnowsMarker: Bool,
         cleanupPending: Bool = false,
+        launchedWhileLocked: Bool = false,
         markerRead: KeychainReadResult
     ) -> KeychainInstallLifecycleAction {
         // Once a reinstall cleanup has started, its container-local latch
@@ -199,7 +231,11 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
 
         switch markerRead {
         case .success:
-            return containerKnowsMarker ? .markerPresent : .clearStaleKeys
+            if containerKnowsMarker { return .markerPresent }
+            // A process that started before the first unlock may keep seeing
+            // empty defaults, so a missing container marker proves nothing
+            // here. Stay blocked and let the next launch decide.
+            return launchedWhileLocked ? .retryLater : .clearStaleKeys
         case .itemNotFound:
             return .bootstrapMarker
         case .accessDenied, .deviceLocked, .authenticationFailed, .otherError:
@@ -468,17 +504,20 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
     @discardableResult
     private func reconcileInstallLifecycle() -> Bool {
         let defaults = UserDefaults.standard
-        let containerKnowsMarker = defaults.bool(forKey: Self.installMarkerDefaultsKey)
-        let cleanupPending = defaults.bool(
-            forKey: Self.installCleanupPendingDefaultsKey
+        let (action, containerKnowsMarker) = installLifecycleCheck.evaluate(
+            readKeychainMarker: {
+                retrieveDataWithResult(forKey: Self.installMarkerAccount)
+            },
+            readContainer: {
+                (
+                    knowsMarker: defaults.bool(forKey: Self.installMarkerDefaultsKey),
+                    cleanupPending: defaults.bool(
+                        forKey: Self.installCleanupPendingDefaultsKey
+                    )
+                )
+            }
         )
-
-        let markerRead = retrieveDataWithResult(forKey: Self.installMarkerAccount)
-        switch Self.installLifecycleAction(
-            containerKnowsMarker: containerKnowsMarker,
-            cleanupPending: cleanupPending,
-            markerRead: markerRead
-        ) {
+        switch action {
         case .markerPresent:
             defaults.set(true, forKey: Self.installMarkerDefaultsKey)
             return true
@@ -549,8 +588,8 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
             // An established container may keep using ordinary protected-data
             // semantics: reads fail while locked and recover after unlock. A
             // container that has not committed the marker must stay blocked
-            // until the marker becomes readable and this state machine can
-            // distinguish bootstrap from reinstall.
+            // until this state machine can distinguish bootstrap from
+            // reinstall, which may take a new launch after an early one.
             return containerKnowsMarker
         }
     }
