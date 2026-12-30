@@ -81,7 +81,7 @@ final class FavoritesPersistenceService {
     /// replay immediately before Keychain persistence so block state preserves its
     /// recovered Nostr key and nickname.
     @ObservationIgnored let deferredRelationshipCleared = PassthroughSubject<FavoriteRelationship, Never>()
-    @ObservationIgnored private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
+    @ObservationIgnored private var noiseKeyByNostrKey: [String: [Data]] = [:] // npub and lowercase hex -> Noise pubkeys (primary last)
     @ObservationIgnored private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
     @ObservationIgnored private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
     @ObservationIgnored private let jsonEncoder = JSONEncoder()
@@ -183,7 +183,13 @@ final class FavoritesPersistenceService {
     /// O(1) reverse lookup from a Nostr pubkey (either `npub1...` or 64-char hex)
     /// to the peer's Noise static public key.
     func noisePublicKey(forNostrPubkey nostrPubkey: String) -> Data? {
-        noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()]
+        noisePublicKeys(forNostrPubkey: nostrPubkey).last
+    }
+
+    /// O(1) reverse lookup returning all Noise static public keys bound to a
+    /// Nostr pubkey (`npub1...` or 64-char hex), ordered with the primary match last.
+    func noisePublicKeys(forNostrPubkey nostrPubkey: String) -> [Data] {
+        noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()] ?? []
     }
 
     /// O(1) lookup by SHA-256 Noise identity fingerprint, avoiding per-call
@@ -193,7 +199,7 @@ final class FavoritesPersistenceService {
     }
 
     private func rebuildNostrKeyIndex() {
-        var index: [String: Data] = [:]
+        var index: [String: [Data]] = [:]
         index.reserveCapacity(favorites.count * 2)
         var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
         byFingerprint.reserveCapacity(favorites.count)
@@ -217,12 +223,18 @@ final class FavoritesPersistenceService {
                 byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
             }
             guard let storedKey = relationship.peerNostrPublicKey, !storedKey.isEmpty else { continue }
-            index[storedKey] = noiseKey
-            index[storedKey.lowercased()] = noiseKey
+            let lowerStored = storedKey.lowercased()
+            index[storedKey, default: []].append(noiseKey)
+            if lowerStored != storedKey {
+                index[lowerStored, default: []].append(noiseKey)
+            }
             if let hex = Self.nostrPubkeyHex(from: storedKey) {
-                index[hex] = noiseKey
-                if let npub = Self.normalizeNostrNpub(storedKey) {
-                    index[npub] = noiseKey
+                if hex != storedKey && hex != lowerStored {
+                    index[hex, default: []].append(noiseKey)
+                }
+                if let npub = Self.normalizeNostrNpub(storedKey),
+                   npub != storedKey && npub != lowerStored && npub != hex {
+                    index[npub, default: []].append(noiseKey)
                 }
             }
         }

@@ -105,12 +105,30 @@ final class LocalWebOfTrustService {
         blockedNostrPubkeysRevision &+= 1
     }
 
-    private func resolveNoiseKey(forNostrPubkey nostrPubkeyHex: String) -> Data? {
-        if let customNoiseKeyLookup {
-            return customNoiseKeyLookup(nostrPubkeyHex)
+    private func isSiblingNostrBlocked(
+        forNoiseKey noiseKey: Data,
+        blockedNostr: Set<String>
+    ) -> Bool {
+        guard !blockedNostr.isEmpty else { return false }
+        if let favNostr = favoritesService.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey,
+           let favHex = FavoritesPersistenceService.nostrPubkeyHex(from: favNostr),
+           blockedNostr.contains(favHex) {
+            return true
         }
-        return favoritesService.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
-            ?? nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: nostrPubkeyHex)
+        if let routeHex = nostrPeerRouteStore?.nostrPubkeyHex(forNoiseKey: noiseKey),
+           blockedNostr.contains(routeHex) {
+            return true
+        }
+        return false
+    }
+
+    private func isKeyOrSiblingBlocked(
+        _ noiseKey: Data,
+        blockedNostr: Set<String>,
+        identityManager: SecureIdentityStateManagerProtocol
+    ) -> Bool {
+        identityManager.isBlocked(fingerprint: cachedFingerprint(forNoiseKey: noiseKey))
+            || isSiblingNostrBlocked(forNoiseKey: noiseKey, blockedNostr: blockedNostr)
     }
 
     private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
@@ -126,23 +144,68 @@ final class LocalWebOfTrustService {
     }
 
     func trust(forNostrPubkey nostrPubkeyHex: String) -> FeedAuthorTrust {
-        guard let noiseKey = resolveNoiseKey(forNostrPubkey: nostrPubkeyHex.lowercased()) else {
+        _ = blockedNostrPubkeysRevision
+        if customNoiseKeyLookup == nil {
+            _ = favoritesService.favorites
+            _ = nostrPeerRouteStore?.routes
+        }
+        guard let normalizedKey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkeyHex) else {
             return .none
         }
-        let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
-        let verified = isVerifiedFingerprintOverride?(fingerprint)
-            ?? identityManager?.isVerified(fingerprint: fingerprint)
+        let favoriteKeys: [Data]
+        let primaryNoiseKey: Data?
+        if let customNoiseKeyLookup {
+            favoriteKeys = []
+            primaryNoiseKey = customNoiseKeyLookup(normalizedKey)
+        } else {
+            favoriteKeys = favoritesService.noisePublicKeys(forNostrPubkey: normalizedKey)
+            primaryNoiseKey = favoriteKeys.last
+                ?? nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: normalizedKey)
+        }
+        guard let primaryNoiseKey else {
+            return .none
+        }
+        let primaryFingerprint = cachedFingerprint(forNoiseKey: primaryNoiseKey)
+        let verified = isVerifiedFingerprintOverride?(primaryFingerprint)
+            ?? identityManager?.isVerified(fingerprint: primaryFingerprint)
             ?? false
+        let resolvedTrust: FeedAuthorTrust
         if verified {
-            return .verified
+            resolvedTrust = .verified
+        } else {
+            let vouchers = validVoucherCountOverride?(primaryFingerprint)
+                ?? identityManager?.validVouchers(for: primaryFingerprint).count
+                ?? 0
+            guard vouchers > 0 else {
+                return .none
+            }
+            resolvedTrust = .vouched(voucherCount: vouchers)
         }
-        let vouchers = validVoucherCountOverride?(fingerprint)
-            ?? identityManager?.validVouchers(for: fingerprint).count
-            ?? 0
-        if vouchers > 0 {
-            return .vouched(voucherCount: vouchers)
+        guard let identityManager else {
+            return resolvedTrust
         }
-        return .none
+        let blockedNostr = blockedNostrPubkeys()
+        if blockedNostr.contains(normalizedKey)
+            || identityManager.isBlocked(fingerprint: primaryFingerprint) {
+            return .none
+        }
+        if customNoiseKeyLookup == nil {
+            if isSiblingNostrBlocked(forNoiseKey: primaryNoiseKey, blockedNostr: blockedNostr) {
+                return .none
+            }
+            if favoriteKeys.dropLast().contains(where: {
+                isKeyOrSiblingBlocked($0, blockedNostr: blockedNostr, identityManager: identityManager)
+            }) {
+                return .none
+            }
+            if !favoriteKeys.isEmpty,
+               let routeKey = nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: normalizedKey),
+               !favoriteKeys.contains(routeKey),
+               isKeyOrSiblingBlocked(routeKey, blockedNostr: blockedNostr, identityManager: identityManager) {
+                return .none
+            }
+        }
+        return resolvedTrust
     }
 
     func isTrustedAuthor(_ nostrPubkeyHex: String) -> Bool {
@@ -154,13 +217,19 @@ final class LocalWebOfTrustService {
         return identityManager?.getBlockedNostrPubkeys() ?? []
     }
 
+    func invalidateBlockedState() {
+        blockedNostrPubkeysRevision &+= 1
+    }
+
     func blockNostrAuthor(_ nostrPubkeyHex: String) {
-        identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: true)
+        guard let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkeyHex) else { return }
+        identityManager?.setNostrBlocked(normalized, isBlocked: true)
         blockedNostrPubkeysRevision &+= 1
     }
 
     func unblockNostrAuthor(_ nostrPubkeyHex: String) {
-        identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: false)
+        guard let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkeyHex) else { return }
+        identityManager?.setNostrBlocked(normalized, isBlocked: false)
         blockedNostrPubkeysRevision &+= 1
     }
 }

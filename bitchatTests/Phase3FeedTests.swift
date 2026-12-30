@@ -206,6 +206,179 @@ struct Phase3FeedTests {
     }
 
     @Test
+    func blockedNostrAuthorSuppressesVerifiedAndVouchedTrustAcrossAliases() throws {
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
+        let wot = LocalWebOfTrustService(identityManager: identity, favoritesService: favorites)
+        let (voucherNoise, verifiedNoise, vouchedNoise) = (Data(repeating: 0xA1, count: 32), Data(repeating: 0xA2, count: 32), Data(repeating: 0xA3, count: 32))
+        let (verifiedAuthor, vouchedAuthor, unknownAuthor) = (try NostrIdentity.generate(), try NostrIdentity.generate(), try NostrIdentity.generate())
+        let now = Date()
+
+        identity.setVerified(fingerprint: voucherNoise.sha256Fingerprint(), verified: true)
+        identity.setVerified(fingerprint: verifiedNoise.sha256Fingerprint(), verified: true)
+        #expect(identity.recordVouch(voucheeFingerprint: vouchedNoise.sha256Fingerprint(), voucherFingerprint: voucherNoise.sha256Fingerprint(), timestamp: now))
+        favorites.addFavorite(peerNoisePublicKey: verifiedNoise, peerNostrPublicKey: verifiedAuthor.npub, peerNickname: "v")
+        favorites.addFavorite(peerNoisePublicKey: vouchedNoise, peerNostrPublicKey: vouchedAuthor.npub, peerNickname: "w")
+
+        let items = [
+            NoticeItem(note: .init(id: "1", pubkey: verifiedAuthor.publicKeyHex, content: "v", createdAt: now, nickname: "v", geohash: "9q8yy")),
+            NoticeItem(note: .init(id: "2", pubkey: vouchedAuthor.publicKeyHex, content: "w", createdAt: now.addingTimeInterval(-10), nickname: "w", geohash: "9q8yy"))
+        ]
+        let trustedIDs = {
+            PlaceFeedOrganizer.organize(items: items, sort: .latest, filter: .vouched, isVouched: {
+                $0.nostrNote.map { wot.isTrustedAuthor($0.pubkey) } ?? false
+            }).map(\.id)
+        }
+        #expect(wot.trust(forNostrPubkey: "  \(verifiedAuthor.npub.uppercased())  ") == .verified)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.publicKeyHex.uppercased()) == .vouched(voucherCount: 1))
+        #expect(trustedIDs() == ["1", "2"])
+
+        let earlyReturnInvalidations = ObservationCounter()
+        withObservationTracking { _ = wot.trust(forNostrPubkey: unknownAuthor.publicKeyHex) } onChange: { earlyReturnInvalidations.increment() }
+        wot.blockNostrAuthor("  \(verifiedAuthor.npub.uppercased())  ")
+        wot.blockNostrAuthor("  \(vouchedAuthor.publicKeyHex.uppercased())  ")
+        #expect(earlyReturnInvalidations.value == 1)
+        #expect(wot.trust(forNostrPubkey: verifiedAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: verifiedAuthor.npub) == .none)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.npub) == .none)
+        #expect(trustedIDs().isEmpty)
+
+        wot.unblockNostrAuthor(verifiedAuthor.npub)
+        wot.unblockNostrAuthor("  \(vouchedAuthor.npub.uppercased())  ")
+        #expect(wot.trust(forNostrPubkey: verifiedAuthor.publicKeyHex) == .verified)
+        #expect(wot.trust(forNostrPubkey: vouchedAuthor.publicKeyHex) == .vouched(voucherCount: 1))
+        #expect(trustedIDs() == ["1", "2"])
+    }
+
+    @Test
+    func meshBlockBeforeBindingAndMeshOnlyUnblockInvalidateTrustWithoutNostrBlock() async throws {
+        let noiseKey = Data(repeating: 0xB1, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let peerID = PeerID(publicKey: noiseKey)
+        let author = try NostrIdentity.generate()
+
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let identity = SecureIdentityStateManager(MockKeychain())
+            let wot = LocalWebOfTrustService(identityManager: identity)
+            let context = MockCommandContextProvider()
+            let transport = MockTransport()
+            context.nicknameToPeerID["meshpeer"] = peerID
+            transport.peerFingerprints[peerID] = fingerprint
+            identity.setVerified(fingerprint: fingerprint, verified: true)
+            let processor = CommandProcessor(contextProvider: context, meshService: transport, identityManager: identity)
+            let notificationCount = ObservationCounter()
+            let token = NotificationCenter.default.addObserver(forName: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil, queue: nil) { _ in
+                notificationCount.increment()
+            }
+            defer {
+                NotificationCenter.default.removeObserver(token)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+
+            let revBeforeBlock = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision
+            let blockInvalidations = ObservationCounter()
+            withObservationTracking { _ = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision } onChange: { blockInvalidations.increment() }
+            _ = processor.process("/block meshpeer")
+            #expect(identity.isBlocked(fingerprint: fingerprint))
+            #expect(identity.getBlockedNostrPubkeys().isEmpty)
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeysRevision == revBeforeBlock &+ 1)
+            #expect(blockInvalidations.value == 1)
+            #expect(notificationCount.value == 0)
+
+            FavoritesPersistenceService.shared.addFavorite(peerNoisePublicKey: noiseKey, peerNostrPublicKey: author.npub, peerNickname: "meshpeer")
+            #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+            let revBeforeUnblock = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision
+            let unblockInvalidations = ObservationCounter()
+            withObservationTracking { _ = LocalWebOfTrustService.shared.blockedNostrPubkeysRevision } onChange: { unblockInvalidations.increment() }
+
+            _ = processor.process("/unblock meshpeer")
+            #expect(!identity.isBlocked(fingerprint: fingerprint))
+            #expect(identity.getBlockedNostrPubkeys().isEmpty)
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeysRevision == revBeforeUnblock &+ 1)
+            #expect(unblockInvalidations.value == 1)
+            #expect(notificationCount.value == 0)
+            #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+        }
+    }
+
+    @Test
+    func siblingFavoriteAndRoutePubkeysSuppressTrustWhenEitherIsBlocked() throws {
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
+        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+        let wot = LocalWebOfTrustService(identityManager: identity, nostrPeerRouteStore: routeStore, favoritesService: favorites)
+        let noiseKey = Data(repeating: 0xC1, count: 32)
+        let (favAuthor, routeAuthor) = (try NostrIdentity.generate(), try NostrIdentity.generate())
+
+        identity.setVerified(fingerprint: noiseKey.sha256Fingerprint(), verified: true)
+        let favInvalidations = ObservationCounter()
+        withObservationTracking { _ = wot.trust(forNostrPubkey: favAuthor.publicKeyHex) } onChange: { favInvalidations.increment() }
+        favorites.addFavorite(peerNoisePublicKey: noiseKey, peerNostrPublicKey: favAuthor.npub, peerNickname: "fav")
+        #expect(favInvalidations.value == 1)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
+
+        let routeInvalidations = ObservationCounter()
+        withObservationTracking { _ = wot.trust(forNostrPubkey: favAuthor.publicKeyHex) } onChange: { routeInvalidations.increment() }
+        #expect(routeStore.upsert(noisePublicKey: noiseKey, nostrPubkey: routeAuthor.npub, nickname: "route"))
+        #expect(routeInvalidations.value == 1)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .verified)
+
+        wot.blockNostrAuthor(favAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .none)
+        wot.unblockNostrAuthor(favAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .verified)
+
+        wot.blockNostrAuthor(routeAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .none)
+        #expect(wot.trust(forNostrPubkey: routeAuthor.publicKeyHex) == .none)
+        wot.unblockNostrAuthor(routeAuthor.npub)
+        #expect(wot.trust(forNostrPubkey: favAuthor.publicKeyHex) == .verified)
+    }
+
+    @Test
+    func blockedSecondaryFavoriteOrDistinctRouteVetoesPrimaryAndPreservesPrecedence() throws {
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
+        let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+        let wot = LocalWebOfTrustService(identityManager: identity, nostrPeerRouteStore: routeStore, favoritesService: favorites)
+        let (primaryNoise, secondaryNoise, routeNoise) = (Data(repeating: 0xD1, count: 32), Data(repeating: 0xD2, count: 32), Data(repeating: 0xD3, count: 32))
+        let (author, routeSibling) = (try NostrIdentity.generate(), try NostrIdentity.generate())
+
+        identity.setVerified(fingerprint: primaryNoise.sha256Fingerprint(), verified: true)
+        favorites.establishMutualFavorite(peerNoisePublicKey: primaryNoise, peerNostrPublicKey: author.npub, peerNickname: "primary")
+        favorites.addFavorite(peerNoisePublicKey: secondaryNoise, peerNostrPublicKey: author.npub, peerNickname: "secondary")
+        #expect(routeStore.upsert(noisePublicKey: routeNoise, nostrPubkey: author.npub, nickname: "route"))
+        #expect(favorites.noisePublicKey(forNostrPubkey: author.npub) == primaryNoise)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        identity.setBlocked(secondaryNoise.sha256Fingerprint(), isBlocked: true)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        identity.setBlocked(secondaryNoise.sha256Fingerprint(), isBlocked: false)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        identity.setBlocked(routeNoise.sha256Fingerprint(), isBlocked: true)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        identity.setBlocked(routeNoise.sha256Fingerprint(), isBlocked: false)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        favorites.addFavorite(peerNoisePublicKey: routeNoise, peerNostrPublicKey: routeSibling.npub, peerNickname: "route-sib")
+        wot.blockNostrAuthor(routeSibling.npub)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        wot.unblockNostrAuthor(routeSibling.npub)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+
+        favorites.removeFavorite(peerNoisePublicKey: primaryNoise)
+        favorites.updatePeerFavoritedUs(peerNoisePublicKey: secondaryNoise, favorited: true)
+        #expect(favorites.noisePublicKey(forNostrPubkey: author.npub) == secondaryNoise)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .none)
+        identity.setVerified(fingerprint: secondaryNoise.sha256Fingerprint(), verified: true)
+        #expect(wot.trust(forNostrPubkey: author.publicKeyHex) == .verified)
+    }
+
+    @Test
     func blossomImetaAuthUploadDownloadVerifiesSha256AndFailsClosedOnTor() async throws {
         // Build a tiny valid 4x4 PNG in memory
         let sampleImageData = try makeTinyPNGData()

@@ -507,6 +507,7 @@ final class CommandProcessor {
                     identityManager: identityManager
                 )
                 meshArchive?.purgeArchivedPublicMessages(from: peerID)
+                LocalWebOfTrustService.shared.invalidateBlockedState()
             }
             return .success(message: String(format: String(localized: "command.block.done", defaultValue: "blocked %@. you will no longer see their messages", comment: "Confirmation after blocking a mesh peer"), locale: .current, nickname))
         }
@@ -552,6 +553,7 @@ final class CommandProcessor {
                 ) {
                     identityManager.setBlocked(fingerprint, isBlocked: false)
                 }
+                LocalWebOfTrustService.shared.invalidateBlockedState()
             }
             return .success(message: String(format: String(localized: "command.unblock.done", defaultValue: "unblocked %@", comment: "Confirmation after unblocking a mesh peer"), locale: .current, nickname))
         }
@@ -1315,6 +1317,7 @@ extension ChatViewModel {
             messageRouter.cancelPendingFavoriteNotification(for: PeerID(publicKey: noiseKey))
         }
         _ = unifiedPeerService.setBlocked(peerID, blocked: true)
+        LocalWebOfTrustService.shared.invalidateBlockedState()
         (meshService as? MeshPublicArchiving)?.purgeArchivedPublicMessages(from: peerID)
         nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
         syncDirectNostrRoutes()
@@ -1332,6 +1335,7 @@ extension ChatViewModel {
         ) {
             identityManager.setBlocked(fingerprint, isBlocked: false)
         }
+        LocalWebOfTrustService.shared.invalidateBlockedState()
         syncDirectNostrRoutes()
         unifiedPeerService.refreshPeers()
         return true

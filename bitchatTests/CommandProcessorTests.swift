@@ -1579,7 +1579,7 @@ struct CommandProcessorTests {
 }
 
 @MainActor
-private final class MockCommandContextProvider: CommandContextProvider {
+final class MockCommandContextProvider: CommandContextProvider {
     var nickname: String
     var activeChannel: ChannelID = .mesh
     var selectedPrivateChatPeer: PeerID?
