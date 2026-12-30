@@ -1059,11 +1059,13 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// currently connected default DM relays and invokes `completion(true)`
     /// only after at least one relay explicitly accepts the gift wrap via
     /// NIP-01 `OK`. Used by `ChatGroupCoordinator`'s durable group outbox so
-    /// offline/disconnected sends stay queued until confirmed.
+    /// offline/disconnected sends stay queued until confirmed. `sentAt` is when
+    /// the user sent the message, so a late retry does not look like a new one.
     func sendGroupPacketConfirmed(
         _ payload: Data,
         toPubkeyHex recipientHex: String,
         stateKind: GroupStore.PendingKeyDelivery.Kind? = nil,
+        sentAt: Date = Date(),
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.fastGeneration()
@@ -1108,6 +1110,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 content: embedded,
                 recipientHex: normalized,
                 senderIdentity: senderIdentity,
+                rumorCreatedAt: sentAt,
                 expectedGeneration: generation,
                 completion: completion
             )

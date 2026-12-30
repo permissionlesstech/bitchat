@@ -20,7 +20,6 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitNostrCore
 import BitFoundation
 import BitLogger
 import CryptoKit
@@ -55,6 +54,7 @@ final class PushWakeupService {
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
         let ephemeralPubkeys: [String]
+        let favoritePubkeys: [String]
 
         init(
             nostrPrivateKey: Data,
@@ -64,7 +64,8 @@ final class PushWakeupService {
             peerIDs: [String: String],
             blockedPubkeys: [String],
             mutedPubkeys: [String],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            favoritePubkeys: [String] = []
         ) {
             self.nostrPrivateKey = nostrPrivateKey
             self.hideMessagePreviews = hideMessagePreviews
@@ -74,6 +75,7 @@ final class PushWakeupService {
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.favoritePubkeys = favoritePubkeys
         }
     }
 
@@ -121,7 +123,8 @@ final class PushWakeupService {
                     peerIDs: payload.peerIDs,
                     blockedPubkeys: payload.blockedPubkeys,
                     mutedPubkeys: payload.mutedPubkeys,
-                    ephemeralPubkeys: payload.ephemeralPubkeys
+                    ephemeralPubkeys: payload.ephemeralPubkeys,
+                    favoritePubkeys: payload.favoritePubkeys
                 )
             },
             now: @escaping @Sendable () -> Date
@@ -279,20 +282,25 @@ final class PushWakeupService {
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored private var wipeGeneration: UInt64 = 0
     @ObservationIgnored private var inFlightRegistrationGeneration: UInt64?
-    @ObservationIgnored nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
-    @ObservationIgnored nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
+    @ObservationIgnored private let notificationCenter: NotificationCenter?
+    @ObservationIgnored nonisolated(unsafe) private var extensionInputObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     @ObservationIgnored private var isFingerprintBlockedProvider: ((String) -> Bool)?
     @ObservationIgnored private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
     @ObservationIgnored private var isPeerEphemeralProvider: (@MainActor (PeerID) -> Bool)?
     @ObservationIgnored private var ephemeralPeerIDsProvider: (@MainActor () -> Set<PeerID>)?
+    /// Nostr keys that contacts proved to us directly, by their Noise key.
+    @ObservationIgnored private var contactRoutesProvider: (@MainActor () -> [Data: String])?
+    @ObservationIgnored private var contactRoutesObservation: ObservationToken?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
         defaults: UserDefaults = .standard,
-        dependencies: Dependencies = .live
+        dependencies: Dependencies = .live,
+        notificationCenter: NotificationCenter? = TestEnvironment.isRunningTests ? nil : .default
     ) {
         self.keychain = keychain
+        self.notificationCenter = notificationCenter
         self.defaults = defaults
         self.dependencies = dependencies
         self.hasDeviceToken = loadStoredDeviceTokenHex() != nil
@@ -304,21 +312,14 @@ final class PushWakeupService {
                 self.state = .awaitingToken
             }
         }
-        if !TestEnvironment.isRunningTests {
-            blockedUsersObserver = NotificationCenter.default.addObserver(
-                forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncExtensionBridgeIfAvailable()
-                }
-            }
-            mutedChatsObserver = NotificationCenter.default.addObserver(
-                forName: InboxMutedChats.didChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
+        // The extension works from a copy of these lists, so refresh it on a change.
+        let inputChanges: [Notification.Name] = [
+            SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            InboxMutedChats.didChangeNotification,
+            .favoriteStatusChanged
+        ]
+        extensionInputObservers = inputChanges.compactMap { name in
+            notificationCenter?.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.syncExtensionBridgeIfAvailable()
                 }
@@ -327,12 +328,7 @@ final class PushWakeupService {
     }
 
     deinit {
-        if let blockedUsersObserver {
-            NotificationCenter.default.removeObserver(blockedUsersObserver)
-        }
-        if let mutedChatsObserver {
-            NotificationCenter.default.removeObserver(mutedChatsObserver)
-        }
+        extensionInputObservers.forEach { notificationCenter?.removeObserver($0) }
     }
 
     // MARK: - Blinded Rotating Wake Tag
@@ -658,7 +654,8 @@ final class PushWakeupService {
         isFingerprintBlocked: @escaping (String) -> Bool,
         nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
         isPeerEphemeral: (@MainActor (PeerID) -> Bool)? = nil,
-        ephemeralPeerIDs: (@MainActor () -> Set<PeerID>)? = nil
+        ephemeralPeerIDs: (@MainActor () -> Set<PeerID>)? = nil,
+        contactRoutes: (@MainActor () -> [Data: String])? = nil
     ) {
         self.blockedNostrPubkeysProvider = blockedNostrPubkeys
         self.isFingerprintBlockedProvider = isFingerprintBlocked
@@ -668,6 +665,14 @@ final class PushWakeupService {
         }
         if let ephemeralPeerIDs {
             self.ephemeralPeerIDsProvider = ephemeralPeerIDs
+        }
+        if let contactRoutes {
+            self.contactRoutesProvider = contactRoutes
+            contactRoutesObservation = ObservationToken.observe {
+                _ = contactRoutes()
+            } onChange: { [weak self] in
+                self?.syncExtensionBridgeIfAvailable()
+            }
         }
         syncExtensionBridgeIfAvailable()
     }
@@ -694,20 +699,16 @@ final class PushWakeupService {
         let mutedKeys = InboxMutedChats.mutedKeys(in: defaults)
         var mutedPubkeys = Set<String>()
         var ephemeralPubkeys = Set<String>()
+        var favoritePubkeys = Set<String>()
 
+        // A contact starred over Bluetooth can have a proven Nostr key that the
+        // favorite entry does not name.
+        let contactRoutes = contactRoutesProvider?() ?? [:]
         for fav in dependencies.favorites().values {
-            guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
-            let hex: String?
-            if rawNostr.hasPrefix("npub1"),
-               let (hrp, data) = try? Bech32.decode(rawNostr),
-               hrp == "npub", data.count == 32 {
-                hex = data.hexEncodedString().lowercased()
-            } else if rawNostr.count == 64 {
-                hex = rawNostr.lowercased()
-            } else {
-                hex = nil
-            }
-            if let hex {
+            let nostrKeys = Set([fav.peerNostrPublicKey, contactRoutes[fav.peerNoisePublicKey]].compactMap {
+                FavoritesPersistenceService.nostrPubkeyHex(from: $0)
+            })
+            for hex in nostrKeys {
                 let fp = fav.peerNoisePublicKey.sha256Fingerprint()
                 let fullID = PeerID(hexData: fav.peerNoisePublicKey).id
                 let shortID = PeerID(publicKey: fav.peerNoisePublicKey).id
@@ -715,6 +716,9 @@ final class PushWakeupService {
                     names[hex] = fav.peerNickname
                 }
                 peerIDs[hex] = fullID
+                if fav.isFavorite {
+                    favoritePubkeys.insert(hex)
+                }
                 if isFingerprintBlockedProvider?(fp) == true {
                     blockedPubkeys.insert(hex)
                 }
@@ -801,7 +805,8 @@ final class PushWakeupService {
                 peerIDs: peerIDs,
                 blockedPubkeys: Array(blockedPubkeys),
                 mutedPubkeys: Array(mutedPubkeys),
-                ephemeralPubkeys: Array(ephemeralPubkeys)
+                ephemeralPubkeys: Array(ephemeralPubkeys),
+                favoritePubkeys: Array(favoritePubkeys)
             )
         )
     }

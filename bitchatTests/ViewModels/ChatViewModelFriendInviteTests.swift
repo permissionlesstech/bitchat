@@ -175,7 +175,7 @@ struct ChatViewModelFriendInviteTests {
             vm.sendGroupKeyUpdateViaNostr(Data([0x01, 0x02]), toPubkeyHex: remoteNostr.publicKeyHex)
             vm.sendGroupMessageViaNostr(Data([0x03, 0x04]), toPubkeyHex: remoteNostr.publicKeyHex)
             var confirmedMsgOutcome: Bool?
-            vm.sendGroupMessageViaNostrConfirmed(Data([0x05]), toPubkeyHex: remoteNostr.publicKeyHex) {
+            vm.sendGroupMessageViaNostrConfirmed(Data([0x05]), toPubkeyHex: remoteNostr.publicKeyHex, sentAt: Date()) {
                 confirmedMsgOutcome = $0
             }
             var confirmedStateOutcome: Bool?
@@ -240,7 +240,7 @@ struct ChatViewModelFriendInviteTests {
             #expect(inviterVM.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: transport.noiseStaticPublicKeyData()) == localNostr.publicKeyHex)
 
             var unlockedMsgOutcome: Bool?
-            vm.sendGroupMessageViaNostrConfirmed(Data([0x07]), toPubkeyHex: remoteNostr.publicKeyHex) {
+            vm.sendGroupMessageViaNostrConfirmed(Data([0x07]), toPubkeyHex: remoteNostr.publicKeyHex, sentAt: Date()) {
                 unlockedMsgOutcome = $0
             }
             #expect(await TestHelpers.waitUntil({ confirmedSends == 1 && unlockedMsgOutcome == true }, timeout: TestConstants.settleTimeout))

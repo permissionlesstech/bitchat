@@ -145,6 +145,9 @@ final class AppRuntime {
             { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] },
             { [weak chatVMForPush] peerID in
                 chatVMForPush?.encryptedHistoryStore.timer(for: peerID) == .ephemeral
+            },
+            { [weak chatVMForPush] in
+                chatVMForPush?.nostrPeerRouteStore.routes.mapValues(\.nostrPubkeyHex) ?? [:]
             }
         )
         let chatVMForPublicModel = self.chatViewModel

@@ -48,23 +48,27 @@ enum NotificationServiceProcessor {
         var blockedPubkeys: [String]
         var mutedPubkeys: [String]
         var ephemeralPubkeys: [String]
+        /// Senders the user starred: only their pushes may break through Focus.
+        var favoritePubkeys: [String]
 
         init(
             peerNames: [String: String] = [:],
             peerIDs: [String: String] = [:],
             blockedPubkeys: [String] = [],
             mutedPubkeys: [String] = [],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            favoritePubkeys: [String] = []
         ) {
             self.peerNames = peerNames
             self.peerIDs = peerIDs
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.favoritePubkeys = favoritePubkeys
         }
 
         enum CodingKeys: String, CodingKey {
-            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys
+            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys, favoritePubkeys
         }
 
         init(from decoder: Decoder) throws {
@@ -74,6 +78,7 @@ enum NotificationServiceProcessor {
             blockedPubkeys = try c.decodeIfPresent([String].self, forKey: .blockedPubkeys) ?? []
             mutedPubkeys = try c.decodeIfPresent([String].self, forKey: .mutedPubkeys) ?? []
             ephemeralPubkeys = try c.decodeIfPresent([String].self, forKey: .ephemeralPubkeys) ?? []
+            favoritePubkeys = try c.decodeIfPresent([String].self, forKey: .favoritePubkeys) ?? []
         }
     }
 
@@ -84,6 +89,9 @@ enum NotificationServiceProcessor {
     static let maxCiphertextBytes = 87_472
     static let maxPlaintextBytes = 16 * 1024
     static let maxRumorLookbackSeconds = 86_400
+    /// A push for an older message is a catch-up after the phone was offline, so
+    /// it does not break through Focus.
+    private static let maxTimeSensitiveMessageAgeSeconds: TimeInterval = 300
     static let maxRumorClockSkewSeconds = 900
     static let maxEventTags = 64
     static let maxEventTagValues = 16
@@ -155,6 +163,7 @@ enum NotificationServiceProcessor {
         let isBitChatEmbedded: Bool
         let isLegacyV2: Bool
         let isGroupMessage: Bool
+        let isGroupInvite: Bool
 
         init(
             recipientPubkeyHex: String,
@@ -167,7 +176,8 @@ enum NotificationServiceProcessor {
             isSilentControl: Bool,
             isBitChatEmbedded: Bool = false,
             isLegacyV2: Bool = false,
-            isGroupMessage: Bool = false
+            isGroupMessage: Bool = false,
+            isGroupInvite: Bool = false
         ) {
             self.recipientPubkeyHex = recipientPubkeyHex
             self.senderPubkeyHex = senderPubkeyHex
@@ -180,6 +190,7 @@ enum NotificationServiceProcessor {
             self.isBitChatEmbedded = isBitChatEmbedded
             self.isLegacyV2 = isLegacyV2
             self.isGroupMessage = isGroupMessage
+            self.isGroupInvite = isGroupInvite
         }
     }
 
@@ -628,6 +639,15 @@ enum NotificationServiceProcessor {
             hidePreviews = true
             commitMetadata = initialMetadata
             handoffIDToAttach = nil
+        }
+
+        // The gateway marks every push time-sensitive because it cannot tell who
+        // sent it. Keep that only for a recent message from a starred sender, so a
+        // stranger's message or a group invitation does not break through Focus.
+        let isFromFavorite = commitMetadata.favoritePubkeys.contains { $0.lowercased() == senderHex }
+        let oldestSentAt = now.timeIntervalSince1970 - maxTimeSensitiveMessageAgeSeconds
+        if !isFromFavorite || decrypted.isGroupInvite || TimeInterval(decrypted.createdAt ?? 0) < oldestSentAt {
+            mutable.interruptionLevel = .active
         }
 
         var updatedInfo = sanitizedInfo
