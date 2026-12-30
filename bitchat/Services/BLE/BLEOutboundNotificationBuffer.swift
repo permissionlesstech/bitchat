@@ -143,6 +143,28 @@ struct BLEOutboundNotificationBuffer<Target> {
         return sent
     }
 
+    /// Gives Bluetooth what waits here: the queue, then the overflow backlog
+    /// as the queue makes room for it, until `send` refuses a notification.
+    /// Returns the number of notifications `send` took.
+    @discardableResult
+    mutating func drainPromotingOverflow(
+        capCount: Int,
+        now: Date = Date(),
+        while send: (BLEPendingNotification<Target>) -> Bool
+    ) -> Int {
+        var totalSent = 0
+        while true {
+            promoteOverflow(capCount: capCount, now: now)
+            let sentCount = drain(while: send)
+            totalSent &+= sentCount
+            if sentCount == 0 || overflowCount == 0 {
+                break
+            }
+        }
+        promoteOverflow(capCount: capCount, now: now)
+        return totalSent
+    }
+
     mutating func takeAll() -> [BLEPendingNotification<Target>] {
         guard !isEmpty else { return [] }
         let pending = head == 0 ? notifications : Array(notifications[head...])

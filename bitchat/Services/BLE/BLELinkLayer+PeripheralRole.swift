@@ -287,28 +287,17 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
                   let characteristic = self.characteristic,
                   !self.pendingNotifications.isEmpty else { return }
 
-            var totalSent = 0
-            while true {
-                _ = self.pendingNotifications.promoteOverflow(
-                    capCount: TransportConfig.blePendingNotificationsCapCount
-                )
-                // The buffer drops a notification whose condition no longer
-                // holds before it offers the notification here.
-                let sentCount = self.pendingNotifications.drain { notification in
-                    self.peripheralManager?.updateValue(
-                        notification.data,
-                        for: characteristic,
-                        onSubscribedCentrals: notification.targets
-                    ) ?? false
-                }
-                totalSent += sentCount
-                if sentCount == 0 || self.pendingNotifications.overflowCount == 0 {
-                    break
-                }
-            }
-            _ = self.pendingNotifications.promoteOverflow(
+            // The buffer drops a notification whose condition no longer
+            // holds before it offers the notification here.
+            let totalSent = self.pendingNotifications.drainPromotingOverflow(
                 capCount: TransportConfig.blePendingNotificationsCapCount
-            )
+            ) { notification in
+                self.peripheralManager?.updateValue(
+                    notification.data,
+                    for: characteristic,
+                    onSubscribedCentrals: notification.targets
+                ) ?? false
+            }
 
             if !self.pendingNotifications.isEmpty {
                 self.logBackpressureSampled("⚠️ Notification queue still full after \(totalSent) sent, \(self.pendingNotifications.count) pending, \(self.pendingNotifications.overflowCount) overflow")

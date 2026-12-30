@@ -509,7 +509,9 @@ struct VouchSendingPrivacyTests {
                         return true
                     }
                 case .notificationsToACentral:
-                    linkLayer.pendingNotifications.drain { notification in
+                    linkLayer.pendingNotifications.drainPromotingOverflow(
+                        capCount: TransportConfig.blePendingNotificationsCapCount
+                    ) { notification in
                         guard taken.count < limit else { return false }
                         taken.append(notification.data)
                         return true
