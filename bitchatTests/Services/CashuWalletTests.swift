@@ -538,7 +538,7 @@ struct CashuWalletTests {
 
         mint.dropNextSwapResponse = true
         await store.syncPendingWithMints()
-        let restarted = CashuWalletStore(keychain: store.keychain, fileStore: store.fileStore, mintClient: mint)
+        let restarted = CashuWalletStore.makeForTesting(keychain: store.keychain, fileStore: store.fileStore, mintClient: mint)
         let intent = try #require(restarted.pendingSwaps.first)
         let cached = restarted.cachedKeysets[intent.mintURL]?[mint.keysetID]
         #expect(cached?[16] != nil && cached?[8] != nil)
@@ -1424,7 +1424,7 @@ struct CashuWalletTests {
         #expect(store.proofs.filter { $0.status == .pendingClaim }.count == 2)
         #expect(await mint.requests.count == 3)
 
-        let restarted = CashuWalletStore(keychain: store.keychain, fileStore: store.fileStore, mintClient: client)
+        let restarted = CashuWalletStore.makeForTesting(keychain: store.keychain, fileStore: store.fileStore, mintClient: client)
         #expect(restarted.cachedKeysets[mintURL]?[eight.id] == nil)
         await mint.setMislabelledKeys(false)
         await restarted.syncPendingWithMints()

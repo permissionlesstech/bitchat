@@ -372,7 +372,7 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
                 throw CashuMintError.invalidResponse
             }
             // Keep existing full-coverage decoding. Only a complete response can authorize a subset.
-            let complete = fee >= 0 && result.count == entry.keys.count
+            let complete = fee >= 0 && committedKeys.count == entry.keys.count
             return CashuMintKeys(keys: result, verifiedV2: complete ? (normalizedID, unit, fee) : nil)
         }
         throw CashuMintError.invalidResponse

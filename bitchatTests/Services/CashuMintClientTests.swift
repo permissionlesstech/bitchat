@@ -213,7 +213,14 @@ struct CashuMintClientTests {
                 return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
             }
             let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: keyset.id)
-            #expect(keys == usableKeys)
+            #expect(keys.keys == usableKeys)
+            if keyset.id.hasPrefix("01") {
+                #expect(keys.verifiedV2?.id == keyset.id)
+                #expect(keys.verifiedV2?.unit == "sat")
+                #expect(keys.verifiedV2?.inputFeePPK == 0)
+            } else {
+                #expect(keys.verifiedV2 == nil)
+            }
 
             // The ID commits to all 64 keys, so an answer without the 2^63 key is refused.
             let truncatedClient = makeClient { req in
