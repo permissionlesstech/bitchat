@@ -447,8 +447,7 @@ final class ChatPeerIdentityCoordinator {
         updatePrivateChatPeerIfNeeded()
     }
 
-    func handleFavoriteStatusChanged(_ notification: Notification) {
-        _ = notification
+    func handleFavoriteStatusChanged() {
         Task { @MainActor [weak self] in
             self?.updatePrivateChatPeerIfNeeded()
         }

@@ -19,6 +19,7 @@ final class MessageRouter {
     private let courierDirectory: CourierDirectory
     private let outboxStore: MessageOutboxStore?
     private let connectedTransportFailoverDelaySeconds: TimeInterval
+    private let nostrCourierFallbackDelaySeconds: TimeInterval
 
     /// Invoked whenever a retained private message is dropped without a
     /// delivery ack (attempt cap, TTL expiry, or per-peer overflow eviction)
@@ -52,6 +53,10 @@ final class MessageRouter {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void)?
 
+    /// Cancels a bridge deposit that no relay has received yet. Returns `false`
+    /// when it is too late for that; the deposit's completion then follows.
+    var cancelQueuedBridgeDeposit: ((_ messageID: String, _ recipientNoiseKey: Data) -> Bool)?
+
     /// Re-attempts courier deposits (both internet bridge drops and already-connected
     /// physical BLE couriers) for retained messages whose recipient no transport can
     /// promptly reach anymore. Covers sends that raced the BLE reachability
@@ -73,7 +78,8 @@ final class MessageRouter {
             for message in queue
             where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds
                 && PrivateMessagePacket.contentFitsOnWire(message.content)
-                && !routes.isAcceptedByCurrentNostrRoute(message, for: peerID) {
+                && !routes.isAcceptedByCurrentNostrRoute(message, for: peerID)
+                && !shouldDeferCourierFallback(for: message, peerID: peerID, now: currentDate) {
                 if attemptCourierDeposit(messageID: message.messageID, for: peerID, persist: false) {
                     depositedAny = true
                 }
@@ -114,6 +120,9 @@ final class MessageRouter {
         get { favorites.isRecipientBlocked }
         set { favorites.isRecipientBlocked = newValue }
     }
+    /// Returns `true` when the user blocked this peer. A queued DM must then
+    /// not be sent, just as the composer refuses a new one.
+    var isRecipientBlocked: (@MainActor (PeerID) -> Bool)?
     /// Returns `true` when Nostr DM delivery and retries are currently allowed
     /// by app/privacy activation and panic-recovery state.
     var isNostrDeliveryAllowed: (@MainActor () -> Bool)? {
@@ -123,6 +132,11 @@ final class MessageRouter {
     /// Per-conversation persistence predicate. When `false` (e.g., `.ephemeral`
     /// RAM-only chat), queued messages stay in RAM and are excluded from disk persistence.
     var shouldPersistOutboxForPeer: (@MainActor (PeerID) -> Bool)?
+    /// Queued messages that a save has once found under a RAM-only chat. They
+    /// stay out of the file for as long as they are queued, because a chat
+    /// that moves to another peer ID takes its timer along and leaves its
+    /// queue here under the old one.
+    private var memoryOnlyMessages: Set<PeerMessageKey> = []
 
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
@@ -138,13 +152,19 @@ final class MessageRouter {
     // Redundant couriers improve delivery odds; receivers dedup by message ID.
     private static let maxCouriersPerMessage = 3
     static let defaultConnectedTransportFailoverDelaySeconds: TimeInterval = 4.0
+    /// Grace window while Nostr DM relays are waking up/reconnecting (e.g. on
+    /// foreground resume behind Tor) before handing a Nostr-routable DM to
+    /// nearby physical BLE couriers. Truly offline devices (`isNostrDeliveryAllowed
+    /// == false`) skip this delay and fall back to physical couriers immediately.
+    static let defaultNostrCourierFallbackDelaySeconds: TimeInterval = 60.0
 
     init(
         transports: [Transport],
         now: @escaping () -> Date = Date.init,
         courierDirectory: CourierDirectory? = nil,
         outboxStore: MessageOutboxStore? = nil,
-        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds
+        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds,
+        nostrCourierFallbackDelaySeconds: TimeInterval = MessageRouter.defaultNostrCourierFallbackDelaySeconds
     ) {
         let routes = MessageRoutes(transports: transports)
         self.routes = routes
@@ -153,6 +173,7 @@ final class MessageRouter {
         self.courierDirectory = courierDirectory ?? .favoritesBacked()
         self.outboxStore = outboxStore
         self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
+        self.nostrCourierFallbackDelaySeconds = max(0, nostrCourierFallbackDelaySeconds)
         self.outbox = PrivateMessageOutbox(outboxStore?.load() ?? [:])
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
@@ -165,7 +186,7 @@ final class MessageRouter {
             queue: .main
         ) { [weak self] note in
             guard let self = self else { return }
-            if let data = note.userInfo?["peerPublicKey"] as? Data {
+            if let data = FavoritesPersistenceService.peerPublicKey(from: note) {
                 let peerID = PeerID(publicKey: data)
                 Task { @MainActor in
                     self.flushOutbox(for: peerID)
@@ -177,7 +198,10 @@ final class MessageRouter {
     deinit {
         bridgeSweepTask?.cancel()
         nostrRetryTask?.cancel()
-        for attempt in attempts.values { attempt.failover?.cancel() }
+        for attempt in attempts.values {
+            attempt.failover?.cancel()
+            attempt.nostrCourierFallback?.cancel()
+        }
         if let favoritesObserver {
             NotificationCenter.default.removeObserver(favoritesObserver)
         }
@@ -248,17 +272,23 @@ final class MessageRouter {
 
         if let transport = routes.reachableTransport(for: peerID, content: content) {
             // Reachable without prompt delivery means the send only joins a
-            // transport queue (or drops while offline, e.g. Nostr with relays
-            // down). Keep `sendAttempts = 0` so offline sends never burn the
-            // retry budget before relays reconnect, hand off to the transport
-            // (so Tor-warmup queues still work), and deposit a sealed copy
-            // with couriers in parallel.
+            // transport queue (or waits for Nostr/Tor relays to reconnect).
+            // Keep `sendAttempts = 0` so offline sends never burn the retry
+            // budget before relays reconnect, and hand off to the transport.
+            // When the peer has an allowed Nostr route, defer physical BLE
+            // courier fallback for `nostrCourierFallbackDelaySeconds` so a
+            // brief foreground relay wakeup stays in `.sending` ("Queued for
+            // Nostr relay") instead of flashing "Carried by a friend".
             var unsent = message
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
             SecureLogger.info("Routing PM via \(type(of: transport)) (reachable, not prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             transmit(message, for: peerID, using: transport, to: peerID)
-            attemptCourierDeposit(messageID: messageID, for: peerID)
+            if shouldDeferCourierFallback(for: unsent, peerID: peerID, now: unsent.timestamp) {
+                scheduleNostrCourierFallbackIfNeeded(messageID: messageID, for: peerID)
+            } else {
+                attemptCourierDeposit(messageID: messageID, for: peerID)
+            }
         } else {
             var unsent = message
             unsent.sendAttempts = 0
@@ -334,6 +364,7 @@ final class MessageRouter {
                 for message in queue {
                     guard PrivateMessagePacket.contentFitsOnWire(message.content),
                           !routes.isAcceptedByCurrentNostrRoute(message, for: recipient),
+                          !shouldDeferCourierFallback(for: message, peerID: recipient, now: currentDate),
                           message.depositedCourierKeys.count < Self.maxCouriersPerMessage,
                           !message.depositedCourierKeys.contains(courierKey),
                           currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds else { continue }
@@ -352,17 +383,64 @@ final class MessageRouter {
         }
     }
 
+    private func shouldDeferCourierFallback(
+        for message: QueuedMessage,
+        peerID: PeerID,
+        now currentDate: Date
+    ) -> Bool {
+        guard nostrCourierFallbackDelaySeconds > 0,
+              routes.hasAllowedNostrRoute(for: peerID, content: message.content) else {
+            return false
+        }
+        return currentDate.timeIntervalSince(message.timestamp) < nostrCourierFallbackDelaySeconds
+    }
+
+    /// Arms a delayed physical BLE courier fallback for a Nostr-routable DM
+    /// sent while DM relays are still reconnecting. Cancelled as soon as Nostr
+    /// accepts the message (NIP-01 `OK`), direct delivery succeeds, or the
+    /// message is cleared; fires only if relays stay down past the grace window
+    /// (e.g. captive portal / blocked internet).
+    private func scheduleNostrCourierFallbackIfNeeded(messageID: String, for peerID: PeerID) {
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        attempts[key]?.cancelNostrCourierFallback()
+        guard nostrCourierFallbackDelaySeconds > 0,
+              let entry = outbox.message(messageID, for: peerID),
+              PrivateMessagePacket.contentFitsOnWire(entry.content),
+              courierDirectory.noiseKey(peerID) != nil,
+              routes.transports.contains(where: { $0 is MeshCourierTransporting }) else {
+            return
+        }
+        let delayNs = UInt64(nostrCourierFallbackDelaySeconds * 1_000_000_000)
+        attempts[key, default: .init()].nostrCourierFallback = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self else { return }
+            self.attempts[key]?.nostrCourierFallback = nil
+            guard let current = self.outbox.message(messageID, for: peerID),
+                  self.routes.promptTransport(for: peerID, content: current.content) == nil,
+                  !self.routes.isAcceptedByCurrentNostrRoute(current, for: peerID) else {
+                return
+            }
+            _ = self.attemptCourierDeposit(messageID: messageID, for: peerID)
+        }
+    }
+
     private func requestBridgeCourierDeposit(
         _ message: QueuedMessage,
         for peerID: PeerID,
         recipientKey: Data
     ) {
         guard routes.isNostrDeliveryAllowed?() ?? true else { return }
+        // Kind-1401 bridge drops target the exact same default DM relays as
+        // direct NIP-17 DMs. When the peer already has an allowed direct Nostr
+        // route, direct NIP-17 delivery supersedes a redundant bridge drop.
+        guard !routes.hasAllowedNostrRoute(for: peerID, content: message.content) else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
-              let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }
+              let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit(to: recipientKey) else { return }
         bridgeCourierDeposit(message.content, message.messageID, recipientKey) { [weak self] succeeded in
             guard let self, self.attempts[inFlightKey]?.finishBridgeDeposit(token) == true else { return }
+            // The user may have blocked the peer while the relay answer was open.
+            defer { self.dropMessagesToBlockedPeers() }
             // A direct delivery may have cleared the outbox while the relay
             // confirmation was in flight; do not regress its UI state.
             // A relay-accepted drop traveled over the internet, not with a
@@ -447,10 +525,23 @@ final class MessageRouter {
         }
     }
 
-    /// Retire the timers and callbacks for exactly one peer's message.
+    /// Retire the timers, callbacks and queued bridge copy for exactly one
+    /// peer's message.
     private func retireAttempts(_ messageID: String, for peerID: PeerID) {
         let key = PeerMessageKey(peerID: peerID, messageID: messageID)
-        attempts.removeValue(forKey: key)?.failover?.cancel()
+        _ = cancelQueuedBridgeCopy(key)
+        if var attempt = attempts.removeValue(forKey: key) {
+            attempt.cancelTimers()
+        }
+    }
+
+    /// Returns `false` when a relay already has the bridge copy and its answer
+    /// is still open.
+    private func cancelQueuedBridgeCopy(_ key: PeerMessageKey) -> Bool {
+        guard let recipientKey = attempts[key]?.bridgeRecipientKey else { return true }
+        guard cancelQueuedBridgeDeposit?(key.messageID, recipientKey) == true else { return false }
+        attempts[key]?.cancelBridgeDeposit()
+        return true
     }
 
     private func clearRetainedMessage(_ messageID: String, for peerIDs: Set<PeerID>?) -> Bool {
@@ -511,18 +602,51 @@ final class MessageRouter {
         }
     }
 
+    /// Removes every queued DM to a blocked peer, so a later unblock does not
+    /// send it. A DM that waits for a relay `OK` stays until the answer,
+    /// because only the answer tells if the relay published it.
+    func dropMessagesToBlockedPeers() {
+        guard let isRecipientBlocked else { return }
+        for (peerID, queue) in outbox.snapshot where isRecipientBlocked(peerID) {
+            let dropped = queue.filter { message in
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                return cancelQueuedBridgeCopy(key) && attempts[key]?.isPublishing != true
+            }
+            markDelivered(dropped.map(\.messageID), for: [peerID])
+            finishDrops(dropped.map { (peerID, $0) })
+        }
+    }
+
     func refreshOutboxPersistence() {
         persistOutbox()
     }
 
     private func persistOutbox() {
         guard let outboxStore else { return }
-        if let predicate = shouldPersistOutboxForPeer {
-            let filtered = outbox.snapshot.filter { peerID, _ in predicate(peerID) }
-            outboxStore.save(filtered)
-        } else {
+        guard let predicate = shouldPersistOutboxForPeer else {
             outboxStore.save(outbox.snapshot)
+            return
         }
+        var persisted: MessageOutboxStore.Snapshot = [:]
+        var heldInMemory = Set<PeerMessageKey>()
+        for (peerID, queue) in outbox.snapshot {
+            let chatPersists = predicate(peerID)
+            var kept: [QueuedMessage] = []
+            for message in queue {
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                if chatPersists && !memoryOnlyMessages.contains(key) {
+                    kept.append(message)
+                } else {
+                    heldInMemory.insert(key)
+                }
+            }
+            if !kept.isEmpty {
+                persisted[peerID] = kept
+            }
+        }
+        // Rebuilt on every save, so it forgets messages that left the queue.
+        memoryOnlyMessages = heldInMemory
+        outboxStore.save(persisted)
     }
 
     /// A cold BLE restoration can launch before protected files are readable.
@@ -542,7 +666,10 @@ final class MessageRouter {
     func wipeOutbox() {
         nostrRetryTask?.cancel()
         nostrRetryTask = nil
-        for attempt in attempts.values { attempt.failover?.cancel() }
+        for attempt in attempts.values {
+            attempt.failover?.cancel()
+            attempt.nostrCourierFallback?.cancel()
+        }
         attempts.removeAll()
         for (peerID, queue) in outbox.snapshot {
             for message in queue {
@@ -550,6 +677,7 @@ final class MessageRouter {
             }
         }
         outbox = PrivateMessageOutbox()
+        memoryOnlyMessages.removeAll()
         favorites.removeAll()
         outboxStore?.wipe()
     }
@@ -565,6 +693,23 @@ final class MessageRouter {
     /// A false result means it was dropped (no route) and must NOT be recorded
     /// as sent, or the sender's message would stay unread forever — the receipt
     /// is retried on the next read scan (chat open / foreground / reconnect).
+    /// Routes a `DELIVERED` ACK over the best available receipt transport
+    /// (directly connected secure BLE first, then live Nostr, then multi-hop
+    /// mesh). Returns `true` when handed to a live transport; `false` when no
+    /// route can deliver the ACK right now.
+    @discardableResult
+    func sendDeliveryAck(for messageID: String, to peerID: PeerID) -> Bool {
+        let transport = routes.receiptTransport(for: peerID)
+        if let transport {
+            SecureLogger.debug("Routing DELIVERED ack via \(type(of: transport)) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
+            transport.sendDeliveryAck(for: messageID, to: peerID)
+            return true
+        } else if !routes.transports.isEmpty {
+            SecureLogger.debug("No reachable transport for DELIVERED ack to \(peerID.id.prefix(8))…", category: .routing)
+        }
+        return false
+    }
+
     @discardableResult
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
         let transport = routes.receiptTransport(for: peerID)
@@ -644,12 +789,15 @@ final class MessageRouter {
         guard let token = attempts[key, default: .init()].beginRelayPublish() else { return }
         nostr.sendPrivateMessageConfirmed(message.content, to: sendPeerID, messageID: message.messageID, timestamp: retained.timestamp) { [weak self] accepted, receiptNpub in
             guard let self, self.attempts[key]?.finishRelayPublish(token, accepted: accepted) == true else { return }
+            // The user may have blocked the peer while the relay answer was open.
+            defer { self.dropMessagesToBlockedPeers() }
             guard accepted else {
                 if nostr.hasConnectedDMRelay {
                     self.scheduleNostrRetryIfNeeded()
                 }
                 return
             }
+            self.attempts[key]?.cancelNostrCourierFallback()
             if let receiptNpub {
                 guard self.outbox.update(message.messageID, for: peerID, {
                     $0.acceptedNostrRecipientNpub = receiptNpub
@@ -766,6 +914,8 @@ final class MessageRouter {
             )
             transmit(message, for: peerID, using: transport, to: sendPeerID)
             if transport.confirmsPrivateSendImmediately(to: sendPeerID) {
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                attempts[key]?.cancelNostrCourierFallback()
                 onMessageSent?(message.messageID, peerID)
             }
             if outbox.message(message.messageID, for: peerID) != nil {
@@ -857,6 +1007,9 @@ final class MessageRouter {
         // iteration order; never use it to recreate removed messages.
         guard outbox.message(message.messageID, for: peerID) != nil else { return false }
 
+        // Only a DM with an open relay answer can still be here after a block.
+        guard isRecipientBlocked?(peerID) != true else { return false }
+
         // Skip expired messages (TTL exceeded)
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: false) {
             return true
@@ -873,6 +1026,8 @@ final class MessageRouter {
             SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             transmit(message, for: peerID, using: transport, to: sendPeerID)
             if transport.confirmsPrivateSendImmediately(to: sendPeerID) {
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                attempts[key]?.cancelNostrCourierFallback()
                 onMessageSent?(message.messageID, peerID)
             }
             scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
@@ -909,6 +1064,8 @@ final class MessageRouter {
         // Nostr-only sends advance `.sending` → `.sent` when NIP-01 `OK` arrives
         // from the relay.
         if transport.confirmsPrivateSendImmediately(to: sendPeerID) {
+            let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+            attempts[key]?.cancelNostrCourierFallback()
             onMessageSent?(message.messageID, peerID)
         }
         scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
@@ -1055,6 +1212,8 @@ final class MessageRouter {
     }
 
     func flushAllOutbox() {
+        // DMs loaded from disk can be older than the block.
+        dropMessagesToBlockedPeers()
         favorites.flush()
         var anyChanged = false
         var visited = Set<PeerID>()
