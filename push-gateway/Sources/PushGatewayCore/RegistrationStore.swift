@@ -417,8 +417,12 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    /// Removes the registration of `token` for `pubkeyHex` and returns true if there was one.
+    /// Finding it and removing it are one step, so of several callers for one registration
+    /// only one gets true. With `onlyIfHeld` a pair this machine does not hold is left as
+    /// it is; otherwise its tombstone is written or renewed.
     @discardableResult
-    public func unregister(pubkeyHex: String, token: String, now: Date? = nil) -> Bool {
+    public func unregister(pubkeyHex: String, token: String, onlyIfHeld: Bool = false, now: Date? = nil) -> Bool {
         let key = pubkeyHex.lowercased()
         let current = now ?? clock()
         return lock.withLock {
@@ -461,6 +465,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 persistLocked()
                 return true
             }
+            guard !onlyIfHeld else { return false }
 
             if let existingTombstone = tombstones[pairKey] {
                 if current > existingTombstone {

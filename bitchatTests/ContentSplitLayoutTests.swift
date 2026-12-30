@@ -183,6 +183,90 @@ final class ContentSplitLayoutTests: XCTestCase {
         XCTAssertEqual(layout.leadingWidth + layout.gapWidth + layout.trailingWidth, 1600, accuracy: 0.01)
     }
 
+    func test_iPadPortraitSmallAndMediumStaySingleColumnWhile13InchSplits() throws {
+        // Portrait iPad mini (744pt), iPad Air / A16 (820pt), and 11" iPad Pro
+        // (834pt) stay single-column so neither pane shrinks narrower than an
+        // iPhone or crushes top-bar controls.
+        for width: CGFloat in [744, 820, 834] {
+            XCTAssertNil(ContentSplitLayout.resolve(
+                isRegularWidth: true,
+                width: width,
+                height: 1194,
+                leadingInset: 0,
+                trailingInset: 0,
+                isPad: true,
+                division: nil
+            ))
+        }
+
+        // 13" iPad Pro portrait (1024x1366) splits cleanly with spacious columns.
+        let thirteenInch = try XCTUnwrap(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 1024,
+            height: 1366,
+            leadingInset: 0,
+            trailingInset: 0,
+            isPad: true,
+            division: nil
+        ))
+        XCTAssertEqual(thirteenInch.gapWidth, ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+        XCTAssertEqual(thirteenInch.leadingWidth, ContentSplitLayout.minimumPadLeadingWidth, accuracy: 0.01)
+        XCTAssertEqual(thirteenInch.trailingWidth, 1024 - ContentSplitLayout.minimumPadLeadingWidth - ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+    }
+
+    func test_iPadLandscapeRegularWidthCapsLeadingColumnWithoutHingeGap() throws {
+        // iPad mini landscape (1133x744): 40% leading = 453pt with 12pt gap.
+        let mini = try XCTUnwrap(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 1133,
+            height: 744,
+            leadingInset: 0,
+            trailingInset: 0,
+            isPad: true,
+            division: nil
+        ))
+        XCTAssertEqual(mini.gapWidth, ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+        XCTAssertEqual(mini.leadingWidth, 453, accuracy: 0.01)
+        XCTAssertEqual(mini.trailingWidth, 1133 - 453 - ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+
+        // 13" iPad Pro landscape (1366x1024) caps leading at maximumPadLeadingWidth (460pt).
+        let pro13 = try XCTUnwrap(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 1366,
+            height: 1024,
+            leadingInset: 0,
+            trailingInset: 0,
+            isPad: true,
+            division: nil
+        ))
+        XCTAssertEqual(pro13.gapWidth, ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+        XCTAssertEqual(pro13.leadingWidth, ContentSplitLayout.maximumPadLeadingWidth, accuracy: 0.01)
+        XCTAssertEqual(pro13.trailingWidth, 1366 - ContentSplitLayout.maximumPadLeadingWidth - ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
+    }
+
+    func test_iPadCompactSlideOverAndNarrowSplitViewCollapseToSingleColumn() {
+        // Slide Over (compact width) never splits.
+        XCTAssertNil(ContentSplitLayout.resolve(
+            isRegularWidth: false,
+            width: 320,
+            height: 1024,
+            leadingInset: 0,
+            trailingInset: 0,
+            isPad: true,
+            division: nil
+        ))
+        // Narrow Split View below minimumPadSplitWidth (900pt) collapses.
+        XCTAssertNil(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 678,
+            height: 1024,
+            leadingInset: 0,
+            trailingInset: 0,
+            isPad: true,
+            division: nil
+        ))
+    }
+
     #if os(iOS)
     func test_verticalRailResolvesDuoTrailingColumnMetrics() throws {
         // Folded Duo outer display (466x678): 382pt safe content + 84pt trailing bar.
