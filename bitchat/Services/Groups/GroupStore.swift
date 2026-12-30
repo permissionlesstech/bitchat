@@ -13,10 +13,9 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
-import os
+import Observation
 import Security
 #if os(iOS)
 import UIKit
@@ -24,8 +23,9 @@ import UIKit
 import AppKit
 #endif
 
+@Observable
 @MainActor
-final class GroupStore: ObservableObject {
+final class GroupStore {
     struct VerifiedMemberNostrBinding: Codable, Equatable, Sendable {
         let signingKey: Data
         let nostrPubkeyHex: String
@@ -56,6 +56,7 @@ final class GroupStore: ObservableObject {
         let verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]]
         let locallyParticipatedGroupHexes: [String]
         let pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]]
+        let inviterFingerprintsByGroupHex: [String: String]
 
         private enum CodingKeys: String, CodingKey {
             case version
@@ -64,6 +65,7 @@ final class GroupStore: ObservableObject {
             case verifiedMemberBindingsByGroupHex
             case locallyParticipatedGroupHexes
             case pendingKeyDeliveriesByGroupHex
+            case inviterFingerprintsByGroupHex
         }
 
         init(
@@ -72,7 +74,8 @@ final class GroupStore: ObservableObject {
             groups: [BitchatGroup],
             verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]],
             locallyParticipatedGroupHexes: [String],
-            pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:]
+            pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:],
+            inviterFingerprintsByGroupHex: [String: String] = [:]
         ) {
             self.version = version
             self.removedMemberships = removedMemberships
@@ -80,6 +83,7 @@ final class GroupStore: ObservableObject {
             self.verifiedMemberBindingsByGroupHex = verifiedMemberBindingsByGroupHex
             self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
             self.pendingKeyDeliveriesByGroupHex = pendingKeyDeliveriesByGroupHex
+            self.inviterFingerprintsByGroupHex = inviterFingerprintsByGroupHex
         }
 
         init(from decoder: Decoder) throws {
@@ -98,6 +102,10 @@ final class GroupStore: ObservableObject {
             self.pendingKeyDeliveriesByGroupHex = try container.decodeIfPresent(
                 [String: [String: PendingKeyDelivery]].self,
                 forKey: .pendingKeyDeliveriesByGroupHex
+            ) ?? [:]
+            self.inviterFingerprintsByGroupHex = try container.decodeIfPresent(
+                [String: String].self,
+                forKey: .inviterFingerprintsByGroupHex
             ) ?? [:]
         }
     }
@@ -119,54 +127,61 @@ final class GroupStore: ObservableObject {
     }
 
     /// All groups this device is a member of, in creation/join order.
-    @Published private(set) var groups: [BitchatGroup] = [] {
+    private(set) var groups: [BitchatGroup] = [] {
         didSet { verifiedMemberIndexDirty = true }
     }
 
-    private let keychain: KeychainManagerProtocol
-    private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let sealedStore: SealedFileStore
     typealias RosterReadCompletion = @Sendable (Result<Data?, Error>) -> Void
-    private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
-    private let defaults: UserDefaults
-    private let notificationCenter: NotificationCenter
-    private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
     /// True when a key scrub (RAM-only switch or `wipe()`) failed because the
     /// keychain was locked or blocked. See `retryKeyScrubIfPending()`.
-    private var keyScrubPending = false
-    private var lastPersistenceEnabled: Bool
-    private var cachedEncryptionKey: SymmetricKey?
-    private var keyCache: [Data: Data] = [:]
-    private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
+    @ObservationIgnored private var keyScrubPending = false
+    @ObservationIgnored private var lastPersistenceEnabled: Bool
+    @ObservationIgnored private var cachedEncryptionKey: SymmetricKey?
+    @ObservationIgnored private var keyCache: [Data: Data] = [:]
+    private(set) var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
         didSet { verifiedMemberIndexDirty = true }
     }
     /// Reverse index (`lowercasedNostrPubkeyHex -> [(group, member)]`) rebuilt
     /// lazily on read whenever `groups` or `verifiedMemberBindingsByGroupID` mutates.
-    private var verifiedMemberIndexDirty = true
-    private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
+    @ObservationIgnored private var verifiedMemberIndexDirty = true
+    @ObservationIgnored private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
-    private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-    private var locallyParticipatedGroupIDs: Set<Data> = []
-    private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
-    private var removedMemberships: [RemovedMembership] = []
-    private var lifecycleGeneration: UInt64 = 0
+    @ObservationIgnored private let writeGate = GenerationFence()
+    private(set) var locallyParticipatedGroupIDs: Set<Data> = []
+    /// The authenticated sender of each unsolicited invite. The invite quota
+    /// counts by this, because a new group's creator is only a claim: a
+    /// co-admin signs its own invite and can name anyone as the creator.
+    @ObservationIgnored private var inviterFingerprintsByGroupID: [Data: String] = [:]
+    @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
+    @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
+    @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
-    @Published private var loadUnavailable = false
-    @Published private var isInitialLoadPending = false
-    private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
-    private var needsPersistAfterLoad = false
+    private var loadUnavailable = false
+    private var isInitialLoadPending = false
+    @ObservationIgnored private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
+    @ObservationIgnored private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async
     /// load was pending so a subsequent load completion does not resurrect them.
-    private var removedGroupIDsWhileUnavailable: Set<Data> = []
+    @ObservationIgnored private var removedGroupIDsWhileUnavailable: Set<Data> = []
 
     /// True once initial disk/keychain load has settled with a complete roster.
     /// Callers must not prune cross-store state (such as `GroupOutboxStore`)
     /// against `groups` while this is false.
     var hasCompleteRosterState: Bool {
-        !isInitialLoadPending && !loadUnavailable
+        let pending = isInitialLoadPending
+        let unavailable = loadUnavailable
+        return !pending && !unavailable
     }
 
     /// True once the initial asynchronous load has finished, even if
@@ -204,6 +219,12 @@ final class GroupStore: ObservableObject {
             protection: .untilFirstUserAuthentication
         )
         self.fileStore = fileStore
+        self.sealedStore = SealedFileStore(
+            fileStore: fileStore,
+            keychainKey: Self.encryptionKeychainKey,
+            magic: Self.sealedMagic,
+            aad: Self.sealedMagic
+        )
         self.readRosterAsync = readRosterAsync ?? fileStore.readRawAsync
         if persistsToDisk {
             privacyModeObserver = notificationCenter.addObserver(
@@ -236,7 +257,7 @@ final class GroupStore: ObservableObject {
             // securely scrub any leftover on-disk group metadata.
             if let diskURL = self.fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
-                    Self.secureDeleteFile(at: diskURL)
+                    SealedFileStore.secureDeleteFile(at: diskURL)
                 }
             }
             scrubDurableKeys()
@@ -348,10 +369,24 @@ final class GroupStore: ObservableObject {
         locallyParticipatedGroupIDs.contains(groupID)
     }
 
+    /// The authenticated sender recorded for an unsolicited invite, if any.
+    func inviterFingerprint(forGroupID groupID: Data) -> String? {
+        inviterFingerprintsByGroupID[groupID]
+    }
+
+    /// True when this user agreed to the group: they created or used it, or
+    /// `isTrustedInviter` accepts the person who sent the invite.
+    /// `creatorFingerprint` gives no trust here, because the sender of a new
+    /// invite chooses it. A group without a recorded sender needs local use.
+    func hasLocalConsent(groupID: Data, isTrustedInviter: (String) -> Bool) -> Bool {
+        if isLocallyParticipated(groupID: groupID) { return true }
+        guard let inviter = inviterFingerprint(forGroupID: groupID) else { return false }
+        return isTrustedInviter(inviter)
+    }
+
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
         guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
-        groups = groups
         persist()
     }
 
@@ -485,8 +520,16 @@ final class GroupStore: ObservableObject {
     }
 
     /// Batch-restores groups from an identity recovery backup, persisting the
-    /// sealed group envelope once instead of once per group.
-    func restoreFromBackupBatch(_ items: [(group: BitchatGroup, key: Data)]) {
+    /// sealed group envelope once instead of once per group. A group in
+    /// `participatedGroupIDs` keeps its local participation, so it does not
+    /// count as an unsolicited invite after the restore. A group in
+    /// `inviterFingerprintsByGroupID` keeps its invite sender, so the quota
+    /// still counts it for that sender and not for the creator it names.
+    func restoreFromBackupBatch(
+        _ items: [(group: BitchatGroup, key: Data)],
+        participatedGroupIDs: Set<Data> = [],
+        inviterFingerprintsByGroupID restoredInviters: [Data: String] = [:]
+    ) {
         guard !items.isEmpty else { return }
         if (isInitialLoadPending || loadUnavailable) && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             loadFromDisk()
@@ -496,8 +539,17 @@ final class GroupStore: ObservableObject {
             if let current = self.group(withID: item.group.groupID), current.epoch > item.group.epoch {
                 continue
             }
+            let newlyParticipated = participatedGroupIDs.contains(item.group.groupID)
+                && locallyParticipatedGroupIDs.insert(item.group.groupID).inserted
             if upsert(item.group, key: item.key, shouldPersist: false) {
                 restoredAny = true
+                // A sender this device recorded itself wins over the backup's.
+                if inviterFingerprintsByGroupID[item.group.groupID] == nil,
+                   let inviter = restoredInviters[item.group.groupID] {
+                    inviterFingerprintsByGroupID[item.group.groupID] = inviter
+                }
+            } else if newlyParticipated {
+                locallyParticipatedGroupIDs.remove(item.group.groupID)
             }
         }
         if restoredAny {
@@ -511,8 +563,19 @@ final class GroupStore: ObservableObject {
     /// or signing key) of a group already held, so no caller can hand a known
     /// groupID to a different creator.
     @discardableResult
-    func upsert(_ group: BitchatGroup, key: Data, isUnsolicitedInvite: Bool = false) -> Bool {
-        upsert(group, key: key, isUnsolicitedInvite: isUnsolicitedInvite, shouldPersist: true)
+    func upsert(
+        _ group: BitchatGroup,
+        key: Data,
+        isUnsolicitedInvite: Bool = false,
+        inviterFingerprint: String? = nil
+    ) -> Bool {
+        upsert(
+            group,
+            key: key,
+            isUnsolicitedInvite: isUnsolicitedInvite,
+            inviterFingerprint: inviterFingerprint,
+            shouldPersist: true
+        )
     }
 
     @discardableResult
@@ -520,6 +583,7 @@ final class GroupStore: ObservableObject {
         _ group: BitchatGroup,
         key: Data,
         isUnsolicitedInvite: Bool = false,
+        inviterFingerprint: String? = nil,
         shouldPersist: Bool
     ) -> Bool {
         guard key.count == BitchatGroup.keyLength,
@@ -542,10 +606,15 @@ final class GroupStore: ObservableObject {
         } else {
             if isUnsolicitedInvite {
                 let unsolicitedGroups = groups.filter { !locallyParticipatedGroupIDs.contains($0.groupID) }
-                let fromCreatorCount = unsolicitedGroups.filter { $0.creatorFingerprint == group.creatorFingerprint }.count
-                if fromCreatorCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator {
+                // Count by who sent the invite. A group stored without a
+                // sender counts for the creator it names, as before.
+                let inviter = inviterFingerprint ?? group.creatorFingerprint
+                let fromInviterCount = unsolicitedGroups.filter {
+                    (inviterFingerprintsByGroupID[$0.groupID] ?? $0.creatorFingerprint) == inviter
+                }.count
+                if fromInviterCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator {
                     SecureLogger.warning(
-                        "Refusing unsolicited group invite from \(group.creatorFingerprint.prefix(8))…: per-creator quota (\(BitchatGroup.maxUnsolicitedGroupsPerCreator)) reached",
+                        "Refusing unsolicited group invite from \(inviter.prefix(8))…: per-sender quota (\(BitchatGroup.maxUnsolicitedGroupsPerCreator)) reached",
                         category: .security
                     )
                     return false
@@ -584,6 +653,9 @@ final class GroupStore: ObservableObject {
         if let existingIndex {
             groups[existingIndex] = sanitized
         } else {
+            if isUnsolicitedInvite, let inviterFingerprint {
+                inviterFingerprintsByGroupID[group.groupID] = inviterFingerprint
+            }
             groups.append(sanitized)
         }
         if shouldPersist {
@@ -745,6 +817,7 @@ final class GroupStore: ObservableObject {
         keyCache.removeValue(forKey: groupID)
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
         locallyParticipatedGroupIDs.remove(groupID)
+        inviterFingerprintsByGroupID.removeValue(forKey: groupID)
         pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
         persist()
@@ -755,7 +828,7 @@ final class GroupStore: ObservableObject {
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
         lifecycleGeneration &+= 1
-        _ = writeGate.withLock { $0 &+= 1; return $0 }
+        writeGate.advance()
         finishRosterWaiters(ready: false)
         isInitialLoadPending = false
         needsPersistAfterLoad = false
@@ -772,10 +845,11 @@ final class GroupStore: ObservableObject {
         removedMemberships.removeAll()
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
+        inviterFingerprintsByGroupID.removeAll()
         pendingKeyDeliveriesByGroupID.removeAll()
         AppSupportFileStore.drainPendingWrites()
         if let fileURL = fileStore.fileURL {
-            Self.secureDeleteFile(at: fileURL)
+            SealedFileStore.secureDeleteFile(at: fileURL)
         }
         fileStore.removeIgnoringErrors()
     }
@@ -810,68 +884,13 @@ final class GroupStore: ObservableObject {
         return status == errSecSuccess ? bytes : nil
     }
 
-    /// Overwrites an existing file's contents with zeros and fsyncs before
-    /// unlinking so legacy plaintext `groups.json` bytes do not linger.
-    private nonisolated static func secureDeleteFile(at url: URL) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
-        if let handle = try? FileHandle(forUpdating: url) {
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-            if size > 0 {
-                let zeroChunk = Data(count: min(size, 64 * 1024))
-                var remaining = size
-                try? handle.seek(toOffset: 0)
-                while remaining > 0 {
-                    let count = min(remaining, zeroChunk.count)
-                    try? handle.write(contentsOf: count == zeroChunk.count ? zeroChunk : zeroChunk.prefix(count))
-                    remaining -= count
-                }
-                try? handle.synchronize()
-            }
-            try? handle.close()
-        }
-        try? fm.removeItem(at: url)
-    }
-
-    private nonisolated static func sealEnvelope(_ envelope: PersistedEnvelope, using key: SymmetricKey) throws -> Data {
-        let plaintext = try JSONEncoder().encode(envelope)
-        let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: sealedMagic)
-        var out = sealedMagic
-        out.append(sealed.combined)
-        return out
-    }
-
-    private nonisolated static func openSealedEnvelope(_ data: Data, using key: SymmetricKey) throws -> PersistedEnvelope {
-        guard data.starts(with: sealedMagic) else {
-            throw CocoaError(.coderReadCorrupt)
-        }
-        let boxBytes = data.dropFirst(sealedMagic.count)
-        let box = try ChaChaPoly.SealedBox(combined: boxBytes)
-        let plaintext = try ChaChaPoly.open(box, using: key, authenticating: sealedMagic)
-        return try JSONDecoder().decode(PersistedEnvelope.self, from: plaintext)
-    }
-
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {
-        if let cachedEncryptionKey {
-            return cachedEncryptionKey
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedEncryptionKey = key
-            return key
-        case .itemNotFound, .success:
-            guard let bytes = Self.randomBytes(32),
-                  case .success = keychain.saveIdentityKeyWithResult(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedEncryptionKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            return nil
-        }
+        SealedFileStore.loadOrCreateKey(
+            in: keychain,
+            key: Self.encryptionKeychainKey,
+            cached: &cachedEncryptionKey,
+            onUnavailable: { loadUnavailable = true }
+        )
     }
 
     private func handlePrivacyModeChanged() {
@@ -894,7 +913,7 @@ final class GroupStore: ObservableObject {
             }
             if let fileURL = fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
-                    Self.secureDeleteFile(at: fileURL)
+                    SealedFileStore.secureDeleteFile(at: fileURL)
                 }
             }
         } else if keyScrubPending {
@@ -997,28 +1016,30 @@ final class GroupStore: ObservableObject {
         for (groupID, map) in pendingKeyDeliveriesByGroupID where validGroupIDs.contains(groupID) && !map.isEmpty {
             encodedPendingDeliveries[groupID.hexEncodedString()] = map
         }
+        var encodedInviters: [String: String] = [:]
+        for (groupID, inviter) in inviterFingerprintsByGroupID where validGroupIDs.contains(groupID) {
+            encodedInviters[groupID.hexEncodedString()] = inviter
+        }
         return PersistedEnvelope(
             version: PersistedEnvelope.currentVersion,
             removedMemberships: removedMemberships,
             groups: groups,
             verifiedMemberBindingsByGroupHex: encodedBindings,
             locallyParticipatedGroupHexes: participatedHexes,
-            pendingKeyDeliveriesByGroupHex: encodedPendingDeliveries
+            pendingKeyDeliveriesByGroupHex: encodedPendingDeliveries,
+            inviterFingerprintsByGroupHex: encodedInviters
         )
     }
 
     private func persist() {
         retryKeyScrubIfPending(repersistEverydayState: false)
         guard let fileURL = fileStore.fileURL else { return }
-        let expectedWrite = writeGate.withLock { state -> UInt64 in
-            state &+= 1
-            return state
-        }
+        let expectedWrite = writeGate.advance()
         let gate = writeGate
         if !shouldPersistToDisk {
             AppSupportFileStore.performOffMain {
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                Self.secureDeleteFile(at: fileURL)
+                guard gate.isCurrent(expectedWrite) else { return }
+                SealedFileStore.secureDeleteFile(at: fileURL)
             }
             return
         }
@@ -1040,8 +1061,8 @@ final class GroupStore: ObservableObject {
         }
         if groups.isEmpty && removedMemberships.isEmpty {
             AppSupportFileStore.performOffMain {
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                Self.secureDeleteFile(at: fileURL)
+                guard gate.isCurrent(expectedWrite) else { return }
+                SealedFileStore.secureDeleteFile(at: fileURL)
             }
             return
         }
@@ -1051,12 +1072,13 @@ final class GroupStore: ObservableObject {
         }
         let envelope = makePersistedEnvelope()
         let store = fileStore
+        let sealed = sealedStore
         AppSupportFileStore.performOffMain {
-            guard gate.withLock({ $0 == expectedWrite }) else { return }
+            guard gate.isCurrent(expectedWrite) else { return }
             do {
-                let sealed = try Self.sealEnvelope(envelope, using: encryptionKey)
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                try store.writeRaw(sealed)
+                let payload = try sealed.sealJSON(envelope, using: encryptionKey)
+                guard gate.isCurrent(expectedWrite) else { return }
+                try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to persist sealed group store: \(error)", category: .session)
             }
@@ -1083,7 +1105,7 @@ final class GroupStore: ObservableObject {
         guard shouldPersistToDisk else {
             loadUnavailable = false
             removedGroupIDsWhileUnavailable.removeAll()
-            Self.secureDeleteFile(at: fileURL)
+            SealedFileStore.secureDeleteFile(at: fileURL)
             return
         }
 
@@ -1102,23 +1124,22 @@ final class GroupStore: ObservableObject {
         }
 
         if rawData.starts(with: Self.sealedMagic) {
-            switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-            case .success(let keyData) where keyData.count == 32:
-                let symKey = SymmetricKey(data: keyData)
+            switch SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeychainKey) {
+            case .available(let symKey):
                 cachedEncryptionKey = symKey
                 do {
-                    let envelope = try Self.openSealedEnvelope(rawData, using: symKey)
+                    let envelope = try sealedStore.openJSON(PersistedEnvelope.self, from: rawData, using: symKey)
                     applyLoadedEnvelope(envelope, migratedFromPlaintext: false)
                 } catch {
                     loadUnavailable = true
                     SecureLogger.warning("⚠️ Group store sealed envelope corrupt or unreadable; deferring writes: \(error)", category: .security)
                 }
-            case .itemNotFound, .success:
+            case .missing:
                 // Keychain was wiped while the sealed metadata file remained; drop orphaned metadata.
                 loadUnavailable = false
                 removedGroupIDsWhileUnavailable.removeAll()
-                Self.secureDeleteFile(at: fileURL)
-            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                SealedFileStore.secureDeleteFile(at: fileURL)
+            case .unavailable:
                 loadUnavailable = true
                 SecureLogger.warning("⚠️ Group store encryption key unavailable at launch; deferring writes", category: .security)
             }
@@ -1148,7 +1169,7 @@ final class GroupStore: ObservableObject {
             loadUnavailable = false
             if let fileURL = fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
-                    Self.secureDeleteFile(at: fileURL)
+                    SealedFileStore.secureDeleteFile(at: fileURL)
                 }
             }
             return
@@ -1156,6 +1177,7 @@ final class GroupStore: ObservableObject {
         let generation = lifecycleGeneration
         isInitialLoadPending = true
         let keychainRef = keychain
+        let sealed = sealedStore
         readRosterAsync { [weak self] result in
             enum PreloadedResult {
                 case loaded(
@@ -1164,6 +1186,7 @@ final class GroupStore: ObservableObject {
                     verifiedBindings: [Data: [String: VerifiedMemberNostrBinding]],
                     participatedIDs: Set<Data>,
                     pendingDeliveries: [Data: [String: PendingKeyDelivery]],
+                    inviters: [Data: String],
                     encryptionKey: SymmetricKey?,
                     migratedFromPlaintext: Bool
                 )
@@ -1182,19 +1205,18 @@ final class GroupStore: ObservableObject {
                     let loadedSymKey: SymmetricKey?
                     let migrated: Bool
                     if rawData.starts(with: Self.sealedMagic) {
-                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                        case .success(let keyData) where keyData.count == 32:
-                            let symKey = SymmetricKey(data: keyData)
+                        switch SealedFileStore.lookupExistingKey(in: keychainRef, key: Self.encryptionKeychainKey) {
+                        case .available(let symKey):
                             do {
-                                envelope = try Self.openSealedEnvelope(rawData, using: symKey)
+                                envelope = try sealed.openJSON(PersistedEnvelope.self, from: rawData, using: symKey)
                                 loadedSymKey = symKey
                                 migrated = false
                             } catch {
                                 return .readFailure(error)
                             }
-                        case .itemNotFound, .success:
+                        case .missing:
                             return .orphanedKeychainWiped
-                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        case .unavailable:
                             return .keyReadUnavailable
                         }
                     } else {
@@ -1246,12 +1268,19 @@ final class GroupStore: ObservableObject {
                             decodedPending[gid] = map
                         }
                     }
+                    var decodedInviters: [Data: String] = [:]
+                    for (groupHex, inviter) in envelope.inviterFingerprintsByGroupHex {
+                        if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                            decodedInviters[gid] = inviter
+                        }
+                    }
                     return .loaded(
                         pairs: pairs,
                         removedMemberships: envelope.removedMemberships,
                         verifiedBindings: decodedBindings,
                         participatedIDs: decodedParticipated,
                         pendingDeliveries: decodedPending,
+                        inviters: decodedInviters,
                         encryptionKey: loadedSymKey,
                         migratedFromPlaintext: migrated
                     )
@@ -1266,7 +1295,7 @@ final class GroupStore: ObservableObject {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let inviters, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
                     }
@@ -1284,6 +1313,9 @@ final class GroupStore: ObservableObject {
                         }
                         if participatedIDs.contains(group.groupID) {
                             self.locallyParticipatedGroupIDs.insert(group.groupID)
+                        }
+                        if let inviter = inviters[group.groupID] {
+                            self.inviterFingerprintsByGroupID[group.groupID] = inviter
                         }
                         if let groupPending = pendingDeliveries[group.groupID] {
                             self.pendingKeyDeliveriesByGroupID[group.groupID] = groupPending
@@ -1305,7 +1337,7 @@ final class GroupStore: ObservableObject {
                     self.removedGroupIDsWhileUnavailable.removeAll()
                     if let fileURL = self.fileStore.fileURL {
                         AppSupportFileStore.performOffMain {
-                            Self.secureDeleteFile(at: fileURL)
+                            SealedFileStore.secureDeleteFile(at: fileURL)
                         }
                     }
                 case .keyReadUnavailable:
@@ -1353,6 +1385,12 @@ final class GroupStore: ObservableObject {
                 decodedPending[gid] = map
             }
         }
+        var decodedInviters: [Data: String] = [:]
+        for (groupHex, inviter) in envelope.inviterFingerprintsByGroupHex {
+            if let gid = Data(hexString: groupHex), gid.count == BitchatGroup.groupIDLength {
+                decodedInviters[gid] = inviter
+            }
+        }
 
         var seenGroupIDs = Set(groups.map(\.groupID))
         var loaded: [BitchatGroup] = []
@@ -1368,6 +1406,9 @@ final class GroupStore: ObservableObject {
                 }
                 if decodedParticipated.contains(group.groupID) {
                     locallyParticipatedGroupIDs.insert(group.groupID)
+                }
+                if let inviter = decodedInviters[group.groupID] {
+                    inviterFingerprintsByGroupID[group.groupID] = inviter
                 }
                 if let groupPending = decodedPending[group.groupID] {
                     pendingKeyDeliveriesByGroupID[group.groupID] = groupPending

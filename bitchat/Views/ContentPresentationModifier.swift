@@ -35,6 +35,7 @@ struct ContentPresentationModifier: ViewModifier {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingRootOpenConversationPeerID: PeerID? = nil
     @State private var activeChildModalIDs: Set<UUID> = []
@@ -265,6 +266,9 @@ struct ContentPresentationModifier: ViewModifier {
                     // some iOS versions (#1558). Re-inject every model the sheet tree
                     // reads so ContentPeopleListView / PrivateMessageListView never crash.
                     .installAppEnvironment(models)
+                    #if os(iOS)
+                    .presentationSizing(.page)
+                    #endif
                 }
             }
             .sheet(isPresented: $sheets.showAddFriend) {
@@ -275,7 +279,7 @@ struct ContentPresentationModifier: ViewModifier {
             }
             .sheet(isPresented: $sheets.showOnboarding, onDismiss: {
                 OnboardingState.markCompleted()
-                NotificationService.shared.requestAuthorization()
+                viewServices.notificationService.requestAuthorization()
             }) {
                 OnboardingSheetView { openAddFriend in
                     if openAddFriend {

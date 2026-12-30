@@ -12,7 +12,7 @@ import SwiftUI
 /// short bulletin-board notices synced phone-to-phone over BLE (`#mesh`).
 struct NoticesView: View {
     let senderNickname: String
-    @ObservedObject var board: BoardManager
+    let board: BoardManager
 
     @ThemedPalette private var palette
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
