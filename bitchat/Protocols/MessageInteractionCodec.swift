@@ -45,6 +45,8 @@ enum MessageInteractionCodec {
     static let quickReactionPalette: [String] = ["👍", "❤️", "😂", "😮", "😢", "🔥"]
     static let maxSnippetLength = 80
     static let reactionTargetPrefixLength = 8
+    private static let maxReactionControlScalars = 80
+    private static let maxReactionEmojiScalars = 16
 
     private enum PreviewStrings {
         static let reactedWithSender = String(
@@ -333,13 +335,71 @@ enum MessageInteractionCodec {
         return "[react:\(shortID(for: messageID)):\(cleanEmoji)]"
     }
 
-    /// Parses `[react:<id8>:<emoji>]` if `content` is a standalone reaction message.
-    /// Fast-path scans UTF-8 bytes without allocating a trimmed `String` for the
-    /// overwhelming majority of ordinary (non-reaction) messages.
+    /// Parses `[react:<id8>:<emoji>]` if `content` is a standalone single-emoji
+    /// reaction control payload. Fast-path scans UTF-8 bytes without allocating
+    /// a trimmed `String` for ordinary non-reaction messages, bounds total
+    /// Unicode scalars so combining-mark bloat cannot slip through as 1 grapheme,
+    /// restricts `targetShortID` to identifier characters (`[0-9A-Za-z_-]{1,16}`),
+    /// and restricts `emoji` to a single Unicode emoji grapheme cluster.
     static func parseReaction(from content: String) -> ParsedReaction? {
         let utf8 = content.utf8
-        guard utf8.count >= 11 else { return nil } // minimum: "[react:a:x]"
+        guard utf8.count >= 11, // minimum: "[react:a:❤]"
+              utf8.count <= maxReactionControlScalars * 4,
+              matchesLeadingReactionPrefix(utf8),
+              content.unicodeScalars.count <= maxReactionControlScalars else {
+            return nil
+        }
 
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[react:"),
+              trimmed.hasSuffix("]"),
+              !trimmed.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D }) else {
+            return nil
+        }
+        let inner = trimmed.dropFirst("[react:".count).dropLast()
+        guard let sep = inner.firstIndex(of: ":") else {
+            return nil
+        }
+        let targetShortID = inner[..<sep]
+        let emoji = String(inner[inner.index(after: sep)...])
+        guard isValidReactionTargetShortID(targetShortID),
+              isValidReactionEmoji(emoji) else {
+            return nil
+        }
+        return ParsedReaction(targetShortID: String(targetShortID), emoji: emoji)
+    }
+
+    /// Returns `true` when `message` is a standalone, non-system emoji reaction
+    /// control payload (`[react:<id8>:<emoji>]`). Messages with `sender == "system"`
+    /// never collapse into reaction chips in the UI and render visibly as notices,
+    /// so a remote peer claiming that nickname stays subject to text/content filters.
+    static func isReactionControl(_ message: BitchatMessage) -> Bool {
+        message.sender != "system" && parseReaction(from: message.content) != nil
+    }
+
+    /// Returns `true` when a non-system `message` is framed as a standalone
+    /// single-line `[react:<field>:<field>]` control envelope (valid or malformed),
+    /// without trailing text outside the closing bracket. Mention notifications
+    /// and action haptics suppress any standalone `[react:…]` envelope so neither
+    /// valid reaction controls nor forged spoofs (`[react:@me:👍]`,
+    /// `[react:hugs you:🫂]`) can trigger alerts or haptics.
+    static func hasReactionControlEnvelope(_ message: BitchatMessage) -> Bool {
+        guard message.sender != "system" else { return false }
+        let utf8 = message.content.utf8
+        guard utf8.count >= 9, matchesLeadingReactionPrefix(utf8) else {
+            return false
+        }
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[react:"),
+              trimmed.hasSuffix("]"),
+              !trimmed.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D }) else {
+            return false
+        }
+        let inner = trimmed.dropFirst("[react:".count).dropLast()
+        return inner.utf8.contains(0x3A) && !inner.utf8.contains(0x5D)
+    }
+
+    private static func matchesLeadingReactionPrefix(_ utf8: String.UTF8View) -> Bool {
         // Skip leading ASCII whitespace without touching Foundation CharacterSet.
         var start = utf8.startIndex
         while start < utf8.endIndex {
@@ -350,47 +410,54 @@ enum MessageInteractionCodec {
                 break
             }
         }
-        guard start < utf8.endIndex else { return nil }
+        guard start < utf8.endIndex else { return false }
 
         // Only allocate via trimmingCharacters if leading non-ASCII whitespace might exist.
         let firstByte = utf8[start]
         if firstByte < 0x80 && firstByte != 0x5B { // ASCII and not '['
-            return nil
+            return false
         }
-
         if firstByte == 0x5B {
             // Fast check for ASCII prefix "[react:" (7 bytes).
             let prefixBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
                 0x5B, 0x72, 0x65, 0x61, 0x63, 0x74, 0x3A
             )
             var idx = start
-            let matchPrefix: Bool = {
-                for expected in [prefixBytes.0, prefixBytes.1, prefixBytes.2, prefixBytes.3, prefixBytes.4, prefixBytes.5, prefixBytes.6] {
-                    guard idx < utf8.endIndex, utf8[idx] == expected else { return false }
-                    idx = utf8.index(after: idx)
-                }
-                return true
-            }()
-            guard matchPrefix else { return nil }
+            for expected in [prefixBytes.0, prefixBytes.1, prefixBytes.2, prefixBytes.3, prefixBytes.4, prefixBytes.5, prefixBytes.6] {
+                guard idx < utf8.endIndex, utf8[idx] == expected else { return false }
+                idx = utf8.index(after: idx)
+            }
         }
+        return true
+    }
 
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("[react:"), trimmed.hasSuffix("]") else {
-            return nil
+    private static func isValidReactionTargetShortID(_ targetShortID: Substring) -> Bool {
+        let utf8 = targetShortID.utf8
+        guard !utf8.isEmpty, utf8.count <= 16 else { return false }
+        return utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) // 0-9
+                || (byte >= 0x41 && byte <= 0x5A) // A-Z
+                || (byte >= 0x61 && byte <= 0x7A) // a-z
+                || byte == 0x2D // -
+                || byte == 0x5F // _
         }
-        let inner = trimmed.dropFirst("[react:".count).dropLast()
-        guard let sep = inner.firstIndex(of: ":") else {
-            return nil
+    }
+
+    private static func isValidReactionEmoji(_ emoji: String) -> Bool {
+        guard emoji.count == 1 else { return false }
+        let scalars = emoji.unicodeScalars
+        guard scalars.count <= maxReactionEmojiScalars else { return false }
+        let hasNonASCIIEmoji = scalars.contains { $0.properties.isEmoji && !$0.isASCII }
+        let isKeycap = scalars.first?.properties.isEmoji == true
+            && scalars.contains { $0.value == 0x20E3 }
+        guard hasNonASCIIEmoji || isKeycap else { return false }
+        return scalars.allSatisfy { scalar in
+            scalar.properties.isEmoji
+                || scalar.value == 0xFE0F
+                || scalar.value == 0x200D
+                || scalar.value == 0x20E3
+                || (0xE0020...0xE007F).contains(scalar.value)
         }
-        let targetShortID = String(inner[..<sep])
-        let emoji = String(inner[inner.index(after: sep)...])
-        guard !targetShortID.isEmpty,
-              targetShortID.count <= 16,
-              !emoji.isEmpty,
-              emoji.count <= 4 else {
-            return nil
-        }
-        return ParsedReaction(targetShortID: targetShortID, emoji: emoji)
     }
 
     /// Returns `true` when `content` is a reaction control payload whose arrival

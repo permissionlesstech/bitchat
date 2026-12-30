@@ -1070,6 +1070,21 @@ struct ChatPublicConversationCoordinatorContextTests {
         coordinator.checkForMentions(genuineMention)
         #expect(context.mentionNotifications.count == 1)
 
+        // Trailing text after `[react:…]` that itself ends with `]` is not a standalone
+        // reaction control envelope and still triggers mention notifications.
+        let trailingBracketMention = BitchatMessage(
+            id: "trailing-bracket-mention",
+            sender: "bob",
+            content: "[react:7831339C:👍] hello @me [1]",
+            timestamp: now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "f100000000000002"),
+            mentions: ["me"]
+        )
+        #expect(coordinator.handlePublicMessage(trailingBracketMention))
+        coordinator.checkForMentions(trailingBracketMention)
+        #expect(context.mentionNotifications.count == 2)
+
         // Hug/slap payloads hidden as reaction syntax never trigger haptics, and hit contentBuckets on the 4th sybil.
         let hapticSpoofs = ["[react:hugs you:🫂]", "[react:slaps you around:🐟]"]
         for (idx, payload) in hapticSpoofs.enumerated() {
@@ -1093,5 +1108,40 @@ struct ChatPublicConversationCoordinatorContextTests {
         let genuineSlap = makePublicMessage(id: "genuine-slap", sender: "alice", content: "alice slaps you around 🐟", timestamp: now)
         #expect(coordinator.actionHapticKind(for: genuineHug) == .hug)
         #expect(coordinator.actionHapticKind(for: genuineSlap) == .slap)
+
+        // Non-emoji capsule spoofs (`FREE`, `t.me`) and sub-1200-scalar Zalgo towers
+        // hit contentBuckets on the 4th sybil and never attach chips to their target rows.
+        let chipSpoofCases: [(targetID: String, payload: String)] = [
+            ("A1B2C3D4-1111-2222-3333-444455556666", "[react:A1B2C3D4:FREE]"),
+            ("E5F60718-1111-2222-3333-444455556666", "[react:E5F60718:t.me]"),
+            ("99AA55CC-1111-2222-3333-444455556666", "[react:99AA55CC:👍" + String(repeating: "\u{0301}", count: 900) + "]")
+        ]
+        for (cIdx, spoofCase) in chipSpoofCases.enumerated() {
+            let targetMsg = makePublicMessage(
+                id: spoofCase.targetID,
+                sender: "alice",
+                content: "real post \(cIdx)",
+                timestamp: now,
+                senderPeerID: PeerID(str: String(format: "8%x00000000000001", cIdx + 1))
+            )
+            #expect(coordinator.handlePublicMessage(targetMsg))
+            for sybil in 0..<4 {
+                let msg = makePublicMessage(
+                    id: "chip-spoof-\(cIdx)-\(sybil)",
+                    sender: "chipper\(sybil)",
+                    content: spoofCase.payload,
+                    timestamp: now,
+                    senderPeerID: PeerID(str: String(format: "9%x%014x", cIdx + 1, sybil + 1))
+                )
+                let accepted = coordinator.handlePublicMessage(msg)
+                #expect(accepted == (sybil < 3))
+            }
+        }
+        pipeline.flushIfNeeded()
+        let summary = MessageInteractionCodec.aggregateReactions(
+            in: context.publicMessages(in: .mesh),
+            isCurrentUser: { _ in false }
+        )
+        #expect(summary.reactionsByMessageID.isEmpty)
     }
 }

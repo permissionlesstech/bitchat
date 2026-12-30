@@ -499,7 +499,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             // Bounded reaction controls toggle per-message chips and legitimately repeat
             // across many peers; enforce sender buckets here while skipping the global
             // content bucket so identical emoji reactions are not dropped before SpamFilter.
-            let contentKey: String? = SpamFilter.isReactionControl(message)
+            let contentKey: String? = MessageInteractionCodec.isReactionControl(message)
                 ? nil
                 : context.normalizedContentKey(message.content)
             if !context.allowPublicMessage(senderKey: senderKey, contentKey: contentKey) {
@@ -577,16 +577,13 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         case slap
     }
 
-    private static func isHiddenReactionControl(_ message: BitchatMessage) -> Bool {
-        message.sender != "system" && MessageInteractionCodec.parseReaction(from: message.content) != nil
-    }
-
     func checkForMentions(_ message: BitchatMessage) {
         guard let context, !message.isPrivate else { return }
         guard let mentions = message.mentions, !mentions.isEmpty else { return }
-        // Reaction controls collapse into chips or hide as orphans in the UI,
-        // so forged targets/emojis (`[react:@me:👍]`) must never trigger mentions.
-        guard !Self.isHiddenReactionControl(message) else { return }
+        // Valid reaction controls collapse into chips (or hide as orphans) and
+        // malformed standalone `[react:…]` envelopes (`[react:@me:👍]`,
+        // `[react:7831339C:@me]`) must never smuggle mention notifications.
+        guard !MessageInteractionCodec.hasReactionControlEnvelope(message) else { return }
         let myNickname = context.nickname.normalizedNickname.lowercased()
         let isGeoMessage = message.senderPeerID?.isGeoChat == true
         var myTokens: Set<String> = [myNickname]
@@ -642,7 +639,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         let hasHugEmoji = message.content.contains("🫂")
         let hasSlapEmoji = message.content.contains("🐟")
         guard hasHugEmoji || hasSlapEmoji else { return nil }
-        guard !Self.isHiddenReactionControl(message) else { return nil }
+        guard !MessageInteractionCodec.hasReactionControlEnvelope(message) else { return nil }
         guard !context.spamFilter.wasHidden(messageID: message.id) else { return nil }
         guard !isOwnMessage(message) else { return nil }
 
