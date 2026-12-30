@@ -231,6 +231,7 @@ extension BLEService {
     #endif
 
     func performBackgroundMeshHealthRefresh() {
+        engine.retryPendingIdentityReloadIfNeeded()
         linkLayer.performBackgroundMeshHealthRefresh()
     }
 
