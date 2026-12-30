@@ -46,10 +46,12 @@ final class NostrPeerRouteStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let fileStore: AppSupportFileStore
     @ObservationIgnored private let sealedStore: SealedFileStore
-    @ObservationIgnored private var protectedDataChanges: AnyCancellable?
+    @ObservationIgnored private var keyScrubRecoveryChanges: [AnyCancellable] = []
     @ObservationIgnored private var retryAfterLoad = false
     @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
     @ObservationIgnored private var cachedKey: SymmetricKey?
+    /// True when a key scrub failed because the Keychain was locked or blocked.
+    @ObservationIgnored private var keyScrubPending = false
     @ObservationIgnored private var hasUnloadedDiskData = false
     private var loadUnavailable = false
     private var isInitialLoadPending = false
@@ -101,10 +103,18 @@ final class NostrPeerRouteStore {
         )
         self.readRoutesAsync = readRoutesAsync ?? fileStore.readRawAsync
         if persistsToDisk {
-            protectedDataChanges = notificationCenter
-                .publisher(for: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification)
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in self?.retryUnavailableLoad() }
+            keyScrubRecoveryChanges = GroupStore.keyScrubRecoveryNotifications.map { name in
+                notificationCenter
+                    .publisher(for: name)
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in
+                        if name == EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification {
+                            self?.handleProtectedDataAvailable()
+                        } else {
+                            self?.retryKeyScrubIfPending()
+                        }
+                    }
+            }
             privacySettingsChanges = Self.subscribePrivacySettingsChanges(
                 center: notificationCenter,
                 store: self
@@ -324,7 +334,7 @@ final class NostrPeerRouteStore {
         removedFingerprintsDuringLoad.removeAll()
         loadUnavailable = false
         cachedKey = nil
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         fileStore.removeIgnoringErrors()
         // Work that waited for the old routes must not run against a wiped store.
         finishRouteWaiters(ready: false)
@@ -360,6 +370,26 @@ final class NostrPeerRouteStore {
             cached: &cachedKey,
             onUnavailable: { loadUnavailable = true }
         )
+    }
+
+    private func handleProtectedDataAvailable() {
+        if keyScrubPending {
+            retryKeyScrubIfPending()
+            return
+        }
+        retryUnavailableLoad()
+    }
+
+    /// Finishes a failed key scrub once the Keychain unlocks. If persistence is
+    /// enabled again with live routes in RAM, `persist()` mints a fresh key after
+    /// the stale key is deleted.
+    private func retryKeyScrubIfPending(repersistEverydayState: Bool = true) {
+        guard keyScrubPending else { return }
+        keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        guard !keyScrubPending else { return }
+        if repersistEverydayState, persistenceEnabledProvider(), !routes.isEmpty {
+            persist()
+        }
     }
 
     private func retryUnavailableLoad() {
@@ -587,6 +617,11 @@ final class NostrPeerRouteStore {
         }
         if isInitialLoadPending || loadUnavailable {
             needsPersistAfterLoad = true
+            return
+        }
+        retryKeyScrubIfPending(repersistEverydayState: false)
+        guard !keyScrubPending else {
+            SecureLogger.warning("⚠️ Skipping Nostr peer route save while a key scrub is pending", category: .security)
             return
         }
         if routes.isEmpty {
