@@ -211,9 +211,9 @@ struct ContentView: View {
             }
             .background(ThemedRootBackground())
             .foregroundColor(palette.primary)
+            .focusedSceneValue(\.selectBitchatTab, selectRootTab)
             #if os(macOS)
             .frame(minWidth: 600, minHeight: 400)
-            .focusedSceneValue(\.selectBitchatTab, selectRootTab)
             #endif
             .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
                 if newValue == nil && !sheets.showSidebar {
@@ -497,6 +497,7 @@ struct ContentView: View {
                         leadingInset: proxy.safeAreaInsets.leading,
                         trailingInset: proxy.safeAreaInsets.trailing,
                         isRightToLeft: isRTL,
+                        isPad: UIDevice.current.userInterfaceIdiom == .pad,
                         division: ContentSplitLayout.division(in: proxy)
                     )
                     let flexLayout: ContentFlexLayout? = splitLayout == nil

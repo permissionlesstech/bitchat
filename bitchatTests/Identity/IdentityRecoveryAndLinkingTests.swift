@@ -843,6 +843,23 @@ struct IdentityRecoveryAndLinkingTests {
             try IdentityRecoveryKit.validateKeyMaterial(badGroupKeyPayload)
         }
     }
+
+    @Test @MainActor func linkedDeviceSymbolDistinguishesMacIPadAndIPhone() {
+        let mac = LinkedDeviceRecord(id: "1", name: "Jack's MacBook Pro", platform: "macOS", linkedAt: .now)
+        let ipad = LinkedDeviceRecord(id: "2", name: "iPad", platform: "iOS", linkedAt: .now)
+        let namedIPad = LinkedDeviceRecord(id: "3", name: "Studio iPad Pro", platform: "iOS", linkedAt: .now)
+        let iphone = LinkedDeviceRecord(id: "4", name: "iPhone", platform: "iOS", linkedAt: .now)
+
+        #expect(IdentitySyncSheetView.deviceSymbolName(for: mac) == "laptopcomputer")
+        #expect(IdentitySyncSheetView.deviceSymbolName(for: ipad) == "ipad")
+        #expect(IdentitySyncSheetView.deviceSymbolName(for: namedIPad) == "ipad")
+        #expect(IdentitySyncSheetView.deviceSymbolName(for: iphone) == "iphone")
+        #if os(iOS)
+        #expect(DeviceLinkingService.currentPlatformName == "iOS")
+        #else
+        #expect(DeviceLinkingService.currentPlatformName == "macOS")
+        #endif
+    }
 }
 
 /// A temporary group file and isolated defaults for group stores that persist.
