@@ -44,17 +44,10 @@ struct SectionNavItem<Tab: Hashable>: Identifiable {
     var id: Tab { tab }
 }
 
-private struct UsesWideNavStripEnvironmentKey: EnvironmentKey {
-    static let defaultValue: Bool = false
-}
-
 extension EnvironmentValues {
     /// True on wide book-mode layouts (e.g. iPhone Duo inner display) where
     /// root tabs switch in one tap via a compact pill instead of a dropdown.
-    var usesWideNavStrip: Bool {
-        get { self[UsesWideNavStripEnvironmentKey.self] }
-        set { self[UsesWideNavStripEnvironmentKey.self] = newValue }
-    }
+    @Entry var usesWideNavStrip = false
 }
 
 /// Top-left section switcher inside `AppTopBar`, maximizing vertical space with
@@ -79,13 +72,19 @@ struct SectionNavMenu<Tab: Hashable>: View {
 
     var body: some View {
         if usesWideNavStrip {
-            wideNavStrip
+            ViewThatFits(in: .horizontal) {
+                wideNavStrip(showsSelectedTitle: true)
+                    .fixedSize(horizontal: true, vertical: false)
+                wideNavStrip(showsSelectedTitle: false)
+                    .fixedSize(horizontal: true, vertical: false)
+                compactDropdown
+            }
         } else {
             compactDropdown
         }
     }
 
-    private var wideNavStrip: some View {
+    private func wideNavStrip(showsSelectedTitle: Bool) -> some View {
         HStack(spacing: 4) {
             ForEach(items) { item in
                 let isSelected = item.tab == currentTab
@@ -106,7 +105,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                             }
                         }
 
-                        if isSelected {
+                        if isSelected && showsSelectedTitle {
                             Text(item.title)
                                 .bitchatFont(size: 13, weight: .semibold)
                                 .foregroundColor(palette.accentForeground)
@@ -251,6 +250,7 @@ struct AppTopBar<Leading: View, Trailing: View>: View {
     var body: some View {
         let bar = HStack(spacing: 8) {
             leading()
+                .layoutPriority(1)
             Spacer(minLength: 4)
             HStack(spacing: 2) {
                 trailing()

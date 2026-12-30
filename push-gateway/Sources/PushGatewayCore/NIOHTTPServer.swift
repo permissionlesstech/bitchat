@@ -22,6 +22,7 @@ import Glibc
 import NIOCore
 import NIOHTTP1
 import NIOPosix
+import Synchronization
 
 public final class NIOHTTPServer: @unchecked Sendable {
     public static let defaultMaxPublicBodyBytes = 64 * 1024
@@ -35,12 +36,15 @@ public final class NIOHTTPServer: @unchecked Sendable {
     public static let defaultShutdownDrainTimeoutSeconds: TimeInterval = 5.0
     public static let defaultEventLoopThreads = max(1, min(System.coreCount, 4))
 
-    private final class ConnectionLimiter: @unchecked Sendable {
-        private let lock = NSLock()
+    private final class ConnectionLimiter: Sendable {
+        private struct State: Sendable {
+            var totalActive = 0
+            var activeByIP: [String: Int] = [:]
+        }
+
+        private let state = Mutex(State())
         private let maxTotal: Int
         private let maxPerIP: Int
-        private var totalActive = 0
-        private var activeByIP: [String: Int] = [:]
 
         init(maxTotal: Int, maxPerIP: Int) {
             self.maxTotal = max(1, maxTotal)
@@ -48,71 +52,87 @@ public final class NIOHTTPServer: @unchecked Sendable {
         }
 
         func tryAcquire(ip: String) -> Bool {
-            lock.withLock {
-                guard totalActive < maxTotal else { return false }
-                let ipCount = activeByIP[ip, default: 0]
+            state.withLock { state in
+                guard state.totalActive < maxTotal else { return false }
+                let ipCount = state.activeByIP[ip, default: 0]
                 guard ipCount < maxPerIP else { return false }
-                totalActive += 1
-                activeByIP[ip] = ipCount + 1
+                state.totalActive += 1
+                state.activeByIP[ip] = ipCount + 1
                 return true
             }
         }
 
         func tryAcquireGlobal() -> Bool {
-            lock.withLock {
-                guard totalActive < maxTotal else { return false }
-                totalActive += 1
+            state.withLock { state in
+                guard state.totalActive < maxTotal else { return false }
+                state.totalActive += 1
                 return true
             }
         }
 
         func tryBindIP(_ ip: String) -> Bool {
-            lock.withLock {
-                let ipCount = activeByIP[ip, default: 0]
+            state.withLock { state in
+                let ipCount = state.activeByIP[ip, default: 0]
                 guard ipCount < maxPerIP else { return false }
-                activeByIP[ip] = ipCount + 1
+                state.activeByIP[ip] = ipCount + 1
                 return true
             }
         }
 
         func release(ip: String?) {
-            lock.withLock {
-                if totalActive > 0 {
-                    totalActive -= 1
+            state.withLock { state in
+                if state.totalActive > 0 {
+                    state.totalActive -= 1
                 }
-                if let ip, let count = activeByIP[ip] {
+                if let ip, let count = state.activeByIP[ip] {
                     if count <= 1 {
-                        activeByIP.removeValue(forKey: ip)
+                        state.activeByIP.removeValue(forKey: ip)
                     } else {
-                        activeByIP[ip] = count - 1
+                        state.activeByIP[ip] = count - 1
                     }
                 }
             }
         }
     }
 
-    private final class ActiveChannelRegistry: @unchecked Sendable {
-        struct Entry {
+    private final class ActiveChannelRegistry: Sendable {
+        struct Entry: Sendable {
             let channel: any Channel
             let onGracefulShutdown: @Sendable () -> Void
         }
 
-        private let lock = NSLock()
-        private var isShuttingDown = false
-        private var entries: [ObjectIdentifier: Entry] = [:]
-        private var inFlightRequests = 0
-        private var drainWaiters: [DispatchSemaphore] = []
+        private struct SemaphoreBox: @unchecked Sendable {
+            let value: DispatchSemaphore
+        }
+
+        private struct State: @unchecked Sendable {
+            var isShuttingDown = false
+            var entries: [ObjectIdentifier: Entry] = [:]
+            var inFlightRequests = 0
+            var drainWaiters: [SemaphoreBox] = []
+
+            mutating func signalDrainWaitersIfDrained() {
+                guard isShuttingDown, entries.isEmpty, inFlightRequests == 0 else { return }
+                let waiters = drainWaiters
+                drainWaiters.removeAll()
+                for sem in waiters {
+                    sem.value.signal()
+                }
+            }
+        }
+
+        private let state = Mutex(State())
 
         func resetForStart() {
-            lock.withLock {
-                isShuttingDown = false
+            state.withLock {
+                $0.isShuttingDown = false
             }
         }
 
         func tryRegister(_ channel: any Channel, onGracefulShutdown: @escaping @Sendable () -> Void) -> Bool {
-            lock.withLock {
-                guard !isShuttingDown else { return false }
-                entries[ObjectIdentifier(channel)] = Entry(
+            state.withLock { state in
+                guard !state.isShuttingDown else { return false }
+                state.entries[ObjectIdentifier(channel)] = Entry(
                     channel: channel,
                     onGracefulShutdown: onGracefulShutdown
                 )
@@ -121,60 +141,51 @@ public final class NIOHTTPServer: @unchecked Sendable {
         }
 
         func unregister(_ channel: any Channel) {
-            lock.withLock {
-                entries.removeValue(forKey: ObjectIdentifier(channel))
-                signalDrainWaitersIfDrainedLocked()
+            state.withLock { state in
+                state.entries.removeValue(forKey: ObjectIdentifier(channel))
+                state.signalDrainWaitersIfDrained()
             }
         }
 
         func enterRequest() {
-            lock.withLock {
-                inFlightRequests += 1
+            state.withLock {
+                $0.inFlightRequests += 1
             }
         }
 
         func leaveRequest() {
-            lock.withLock {
-                inFlightRequests = max(0, inFlightRequests - 1)
-                signalDrainWaitersIfDrainedLocked()
+            state.withLock { state in
+                state.inFlightRequests = max(0, state.inFlightRequests - 1)
+                state.signalDrainWaitersIfDrained()
             }
         }
 
         func beginShutdown() -> [Entry] {
-            lock.withLock {
-                isShuttingDown = true
-                let snapshot = Array(entries.values)
-                signalDrainWaitersIfDrainedLocked()
+            state.withLock { state in
+                state.isShuttingDown = true
+                let snapshot = Array(state.entries.values)
+                state.signalDrainWaitersIfDrained()
                 return snapshot
             }
         }
 
         func remainingChannels() -> [any Channel] {
-            lock.withLock {
-                entries.values.map(\.channel)
+            state.withLock {
+                $0.entries.values.map(\.channel)
             }
         }
 
         func waitUntilDrained(timeoutSeconds: TimeInterval) -> Bool {
-            let waiter: DispatchSemaphore? = lock.withLock {
-                if entries.isEmpty && inFlightRequests == 0 {
+            let waiter: SemaphoreBox? = state.withLock { state in
+                if state.entries.isEmpty && state.inFlightRequests == 0 {
                     return nil
                 }
-                let sem = DispatchSemaphore(value: 0)
-                drainWaiters.append(sem)
+                let sem = SemaphoreBox(value: DispatchSemaphore(value: 0))
+                state.drainWaiters.append(sem)
                 return sem
             }
             guard let waiter else { return true }
-            return waiter.wait(timeout: .now() + max(0.05, timeoutSeconds)) == .success
-        }
-
-        private func signalDrainWaitersIfDrainedLocked() {
-            guard isShuttingDown, entries.isEmpty, inFlightRequests == 0 else { return }
-            let waiters = drainWaiters
-            drainWaiters.removeAll()
-            for sem in waiters {
-                sem.signal()
-            }
+            return waiter.value.wait(timeout: .now() + max(0.05, timeoutSeconds)) == .success
         }
     }
 
@@ -689,11 +700,14 @@ public final class NIOHTTPServer: @unchecked Sendable {
     private let shutdownDrainTimeoutSeconds: TimeInterval
     private let numberOfThreads: Int
 
-    private let stateLock = NSLock()
-    private var eventLoopGroup: MultiThreadedEventLoopGroup?
-    private var serverChannel: (any Channel)?
-    private var actualBoundPort: UInt16 = 0
-    private var stopStarted = false
+    private struct ServerState: @unchecked Sendable {
+        var eventLoopGroup: MultiThreadedEventLoopGroup?
+        var serverChannel: (any Channel)?
+        var actualBoundPort: UInt16 = 0
+        var stopStarted = false
+    }
+
+    private let state = Mutex(ServerState())
     private let stopCompleted = DispatchSemaphore(value: 0)
 
     private let connectionLimiter: ConnectionLimiter
@@ -733,7 +747,7 @@ public final class NIOHTTPServer: @unchecked Sendable {
     }
 
     public var boundPort: UInt16 {
-        stateLock.withLock { actualBoundPort }
+        state.withLock { $0.actualBoundPort }
     }
 
     public func startBlocking() throws {
@@ -741,7 +755,7 @@ public final class NIOHTTPServer: @unchecked Sendable {
         do {
             try channel.closeFuture.wait()
         } catch {
-            if !stateLock.withLock({ stopStarted }) {
+            if !state.withLock({ $0.stopStarted }) {
                 throw error
             }
         }
@@ -757,9 +771,9 @@ public final class NIOHTTPServer: @unchecked Sendable {
     /// drains in-flight requests/responses up to `shutdownDrainTimeoutSeconds`, and
     /// shuts down the `EventLoopGroup`. Thread-safe and idempotent.
     public func stop() {
-        let shouldRun: Bool = stateLock.withLock {
-            guard !stopStarted else { return false }
-            stopStarted = true
+        let shouldRun: Bool = state.withLock { state in
+            guard !state.stopStarted else { return false }
+            state.stopStarted = true
             return true
         }
         guard shouldRun else {
@@ -771,11 +785,11 @@ public final class NIOHTTPServer: @unchecked Sendable {
             stopCompleted.signal()
         }
 
-        let (channelToClose, groupToShutdown): ((any Channel)?, MultiThreadedEventLoopGroup?) = stateLock.withLock {
-            let ch = serverChannel
-            let grp = eventLoopGroup
-            serverChannel = nil
-            eventLoopGroup = nil
+        let (channelToClose, groupToShutdown): ((any Channel)?, MultiThreadedEventLoopGroup?) = state.withLock { state in
+            let ch = state.serverChannel
+            let grp = state.eventLoopGroup
+            state.serverChannel = nil
+            state.eventLoopGroup = nil
             return (ch, grp)
         }
 
@@ -807,13 +821,13 @@ public final class NIOHTTPServer: @unchecked Sendable {
         do {
             let channel = try bindServerChannel(group: group)
             let resolvedPort = UInt16(clamping: channel.localAddress?.port ?? Int(port))
-            let alreadyStopped: Bool = stateLock.withLock {
-                if stopStarted {
+            let alreadyStopped: Bool = state.withLock { state in
+                if state.stopStarted {
                     return true
                 }
-                eventLoopGroup = group
-                serverChannel = channel
-                actualBoundPort = resolvedPort
+                state.eventLoopGroup = group
+                state.serverChannel = channel
+                state.actualBoundPort = resolvedPort
                 return false
             }
             if alreadyStopped {

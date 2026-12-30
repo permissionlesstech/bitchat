@@ -10,8 +10,8 @@ import BitFoundation
 import BitSecp256k1
 import CryptoKit
 import Foundation
-import os
 import Security
+import Synchronization
 
 // MARK: - Crypto
 
@@ -70,7 +70,7 @@ enum GroupCrypto {
     }
 
     private static let maxCachedVerifiedBindings = 256
-    private static let verifiedBindingCache = OSAllocatedUnfairLock(initialState: VerifiedBindingCacheState())
+    private static let verifiedBindingCache = Mutex(VerifiedBindingCacheState())
 
     static func clearVerifiedBindingCacheForPanic() {
         verifiedBindingCache.withLock { state in
@@ -100,9 +100,11 @@ enum GroupCrypto {
         case crewCheckIn = 0x0B
         /// 64-byte Ed25519 signature by `senderSigningKey` binding `0x0A` / `0x0B` to this message.
         case crewTelemetrySig = 0x0C
-        /// Optional 64-byte Ed25519 signature over `messageSigningContentV2` binding
-        /// `senderNickname` and length-prefixed fields; ignored by legacy clients so
-        /// `0x06` remains wire-compatible during rolling upgrades.
+        /// 64-byte Ed25519 signature over `messageSigningContentV2` binding
+        /// `senderNickname` and length-prefixed fields. Required on receive since
+        /// #2677: `openMessage` refuses a message without it. Builds up to v2.1.0
+        /// send only the V1 signature (`0x06`), so their messages are refused.
+        /// `0x06` is still sent, so those builds can read ours.
         case signatureV2 = 0x0D
     }
 

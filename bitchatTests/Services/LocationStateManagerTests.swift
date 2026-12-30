@@ -1,6 +1,6 @@
-import Combine
 import CoreLocation
 import MapKit
+import Observation
 import XCTest
 @testable import bitchat
 
@@ -118,6 +118,47 @@ final class LocationStateManagerTests: XCTestCase {
         manager.endLiveRefresh(owner: "placesTab")
         XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsWhileHeld + 1)
         XCTAssertFalse(locationManager.isUpdatingLocation)
+    }
+
+    func test_locationLookupFailed_setsOnErrorAndClearsOnRetryOrFix() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(
+            manager: manager,
+            network: .shared,
+            gateway: .shared
+        )
+
+        let authorizedLoaded = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorizedLoaded)
+        XCTAssertFalse(manager.locationLookupFailed)
+        XCTAssertFalse(model.locationLookupFailed)
+
+        manager.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
+        let failedMirrored = await waitUntil { manager.locationLookupFailed && model.locationLookupFailed }
+        XCTAssertTrue(failedMirrored)
+
+        manager.refreshChannels()
+        let clearedOnRetry = await waitUntil { !manager.locationLookupFailed && !model.locationLookupFailed }
+        XCTAssertTrue(clearedOnRetry)
+
+        manager.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
+        let failedAgain = await waitUntil { manager.locationLookupFailed }
+        XCTAssertTrue(failedAgain)
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 37.7749, longitude: -122.4194)]
+        )
+        let recoveredOnFix = await waitUntil {
+            !manager.locationLookupFailed && !model.locationLookupFailed && !manager.availableChannels.isEmpty
+        }
+        XCTAssertTrue(recoveredOnFix)
     }
 
     func test_beginLiveRefresh_whileUpdatesRun_restartsThemForANewFix() async {
@@ -265,21 +306,20 @@ final class LocationStateManagerTests: XCTestCase {
         // list, before the model's mirror follows and while it still lists #9q.
         let regionCell = GeohashChannel(level: .region, geohash: "9q")
         var mirrorStillListedCell = false
-        let tap = manager.$availableChannels
-            .filter(\.isEmpty)
-            .sink { _ in
-                MainActor.assumeIsolated {
-                    mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
-                    model.selectPlaceChannel(regionCell)
-                }
+        withObservationTracking {
+            _ = manager.availableChannels
+        } onChange: {
+            MainActor.assumeIsolated {
+                mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
+                model.selectPlaceChannel(regionCell)
             }
+        }
         locationManager.authorizationStatus = .denied
         manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
 
         let selected = await waitUntil {
             manager.permissionState == .denied && manager.selectedChannel == .location(regionCell)
         }
-        tap.cancel()
         XCTAssertTrue(selected)
         XCTAssertTrue(mirrorStillListedCell)
         // No regional fix is left, so the saved teleport mark must stay.
@@ -374,14 +414,14 @@ final class LocationStateManagerTests: XCTestCase {
         // Teleport in the hop after revocation empties the manager's list,
         // before the model's mirror follows and while it still lists #9q.
         var mirrorStillListedCell = false
-        let tap = manager.$availableChannels
-            .filter(\.isEmpty)
-            .sink { _ in
-                MainActor.assumeIsolated {
-                    mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
-                    _ = model.teleport(to: "9q")
-                }
+        withObservationTracking {
+            _ = manager.availableChannels
+        } onChange: {
+            MainActor.assumeIsolated {
+                mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
+                _ = model.teleport(to: "9q")
             }
+        }
         locationManager.authorizationStatus = .denied
         manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
 
@@ -389,7 +429,6 @@ final class LocationStateManagerTests: XCTestCase {
         let selected = await waitUntil {
             manager.permissionState == .denied && manager.selectedChannel == .location(regionCell)
         }
-        tap.cancel()
         XCTAssertTrue(selected)
         XCTAssertTrue(mirrorStillListedCell)
         // No regional fix is left, so the teleport must stay marked remote.
