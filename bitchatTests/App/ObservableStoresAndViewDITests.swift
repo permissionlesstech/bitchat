@@ -387,6 +387,32 @@ struct ObservableStoresAndViewDITests {
 
     // MARK: - Isolated View Dependency Injection
 
+    @Test("AppRuntime launches without creating the shared Cashu wallet")
+    func appRuntimeDoesNotCreateSharedWalletAtLaunch() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lazy-wallet-di-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        func makeRuntime(viewServices: AppViewServices?) -> AppRuntime {
+            AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                sharedContentStore: nil,
+                dependencies: .live(),
+                transport: MockTransport(),
+                userDefaults: makeIsolatedDefaults(),
+                viewServices: viewServices
+            )
+        }
+
+        #expect(makeRuntime(viewServices: nil).environmentModels.viewServices.injectedCashuWalletStore == nil)
+
+        let isolated = makeIsolatedViewServices(tempDir: tempDir)
+        let forwarded = makeRuntime(viewServices: isolated).environmentModels.viewServices
+        #expect(forwarded.cashuWalletStore === isolated.injectedCashuWalletStore)
+        #expect(forwarded == isolated)
+        #expect(forwarded != AppViewServices.live)
+    }
+
     @Test("AppRuntime forwards its injected LocationStateManager into AppEnvironmentModels.viewServices")
     func appRuntimeWiresInjectedLocationManagerIntoViewServices() {
         let isolatedLocationManager = makeLocationManager()

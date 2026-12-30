@@ -9,7 +9,10 @@ struct AppViewServices: Equatable {
     let boardStore: BoardStore
     let blossomMediaService: BlossomMediaService
     let bridgeService: BridgeService
-    let cashuWalletStore: CashuWalletStore
+    /// The wallet that the caller passed in, or nil for the shared one. Building
+    /// this struct must not create the shared wallet: that reads the Keychain
+    /// and opens the wallet file, and `AppRuntime` builds it on every launch.
+    let injectedCashuWalletStore: CashuWalletStore?
     let triBandRadioCoordinator: TriBandRadioCoordinator
     let crewRadarStore: CrewRadarStore
     let favoritesPersistenceService: FavoritesPersistenceService
@@ -35,7 +38,7 @@ struct AppViewServices: Equatable {
         boardStore: BoardStore = .shared,
         blossomMediaService: BlossomMediaService = .shared,
         bridgeService: BridgeService = .shared,
-        cashuWalletStore: CashuWalletStore = .shared,
+        cashuWalletStore: CashuWalletStore? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
         favoritesPersistenceService: FavoritesPersistenceService = .shared,
@@ -57,7 +60,7 @@ struct AppViewServices: Equatable {
         self.boardStore = boardStore
         self.blossomMediaService = blossomMediaService
         self.bridgeService = bridgeService
-        self.cashuWalletStore = cashuWalletStore
+        self.injectedCashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
         self.favoritesPersistenceService = favoritesPersistenceService
@@ -81,7 +84,7 @@ struct AppViewServices: Equatable {
         boardStore: BoardStore = .shared,
         blossomMediaService: BlossomMediaService = .shared,
         bridgeService: BridgeService = .shared,
-        cashuWalletStore: CashuWalletStore = .shared,
+        cashuWalletStore: CashuWalletStore? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
         favoritesPersistenceService: FavoritesPersistenceService = .shared,
@@ -102,7 +105,7 @@ struct AppViewServices: Equatable {
         self.boardStore = boardStore
         self.blossomMediaService = blossomMediaService
         self.bridgeService = bridgeService
-        self.cashuWalletStore = cashuWalletStore
+        self.injectedCashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
         self.favoritesPersistenceService = favoritesPersistenceService
@@ -124,11 +127,13 @@ struct AppViewServices: Equatable {
 
     static var live: AppViewServices { AppViewServices() }
 
+    var cashuWalletStore: CashuWalletStore { injectedCashuWalletStore ?? .shared }
+
     nonisolated static func == (lhs: AppViewServices, rhs: AppViewServices) -> Bool {
         let sharedMatch = lhs.boardStore === rhs.boardStore
             && lhs.blossomMediaService === rhs.blossomMediaService
             && lhs.bridgeService === rhs.bridgeService
-            && lhs.cashuWalletStore === rhs.cashuWalletStore
+            && lhs.injectedCashuWalletStore === rhs.injectedCashuWalletStore
             && lhs.triBandRadioCoordinator === rhs.triBandRadioCoordinator
             && lhs.crewRadarStore === rhs.crewRadarStore
             && lhs.favoritesPersistenceService === rhs.favoritesPersistenceService
