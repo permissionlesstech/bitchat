@@ -216,6 +216,30 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("selectedHeaderState never describes the previous conversation after the selection changes")
+    func headerStateFollowsSelectionInTheSameTurn() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, _, conversations, _, transport) = makeModel()
+            let alice = PeerID(str: "0011223344556677")
+            let bob = PeerID(str: "8899aabbccddeeff")
+            transport.peerNicknames[alice] = "alice"
+            transport.peerNicknames[bob] = "bob"
+
+            model.openConversation(for: alice)
+            #expect(model.selectedHeaderState?.displayName == "alice")
+
+            // Notification taps, the People sheet and `/msg` change the store
+            // directly. No `await` here: the queued refresh has not run yet.
+            conversations.setSelectedPrivatePeer(bob)
+            #expect(model.selectedPeerID == bob)
+            #expect(model.selectedHeaderState?.conversationPeerID == bob)
+            #expect(model.selectedHeaderState?.displayName == "bob")
+
+            conversations.setSelectedPrivatePeer(nil)
+            #expect(model.selectedHeaderState == nil)
+        }
+    }
+
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
