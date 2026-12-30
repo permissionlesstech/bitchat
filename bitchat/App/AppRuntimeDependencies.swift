@@ -50,6 +50,8 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
+    /// Used only when a transport is injected; the live app reads the real marker.
+    var panicRecoveryOperations: () -> PanicRecoveryOperations = { .ephemeral() }
     var activationAllowed: @MainActor @Sendable () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
