@@ -561,6 +561,15 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Queues the cancel without waiting on CoreAudio. A later
+    /// `prepareForExternalActivation` still runs after this cancel because both
+    /// use the same session queue.
+    func scheduleCancelPendingExternalActivation() {
+        queue.async { [weak self] in
+            self?.cancelPendingExternalActivationLocked()
+        }
+    }
+
     private func cancelPendingExternalActivationLocked() {
         guard self.pendingExternalActivation, !self.externallyManaged else { return }
         self.pendingExternalActivation = false
