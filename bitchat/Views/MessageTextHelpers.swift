@@ -8,10 +8,11 @@ import Foundation
 
 extension BitchatMessage {
     /// The row's payment chips and collapse decision, scanned on first use
-    /// and cached on the message: a row re-renders far more often than its
-    /// immutable `content` could change.
+    /// and stored in the bounded `@MainActor` render cache so repeated row
+    /// renders skip regex passes without mutating the value-typed message.
+    @MainActor
     var contentScan: ContentScan {
-        if let cached = getCachedContentScan() {
+        if let cached = MessageRenderCache.shared.contentScan(for: self) {
             return cached
         }
         // Single-pass UTF-8 hint scan skips all four payment regexes on the
@@ -22,7 +23,7 @@ extension BitchatMessage {
             lightningLinks: hints.hasLightning ? content.extractLightningLinks() : [],
             isLongForDisplay: content.isLongForDisplay()
         )
-        setCachedContentScan(scan)
+        MessageRenderCache.shared.setContentScan(scan, for: self)
         return scan
     }
 }

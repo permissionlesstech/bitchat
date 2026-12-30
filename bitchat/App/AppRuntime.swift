@@ -8,7 +8,7 @@ import Tor
 import UserNotifications
 #if os(iOS)
 import BackgroundTasks
-import os
+import Synchronization
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -64,7 +64,8 @@ final class AppRuntime {
         dependencies: AppRuntimeDependencies? = nil,
         transport: Transport? = nil,
         nostrTransport: NostrTransport? = nil,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        viewServices: AppViewServices? = nil
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
@@ -153,8 +154,15 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
+        let resolvedViewServices = viewServices ?? AppViewServices(
+            locationStateManager: locationManager,
+            nostrIdentityBridge: idBridge
+        )
         self.privateInboxModel = PrivateInboxModel(conversations: conversations)
-        self.locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        self.locationChannelsModel = LocationChannelsModel(
+            manager: locationManager,
+            network: resolvedViewServices.networkActivationService
+        )
         self.privateConversationModel = PrivateConversationModel(
             chatViewModel: self.chatViewModel,
             conversations: conversations,
@@ -189,10 +197,15 @@ final class AppRuntime {
             resolvedSharedContentStore = nil
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
+        self.privateConversationModel.bindSharedContentImport(sharedContentImportModel)
+        var cancelPendingHandoffDrain: (@MainActor () -> Void)?
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
             privateInboxModel: self.privateInboxModel,
-            onPanicWipe: { sharedContentImportModel.discardAll() }
+            onPanicWipe: {
+                cancelPendingHandoffDrain?()
+                sharedContentImportModel.discardAll()
+            }
         )
         let chatViewModel = self.chatViewModel
         self.boardAlertsModel = BoardAlertsModel(
@@ -223,7 +236,8 @@ final class AppRuntime {
             peerListModel: peerListModel,
             appChromeModel: appChromeModel,
             boardAlertsModel: boardAlertsModel,
-            sharedContentImportModel: sharedContentImportModel
+            sharedContentImportModel: sharedContentImportModel,
+            viewServices: resolvedViewServices
         )
         if !dependencies.isApplicationBackgrounded() && chatViewModel.networkActivationAllowed {
             dependencies.prefetchGeoRelays()
@@ -236,16 +250,96 @@ final class AppRuntime {
                 clearDeliveredNotificationIDs: dependencies.clearDeliveredNotificationIDs,
                 consumePushAuthenticatedHandoff: dependencies.consumePushAuthenticatedHandoff,
                 drainPushAuthenticatedHandoffs: dependencies.drainPushAuthenticatedHandoffs,
-                addCrewInviteFavorite: dependencies.addCrewInviteFavorite
+                addCrewInviteFavorite: dependencies.addCrewInviteFavorite,
+                pushHandoffStoreWaitTimeout: dependencies.pushHandoffStoreWaitTimeout
             )
         )
         appChromeModel.acceptCrewInvite = { [weak routes = self.routes] crewInvite in
             routes?.acceptCrewInvite(crewInvite)
         }
+        cancelPendingHandoffDrain = { [weak routes = self.routes] in
+            routes?.cancelPendingHandoffDrain()
+        }
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
     }
+
+    #if DEBUG
+    /// Constructs an isolated runtime for `--ui-testing` launches using an
+    /// ephemeral in-memory keychain, per-launch `UserDefaults` suite, and a
+    /// `BLEService` with CoreBluetooth managers disabled so system permission
+    /// alerts and background networking never interfere with XCUITest.
+    static func makeForUITesting() -> AppRuntime {
+        let keychain = PreviewKeychainManager()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let identityManager = SecureIdentityStateManager(keychain)
+        let transport = BLEService(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+        let defaults = TestEnvironment.appUserDefaults
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-ui-tests-\(UUID().uuidString)")
+        let wallet = CashuWalletStore(
+            keychain: keychain,
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            )
+        )
+        let radarStore = CrewRadarStore()
+        let triBand = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(userDefaults: defaults),
+            wifiBulkService: WiFiBulkTransferService(userDefaults: defaults),
+            loraBridgeService: LoRaBridgeService(userDefaults: defaults),
+            crewRadarStore: radarStore
+        )
+        let locationManager = LocationChannelManager(storage: defaults)
+        let networkActivation = NetworkActivationService.makeForUITesting(storage: defaults)
+        let pushWakeup = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .uiTesting
+        )
+        #if os(iOS)
+        let isolatedServices = AppViewServices(
+            bridgeService: BridgeService(defaults: defaults),
+            cashuWalletStore: wallet,
+            triBandRadioCoordinator: triBand,
+            crewRadarStore: radarStore,
+            locationStateManager: locationManager,
+            networkActivationService: networkActivation,
+            pushWakeupService: pushWakeup,
+            systemPTTChannelManager: SystemPTTChannelManager(isRuntimeAvailable: { false })
+        )
+        #else
+        let isolatedServices = AppViewServices(
+            bridgeService: BridgeService(defaults: defaults),
+            cashuWalletStore: wallet,
+            triBandRadioCoordinator: triBand,
+            crewRadarStore: radarStore,
+            locationStateManager: locationManager,
+            networkActivationService: networkActivation,
+            pushWakeupService: pushWakeup
+        )
+        #endif
+        return AppRuntime(
+            keychain: keychain,
+            idBridge: idBridge,
+            sharedContentStore: SharedContentStore(defaults: defaults),
+            dependencies: .uiTesting(locationManager: locationManager),
+            transport: transport,
+            nostrTransport: nil,
+            userDefaults: defaults,
+            viewServices: isolatedServices
+        )
+    }
+    #endif
 
     func start() {
         if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
@@ -437,14 +531,28 @@ final class AppRuntime {
             dependencies.startNetworkActivation()
         }
 
-        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
+        return await dependencies.performPushBackgroundWakeFetch(dependencies.pushWakeupBudgetSeconds) { [weak self] in
             guard let self, !Task.isCancelled else { return nil }
             didEnterRelaySync = true
             return await self.performBackgroundWakeRelaySync()
         }
     }
 
+    /// Keeps a wake open while an ack for one of its messages has no answer
+    /// from a relay. An ack opens its own relay connection after the message
+    /// arrives, so it can need longer than the sync, and the disconnect at the
+    /// end of the wake would fail it. Stops 2 seconds before the wake's limit.
+    private func waitForGiftWrapAcks(wakeStartedAt: Date) async {
+        let step = 0.5
+        var remaining = dependencies.pushWakeupBudgetSeconds - 2 - Date().timeIntervalSince(wakeStartedAt)
+        while remaining >= step, !Task.isCancelled, dependencies.hasUnconfirmedGiftWraps() {
+            await dependencies.sleepForPushWakeup(step)
+            remaining -= step
+        }
+    }
+
     private func performBackgroundWakeRelaySync() async -> Int? {
+        let startedAt = Date()
         backgroundWakeLeaseCount += 1
         defer {
             backgroundWakeLeaseCount = max(0, backgroundWakeLeaseCount - 1)
@@ -518,6 +626,7 @@ final class AppRuntime {
         }
         chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
         await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
+        await waitForGiftWrapAcks(wakeStartedAt: startedAt)
         guard !Task.isCancelled else { return nil }
         let afterMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
         if chatViewModel.hasUnsavedPrivateHistoryChanges || afterMessageCount != beforeMessageCount {
@@ -561,41 +670,68 @@ final class AppRuntime {
 
     func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
         scheduleBackgroundRefreshIfNeeded()
-        let stateLock = OSAllocatedUnfairLock(initialState: (completed: false, expired: false))
+        final class RefreshState: Sendable {
+            private struct State: Sendable {
+                var completed = false
+                var expired = false
+                var expirationFallback: Task<Void, Never>?
+            }
+
+            private let state = Mutex(State())
+
+            func claimCompletion() -> Bool {
+                state.withLock { state in
+                    guard !state.completed else { return false }
+                    state.completed = true
+                    return true
+                }
+            }
+
+            func markExpired() {
+                state.withLock { $0.expired = true }
+            }
+
+            func replaceFallback(_ fallback: Task<Void, Never>) -> Task<Void, Never>? {
+                state.withLock { state in
+                    let previous = state.expirationFallback
+                    state.expirationFallback = fallback
+                    return previous
+                }
+            }
+
+            func takeFallbackAndReadExpired() -> (fallback: Task<Void, Never>?, expired: Bool) {
+                state.withLock { state in
+                    let fallback = state.expirationFallback
+                    state.expirationFallback = nil
+                    return (fallback, state.expired)
+                }
+            }
+        }
+        let refreshState = RefreshState()
         nonisolated(unsafe) let refreshTask = task
         let completeOnce: @Sendable (Bool) -> Void = { success in
-            let shouldComplete = stateLock.withLock { state -> Bool in
-                guard !state.completed else { return false }
-                state.completed = true
-                return true
-            }
-            guard shouldComplete else { return }
+            guard refreshState.claimCompletion() else { return }
             refreshTask.setTaskCompleted(success: success)
         }
         let workTask = Task { @MainActor [weak self] in
             guard let self else { return PushWakeupFetchOutcome.failed }
             return await self.performBackgroundRefreshWork()
         }
-        let expirationFallbackLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let expirationHandler: @Sendable () -> Void = {
-            stateLock.withLock { $0.expired = true }
+            refreshState.markExpired()
             workTask.cancel()
             let fallback = Task.detached {
                 try? await Task.sleep(for: .seconds(1))
                 completeOnce(false)
             }
-            let previous = expirationFallbackLock.withLock { slot -> Task<Void, Never>? in
-                let prev = slot
-                slot = fallback
-                return prev
-            }
+            let previous = refreshState.replaceFallback(fallback)
             previous?.cancel()
         }
         task.expirationHandler = expirationHandler
         let outcome = await workTask.value
         task.expirationHandler = nil
-        expirationFallbackLock.withLock { $0 }?.cancel()
-        let didExpire = stateLock.withLock { $0.expired }
+        let (fallback, didExpire) = refreshState.takeFallbackAndReadExpired()
+        fallback?.cancel()
         completeOnce(!didExpire && outcome != .failed)
     }
 
@@ -728,6 +864,9 @@ final class AppRuntime {
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
+            if chatViewModel.hasUnsavedPrivateHistoryChanges {
+                chatViewModel.flushPersistedPrivateHistorySynchronously()
+            }
             scheduleBackgroundRefreshIfNeeded()
             didEnterBackground = true
 
@@ -744,8 +883,17 @@ final class AppRuntime {
     }
     #elseif os(macOS)
     func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed else { return }
+        guard chatViewModel.networkActivationAllowed else {
+            if dependencies.isMacApplicationActive() {
+                chatViewModel.setAppActive(true)
+            }
+            return
+        }
         chatViewModel.pruneAllExpiredPrivateMessages()
+        if dependencies.isMacApplicationActive() {
+            chatViewModel.setAppActive(true)
+            chatViewModel.handleDidBecomeActive()
+        }
         guard dependencies.activationAllowed() else { return }
         cancelForegroundTorReconnectTask()
         dependencies.disconnectNostrRelays()
@@ -912,6 +1060,13 @@ private extension AppRuntime {
             .store(in: &cancellables)
         #elseif os(macOS)
         NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.chatViewModel.setAppActive(false)
+            }
+            .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.chatViewModel.setAppActive(false)

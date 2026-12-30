@@ -12,6 +12,8 @@
 //
 
 import Foundation
+import Observation
+import Synchronization
 #if os(iOS)
 import AVFoundation
 import BitLogger
@@ -50,8 +52,9 @@ struct SystemPTTChannelInfo: Equatable, Sendable {
 }
 #endif
 
+@Observable
 @MainActor
-final class SystemPTTChannelManager: ObservableObject {
+final class SystemPTTChannelManager {
     static let shared = SystemPTTChannelManager()
 
     #if os(iOS)
@@ -62,37 +65,36 @@ final class SystemPTTChannelManager: ObservableObject {
         case unavailable(reason: String)
     }
 
-    @Published private(set) var status: Status = .idle
-    @Published private(set) var activeChannel: SystemPTTChannelInfo?
-    @Published private(set) var isSystemTransmitting = false
+    private(set) var status: Status = .idle
+    private(set) var activeChannel: SystemPTTChannelInfo?
+    private(set) var isSystemTransmitting = false
 
     /// Callbacks wired by the app root (`ContentView`) so Lock Screen / Dynamic
     /// Island / headset PTT presses drive the exact same capture pipeline.
-    var onSystemTransmitBegan: (@MainActor (VoiceNoteTarget?) -> Void)?
-    var onSystemTransmitEnded: (@MainActor () -> Void)?
+    @ObservationIgnored var onSystemTransmitBegan: (@MainActor (VoiceNoteTarget?) -> Void)?
+    @ObservationIgnored var onSystemTransmitEnded: (@MainActor () -> Void)?
     #if os(iOS)
     /// Invoked instead of `onSystemTransmitEnded` when leaving the channel
     /// during a panic wipe or cross-persona identity reset so an active
     /// capture aborts rather than finalizing and sending.
-    var onSystemTransmitCanceled: (@MainActor () -> Void)?
+    @ObservationIgnored var onSystemTransmitCanceled: (@MainActor () -> Void)?
     #endif
 
     /// Thread-safe cache of last joined channel metadata for synchronous
     /// `PTChannelRestorationDelegate` queries.
-    private final class ChannelNameCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var namesByUUID: [UUID: String] = [:]
+    private final class ChannelNameCache: Sendable {
+        private let namesByUUID = Mutex<[UUID: String]>([:])
 
         func set(_ name: String, for uuid: UUID) {
-            lock.withLock { namesByUUID[uuid] = name }
+            namesByUUID.withLock { $0[uuid] = name }
         }
 
         func name(for uuid: UUID) -> String? {
-            lock.withLock { namesByUUID[uuid] }
+            namesByUUID.withLock { $0[uuid] }
         }
 
         func removeAll() {
-            lock.withLock { namesByUUID.removeAll() }
+            namesByUUID.withLock { $0.removeAll() }
         }
     }
 
@@ -102,10 +104,10 @@ final class SystemPTTChannelManager: ObservableObject {
     private let leaveSystemChannelHandler: ((UUID) -> Void)?
     private let redactSystemChannelHandler: ((UUID) -> Void)?
     private let joinSystemChannelHandler: ((UUID, String) throws -> Void)?
-    private var pendingJoinActivation: (channelUUID: UUID, action: @MainActor () -> Void)?
-    private var joinedChannelUUID: UUID?
-    private var pendingLeaveUUIDs: Set<UUID> = []
-    private var joinGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingJoinActivation: (channelUUID: UUID, action: @MainActor () -> Void)?
+    @ObservationIgnored private var joinedChannelUUID: UUID?
+    @ObservationIgnored private var pendingLeaveUUIDs: Set<UUID> = []
+    @ObservationIgnored private var joinGeneration: UInt64 = 0
 
     private nonisolated static let cachedRuntimeAvailability: Bool = {
         #if canImport(PushToTalk)
@@ -190,14 +192,14 @@ final class SystemPTTChannelManager: ObservableObject {
 
     // Type-erased storage keeps SystemPTTChannelManager's Swift class metadata
     // free of direct references to weak-linked PushToTalk Objective-C classes.
-    private var channelManagerStorage: AnyObject?
-    private var delegateProxyStorage: AnyObject?
-    private var isCreatingChannelManager = false
-    private var pendingManagerCompletions: [@MainActor (Result<ChannelManagerBox, Error>) -> Void] = []
-    private let channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)?
-    private var pendingSystemTransmit = false
-    private var isAudioSessionExternallyActive = false
-    private var hasStartedSystemCapture = false
+    @ObservationIgnored private var channelManagerStorage: AnyObject?
+    @ObservationIgnored private var delegateProxyStorage: AnyObject?
+    @ObservationIgnored private var isCreatingChannelManager = false
+    @ObservationIgnored private var pendingManagerCompletions: [@MainActor (Result<ChannelManagerBox, Error>) -> Void] = []
+    @ObservationIgnored private let channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)?
+    @ObservationIgnored private var pendingSystemTransmit = false
+    @ObservationIgnored private var isAudioSessionExternallyActive = false
+    @ObservationIgnored private var hasStartedSystemCapture = false
 
     private var channelManager: PTChannelManager? {
         guard isRuntimeSupported else { return nil }

@@ -186,7 +186,7 @@ struct AddFriendSheet: View {
                     if cameraUnavailable {
                         VStack(spacing: 6) {
                             Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 28))
+                                .font(.bitchatSystem(size: 28))
                                 .foregroundColor(palette.secondary)
                             Text(String(localized: "friend_invite.camera_unavailable", defaultValue: "Camera unavailable — paste an invite link below.", comment: "Hint when camera permission is unavailable in Add Friend"))
                                 .bitchatFont(size: 12)

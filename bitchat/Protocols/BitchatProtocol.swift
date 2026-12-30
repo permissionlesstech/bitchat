@@ -71,7 +71,7 @@ import Foundation
 /// Types of payloads embedded within noiseEncrypted messages.
 /// The first byte of decrypted Noise payload indicates the type.
 /// This provides privacy - observers can't distinguish message types.
-enum NoisePayloadType: UInt8 {
+enum NoisePayloadType: UInt8, Sendable {
     // Messages and status
     case privateMessage = 0x01      // Private chat message
     case readReceipt = 0x02         // Message was read

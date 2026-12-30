@@ -60,9 +60,28 @@ final class MessageRoutes {
         }
     }
 
-    /// Avoid the BLE reachability window when another route can deliver a receipt securely.
+    /// True when `peerID` has an allowed direct Nostr route that can carry
+    /// `content` (regardless of whether DM relays have finished reconnecting).
+    /// Used to skip redundant kind-1401 bridge courier drops on the same DM
+    /// relays and give Nostr relays a wakeup grace window before falling back
+    /// to physical BLE couriers.
+    func hasAllowedNostrRoute(for peerID: PeerID, content: String? = nil) -> Bool {
+        guard let nostr = nostrTransport,
+              isTransportAllowed(nostr),
+              content.map({ canTransportCarry(nostr, content: $0) }) ?? true else {
+            return false
+        }
+        return nostr.isPeerReachable(peerID)
+    }
+
+    /// Prefer a directly connected secure link (live BLE), then live Nostr
+    /// (avoiding stale 60s BLE reachability retention windows when a peer just
+    /// walked out of Bluetooth range), then any other reachable secure link
+    /// (multi-hop mesh), then connected / prompt fallbacks.
     func receiptTransport(for peerID: PeerID) -> Transport? {
-        transports.first { isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
+        transports.first { isTransportAllowed($0) && $0.isPeerConnected(peerID) && $0.canDeliverSecurely(to: peerID) }
+            ?? transports.first { $0 is NostrTransport && isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
+            ?? transports.first { isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
             ?? connectedTransport(for: peerID)
             ?? promptTransport(for: peerID)
     }

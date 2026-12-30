@@ -32,13 +32,13 @@ struct SheetCloseButton: View {
             switch style {
             case .sheet:
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.bitchatSystem(size: 14, weight: .semibold))
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                     .modifier(SheetCloseChromeModifier())
                     .contentShape(Circle().inset(by: -4))
             case .plain:
                 Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.bitchatSystem(size: 15, weight: .semibold))
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                     .contentShape(Rectangle().inset(by: -4))
             }

@@ -86,6 +86,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import CryptoKit
+import Synchronization
 
 // MARK: - Noise Encryption Service
 
@@ -126,23 +127,64 @@ final class NoiseEncryptionService: @unchecked Sendable {
     private let rekeyCheckInterval: TimeInterval = 60.0 // Check every minute
     
     // Callbacks
+    private struct UncheckedBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    private struct Callbacks: @unchecked Sendable {
+        var onHandshakeRequired: ((PeerID) -> Void)?
+        var onRekeyHandshakeReady:
+            ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)?
+        var onHandshakeRecoveryRequired:
+            ((_ request: NoiseHandshakeRecoveryRequest) -> Void)?
+        var onSessionRestoredWithGeneration:
+            ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)?
+    }
+
+    private let callbacks = Mutex(Callbacks())
     private var onPeerAuthenticatedHandlers: [((PeerID, String) -> Void)] = [] // Array of handlers for peer authentication
     private var onPeerAuthenticatedWithGenerationHandlers: [((PeerID, String, UUID) -> Void)] = []
-    var onHandshakeRequired: ((PeerID) -> Void)? // peerID needs handshake
+
+    var onHandshakeRequired: ((PeerID) -> Void)? { // peerID needs handshake
+        get { callbacks.withLock { UncheckedBox(value: $0.onHandshakeRequired) }.value }
+        set { setCallback(\.onHandshakeRequired, to: newValue) }
+    }
     /// Automatic rekey prepared XX message 1. The transport must claim the
     /// exact attempt at its actual BLE handoff; a crossed inbound initiation
     /// can invalidate the token before that point.
     var onRekeyHandshakeReady:
-        ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)?
+        ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)? {
+        get { callbacks.withLock { UncheckedBox(value: $0.onRekeyHandshakeReady) }.value }
+        set { setCallback(\.onRekeyHandshakeReady, to: newValue) }
+    }
     var onHandshakeRecoveryRequired:
-        ((_ request: NoiseHandshakeRecoveryRequest) -> Void)?
+        ((_ request: NoiseHandshakeRecoveryRequest) -> Void)? {
+        get { callbacks.withLock { UncheckedBox(value: $0.onHandshakeRecoveryRequired) }.value }
+        set { setCallback(\.onHandshakeRecoveryRequired, to: newValue) }
+    }
     /// An unauthenticated reconnect attempt failed or timed out and the
     /// receive-only rollback session became the active transport again.
     /// Transport queues may only be drained for this exact restored
     /// generation when the reason is terminal; a restore that owns a pending
     /// convergence retry must keep them parked until the retry concludes.
     var onSessionRestoredWithGeneration:
-        ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)?
+        ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)? {
+        get { callbacks.withLock { UncheckedBox(value: $0.onSessionRestoredWithGeneration) }.value }
+        set { setCallback(\.onSessionRestoredWithGeneration, to: newValue) }
+    }
+
+    private func setCallback<T>(
+        _ keyPath: WritableKeyPath<Callbacks, T>,
+        to newValue: T
+    ) {
+        let boxedNew = UncheckedBox(value: newValue)
+        let previous = callbacks.withLock { state -> UncheckedBox<T> in
+            let old = state[keyPath: keyPath]
+            state[keyPath: keyPath] = boxedNew.value
+            return UncheckedBox(value: old)
+        }
+        withExtendedLifetime(previous) {}
+    }
     
     // Add a handler for peer authentication
     func addOnPeerAuthenticatedHandler(_ handler: @escaping (PeerID, String) -> Void) {
@@ -348,7 +390,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
     
     /// Get peer's public key data
     func getPeerPublicKeyData(_ peerID: PeerID) -> Data? {
-        return sessionManager.getRemoteStaticKey(for: peerID)?.rawRepresentation
+        return sessionManager.getRemoteStaticKey(for: peerID.toShort())?.rawRepresentation
     }
 
     // MARK: - Courier Envelopes (one-way Noise X)
@@ -397,15 +439,17 @@ final class NoiseEncryptionService: @unchecked Sendable {
     // MARK: - One-Time Prekey Envelopes (forward-secret Noise X)
 
     /// Domain separation for prekey-sealed envelopes: distinct from both the
-    /// interactive XX transcripts and static-sealed courier envelopes, and
-    /// bound to the specific prekey ID so a ciphertext cannot be replayed
-    /// against a different prekey.
-    private static let prekeyProloguePrefix = Data("bitchat-prekey-v1".utf8)
+    /// interactive XX transcripts and static-sealed courier envelopes, bound
+    /// to both the specific prekey ID and the intended recipient's 32-byte
+    /// Noise static identity public key so a ciphertext cannot be replayed
+    /// against a different prekey or reflected to a different recipient (UKS).
+    private static let prekeyProloguePrefix = Data("bitchat-prekey-v2".utf8)
 
-    private static func prekeyPrologue(for prekeyID: UInt32) -> Data {
+    private static func prekeyPrologue(for prekeyID: UInt32, recipientStaticKey: Data) -> Data {
         var prologue = prekeyProloguePrefix
         var big = prekeyID.bigEndian
         withUnsafeBytes(of: &big) { prologue.append(contentsOf: $0) }
+        prologue.append(recipientStaticKey)
         return prologue
     }
 
@@ -415,17 +459,23 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// recipient consumes the prekey and its grace window lapses, the private
     /// key is deleted and captured ciphertext becomes undecryptable even if
     /// the recipient's identity key is later compromised. The initiator's
-    /// static still rides inside (encrypted), so the recipient authenticates
-    /// the sender exactly as with static-sealed envelopes.
-    func sealPrekeyPayload(_ payload: Data, recipientPrekey: PrekeyBundle.Prekey) throws -> Data {
+    /// static still rides inside (encrypted), and `recipientStaticKey` is mixed
+    /// into the Noise prologue to bind intended-recipient identity and prevent
+    /// cross-recipient reflection (UKS).
+    func sealPrekeyPayload(
+        _ payload: Data,
+        recipientPrekey: PrekeyBundle.Prekey,
+        recipientStaticKey: Data
+    ) throws -> Data {
         let remoteKey = try NoiseHandshakeState.validatePublicKey(recipientPrekey.publicKey)
+        _ = try NoiseHandshakeState.validatePublicKey(recipientStaticKey)
         let handshake = NoiseHandshakeState(
             role: .initiator,
             pattern: .X,
             keychain: keychain,
             localStaticKey: staticIdentityKey,
             remoteStaticKey: remoteKey,
-            prologue: Self.prekeyPrologue(for: recipientPrekey.id)
+            prologue: Self.prekeyPrologue(for: recipientPrekey.id, recipientStaticKey: recipientStaticKey)
         )
         return try handshake.writeMessage(payload: payload)
     }
@@ -452,7 +502,10 @@ final class NoiseEncryptionService: @unchecked Sendable {
             pattern: .X,
             keychain: keychain,
             localStaticKey: prekeyPrivate,
-            prologue: Self.prekeyPrologue(for: prekeyID)
+            prologue: Self.prekeyPrologue(
+                for: prekeyID,
+                recipientStaticKey: staticIdentityPublicKey.rawRepresentation
+            )
         )
         let payload = try handshake.readMessage(envelopeCiphertext)
         guard let senderKey = handshake.getRemoteStaticPublicKey() else {
@@ -578,9 +631,23 @@ final class NoiseEncryptionService: @unchecked Sendable {
         }
     }
 
-    private func authorizeHandshake(for peerID: PeerID) throws {
-        guard rateLimiter.allowHandshake(from: peerID) else {
+    /// Admits a handshake this device starts with `peerID`.
+    private func authorizeLocalHandshake(with peerID: PeerID) throws {
+        guard rateLimiter.allowLocalHandshake(with: peerID) else {
             SecureLogger.warning(.authenticationFailed(peerID: "Rate limited: \(peerID)"))
+            throw NoiseSecurityError.rateLimitExceeded
+        }
+    }
+
+    /// Admits a handshake that a packet arriving at `ingress` starts, or the
+    /// ending of one in flight by a packet that did not authenticate. The
+    /// sender the packet claims is logged and never charged.
+    private func authorizeInboundHandshake(
+        via ingress: NoiseHandshakeIngress,
+        claimedPeerID: PeerID
+    ) throws {
+        guard rateLimiter.allowInboundHandshake(via: ingress) else {
+            SecureLogger.warning(.authenticationFailed(peerID: "Rate limited: \(claimedPeerID)"))
             throw NoiseSecurityError.rateLimitExceeded
         }
     }
@@ -588,27 +655,45 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// Initiate a Noise handshake with a peer
     func initiateHandshake(with peerID: PeerID) throws -> Data {
         try validatePeerID(peerID)
-        try authorizeHandshake(for: peerID)
-        SecureLogger.info(.handshakeStarted(peerID: peerID.id))
-        return try sessionManager.initiateHandshake(with: peerID)
+        let normalizedPeerID = peerID.toShort()
+        try authorizeLocalHandshake(with: normalizedPeerID)
+        SecureLogger.info(.handshakeStarted(peerID: normalizedPeerID.id))
+        return try sessionManager.initiateHandshake(with: normalizedPeerID)
     }
 
     /// Atomically admits and prepares one initial ordinary handshake. Returns
     /// nil when another discovery callback already created a session.
+    ///
+    /// Pass `inReactionTo` when an unauthenticated inbound packet is the
+    /// reason for the handshake (ciphertext with no session to read it, or a
+    /// handshake packet that failed). The attempt is then charged to where
+    /// that packet arrived, so such packets cannot spend the budget for
+    /// handshakes this device starts on its own.
     func initiateHandshakeIfNeeded(
         with peerID: PeerID,
-        retryOnTimeout: Bool = false
+        retryOnTimeout: Bool = false,
+        inReactionTo ingress: NoiseHandshakeIngress? = nil
     ) throws -> NoiseHandshakeInitiation? {
         try validatePeerID(peerID)
+        let normalizedPeerID = peerID.toShort()
 
         guard let initiation = try sessionManager.initiateHandshakeIfAbsent(
-            with: peerID,
+            with: normalizedPeerID,
             notifyOnTimeout: retryOnTimeout,
-            authorize: { [self] in try authorizeHandshake(for: peerID) }
+            authorize: { [self] in
+                if let ingress {
+                    try authorizeInboundHandshake(
+                        via: ingress,
+                        claimedPeerID: normalizedPeerID
+                    )
+                } else {
+                    try authorizeLocalHandshake(with: normalizedPeerID)
+                }
+            }
         ) else {
             return nil
         }
-        SecureLogger.info(.handshakeStarted(peerID: peerID.id))
+        SecureLogger.info(.handshakeStarted(peerID: normalizedPeerID.id))
         return initiation
     }
 
@@ -620,20 +705,27 @@ final class NoiseEncryptionService: @unchecked Sendable {
         retryOnTimeout: Bool = false
     ) throws -> NoiseHandshakeInitiation {
         try validatePeerID(peerID)
+        let normalizedPeerID = peerID.toShort()
 
         return try sessionManager.initiateReconnectHandshake(
-            with: peerID,
+            with: normalizedPeerID,
             notifyOnTimeout: retryOnTimeout,
-            authorize: { [self] in try authorizeHandshake(for: peerID) }
+            authorize: { [self] in try authorizeLocalHandshake(with: normalizedPeerID) }
         )
     }
 
     func prepareHandshakeRecovery(
         _ request: NoiseHandshakeRecoveryRequest
     ) throws -> NoiseHandshakeRecoveryPreparation? {
-        try sessionManager.prepareHandshakeRecovery(
+        let normalizedPeerID = request.peerID.toShort()
+        return try sessionManager.prepareHandshakeRecovery(
             request,
-            authorizeAttempt: { [self] in try authorizeHandshake(for: request.peerID) }
+            authorizeAttempt: { [rateLimiter] in
+                guard rateLimiter.allowRecoveryHandshake(with: normalizedPeerID) else {
+                    SecureLogger.warning(.authenticationFailed(peerID: "Rate limited: \(normalizedPeerID)"))
+                    throw NoiseSecurityError.rateLimitExceeded
+                }
+            }
         )
     }
 
@@ -645,22 +737,38 @@ final class NoiseEncryptionService: @unchecked Sendable {
         _ initiation: NoiseHandshakeInitiation,
         for peerID: PeerID
     ) -> Data? {
-        sessionManager.claimHandshakeInitiation(initiation, for: peerID)
+        sessionManager.claimHandshakeInitiation(initiation, for: peerID.toShort())
     }
     
     /// Process an incoming handshake message
-    func processHandshakeMessage(from peerID: PeerID, message: Data) throws -> Data? {
+    func processHandshakeMessage(
+        from peerID: PeerID,
+        message: Data,
+        ingress: NoiseHandshakeIngress = .unattributed
+    ) throws -> Data? {
         try processHandshakeMessageWithResult(
             from: peerID,
-            message: message
+            message: message,
+            ingress: ingress
         ).response
     }
 
     /// Process an incoming handshake message and report whether the exact
     /// session that consumed it completed authenticated establishment.
+    ///
+    /// `ingress` says where the transport received the packet. A packet that
+    /// makes this device answer as a responder, or plan a handshake of its
+    /// own, is charged there. So is a packet that does not authenticate when
+    /// it ends a handshake already in flight or starts a retry. When
+    /// `ingress` has no budget left it can do neither: the handshake is put
+    /// back as the packet found it and keeps waiting. A packet that is
+    /// ignored, or that completes a handshake in flight, is not charged at
+    /// all: a count on it would be a budget that the next forged packet
+    /// could use up before the genuine one arrives.
     func processHandshakeMessageWithResult(
         from peerID: PeerID,
-        message: Data
+        message: Data,
+        ingress: NoiseHandshakeIngress = .unattributed
     ) throws -> NoiseHandshakeProcessingResult {
         try validatePeerID(peerID)
         
@@ -669,53 +777,64 @@ final class NoiseEncryptionService: @unchecked Sendable {
             throw NoiseSecurityError.messageTooLarge
         }
         
-        try authorizeHandshake(for: peerID)
-        
         return try sessionManager.handleIncomingHandshakeWithResult(
             from: peerID,
-            message: message
+            message: message,
+            authorizeResponder: { [self] in
+                try authorizeInboundHandshake(
+                    via: ingress,
+                    claimedPeerID: peerID.toShort()
+                )
+            },
+            authorizeEndingHandshakeInFlight: { [self] in
+                try authorizeInboundHandshake(
+                    via: ingress,
+                    claimedPeerID: peerID.toShort()
+                )
+            }
         )
     }
     
     /// Check if we have an established session with a peer
     func hasEstablishedSession(with peerID: PeerID) -> Bool {
-        return sessionManager.getSession(for: peerID)?.isEstablished() ?? false
+        return sessionManager.getSession(for: peerID.toShort())?.isEstablished() ?? false
     }
     
     /// Check if we have a session (established or handshaking) with a peer
     func hasSession(with peerID: PeerID) -> Bool {
-        return sessionManager.getSession(for: peerID) != nil
+        return sessionManager.getSession(for: peerID.toShort()) != nil
     }
 
     /// True while an inbound ordinary XX responder is waiting for message 3.
     /// A small amount of immediately-following ciphertext may arrive first
     /// over BLE and must be retried only after responder promotion.
     func isAwaitingResponderHandshakeCompletion(with peerID: PeerID) -> Bool {
-        sessionManager.isAwaitingResponderHandshakeCompletion(for: peerID)
+        sessionManager.isAwaitingResponderHandshakeCompletion(for: peerID.toShort())
     }
     
     // MARK: - Encryption/Decryption
     
     /// Encrypt data for a specific peer
     func encrypt(_ data: Data, for peerID: PeerID) throws -> Data {
+        let normalizedPeerID = peerID.toShort()
         // Validate message size
         guard NoiseSecurityValidator.validateMessageSize(data) else {
             throw NoiseSecurityError.messageTooLarge
         }
         
         // Check rate limit
-        guard rateLimiter.allowMessage(from: peerID) else {
+        guard rateLimiter.allowMessage(from: normalizedPeerID) else {
             throw NoiseSecurityError.rateLimitExceeded
         }
         
         // Check if we have an established session
-        guard hasEstablishedSession(with: peerID) else {
+        guard hasEstablishedSession(with: normalizedPeerID) else {
             // Signal that handshake is needed
-            onHandshakeRequired?(peerID)
+            onHandshakeRequired?(normalizedPeerID)
             throw NoiseEncryptionError.handshakeRequired
         }
         
-        return try sessionManager.encrypt(data, for: peerID)
+        return try sessionManager.encrypt(data, for: normalizedPeerID)
     }
 
     /// Encrypts a finalized private-media packet. Ordinary Noise application
@@ -727,17 +846,18 @@ final class NoiseEncryptionService: @unchecked Sendable {
         for peerID: PeerID,
         sessionGeneration: UUID? = nil
     ) throws -> Data {
+        let normalizedPeerID = peerID.toShort()
         guard NoisePayloadType.isPrivateFile(rawValue: data.first),
               NoiseSecurityValidator.validatePrivateFileMessageSize(data) else {
             throw NoiseSecurityError.messageTooLarge
         }
 
-        guard rateLimiter.allowMessage(from: peerID) else {
+        guard rateLimiter.allowMessage(from: normalizedPeerID) else {
             throw NoiseSecurityError.rateLimitExceeded
         }
 
-        guard hasEstablishedSession(with: peerID) else {
-            onHandshakeRequired?(peerID)
+        guard hasEstablishedSession(with: normalizedPeerID) else {
+            onHandshakeRequired?(normalizedPeerID)
             throw NoiseEncryptionError.handshakeRequired
         }
 
@@ -746,11 +866,11 @@ final class NoiseEncryptionService: @unchecked Sendable {
         if let sessionGeneration {
             return try sessionManager.encrypt(
                 data,
-                for: peerID,
+                for: normalizedPeerID,
                 expectedSessionGeneration: sessionGeneration
             )
         }
-        return try sessionManager.encrypt(data, for: peerID)
+        return try sessionManager.encrypt(data, for: normalizedPeerID)
     }
 
     /// Decrypt data from a specific peer
@@ -763,6 +883,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
         from peerID: PeerID,
         establishedGenerationIsReady: (UUID) -> Bool = { _ in true }
     ) throws -> (plaintext: Data, sessionGeneration: UUID) {
+        let normalizedPeerID = peerID.toShort()
         // Standard transport ciphertext has 20 bytes of nonce/tag overhead.
         // A larger ciphertext is admitted only up to the framed-file ceiling;
         // after authenticated decryption it must prove it is `.privateFile`.
@@ -773,20 +894,20 @@ final class NoiseEncryptionService: @unchecked Sendable {
         // A quarantined transport is deliberately unavailable for outbound
         // state, but remains receive-only until the responder proves identity
         // or the bounded rollback restores it.
-        guard sessionManager.hasReceiveSession(for: peerID) else {
+        guard sessionManager.hasReceiveSession(for: normalizedPeerID) else {
             throw NoiseEncryptionError.sessionNotEstablished
         }
         
         let result = try sessionManager.decryptWithSessionGeneration(
             data,
-            from: peerID,
+            from: normalizedPeerID,
             establishedGenerationIsReady:
                 establishedGenerationIsReady,
             authorizeDecrypt: { [rateLimiter] in
                 guard isAdmittedCiphertext else {
                     throw NoiseSecurityError.messageTooLarge
                 }
-                guard rateLimiter.allowMessage(from: peerID) else {
+                guard rateLimiter.allowMessage(from: normalizedPeerID) else {
                     throw NoiseSecurityError.rateLimitExceeded
                 }
             }
@@ -804,13 +925,14 @@ final class NoiseEncryptionService: @unchecked Sendable {
     
     /// Get fingerprint for a peer
     func getPeerFingerprint(_ peerID: PeerID) -> String? {
+        let normalizedPeerID = peerID.toShort()
         return serviceQueue.sync {
-            return peerFingerprints[peerID]
+            return peerFingerprints[normalizedPeerID]
         }
     }
 
     func sessionGeneration(for peerID: PeerID) -> UUID? {
-        sessionManager.sessionGeneration(for: peerID)
+        sessionManager.sessionGeneration(for: peerID.toShort())
     }
 
     /// Runs `body` while holding a read lease on the exact session generation.
@@ -822,7 +944,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
         _ body: () -> Result
     ) -> Result? {
         sessionManager.withCurrentSessionGeneration(
-            for: peerID,
+            for: peerID.toShort(),
             expected: expected,
             body
         )
@@ -838,11 +960,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
 
     /// Clear session for a specific peer (e.g., on decryption failure to allow re-handshake)
     func clearSession(for peerID: PeerID) {
-        sessionManager.removeSession(for: peerID)
+        let normalizedPeerID = peerID.toShort()
+        sessionManager.removeSession(for: normalizedPeerID)
         serviceQueue.sync(flags: .barrier) {
-            _ = peerFingerprints.removeValue(forKey: peerID)
+            _ = peerFingerprints.removeValue(forKey: normalizedPeerID)
         }
-        SecureLogger.debug("🔓 Cleared Noise session for \(peerID)", category: .session)
+        SecureLogger.debug("🔓 Cleared Noise session for \(normalizedPeerID)", category: .session)
     }
     
     // MARK: - Private Helpers
@@ -852,6 +975,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
         remoteStaticKey: Curve25519.KeyAgreement.PublicKey,
         sessionGeneration: UUID
     ) {
+        let normalizedPeerID = peerID.toShort()
         // Calculate fingerprint
         let fingerprint = remoteStaticKey.rawRepresentation.sha256Fingerprint()
         
@@ -863,19 +987,19 @@ final class NoiseEncryptionService: @unchecked Sendable {
             generationAware: [(PeerID, String, UUID) -> Void],
             legacy: [(PeerID, String) -> Void]
         ) = serviceQueue.sync(flags: .barrier) {
-            peerFingerprints[peerID] = fingerprint
+            peerFingerprints[normalizedPeerID] = fingerprint
             return (onPeerAuthenticatedWithGenerationHandlers, onPeerAuthenticatedHandlers)
         }
         
         // Log security event
-        SecureLogger.info(.handshakeCompleted(peerID: peerID.id))
+        SecureLogger.info(.handshakeCompleted(peerID: normalizedPeerID.id))
         
         // Notify all handlers about authentication.
         handlers.generationAware.forEach { handler in
-            handler(peerID, fingerprint, sessionGeneration)
+            handler(normalizedPeerID, fingerprint, sessionGeneration)
         }
         handlers.legacy.forEach { handler in
-            handler(peerID, fingerprint)
+            handler(normalizedPeerID, fingerprint)
         }
     }
         
@@ -944,6 +1068,10 @@ final class NoiseEncryptionService: @unchecked Sendable {
 
     func _test_hasPendingHandshakeRecovery(for peerID: PeerID) -> Bool {
         sessionManager._test_hasPendingHandshakeRecovery(for: peerID)
+    }
+
+    func _test_fireDelayedHandshakeRecovery(for peerID: PeerID) -> Bool {
+        sessionManager._test_fireDelayedHandshakeRecovery(for: peerID)
     }
     #endif
     

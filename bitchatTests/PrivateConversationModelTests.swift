@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
@@ -74,80 +75,87 @@ struct PrivateConversationModelTests {
     }
 
     @Test("contactProfileSummary resolves bridged, geo, and mesh peer summaries accurately")
-    func contactProfileSummaryCoversAllPeerTypes() throws {
-        let (model, vm, conversations, _, _) = makeModel()
+    func contactProfileSummaryCoversAllPeerTypes() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, vm, conversations, _, _) = makeModel()
 
-        // 1. Bridged peer -> cannot DM, cannot block, availability == .bridged.
-        let bridgedPeer = PeerID(str: "bridge:bridged-node")
-        let bridgedSummary = model.contactProfileSummary(for: bridgedPeer, fallbackDisplayName: "BridgeAlice")
-        #expect(bridgedSummary.isBridgedPeer)
-        #expect(!bridgedSummary.canDirectMessage)
-        #expect(!bridgedSummary.canBlock)
-        #expect(bridgedSummary.availability == .bridged)
-        #expect(bridgedSummary.displayName == "BridgeAlice")
+            // 1. Bridged peer -> cannot DM, cannot block, availability == .bridged.
+            let bridgedPeer = PeerID(str: "bridge:bridged-node")
+            let bridgedSummary = model.contactProfileSummary(for: bridgedPeer, fallbackDisplayName: "BridgeAlice")
+            #expect(bridgedSummary.isBridgedPeer)
+            #expect(!bridgedSummary.canDirectMessage)
+            #expect(!bridgedSummary.canBlock)
+            #expect(bridgedSummary.availability == .bridged)
+            #expect(bridgedSummary.displayName == "BridgeAlice")
 
-        // 2. GeoDM peer -> resolves full Nostr hex, displayName, and direct conversation status.
-        let geoIdentity = try NostrIdentity.generate()
-        let geoPeer = PeerID(nostr_: geoIdentity.publicKeyHex)
-        vm.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoPeer)
-        vm.locationPresenceStore.setNickname("GeoBob", for: geoIdentity.publicKeyHex)
-        _ = conversations.append(
-            BitchatMessage(id: "geo-dm-1", sender: "GeoBob", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: geoPeer),
-            to: .directPeer(geoPeer)
-        )
-        let geoSummary = model.contactProfileSummary(for: geoPeer, fallbackDisplayName: "GeoBob")
-        #expect(geoSummary.isGeoPeer)
-        #expect(geoSummary.canDirectMessage)
-        #expect(geoSummary.canBlock)
-        #expect(geoSummary.hasDirectConversation)
-        #expect(geoSummary.nostrPubkeyHex == geoIdentity.publicKeyHex)
-        #expect(geoSummary.displayName.hasPrefix("GeoBob"))
-        #expect(geoSummary.npub?.hasPrefix("npub1") == true)
+            // 2. GeoDM peer -> resolves full Nostr hex, displayName, and direct conversation status.
+            let geoIdentity = try NostrIdentity.generate()
+            let geoPeer = PeerID(nostr_: geoIdentity.publicKeyHex)
+            vm.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoPeer)
+            vm.locationPresenceStore.setNickname("GeoBob", for: geoIdentity.publicKeyHex)
+            _ = conversations.append(
+                BitchatMessage(id: "geo-dm-1", sender: "GeoBob", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: geoPeer),
+                to: .directPeer(geoPeer)
+            )
+            let geoSummary = model.contactProfileSummary(for: geoPeer, fallbackDisplayName: "GeoBob")
+            #expect(geoSummary.isGeoPeer)
+            #expect(geoSummary.canDirectMessage)
+            #expect(geoSummary.canBlock)
+            #expect(geoSummary.hasDirectConversation)
+            #expect(geoSummary.nostrPubkeyHex == geoIdentity.publicKeyHex)
+            #expect(geoSummary.displayName.hasPrefix("GeoBob"))
+            #expect(geoSummary.npub?.hasPrefix("npub1") == true)
 
-        // 3. Mesh peer -> resolves displayName, mentionName, and direct conversation state.
-        let meshPeer = PeerID(str: "0123456789abcdef")
-        _ = conversations.append(
-            BitchatMessage(id: "mesh-dm-1", sender: "MeshCarol", content: "yo", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: meshPeer),
-            to: .directPeer(meshPeer)
-        )
-        let meshSummary = model.contactProfileSummary(for: meshPeer, fallbackDisplayName: "MeshCarol")
-        #expect(!meshSummary.isGeoPeer)
-        #expect(!meshSummary.isBridgedPeer)
-        #expect(meshSummary.hasDirectConversation)
-        #expect(meshSummary.displayName == "MeshCarol")
-        #expect(meshSummary.mentionName == "MeshCarol")
+            // 3. Mesh peer -> resolves displayName, mentionName, and direct conversation state.
+            let meshPeer = PeerID(str: "0123456789abcdef")
+            _ = conversations.append(
+                BitchatMessage(id: "mesh-dm-1", sender: "MeshCarol", content: "yo", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: meshPeer),
+                to: .directPeer(meshPeer)
+            )
+            let meshSummary = model.contactProfileSummary(for: meshPeer, fallbackDisplayName: "MeshCarol")
+            #expect(!meshSummary.isGeoPeer)
+            #expect(!meshSummary.isBridgedPeer)
+            #expect(meshSummary.hasDirectConversation)
+            #expect(meshSummary.displayName == "MeshCarol")
+            #expect(meshSummary.mentionName == "MeshCarol")
+        }
     }
 
     @Test("A geochat sender's contact summary points at the location thread of the selected channel")
     func geochatSenderSummaryUsesTheLocationThreadKey() async throws {
-        let (model, vm, conversations, _, _) = makeModel()
-        let sender = try NostrIdentity.generate()
-        let publicPeer = PeerID(nostr: sender.publicKeyHex)
-        let accountThread = PeerID(nostr_: sender.publicKeyHex)
-        let locationThread = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
-        vm.registerNostrKeyMapping(sender.publicKeyHex, for: publicPeer)
-        _ = conversations.append(
-            BitchatMessage(id: "account-1", sender: "x", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: accountThread),
-            to: .directPeer(accountThread)
-        )
+        // Gate access to shared singletons configured by `makeModel()` and
+        // touched when switching location channels (`NostrRelayManager.shared`,
+        // `LocalWebOfTrustService.shared`, `NostrFollowsStore.shared`) so parallel
+        // exclusive-access tests cannot race or starve main-queue delivery.
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, vm, conversations, _, _) = makeModel()
+            let sender = try NostrIdentity.generate()
+            let publicPeer = PeerID(nostr: sender.publicKeyHex)
+            let accountThread = PeerID(nostr_: sender.publicKeyHex)
+            let locationThread = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
+            vm.registerNostrKeyMapping(sender.publicKeyHex, for: publicPeer)
+            _ = conversations.append(
+                BitchatMessage(id: "account-1", sender: "x", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: accountThread),
+                to: .directPeer(accountThread)
+            )
 
-        // Without a location channel there is no location thread to point at.
-        let meshSummary = model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x")
-        #expect(meshSummary.conversationPeerID == nil)
-        #expect(!meshSummary.hasDirectConversation)
+            // Without a location channel there is no location thread to point at.
+            let meshSummary = model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x")
+            #expect(meshSummary.conversationPeerID == nil)
+            #expect(!meshSummary.hasDirectConversation)
 
-        vm.locationManager.select(.location(GeohashChannel(level: .city, geohash: "u4pruy")))
-        #expect(await TestHelpers.waitUntil(
-            { model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").conversationPeerID == locationThread },
-            timeout: TestConstants.longTimeout
-        ))
-        // The account thread with the same key is not this person's location thread.
-        #expect(!model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").hasDirectConversation)
-        _ = conversations.append(
-            BitchatMessage(id: "geo-1", sender: "x", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: locationThread),
-            to: .directPeer(locationThread)
-        )
-        #expect(model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").hasDirectConversation)
+            vm.locationManager.select(.location(GeohashChannel(level: .city, geohash: "u4pruy")))
+            #expect(await TestHelpers.waitUntil {
+                model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").conversationPeerID == locationThread
+            })
+            // The account thread with the same key is not this person's location thread.
+            #expect(!model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").hasDirectConversation)
+            _ = conversations.append(
+                BitchatMessage(id: "geo-1", sender: "x", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: locationThread),
+                to: .directPeer(locationThread)
+            )
+            #expect(model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").hasDirectConversation)
+        }
     }
 
     @Test("selectedHeaderState updates for mesh DM, GeoDM, and group conversations, and toggleBlock toggles geo block state")
@@ -159,10 +167,9 @@ struct PrivateConversationModelTests {
             let meshPeer = PeerID(str: "fedcba9876543210")
             defer { InboxMutedChats.unmute(meshPeer.id) }
             vm.selectedPrivateChatPeer = meshPeer
-            let meshUpdated = await TestHelpers.waitUntil(
-                { model.selectedHeaderState?.conversationPeerID == meshPeer },
-                timeout: TestConstants.longTimeout
-            )
+            let meshUpdated = await TestHelpers.waitUntil {
+                model.selectedHeaderState?.conversationPeerID == meshPeer
+            }
             #expect(meshUpdated)
             let meshHeader = try #require(model.selectedHeaderState)
             #expect(!meshHeader.isGroupConversation)
@@ -176,10 +183,9 @@ struct PrivateConversationModelTests {
             let group = try #require(vm.groupStore.createGroup(named: "Ops", creator: creator))
             #expect(model.group(for: group.peerID) == group)
             vm.selectedPrivateChatPeer = group.peerID
-            let groupUpdated = await TestHelpers.waitUntil(
-                { model.selectedHeaderState?.conversationPeerID == group.peerID },
-                timeout: TestConstants.longTimeout
-            )
+            let groupUpdated = await TestHelpers.waitUntil {
+                model.selectedHeaderState?.conversationPeerID == group.peerID
+            }
             #expect(groupUpdated)
             let groupHeader = try #require(model.selectedHeaderState)
             #expect(groupHeader.isGroupConversation)
@@ -207,6 +213,87 @@ struct PrivateConversationModelTests {
             model.clearHistory(for: meshPeer)
             model.endConversation()
             #expect(model.selectedPeerID == nil)
+        }
+    }
+
+    enum OutboxWithdrawal: CaseIterable {
+        case blockContact, clearChat, clearCommand
+    }
+
+    @Test("A DM queued for an offline mesh peer is not sent after a block or a clear", arguments: OutboxWithdrawal.allCases)
+    func withdrawnQueuedDMIsNotSentOnReconnect(_ withdrawal: OutboxWithdrawal) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, vm, _, _, transport) = makeModel()
+            let peer = PeerID(hexData: Data(repeating: 0xC7, count: 32))
+            let otherPeer = PeerID(hexData: Data(repeating: 0xC8, count: 32))
+            vm.sendPrivateMessage("withdrawn", to: peer)
+            vm.sendPrivateMessage("kept", to: otherPeer)
+            let messageID = try #require(vm.privateMessages(for: peer).first?.id)
+            #expect(vm.privateMessages(for: peer).first?.deliveryStatus == .sending)
+
+            switch withdrawal {
+            case .blockContact:
+                model.toggleBlock(for: peer, displayName: "Mallory")
+                #expect(vm.isPeerBlocked(peer))
+                let status = vm.conversations.deliveryStatus(forMessageID: messageID)
+                #expect(status == .failed(reason: String(localized: "content.delivery.reason.blocked")))
+                // The message stays withdrawn when the user unblocks the peer.
+                model.toggleBlock(for: peer, displayName: "Mallory")
+                #expect(!vm.isPeerBlocked(peer))
+            case .clearChat:
+                model.clearHistory(for: peer)
+            case .clearCommand:
+                vm.clearPrivateChat(peer)
+                #expect(await TestHelpers.waitUntil(
+                    { vm.privateMessages(for: peer).isEmpty },
+                    timeout: TestConstants.longTimeout
+                ))
+            }
+
+            transport.simulateConnect(peer.toShort(), nickname: "Mallory")
+            transport.simulateConnect(otherPeer.toShort(), nickname: "Bob")
+            #expect(await TestHelpers.waitUntil(
+                { transport.sentPrivateMessages.contains { $0.content == "kept" } },
+                timeout: TestConstants.longTimeout
+            ))
+            #expect(!transport.sentPrivateMessages.contains { $0.content == "withdrawn" })
+        }
+    }
+
+    @Test("Opening the chat of a person who is on the block list withholds the READ")
+    func blockedPersonGetsNoReadReceipt() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (_, vm, conversations, _, transport) = makeModel()
+            @MainActor func receive(_ messageID: String, from peer: PeerID) {
+                _ = conversations.append(
+                    BitchatMessage(id: messageID, sender: "Mallory", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
+                    to: .directPeer(peer)
+                )
+            }
+
+            let blockedPeer = PeerID(hexData: Data(repeating: 0xC9, count: 32))
+            let otherPeer = PeerID(hexData: Data(repeating: 0xCA, count: 32))
+            for peer in [blockedPeer, otherPeer] {
+                transport.reachablePeers.formUnion([peer, peer.toShort()])
+            }
+            receive("mesh-blocked", from: blockedPeer)
+            receive("mesh-other", from: otherPeer)
+            vm.unifiedPeerService.setBlocked(blockedPeer, blocked: true)
+            vm.markPrivateMessagesAsRead(from: blockedPeer)
+            vm.markPrivateMessagesAsRead(from: otherPeer)
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["mesh-other"])
+            #expect(vm.hasWithheldReadReceipt("mesh-blocked"))
+
+            // `/block` keeps the key mapping of a location thread, so the
+            // thread can still sign and send a READ.
+            let pubkey = try NostrIdentity.generate().publicKeyHex
+            let locationThread = PeerID(nostr_: pubkey)
+            vm.registerNostrKeyMapping(pubkey, for: locationThread)
+            vm.registerGeoDMGeohash("u4pruy", for: locationThread)
+            receive("geo-blocked", from: locationThread)
+            vm.setNostrBlocked(pubkey, isBlocked: true)
+            vm.markPrivateMessagesAsRead(from: locationThread)
+            #expect(vm.hasHandledRead("geo-blocked", in: locationThread))
         }
     }
 
@@ -761,7 +848,7 @@ struct PrivateConversationModelTests {
                 completion(true)
             }
             bridgeCourier.openSubscription = { _ in }
-            bridgeCourier.closeSubscription = {}
+            bridgeCourier.closeSubscription = { _ in }
             bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
             bridgeCourier.sealEnvelope = { _, _, recipientKey in
                 CourierEnvelope(
@@ -1106,19 +1193,16 @@ struct PrivateConversationModelTests {
             // while keeping Persona B's restored favorites synchronized in NostrFollowsStore.
             let followsNoticeCount = CounterBox()
             let profileNoticeCount = CounterBox()
-            let followsObs = NotificationCenter.default.addObserver(
-                forName: NostrFollowsStore.didChangeNotification,
-                object: followsStore,
-                queue: nil
-            ) { _ in followsNoticeCount.increment() }
-            let profileObs = NotificationCenter.default.addObserver(
-                forName: NostrProfileStore.didChangeNotification,
-                object: profileStore,
-                queue: nil
-            ) { _ in profileNoticeCount.increment() }
-            defer {
-                NotificationCenter.default.removeObserver(followsObs)
-                NotificationCenter.default.removeObserver(profileObs)
+            withObservationTracking {
+                _ = followsStore.explicitFollows
+                _ = followsStore.allFollowedPubkeys
+            } onChange: {
+                followsNoticeCount.increment()
+            }
+            withObservationTracking {
+                _ = profileStore.ownProfile
+            } onChange: {
+                profileNoticeCount.increment()
             }
 
             let noiseB = Curve25519.KeyAgreement.PrivateKey()
@@ -2096,12 +2180,13 @@ struct PrivateConversationModelTests {
             #expect(ble.myPeerID == initialPeerID)
             #expect(ble.noiseStaticPublicKeyData() == initialNoisePub)
 
-            // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload.
+            // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload asynchronously.
             keychain.simulatedReadError = nil
             NotificationCenter.default.post(
                 name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
                 object: nil
             )
+            ble._test_fenceEngine()
             #expect(!ble.hasEphemeralStaticIdentityKey)
             #expect(!ble.hasEphemeralSigningKey)
             #expect(ble.noiseStaticPublicKeyData() == noiseB.publicKey.rawRepresentation)
@@ -2122,6 +2207,7 @@ struct PrivateConversationModelTests {
 
             keychain.simulatedReadError = nil
             ble.appDidBecomeActive()
+            ble._test_fenceEngine()
             #expect(ble.noiseStaticPublicKeyData() == noiseC.publicKey.rawRepresentation)
             #expect(ble.noiseSigningPublicKeyData() == signingC.publicKey.rawRepresentation)
             #expect(ble.myPeerID != peerIDB)
@@ -2577,7 +2663,7 @@ struct PrivateConversationModelTests {
             nostrKeyMapping: { [remoteDMNoisePeer: remotePeerNostr.publicKeyHex] }
         )
 
-        let identityManager = (resolvedTransport as? BLEService)?.identityManager ?? MockIdentityManager(keychain)
+        let identityManager = (resolvedTransport as? BLEService)?.engine.identityManager ?? MockIdentityManager(keychain)
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
@@ -3215,6 +3301,7 @@ struct PrivateConversationModelTests {
     }
 }
 
+@MainActor
 private struct RestoreCrossPersonaHarness {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge

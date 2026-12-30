@@ -20,11 +20,10 @@ struct HomeFeedView: View {
     let onExplorePlaces: () -> Void
     let onOpenProfileSheet: () -> Void
     /// Optional injected manager for tests and previews.
-    @ObservedObject var feedManager: HomeFeedManager
+    private let injectedFeedManager: HomeFeedManager?
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    private let followsStore = NostrFollowsStore.shared
-    private let profileStore = NostrProfileStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
@@ -35,7 +34,12 @@ struct HomeFeedView: View {
     @State private var ownedThreadManager: LocationNotesManager?
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
     @State private var bottomComposerHeight: CGFloat = 0
-    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
+
+    private var feedManager: HomeFeedManager { injectedFeedManager ?? viewServices.homeFeedManager }
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
+    private var notesPool: LocationNotesPool { viewServices.locationNotesPool }
 
     private struct ThreadSelection: Identifiable {
         let note: LocationNotesManager.Note
@@ -60,11 +64,12 @@ struct HomeFeedView: View {
         self.onSelectPlace = onSelectPlace
         self.onExplorePlaces = onExplorePlaces
         self.onOpenProfileSheet = onOpenProfileSheet
-        self.feedManager = feedManager ?? .shared
+        self.injectedFeedManager = feedManager
     }
 
     private var visibleItems: [HomeFeedItem] {
         let items = feedManager.filteredItems(scope: scope, sort: sort, filter: filter)
+        let blockedPubkeys = webOfTrust.blockedNostrPubkeys()
         guard !blockedPubkeys.isEmpty else { return items }
         return items.filter { !blockedPubkeys.contains($0.note.pubkey.lowercased()) }
     }
@@ -82,15 +87,11 @@ struct HomeFeedView: View {
     var body: some View {
         contentLayout
             .onAppear {
-                blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
                 feedManager.activate(
                     bookmarks: locationChannelsModel.bookmarks,
                     followedPubkeys: followsStore.allFollowedPubkeys,
                     followedPubkeysByGeohash: followsStore.followedPubkeysByGeohash
                 )
-            }
-            .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
-                blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
             }
             .onChange(of: locationChannelsModel.bookmarks) { _, bookmarks in
                 feedManager.updateSources(
@@ -122,7 +123,7 @@ struct HomeFeedView: View {
             }
             .onDisappear {
                 releaseOwnedThreadManager()
-                if feedManager === HomeFeedManager.shared {
+                if injectedFeedManager == nil {
                     feedManager.deactivate()
                 }
             }
@@ -137,16 +138,14 @@ struct HomeFeedView: View {
                 )
             }
             .sheet(item: $selectedAuthorProfile) { target in
-                FeedAuthorProfileSheet(target: target) {
-                    blockedPubkeys.insert(target.pubkeyHex.lowercased())
-                }
+                FeedAuthorProfileSheet(target: target)
             }
     }
 
     private func releaseOwnedThreadManager() {
         guard let owned = ownedThreadManager else { return }
         ownedThreadManager = nil
-        LocationNotesPool.shared.release(owned)
+        notesPool.release(owned)
     }
 
     @ViewBuilder
@@ -236,7 +235,6 @@ struct HomeFeedView: View {
                             postGeohash: postGeohash,
                             placeLabel: placeLabel,
                             onSelectAuthorProfile: { selectedAuthorProfile = $0 },
-                            onBlockPubkey: { blockedPubkeys.insert($0) },
                             onTapPlace: postGeohash.map { gh in
                                 {
                                     onSelectPlace(gh, locationChannelsModel.bookmarkNames[gh])
@@ -253,7 +251,7 @@ struct HomeFeedView: View {
                                         )
                                     } else {
                                         releaseOwnedThreadManager()
-                                        let acquired = LocationNotesPool.shared.acquire(gh)
+                                        let acquired = notesPool.acquire(gh)
                                         ownedThreadManager = acquired
                                         selectedThread = ThreadSelection(
                                             note: item.note,
@@ -340,7 +338,7 @@ struct HomeFeedView: View {
                     let isSelected = filter == .vouched
                     HStack(spacing: 4) {
                         Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.filter.vouched", defaultValue: "Vouched", comment: "Filter option showing posts from in-person verified or vouched authors"))
                             .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
                     }
@@ -358,7 +356,7 @@ struct HomeFeedView: View {
                 if locationChannelsModel.userTorEnabled {
                     HStack(spacing: 3) {
                         Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.badge.tor", defaultValue: "Tor", comment: "Tor indicator badge"))
                             .bitchatFont(size: 11, weight: .semibold)
                     }
@@ -376,7 +374,7 @@ struct HomeFeedView: View {
     private var emptyStateCard: some View {
         VStack(spacing: 12) {
             Image(systemName: hasAnySources ? "text.bubble" : "globe.americas.fill")
-                .font(.system(size: 24, weight: .medium))
+                .font(.bitchatSystem(size: 24, weight: .medium))
                 .foregroundColor(palette.secondary)
                 .frame(width: 52, height: 52)
                 .background(palette.cardBackground)
@@ -467,20 +465,22 @@ private struct HomeFeedPostRow: View {
     let postGeohash: String?
     let placeLabel: String?
     let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
-    let onBlockPubkey: (String) -> Void
     let onTapPlace: (() -> Void)?
     let onOpenThread: (() -> Void)?
     let onToggleReaction: ((String) -> Void)?
     let onDelete: () -> Void
 
-    private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
+    @Environment(\.appViewServices) private var viewServices
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
 
     var body: some View {
         let authorHex = item.note.pubkey
         let resolvedAuthor = profileStore.displayName(for: authorHex, fallbackNickname: item.note.nickname)
         let resolvedNip05 = profileStore.profile(for: authorHex)?.nip05
-        let resolvedTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: authorHex)
+        let resolvedTrust = webOfTrust.trust(forNostrPubkey: authorHex)
         PlaceFeedPostCard(
             item: item.noticeItem,
             isOwn: isOwn,
@@ -515,9 +515,8 @@ private struct HomeFeedPostRow: View {
                 }
             },
             onBlockAuthor: isOwn ? nil : {
-                LocalWebOfTrustService.shared.blockNostrAuthor(authorHex)
+                webOfTrust.blockNostrAuthor(authorHex)
                 followsStore.unfollow(authorHex)
-                onBlockPubkey(authorHex.lowercased())
             },
             onOpenThread: onOpenThread,
             onToggleReaction: onToggleReaction,
@@ -554,7 +553,7 @@ private struct HomeFeedComposerBar: View {
                     Button(action: onOpenProfileSheet) {
                         HStack(spacing: 4) {
                             Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 11))
+                                .font(.bitchatSystem(size: 11))
                                 .foregroundColor(palette.accent)
                             Text(
                                 String(
@@ -599,7 +598,7 @@ private struct HomeFeedComposerBar: View {
                                 .frame(width: 32, height: 32)
                         } else {
                             Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 26, weight: .medium))
+                                .font(.bitchatSystem(size: 26, weight: .medium))
                                 .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                                 .frame(width: 32, height: 32)
                         }
@@ -617,14 +616,14 @@ private struct HomeFeedComposerBar: View {
             Button(action: onOpenProfileSheet) {
                 HStack(spacing: 8) {
                     Image(systemName: "person.crop.circle.badge.plus")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(palette.accent)
                     Text(String(localized: "home_feed.composer.enable_handle_cta", defaultValue: "Enable Public Handle to post globally", comment: "CTA bar shown in Home Feed when user has not opted into a persistent public handle"))
                         .bitchatFont(size: 13, weight: .medium)
                         .foregroundColor(palette.primary)
                     Spacer()
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.bitchatSystem(size: 12, weight: .semibold))
                         .flipsForRightToLeftLayoutDirection(true)
                         .foregroundColor(palette.secondary)
                 }

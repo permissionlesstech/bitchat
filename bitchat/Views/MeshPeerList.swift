@@ -146,12 +146,12 @@ struct MeshPeerList: View {
                                 PeopleTagPill(text: Strings.blocked, tint: palette.alertRed)
                             } else if isVerified {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 13))
+                                    .font(.bitchatSystem(size: 13))
                                     .foregroundColor(.green)
                                     .help(Strings.verifiedShort)
                             } else if peer.showsVouchedBadge {
                                 Image(systemName: "checkmark.seal")
-                                    .font(.system(size: 13))
+                                    .font(.bitchatSystem(size: 13))
                                     .foregroundColor(palette.accentBlue)
                                     .help(Strings.vouchedTooltip)
                             }
@@ -183,7 +183,7 @@ struct MeshPeerList: View {
                     onShowFingerprint(peer.peerID)
                 } label: {
                     Image(systemName: "info.circle")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.bitchatSystem(size: 16, weight: .medium))
                         .foregroundColor(palette.secondary)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -191,9 +191,10 @@ struct MeshPeerList: View {
                 .buttonStyle(.plain)
                 .help(Strings.showFingerprint)
                 .accessibilityLabel(Strings.showFingerprint)
+                .accessibilityIdentifier("bitchat.peers.mesh_info.\(peer.peerID.id)")
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                    .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                     .flipsForRightToLeftLayoutDirection(true)
                     .foregroundColor(palette.secondary.opacity(0.6))
                     .padding(.trailing, PeopleRowMetrics.rowHorizontalPadding)
@@ -232,6 +233,7 @@ struct MeshPeerList: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityDescription(for: peer))
+        .accessibilityIdentifier("bitchat.peers.mesh_row.\(peer.peerID.id)")
         .accessibilityAddTraits(isMe ? [] : .isButton)
         .accessibilityHint(isMe ? "" : Strings.openDMHint)
         .accessibilityActions {
@@ -267,7 +269,7 @@ struct MeshPeerList: View {
 
         HStack(spacing: 4) {
             Image(systemName: transport.icon)
-                .font(.system(size: 11, weight: .medium))
+                .font(.bitchatSystem(size: 11, weight: .medium))
                 .foregroundColor(transport.color)
 
             Text(verbatim: transport.label)
@@ -282,7 +284,7 @@ struct MeshPeerList: View {
 
                 if let detailIcon = trustDetail.icon {
                     Image(systemName: detailIcon)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.bitchatSystem(size: 10, weight: .medium))
                         .foregroundColor(trustDetail.color)
                 }
 

@@ -10,6 +10,7 @@ import BitLogger
 import CryptoKit
 import Foundation
 import BitFoundation
+import Synchronization
 
 struct NoiseHandshakeProcessingResult {
     let response: Data?
@@ -33,15 +34,20 @@ enum NoiseHandshakeRecoveryPreparation {
 
 /// Why a quarantined transport became the active session again.
 enum NoiseSessionRestoreReason: Equatable, Sendable {
-    /// The replacement attempt failed terminally (claimed-identity mismatch,
-    /// or a failure that owns no convergence retry). The counterpart never
-    /// finished replacement keys, so the restored generation is immediately
-    /// valid for outbound traffic.
+    /// The replacement attempt completed without proving the claimed static
+    /// key, or its message 1 was rejected, and no earlier initiation was
+    /// answered in its rollback window. The counterpart never finished
+    /// replacement keys, so the restored generation is immediately valid for
+    /// outbound traffic.
     case terminal
-    /// The responder window expired — or a recoverable failure occurred —
-    /// and this manager owns one mandatory convergence retry. The counterpart
-    /// may already hold replacement keys that discarded the restored ones, so
-    /// outbound queue drains must wait for the retry to conclude.
+    /// Every other rollback: the responder window expired, the attempt
+    /// failed some other way, or an earlier initiation in the same window
+    /// was answered before the attempt that failed. This manager owns one
+    /// mandatory convergence retry. The counterpart may already hold
+    /// replacement keys that discarded the restored ones, so outbound queue
+    /// drains must wait for the retry to conclude. They also wait when a
+    /// recovery was already pending before message 1 was rejected, and when
+    /// the retry itself got no answer and is tried again later.
     case pendingConvergence
 }
 
@@ -52,6 +58,13 @@ final class NoiseSessionManager: @unchecked Sendable {
         /// Duplicate message 1 packets replace the incomplete responder but
         /// never extend the original rollback window indefinitely.
         let rollbackDeadline: DispatchTime
+        /// Set when a duplicate message 1 replaces a responder that had
+        /// already answered. An XX initiator finishes on that answer, so the
+        /// peer may hold replacement keys even when the attempt that finally
+        /// fails in this window is a forgery. Also set for a session that a
+        /// recovery's own handshake keeps: that handshake exists because the
+        /// peer may be on other keys.
+        var peerMayHoldReplacementKeys = false
     }
 
     /// All per-peer session, timer, quarantine, and handshake-recovery state
@@ -76,7 +89,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         var ordinaryResponderCreatedByYield = false
         var recentOrdinaryInitiatorCompletion: Date?
         /// Receive-only rollback state while an unauthenticated inbound
-        /// message 1 proves the claimed static identity.
+        /// message 1 proves the claimed static identity, or while a
+        /// recovery's own handshake waits for its answer.
         var quarantinedTransport: QuarantinedTransport?
         var quarantineRollbackCooldownUntil: Date?
         var suppressedInitiationRecoveryTimeout: DispatchWorkItem?
@@ -163,38 +177,42 @@ final class NoiseSessionManager: @unchecked Sendable {
         let value: Value
     }
 
-    private let callbackLock = NSLock()
-    private var _onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
-    private var _onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)?
-    private var _onSessionFailed: ((PeerID, Error) -> Void)?
-    private var _onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)?
+    private struct Callbacks: @unchecked Sendable {
+        var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
+        var onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)?
+        var onSessionFailed: ((PeerID, Error) -> Void)?
+        var onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)?
+    }
+
+    private let callbacks = Mutex(Callbacks())
 
     // Callbacks
     var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)? {
-        get { callbackLock.withLock { _onSessionEstablished } }
-        set { setCallback(\._onSessionEstablished, to: newValue) }
+        get { callbacks.withLock { UncheckedSendable(value: $0.onSessionEstablished) }.value }
+        set { setCallback(\.onSessionEstablished, to: newValue) }
     }
     var onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)? {
-        get { callbackLock.withLock { _onSessionRestored } }
-        set { setCallback(\._onSessionRestored, to: newValue) }
+        get { callbacks.withLock { UncheckedSendable(value: $0.onSessionRestored) }.value }
+        set { setCallback(\.onSessionRestored, to: newValue) }
     }
     var onSessionFailed: ((PeerID, Error) -> Void)? {
-        get { callbackLock.withLock { _onSessionFailed } }
-        set { setCallback(\._onSessionFailed, to: newValue) }
+        get { callbacks.withLock { UncheckedSendable(value: $0.onSessionFailed) }.value }
+        set { setCallback(\.onSessionFailed, to: newValue) }
     }
     var onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)? {
-        get { callbackLock.withLock { _onHandshakeRecoveryRequired } }
-        set { setCallback(\._onHandshakeRecoveryRequired, to: newValue) }
+        get { callbacks.withLock { $0.onHandshakeRecoveryRequired } }
+        set { setCallback(\.onHandshakeRecoveryRequired, to: newValue) }
     }
 
     private func setCallback<T>(
-        _ keyPath: ReferenceWritableKeyPath<NoiseSessionManager, T>,
+        _ keyPath: WritableKeyPath<Callbacks, T>,
         to newValue: T
     ) {
-        let previous = callbackLock.withLock {
-            let old = self[keyPath: keyPath]
-            self[keyPath: keyPath] = newValue
-            return old
+        let boxedNew = UncheckedSendable(value: newValue)
+        let previous = callbacks.withLock { state -> UncheckedSendable<T> in
+            let old = state[keyPath: keyPath]
+            state[keyPath: keyPath] = boxedNew.value
+            return UncheckedSendable(value: old)
         }
         withExtendedLifetime(previous) {}
     }
@@ -255,8 +273,16 @@ final class NoiseSessionManager: @unchecked Sendable {
 
     // MARK: - Slot Helpers (must run on managerQueue)
 
+    /// Normalizes 64-hex Noise static key IDs to their 16-hex short routing ID
+    /// so every alias for the same peer shares one session slot, while leaving
+    /// short wire IDs and non-64-hex identifiers intact.
+    private func slotKey(for peerID: PeerID) -> PeerID {
+        peerID.toShort()
+    }
+
     @discardableResult
     private func mutateSlot<T>(for peerID: PeerID, _ body: (inout PeerSessionSlot) -> T) -> T {
+        let peerID = slotKey(for: peerID)
         var slot = slots[peerID] ?? PeerSessionSlot()
         let result = body(&slot)
         if slot.isEmpty {
@@ -270,6 +296,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     // MARK: - Session Management
 
     func getSession(for peerID: PeerID) -> NoiseSession? {
+        let peerID = slotKey(for: peerID)
         return managerQueue.sync {
             return slots[peerID]?.session
         }
@@ -278,7 +305,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Whether this peer has an inbound ordinary XX responder that still
     /// needs message 3 before its receive keys can become authoritative.
     func isAwaitingResponderHandshakeCompletion(for peerID: PeerID) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let session = slots[peerID]?.session else { return false }
             return session.role == .responder
                 && session.getState() == .handshaking
@@ -289,12 +317,17 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// handshake currently owns the peer, or starts the generation's single
     /// retry. The request token prevents stale transport callbacks from
     /// creating additional attempts.
+    ///
+    /// The retry does not delete an established session. Every reason for a
+    /// recovery can be produced by unauthenticated packets, and a peer in its
+    /// rollback cooldown answers no message 1, so the session stays behind
+    /// as receive-only rollback state until the retry completes.
     func prepareHandshakeRecovery(
         _ request: NoiseHandshakeRecoveryRequest,
         authorizeAttempt: () throws -> Void
     ) throws -> NoiseHandshakeRecoveryPreparation? {
         try managerQueue.sync {
-            let peerID = request.peerID
+            let peerID = slotKey(for: request.peerID)
             guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
                 return nil
             }
@@ -347,12 +380,24 @@ final class NoiseSessionManager: @unchecked Sendable {
             }
 
             let attemptID = UUID()
-            // Start before retiring a working transport. If preparation fails,
-            // the established session and its generation are untouched.
+            // Start before setting a working transport aside. If preparation
+            // fails, the established session and its generation are untouched.
             mutateSlot(for: peerID) { slot in
-                slot.session?.reset()
-                slot.quarantinedTransport?.session.reset()
+                slot.quarantinedTransport?.session.reset(reason: .replaced)
                 slot.quarantinedTransport = nil
+                if let established = slot.session,
+                   established.isEstablished(),
+                   let generation = slot.generation {
+                    slot.quarantinedTransport = QuarantinedTransport(
+                        session: established,
+                        generation: generation,
+                        rollbackDeadline: .now()
+                            + ordinaryResponderHandshakeTimeout,
+                        peerMayHoldReplacementKeys: true
+                    )
+                } else {
+                    slot.session?.reset(reason: .replaced)
+                }
                 slot.cancelOrdinaryInitiatorTimeout()
                 slot.cancelOrdinaryResponderTimeout()
                 slot.cancelSuppressedInitiationRecovery()
@@ -364,8 +409,10 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
             }
-            // This is the one retry owned by `request`; it may time out but
-            // must not recursively mint another generation.
+            // This is the one retry owned by `request`. Without a session
+            // to go back to it may time out but must not recursively mint
+            // another generation. With one, its timeout restores the session
+            // and asks again after the rollback cooldown.
             scheduleOrdinaryInitiatorTimeoutLocked(
                 next,
                 for: peerID,
@@ -388,13 +435,14 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     func removeSession(for peerID: PeerID) {
+        let peerID = slotKey(for: peerID)
         managerQueue.sync {
             removeSessionLocked(for: peerID)
         }
     }
 
     private func removeSessionLocked(for peerID: PeerID) {
-        if var slot = slots.removeValue(forKey: peerID) {
+        if var slot = slots.removeValue(forKey: slotKey(for: peerID)) {
             slot.resetAll()
         }
     }
@@ -411,6 +459,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     // MARK: - Handshake Helpers
 
     func initiateHandshake(with peerID: PeerID) throws -> Data {
+        let peerID = slotKey(for: peerID)
         return try managerQueue.sync {
             // Check if we already have an established session
             if let existingSession = slots[peerID]?.session, existingSession.isEstablished() {
@@ -464,7 +513,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         notifyOnTimeout: Bool,
         authorize: () throws -> Void
     ) throws -> NoiseHandshakeInitiation? {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard slots[peerID]?.session == nil,
                   slots[peerID]?.quarantinedTransport == nil else {
                 return nil
@@ -512,9 +562,11 @@ final class NoiseSessionManager: @unchecked Sendable {
     func initiateReconnectHandshake(
         with peerID: PeerID,
         notifyOnTimeout: Bool,
+        resetReason: NoiseSession.ResetReason = .replaced,
         authorize: () throws -> Void
     ) throws -> NoiseHandshakeInitiation {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard let established = slots[peerID]?.session,
                   established.isEstablished() else {
                 throw NoiseSessionError.notEstablished
@@ -553,7 +605,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
             }
-            established.reset()
+            established.reset(reason: resetReason)
             scheduleOrdinaryInitiatorTimeoutLocked(
                 next,
                 for: peerID,
@@ -572,7 +624,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ initiation: NoiseHandshakeInitiation,
         for peerID: PeerID
     ) -> Data? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   slot.ordinaryInitiationID == initiation.attemptID,
                   let session = slot.session,
@@ -606,10 +659,25 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// session may already be established while a replacement is only on
     /// message one, so callers must not infer candidate completion from the
     /// peer-level session table.
+    ///
+    /// `authorizeResponder` runs once, before any session state changes, and
+    /// only when the message makes this manager answer as a responder or plan
+    /// a handshake of its own. A message that is ignored or that continues a
+    /// handshake in flight never reaches it.
+    ///
+    /// `authorizeEndingHandshakeInFlight` runs when a message for a handshake
+    /// in flight did not authenticate, before that ends the handshake or
+    /// starts a recovery. If it throws, the handshake is put back exactly as
+    /// the message found it and keeps waiting, and the error is rethrown. A
+    /// message that completes the handshake never reaches it.
     func handleIncomingHandshakeWithResult(
         from peerID: PeerID,
-        message: Data
+        message: Data,
+        authorizeResponder: () throws -> Void = {},
+        authorizeEndingHandshakeInFlight: () throws -> Void = {}
     ) throws -> NoiseHandshakeProcessingResult {
+        let claimedPeerID = peerID
+        let peerID = slotKey(for: claimedPeerID)
         // Process everything within the synchronized block to prevent race conditions.
         // Return establishment metadata and publish the callback only after the
         // manager queue lock is released, avoiding both a deadlock and a window in
@@ -660,6 +728,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                        localPeerID < peerID.toShort(),
                        let established = slots[peerID]?.session,
                        established.isEstablished() {
+                        // The deferred initiation plans a handshake of this
+                        // device, so it is admitted like an answered one.
+                        try authorizeResponder()
                         mutateSlot(for: peerID) { $0.recentOrdinaryInitiatorCompletion = nil }
                         scheduleSuppressedInitiationRecoveryLocked(
                             established,
@@ -685,6 +756,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                         )
                         return (nil, nil)
                     }
+                    // Yielding gives up a local attempt, so admit the
+                    // responder that replaces it first.
+                    try authorizeResponder()
                     yieldedInitiatorShouldRetry =
                         slots[peerID]?.ordinaryInitiatorRetryNotification ?? false
                     didYieldLocalInitiator = true
@@ -696,6 +770,8 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.cancelOrdinaryResponderTimeout()
                     }
                     ordinaryInitiator.reset()
+                } else {
+                    try authorizeResponder()
                 }
             }
 
@@ -735,7 +811,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                             slot.generation = UUID()
                             return prior
                         }
-                        priorQuarantined?.session.reset()
+                        priorQuarantined?.session.reset(reason: .replaced)
                     } else {
                         inheritedResponderShouldRetry =
                             slots[peerID]?.ordinaryResponderRetryNotification ?? false
@@ -747,10 +823,15 @@ final class NoiseSessionManager: @unchecked Sendable {
                             // repeated message 1 may refresh message 2, but never
                             // refreshes the attacker's outbound-pause budget.
                             slot.cancelOrdinaryResponderTimeout(preserveDeadline: true)
+                            if existing.role == .responder {
+                                // A responder in the slot has sent message 2.
+                                slot.quarantinedTransport?
+                                    .peerMayHoldReplacementKeys = true
+                            }
                             slot.session = replacement
                             slot.generation = UUID()
                         }
-                        existing.reset()
+                        existing.reset(reason: .replaced)
                     }
                     session = replacement
                 } else {
@@ -764,6 +845,13 @@ final class NoiseSessionManager: @unchecked Sendable {
                 }
                 session = newSession
             }
+
+            // Nothing authenticates a message for a handshake in flight
+            // until it completes that handshake. The handshake is recorded
+            // first, so it can be put back if ending it is refused below.
+            var handshakeInFlight = isFreshInitiation
+                ? nil
+                : session.handshakeCheckpoint()
 
             do {
                 if isFreshInitiation,
@@ -780,7 +868,34 @@ final class NoiseSessionManager: @unchecked Sendable {
                     )
                 }
 
-                let response = try session.processHandshakeMessage(message)
+                // A session that was already handshaking waits for one
+                // particular message, and nothing authenticates the packets
+                // that claim to be it. Bytes it cannot read are dropped: the
+                // read changed nothing, so the genuine message still
+                // completes the handshake, and the existing deadline bounds
+                // the wait. A responder that owns a retry keeps failing over
+                // to it at once, which is how a released peer that also
+                // yielded is recovered without waiting out that deadline.
+                let awaitedProgress = isFreshInitiation
+                    ? nil
+                    : session.handshakeProgress()
+                let response: Data?
+                do {
+                    response = try session.processHandshakeMessage(message)
+                } catch {
+                    let failsOverToOwnRetry = session.role == .responder
+                        && slots[peerID]?.ordinaryResponderRetryNotification == true
+                    if let awaitedProgress,
+                       session.handshakeProgress() == awaitedProgress,
+                       !failsOverToOwnRetry {
+                        SecureLogger.debug(
+                            "Ignoring unreadable handshake bytes for \(peerID) while its handshake is in flight",
+                            category: .session
+                        )
+                        return (nil, nil)
+                    }
+                    throw error
+                }
 
                 // Check the exact session that processed this message. A
                 // preserved peer-level session can remain established while a
@@ -791,9 +906,11 @@ final class NoiseSessionManager: @unchecked Sendable {
                 )?
                 if session.isEstablished() {
                     guard let remoteKey = session.getRemoteStaticPublicKey(),
-                          authenticatedRemoteKey(remoteKey, matches: peerID) else {
+                          authenticatedRemoteKey(remoteKey, matches: claimedPeerID) else {
                         throw NoiseSessionError.peerIdentityMismatch
                     }
+                    // Authenticated: nothing is left to undo.
+                    handshakeInFlight = nil
 
                     let (quarantined, generation) = mutateSlot(for: peerID) { slot -> (QuarantinedTransport?, UUID?) in
                         let quarantined = slot.quarantinedTransport
@@ -810,7 +927,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.cancelDelayedHandshakeRecovery()
                         return (quarantined, slot.generation)
                     }
-                    quarantined?.session.reset()
+                    quarantined?.session.reset(reason: .replaced)
                     guard let generation else {
                         throw NoiseEncryptionError.sessionNotEstablished
                     }
@@ -819,6 +936,19 @@ final class NoiseSessionManager: @unchecked Sendable {
 
                 return (response, establishedSession)
             } catch {
+                // The message did not authenticate, so its sender is
+                // unknown. Ending the handshake it was aimed at, and the
+                // recovery that may follow, is charged to where the message
+                // arrived. When that is refused, the message has no effect.
+                if let handshakeInFlight {
+                    do {
+                        try authorizeEndingHandshakeInFlight()
+                    } catch let refusal {
+                        session.restoreHandshake(from: handshakeInFlight)
+                        throw refusal
+                    }
+                }
+
                 let isIdentityMismatch =
                     (error as? NoiseSessionError) == .peerIdentityMismatch
 
@@ -826,8 +956,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                     shouldRequestRecovery,
                     initialSuppressRestart,
                     restoredGeneration,
-                    pendingRecoveryID
-                ) = mutateSlot(for: peerID) { slot -> (Bool, Bool, UUID?, UUID?) in
+                    pendingRecoveryID,
+                    peerMayHoldReplacementKeys
+                ) = mutateSlot(for: peerID) { slot -> (Bool, Bool, UUID?, UUID?, Bool) in
                     let shouldRetry: Bool
                     let suppressRestart: Bool
                     if session.role == .initiator {
@@ -849,21 +980,30 @@ final class NoiseSessionManager: @unchecked Sendable {
                     slot.recentOrdinaryInitiatorCompletion = nil
 
                     let restoredGen: UUID?
+                    let peerMayHoldReplacementKeys: Bool
                     if let quarantined = slot.quarantinedTransport {
                         slot.quarantinedTransport = nil
                         slot.session = quarantined.session
                         slot.generation = quarantined.generation
-                        slot.quarantineRollbackCooldownUntil =
-                            Date().addingTimeInterval(ordinaryReconnectRollbackCooldown)
                         restoredGen = quarantined.generation
+                        peerMayHoldReplacementKeys =
+                            quarantined.peerMayHoldReplacementKeys
+                        // A rejected message 1 paused nothing. A cooldown
+                        // would only turn away a peer that lost its session.
+                        if !isFreshInitiation || peerMayHoldReplacementKeys {
+                            slot.quarantineRollbackCooldownUntil =
+                                Date().addingTimeInterval(ordinaryReconnectRollbackCooldown)
+                        }
                     } else {
                         restoredGen = nil
+                        peerMayHoldReplacementKeys = false
                     }
                     return (
                         shouldRetry,
                         suppressRestart,
                         restoredGen,
-                        slot.pendingHandshakeRecoveryID
+                        slot.pendingHandshakeRecoveryID,
+                        peerMayHoldReplacementKeys
                     )
                 }
                 session.reset()
@@ -871,15 +1011,29 @@ final class NoiseSessionManager: @unchecked Sendable {
                 let shouldSuppressImmediateHandlerRestart =
                     initialSuppressRestart || pendingRecoveryID != nil
 
-                // An identity mismatch is terminal: the counterpart failed to
-                // prove the claimed static key, so it never finished keys that
-                // could have replaced the restored ones. Every other restore
-                // that owns (or joins) a convergence retry must keep transport
-                // queues parked until that retry concludes — the counterpart
-                // may already have discarded the restored sending keys.
+                // Two failures are terminal, because the counterpart cannot
+                // have finished keys that replace the restored ones: it failed
+                // to prove the claimed static key, or its message 1 was
+                // rejected and got no answer. That reasoning covers only the
+                // attempt that failed: when an earlier initiation in the same
+                // rollback window was answered, the peer may have finished on
+                // that answer.
+                //
+                // Every other rollback owns one convergence retry and keeps
+                // transport queues parked until it concludes. The counterpart
+                // may already have discarded the restored sending keys, and
+                // the rollback cooldown that starts here turns away its next
+                // initiation, so it converges through this retry.
+                let peerStillHoldsRestoredKeys =
+                    (isIdentityMismatch || isFreshInitiation)
+                    && !peerMayHoldReplacementKeys
+                let restoreNeedsConvergence = restoredGeneration != nil
+                    && !peerStillHoldsRestoredKeys
+                // A recovery that was already pending still replaces the
+                // restored keys, so queue drains wait for it.
+                let recoveryIsPending = !isIdentityMismatch && pendingRecoveryID != nil
                 let restoreReason: NoiseSessionRestoreReason =
-                    !isIdentityMismatch
-                        && (shouldRequestRecovery || pendingRecoveryID != nil)
+                    restoreNeedsConvergence || recoveryIsPending
                     ? .pendingConvergence
                     : .terminal
 
@@ -892,7 +1046,8 @@ final class NoiseSessionManager: @unchecked Sendable {
                     }
                     sessionFailedHandler.value?(peerID, error)
                 }
-                if shouldRequestRecovery, !isIdentityMismatch {
+                if restoreNeedsConvergence
+                    || (shouldRequestRecovery && !isIdentityMismatch) {
                     requestHandshakeRecovery(
                         for: peerID,
                         after: NoiseSecurityConstants
@@ -973,24 +1128,59 @@ final class NoiseSessionManager: @unchecked Sendable {
             return
         }
 
-        let notifyOnTimeout = mutateSlot(for: peerID) { slot -> Bool in
+        let (restored, notifyOnTimeout) = mutateSlot(
+            for: peerID
+        ) { slot -> (QuarantinedTransport?, Bool) in
             let shouldNotify = slot.ordinaryInitiatorRetryNotification
             slot.session = nil
             slot.generation = nil
             slot.ordinaryInitiationID = nil
             slot.cancelOrdinaryInitiatorTimeout()
             slot.recentOrdinaryInitiatorCompletion = nil
-            return shouldNotify
+
+            if let quarantined = slot.quarantinedTransport {
+                slot.quarantinedTransport = nil
+                slot.session = quarantined.session
+                slot.generation = quarantined.generation
+                return (quarantined, shouldNotify)
+            }
+            return (nil, shouldNotify)
         }
         session.reset()
         SecureLogger.debug(
-            "Ordinary initiator handshake with \(peerID) timed out",
+            restored == nil
+                ? "Ordinary initiator handshake with \(peerID) timed out"
+                : "Ordinary initiator handshake with \(peerID) timed out; restored quarantined transport",
             category: .session
         )
 
-        if notifyOnTimeout {
-            requestHandshakeRecovery(for: peerID)
+        guard let restored else {
+            if notifyOnTimeout {
+                requestHandshakeRecovery(for: peerID)
+            }
+            return
         }
+
+        // A recovery's handshake kept the session it was to replace, and no
+        // answer does not show which keys the peer holds. It may have turned
+        // message 1 away during its own rollback cooldown and still be on
+        // the restored keys, so they go back into use. It may as well be on
+        // replacement keys and have missed message 1, so the handshake is
+        // tried again once such a cooldown has passed, and queue drains wait
+        // for it.
+        let restoredGeneration = restored.generation
+        let sessionRestoredHandler = UncheckedSendable(value: onSessionRestored)
+        callbackQueue.async {
+            sessionRestoredHandler.value?(
+                peerID,
+                restoredGeneration,
+                .pendingConvergence
+            )
+        }
+        requestHandshakeRecovery(
+            for: peerID,
+            after: ordinaryReconnectRollbackCooldown
+        )
     }
 
     private func scheduleOrdinaryResponderTimeoutLocked(
@@ -1092,7 +1282,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         }
 
         // A rollback always owns one local convergence attempt. The retry
-        // retires the restored session atomically, so an attacker cannot
+        // sets the restored session aside atomically, so an attacker cannot
         // pace unauthenticated message 1 packets to pause outbound forever.
         if notifyOnTimeout || restored != nil {
             requestHandshakeRecovery(for: peerID)
@@ -1155,7 +1345,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         id idKeyPath: KeyPath<PeerSessionSlot, UUID?>,
         fire: (NoiseSession, UUID) -> Void
     ) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   let pending = slot[keyPath: workItemKeyPath],
                   !pending.isCancelled,
@@ -1174,6 +1365,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// period too large to lose against a starved runner and still exercise
     /// the recovery path deterministically.
     func _test_fireSuppressedInitiationRecovery(for peerID: PeerID) {
+        let peerID = slotKey(for: peerID)
         _ = firePendingTimer(
             for: peerID,
             workItem: \.suppressedInitiationRecoveryTimeout,
@@ -1196,7 +1388,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Returns whether a timeout was armed, so a test can also assert that
     /// none is.
     func _test_fireOrdinaryInitiatorTimeout(for peerID: PeerID) -> Bool {
-        firePendingTimer(
+        let peerID = slotKey(for: peerID)
+        return firePendingTimer(
             for: peerID,
             workItem: \.ordinaryInitiatorTimeout,
             id: \.ordinaryInitiatorTimeoutID
@@ -1212,7 +1405,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Responder counterpart of `_test_fireOrdinaryInitiatorTimeout`. Also
     /// expires the rollback quarantine, which shares the responder deadline.
     func _test_fireOrdinaryResponderTimeout(for peerID: PeerID) -> Bool {
-        firePendingTimer(
+        let peerID = slotKey(for: peerID)
+        return firePendingTimer(
             for: peerID,
             workItem: \.ordinaryResponderTimeout,
             id: \.ordinaryResponderTimeoutID
@@ -1228,8 +1422,34 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// The deadline the pending ordinary responder timeout is scheduled for,
     /// so tests can assert it is preserved rather than wait it out.
     func _test_ordinaryResponderDeadline(for peerID: PeerID) -> DispatchTime? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             slots[peerID]?.ordinaryResponderDeadline
+        }
+    }
+
+    /// Delivers a recovery request that is waiting out a delay, as its
+    /// timer would. A retry that is repeated after the rollback cooldown
+    /// waits that long, and tests inject a cooldown no run can outlive.
+    ///
+    /// Returns whether such a request was waiting.
+    func _test_fireDelayedHandshakeRecovery(for peerID: PeerID) -> Bool {
+        let peerID = slotKey(for: peerID)
+        return firePendingTimer(
+            for: peerID,
+            workItem: \.delayedHandshakeRecoveryWorkItem,
+            id: \.handshakeRecoveryCallbackID
+        ) { _, callbackID in
+            guard let recoveryID = slots[peerID]?.pendingHandshakeRecoveryID else {
+                return
+            }
+            deliverHandshakeRecoveryCallbackLocked(
+                NoiseHandshakeRecoveryRequest(
+                    peerID: peerID,
+                    recoveryID: recoveryID
+                ),
+                expectedCallbackID: callbackID
+            )
         }
     }
 
@@ -1237,7 +1457,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// cancelled. The request is recorded before its callback is dispatched,
     /// so a test can assert "no further retry" without waiting for one.
     func _test_hasPendingHandshakeRecovery(for peerID: PeerID) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             slots[peerID]?.pendingHandshakeRecoveryID != nil
         }
     }
@@ -1262,7 +1483,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ request: NoiseHandshakeRecoveryRequest,
         after delay: TimeInterval
     ) {
-        guard slots[request.peerID]?.pendingHandshakeRecoveryID
+        let peerID = slotKey(for: request.peerID)
+        guard slots[peerID]?.pendingHandshakeRecoveryID
                 == request.recoveryID else {
             return
         }
@@ -1273,7 +1495,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ request: NoiseHandshakeRecoveryRequest,
         after delay: TimeInterval
     ) {
-        let peerID = request.peerID
+        let peerID = slotKey(for: request.peerID)
         guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
             return
         }
@@ -1300,7 +1522,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ request: NoiseHandshakeRecoveryRequest,
         expectedCallbackID: UUID
     ) {
-        let peerID = request.peerID
+        let peerID = slotKey(for: request.peerID)
         guard let slot = slots[peerID],
               slot.pendingHandshakeRecoveryID == request.recoveryID,
               slot.handshakeRecoveryCallbackID == expectedCallbackID,
@@ -1320,7 +1542,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     private func consumeHandshakeRecoveryLocked(
         _ request: NoiseHandshakeRecoveryRequest
     ) {
-        let peerID = request.peerID
+        let peerID = slotKey(for: request.peerID)
         guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
             return
         }
@@ -1348,7 +1570,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     // MARK: - Encryption/Decryption
 
     func encrypt(_ plaintext: Data, for peerID: PeerID) throws -> Data {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard let session = slots[peerID]?.session else {
                 throw NoiseSessionError.sessionNotFound
             }
@@ -1364,7 +1587,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         for peerID: PeerID,
         expectedSessionGeneration expected: UUID
     ) throws -> Data {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard let slot = slots[peerID],
                   let session = slot.session,
                   session.isEstablished(),
@@ -1380,7 +1604,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     func sessionGeneration(for peerID: PeerID) -> UUID? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   slot.session?.isEstablished() == true else { return nil }
             return slot.generation
@@ -1396,7 +1621,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         establishedGenerationIsReady: (UUID) -> Bool = { _ in true },
         authorizeDecrypt: () throws -> Void = {}
     ) throws -> (plaintext: Data, sessionGeneration: UUID) {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             let slot = slots[peerID]
             if let session = slot?.session,
                session.isEstablished(),
@@ -1415,10 +1641,10 @@ final class NoiseSessionManager: @unchecked Sendable {
             // Quarantine is receive-only: old keys cannot encrypt, advertise
             // an established generation, or authorize outbound state, but
             // legitimate in-flight ciphertext from the retained peer may
-            // still advance and later resume on rollback.
-            if let responder = slot?.session,
-               responder.role == .responder,
-               responder.getState() == .handshaking,
+            // still advance and later resume on rollback. That holds next to
+            // a responder and next to a recovery's own initiator.
+            if let handshaking = slot?.session,
+               handshaking.getState() == .handshaking,
                let quarantined = slot?.quarantinedTransport {
                 try authorizeDecrypt()
                 return (
@@ -1435,14 +1661,14 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     func hasReceiveSession(for peerID: PeerID) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID] else { return false }
             if slot.session?.isEstablished() == true {
                 return true
             }
-            guard let responder = slot.session,
-                  responder.role == .responder,
-                  responder.getState() == .handshaking else {
+            guard let handshaking = slot.session,
+                  handshaking.getState() == .handshaking else {
                 return false
             }
             return slot.quarantinedTransport?.session.isEstablished() == true
@@ -1456,7 +1682,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         expected: UUID,
         _ body: () -> Result
     ) -> Result? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   slot.session?.isEstablished() == true,
                   slot.generation == expected else { return nil }
@@ -1492,6 +1719,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         try initiateReconnectHandshake(
             with: peerID,
             notifyOnTimeout: true,
+            resetReason: .expired,
             authorize: {}
         )
     }

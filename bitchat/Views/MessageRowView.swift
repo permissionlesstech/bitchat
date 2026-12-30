@@ -10,12 +10,16 @@ struct MessageRowView: View, Equatable {
     @ThemedPalette private var palette
 
     let message: BitchatMessage
-    private let messageIdentity: ObjectIdentifier
-    let deliveryStatus: DeliveryStatus
     let privatePeer: PeerID?
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
     let groupPosition: MessageGroupPosition
+    /// True when the active composer targets this list. In split layout with a
+    /// DM open beside `#mesh` or a Place chat, this is `false` on the public
+    /// pane so Reply, React, Mention, Hug, and Slap cannot misroute into the DM.
+    let actionsTargetThisList: Bool
+    let isSplitLayout: Bool
+    let conversationTarget: ConversationTarget?
     @Binding var showSidebar: Bool
     let onInsertMention: (String) -> Void
     let onReply: (MessageReplyTarget) -> Void
@@ -24,11 +28,13 @@ struct MessageRowView: View, Equatable {
 
     init(
         message: BitchatMessage,
-        deliveryStatus: DeliveryStatus,
         privatePeer: PeerID?,
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
         groupPosition: MessageGroupPosition = .standalone,
+        actionsTargetThisList: Bool = true,
+        isSplitLayout: Bool = false,
+        conversationTarget: ConversationTarget? = nil,
         showSidebar: Binding<Bool>,
         onInsertMention: @escaping (String) -> Void,
         onReply: @escaping (MessageReplyTarget) -> Void,
@@ -36,12 +42,13 @@ struct MessageRowView: View, Equatable {
         onTapQuote: @escaping (String, String) -> Void
     ) {
         self.message = message
-        self.messageIdentity = ObjectIdentifier(message)
-        self.deliveryStatus = deliveryStatus
         self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
         self.groupPosition = groupPosition
+        self.actionsTargetThisList = actionsTargetThisList
+        self.isSplitLayout = isSplitLayout
+        self.conversationTarget = conversationTarget
         self._showSidebar = showSidebar
         self.onInsertMention = onInsertMention
         self.onReply = onReply
@@ -51,6 +58,20 @@ struct MessageRowView: View, Equatable {
 
     nonisolated static func showsMentionAndDMActions(privatePeer: PeerID?) -> Bool {
         privatePeer == nil || privatePeer?.isGroup == true
+    }
+
+    nonisolated static func showsComposerTargetedActions(
+        isRegularMessage: Bool,
+        actionsTargetThisList: Bool
+    ) -> Bool {
+        isRegularMessage && actionsTargetThisList
+    }
+
+    nonisolated static func showsPeerComposerActions(
+        showsUserActions: Bool,
+        actionsTargetThisList: Bool
+    ) -> Bool {
+        showsUserActions && actionsTargetThisList
     }
 
     /// Returns the text eligible for clipboard copy, suppressing raw
@@ -67,12 +88,14 @@ struct MessageRowView: View, Equatable {
     }
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
-        lhs.messageIdentity == rhs.messageIdentity
-            && lhs.deliveryStatus == rhs.deliveryStatus
+        lhs.message == rhs.message
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.groupPosition == rhs.groupPosition
+            && lhs.actionsTargetThisList == rhs.actionsTargetThisList
+            && lhs.isSplitLayout == rhs.isSplitLayout
+            && lhs.conversationTarget == rhs.conversationTarget
     }
 
     var body: some View {
@@ -89,7 +112,15 @@ struct MessageRowView: View, Equatable {
             .contextMenu {
                 let isRegularMessage = message.sender != "system"
                 let showsUserActions = isRegularMessage && !conversationUIModel.isSentByCurrentUser(message)
-                if isRegularMessage {
+                let allowComposerActions = Self.showsComposerTargetedActions(
+                    isRegularMessage: isRegularMessage,
+                    actionsTargetThisList: actionsTargetThisList
+                )
+                let allowPeerComposerActions = Self.showsPeerComposerActions(
+                    showsUserActions: showsUserActions,
+                    actionsTargetThisList: actionsTargetThisList
+                )
+                if allowComposerActions {
                     Button {
                         onReply(
                             MessageReplyTarget(
@@ -124,23 +155,29 @@ struct MessageRowView: View, Equatable {
                     // "DM" would reopen the current chat; keep both in public
                     // channels and multi-party private groups.
                     if Self.showsMentionAndDMActions(privatePeer: privatePeer) {
-                        Button(String(localized: "content.actions.mention")) {
-                            onInsertMention(message.sender)
+                        if allowPeerComposerActions {
+                            Button(String(localized: "content.actions.mention")) {
+                                onInsertMention(message.sender)
+                            }
                         }
                         if let peerID = message.senderPeerID {
                             Button(String(localized: "content.actions.direct_message")) {
                                 appEnvironmentModels.require("MessageRowView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                                    showSidebar = true
+                                if !isSplitLayout {
+                                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                                        showSidebar = true
+                                    }
                                 }
                             }
                         }
                     }
-                    Button(String(localized: "content.actions.hug")) {
-                        conversationUIModel.sendHug(to: message.sender)
-                    }
-                    Button(String(localized: "content.actions.slap")) {
-                        conversationUIModel.sendSlap(to: message.sender)
+                    if allowPeerComposerActions {
+                        Button(String(localized: "content.actions.hug")) {
+                            conversationUIModel.sendHug(to: message.sender)
+                        }
+                        Button(String(localized: "content.actions.slap")) {
+                            conversationUIModel.sendSlap(to: message.sender)
+                        }
                     }
                 }
                 if let copyText = Self.copyableText(for: message) {
@@ -155,7 +192,11 @@ struct MessageRowView: View, Equatable {
                 }
                 if showsUserActions {
                     Button(String(localized: "content.actions.block"), role: .destructive) {
-                        conversationUIModel.block(peerID: message.senderPeerID, displayName: message.sender)
+                        conversationUIModel.block(
+                            peerID: message.senderPeerID,
+                            displayName: message.sender,
+                            from: conversationTarget
+                        )
                     }
                 }
             }
@@ -269,7 +310,7 @@ struct MessageRowView: View, Equatable {
         guard message.isPrivate,
               conversationUIModel.isSentByCurrentUser(message),
               conversationUIModel.mediaAttachment(for: message) == nil,
-              case .failed = deliveryStatus
+              case .failed = message.deliveryStatus
         else { return false }
         return true
     }

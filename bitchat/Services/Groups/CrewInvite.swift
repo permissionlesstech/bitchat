@@ -3,7 +3,7 @@
 // bitchat
 //
 // Dual-scheme universal invite links & QR payloads (`bitchat://crew?...` and
-// `https://bitchat.free/crew?...` / `#...`, App Clip ready) for instant Offline Crew
+// `https://bitchat.free/crew#...`, App Clip ready) for instant Offline Crew
 // Mode onboarding at trailheads, festivals, trips, and emergencies.
 //
 // Carries the group ID, group name, Crew Mode flag, and the inviter's
@@ -25,6 +25,7 @@ struct CrewInvite: Equatable, Sendable {
     static let universalHost = "bitchat.free"
     static let path = "/crew"
     static let bindingDomain = Data("bitchat-crew-invite-v1".utf8)
+    static let ed25519BindingDomain = Data("bitchat-crew-invite-ed25519-v1".utf8)
 
     let groupID: Data // 16 bytes
     let groupName: String
@@ -33,11 +34,103 @@ struct CrewInvite: Equatable, Sendable {
     let inviterNoisePublicKey: Data // 32 bytes X25519
     let inviterSigningPublicKey: Data // 32 bytes Ed25519
     let inviterNostrNpub: String
-    /// Short-lived 8-byte invite token so an admin's device can auto-approve
-    /// QR joins during an active Crew boarding window.
+    /// Random 8-byte token, covered by both signatures. No code uses it to
+    /// approve a join.
     let inviteToken: Data
     /// 64-byte BIP-340 Schnorr signature by `inviterNostrNpub` over the binding digest.
     let bindingSignature: Data
+    /// Optional 64-byte Ed25519 co-signature by `inviterSigningPublicKey` proving
+    /// bidirectional possession of the mesh signing key alongside the Nostr key.
+    let ed25519BindingSignature: Data?
+
+    init(
+        groupID: Data,
+        groupName: String,
+        crewModeEnabled: Bool,
+        inviterNickname: String,
+        inviterNoisePublicKey: Data,
+        inviterSigningPublicKey: Data,
+        inviterNostrNpub: String,
+        inviteToken: Data,
+        bindingSignature: Data,
+        ed25519BindingSignature: Data? = nil
+    ) {
+        self.groupID = groupID
+        self.groupName = groupName
+        self.crewModeEnabled = crewModeEnabled
+        self.inviterNickname = inviterNickname
+        self.inviterNoisePublicKey = inviterNoisePublicKey
+        self.inviterSigningPublicKey = inviterSigningPublicKey
+        self.inviterNostrNpub = inviterNostrNpub
+        self.inviteToken = inviteToken
+        self.bindingSignature = bindingSignature
+        self.ed25519BindingSignature = ed25519BindingSignature
+    }
+
+    var hasVerifiedEd25519Binding: Bool {
+        guard let edSig = ed25519BindingSignature else { return false }
+        return Self.verifyEd25519Binding(
+            groupID: groupID,
+            groupName: groupName,
+            crewModeEnabled: crewModeEnabled,
+            noisePublicKey: inviterNoisePublicKey,
+            signingPublicKey: inviterSigningPublicKey,
+            inviteToken: inviteToken,
+            nostrNpub: inviterNostrNpub,
+            signature: edSig
+        )
+    }
+
+    static func ed25519BindingDigest(
+        groupID: Data,
+        groupName: String,
+        crewModeEnabled: Bool,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        inviteToken: Data,
+        nostrNpub: String
+    ) -> Data? {
+        guard let nostrPubHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub),
+              let nostrPubData = Data(hexString: nostrPubHex),
+              nostrPubData.count == 32 else {
+            return nil
+        }
+        var preimage = Data(ed25519BindingDomain)
+        preimage.append(groupID)
+        preimage.append(Data(groupName.utf8).sha256Hash())
+        preimage.append(crewModeEnabled ? 0x01 : 0x00)
+        preimage.append(noisePublicKey)
+        preimage.append(signingPublicKey)
+        preimage.append(inviteToken)
+        preimage.append(nostrPubData)
+        return Data(SHA256.hash(data: preimage))
+    }
+
+    static func verifyEd25519Binding(
+        groupID: Data,
+        groupName: String,
+        crewModeEnabled: Bool,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        inviteToken: Data,
+        nostrNpub: String,
+        signature: Data
+    ) -> Bool {
+        guard signature.count == 64,
+              let digest = ed25519BindingDigest(
+                  groupID: groupID,
+                  groupName: groupName,
+                  crewModeEnabled: crewModeEnabled,
+                  noisePublicKey: noisePublicKey,
+                  signingPublicKey: signingPublicKey,
+                  inviteToken: inviteToken,
+                  nostrNpub: nostrNpub
+              ),
+              let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: signingPublicKey) else {
+            return false
+        }
+        return pubKey.isValidSignature(signature, for: digest)
+    }
 
     static func bindingDigest(
         groupID: Data,
@@ -63,7 +156,8 @@ struct CrewInvite: Equatable, Sendable {
         inviterNoisePublicKey: Data,
         inviterSigningPublicKey: Data,
         inviterNostrIdentity: NostrIdentity,
-        inviteToken providedToken: Data? = nil
+        inviteToken providedToken: Data? = nil,
+        signWithEd25519: ((Data) -> Data?)? = nil
     ) -> CrewInvite? {
         guard group.groupID.count == BitchatGroup.groupIDLength,
               inviterNoisePublicKey.count == 32,
@@ -102,6 +196,34 @@ struct CrewInvite: Equatable, Sendable {
             return nil
         }
 
+        var edSignature: Data?
+        if let signWithEd25519 {
+            guard let edDigest = ed25519BindingDigest(
+                groupID: group.groupID,
+                groupName: cleanName,
+                crewModeEnabled: group.crewModeEnabled,
+                noisePublicKey: inviterNoisePublicKey,
+                signingPublicKey: inviterSigningPublicKey,
+                inviteToken: token,
+                nostrNpub: inviterNostrIdentity.npub
+            ),
+                  let candidate = signWithEd25519(edDigest),
+                  candidate.count == 64,
+                  verifyEd25519Binding(
+                      groupID: group.groupID,
+                      groupName: cleanName,
+                      crewModeEnabled: group.crewModeEnabled,
+                      noisePublicKey: inviterNoisePublicKey,
+                      signingPublicKey: inviterSigningPublicKey,
+                      inviteToken: token,
+                      nostrNpub: inviterNostrIdentity.npub,
+                      signature: candidate
+                  ) else {
+                return nil
+            }
+            edSignature = candidate
+        }
+
         return CrewInvite(
             groupID: group.groupID,
             groupName: cleanName,
@@ -111,21 +233,24 @@ struct CrewInvite: Equatable, Sendable {
             inviterSigningPublicKey: inviterSigningPublicKey,
             inviterNostrNpub: inviterNostrIdentity.npub,
             inviteToken: token,
-            bindingSignature: signature
+            bindingSignature: signature,
+            ed25519BindingSignature: edSignature
         )
     }
 
-    /// Phase 1 emits `?` query parameters for compatibility with released
-    /// query-only v2.1.x clients; flip to `useFragment: true` once `#`-capable
-    /// clients are live on the App Store.
-    var universalURL: URL? { universalURL(useFragment: false) }
+    /// Universal Link (`https://bitchat.free/crew#...`) accepted by `parse` and
+    /// `onContinueUserActivity`. `FriendInvite.universalURL` says why it uses `#`.
+    var universalURL: URL? { universalURL(useFragment: true) }
+
+    /// Builds a Universal Link carrying parameters either in the client-only
+    /// URL fragment (`#`, `useFragment: true`) or in the legacy query string (`?`).
     func universalURL(useFragment: Bool) -> URL? {
         buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: useFragment)
     }
     var customSchemeURL: URL? { buildURL(scheme: "bitchat", host: "crew", path: "", useFragment: false) }
 
     private func buildURL(scheme: String, host: String, path: String, useFragment: Bool) -> URL? {
-        let queryItems = [
+        var queryItems = [
             URLQueryItem(name: "v", value: Self.currentVersion),
             URLQueryItem(name: "g", value: Base64URLCoding.encode(groupID)),
             URLQueryItem(name: "gn", value: groupName),
@@ -137,6 +262,9 @@ struct CrewInvite: Equatable, Sendable {
             URLQueryItem(name: "t", value: Base64URLCoding.encode(inviteToken)),
             URLQueryItem(name: "b", value: Base64URLCoding.encode(bindingSignature))
         ]
+        if let ed25519BindingSignature {
+            queryItems.append(URLQueryItem(name: "e", value: Base64URLCoding.encode(ed25519BindingSignature)))
+        }
         var components = URLComponents()
         components.scheme = scheme
         components.host = host
@@ -202,6 +330,25 @@ struct CrewInvite: Equatable, Sendable {
             return nil
         }
 
+        var edSignature: Data?
+        if let eRaw = map["e"] {
+            guard let decoded = Base64URLCoding.decode(eRaw),
+                  decoded.count == 64,
+                  verifyEd25519Binding(
+                      groupID: groupID,
+                      groupName: groupName,
+                      crewModeEnabled: crewMode,
+                      noisePublicKey: noiseKey,
+                      signingPublicKey: signingKey,
+                      inviteToken: token,
+                      nostrNpub: npub,
+                      signature: decoded
+                  ) else {
+                return nil
+            }
+            edSignature = decoded
+        }
+
         return CrewInvite(
             groupID: groupID,
             groupName: groupName,
@@ -211,7 +358,8 @@ struct CrewInvite: Equatable, Sendable {
             inviterSigningPublicKey: signingKey,
             inviterNostrNpub: npub,
             inviteToken: token,
-            bindingSignature: sig
+            bindingSignature: sig,
+            ed25519BindingSignature: edSignature
         )
     }
 

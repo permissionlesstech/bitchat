@@ -19,6 +19,7 @@ struct BlossomMediaAttachmentView: View {
     /// scrolling (whether Tor is on or opted out in Everyday Mode).
     let requiresTapToLoad: Bool
 
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
     @State private var loadedImage: ImageDownsampler.PlatformImage?
     @State private var isLoading = false
@@ -56,7 +57,7 @@ struct BlossomMediaAttachmentView: View {
                                 .frame(width: 22, height: 22)
                         } else {
                             Image(systemName: loadError != nil ? "exclamationmark.triangle" : "photo.badge.checkmark")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.bitchatSystem(size: 16, weight: .semibold))
                                 .foregroundColor(loadError != nil ? palette.alertRed : palette.locationAccent)
                         }
 
@@ -89,7 +90,7 @@ struct BlossomMediaAttachmentView: View {
         }
         .onAppear {
             isTorEnabled = NetworkActivationService.persistedTorPreference()
-            if let cached = BlossomMediaService.shared.cachedImage(for: attachment.sha256Hex) {
+            if let cached = viewServices.blossomMediaService.cachedImage(for: attachment.sha256Hex) {
                 loadedImage = cached
             } else if !requiresTapToLoad {
                 startLoad()
@@ -100,7 +101,7 @@ struct BlossomMediaAttachmentView: View {
             loadTask = nil
             isLoading = false
             loadError = nil
-            loadedImage = BlossomMediaService.shared.cachedImage(for: attachment.sha256Hex)
+            loadedImage = viewServices.blossomMediaService.cachedImage(for: attachment.sha256Hex)
         }
         .onReceive(NotificationCenter.default.publisher(for: .TorUserPreferenceChanged)) { _ in
             isTorEnabled = NetworkActivationService.persistedTorPreference()
@@ -132,9 +133,10 @@ struct BlossomMediaAttachmentView: View {
         isLoading = true
         loadError = nil
         loadTask?.cancel()
+        let blossomService = viewServices.blossomMediaService
         loadTask = Task {
             do {
-                let image = try await BlossomMediaService.shared.fetchVerifiedImage(for: attachment)
+                let image = try await blossomService.fetchVerifiedImage(for: attachment)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard self.attachment.id == targetID else { return }

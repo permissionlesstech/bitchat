@@ -16,6 +16,60 @@ import Foundation
 import SwiftUI
 import Tor
 
+struct PanicNetworkLifecycle: Sendable {
+    let stop: @MainActor @Sendable () -> Void
+    let restart: @MainActor @Sendable () -> Void
+
+    static let noop = PanicNetworkLifecycle(stop: {}, restart: {})
+
+    static var live: PanicNetworkLifecycle {
+        PanicNetworkLifecycle(
+            stop: {
+                GeohashPresenceService.shared.stopForPanic()
+                NetworkActivationService.shared.stopForPanic()
+            },
+            restart: {
+                NetworkActivationService.shared.start()
+                GeohashPresenceService.shared.start()
+            }
+        )
+    }
+}
+
+/// Panic-wipe steps that keep pre-wipe alerts off the Lock Screen.
+///
+/// `fenceExtension` must run before `clear`. The Notification Service
+/// Extension is a separate process: until its shared key is gone and its
+/// generation has advanced, it can still post a decrypted banner after
+/// Notification Center was emptied.
+struct PanicNotificationOperations: Sendable {
+    let fenceExtension: @MainActor @Sendable () -> Void
+    let clear: @MainActor @Sendable () -> Void
+    let syncPersistPrivateHistory: @MainActor @Sendable (Bool) -> Void
+
+    init(
+        fenceExtension: @escaping @MainActor @Sendable () -> Void,
+        clear: @escaping @MainActor @Sendable () -> Void,
+        syncPersistPrivateHistory: @escaping @MainActor @Sendable (Bool) -> Void = { persist in
+            PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+        }
+    ) {
+        self.fenceExtension = fenceExtension
+        self.clear = clear
+        self.syncPersistPrivateHistory = syncPersistPrivateHistory
+    }
+
+    static var live: PanicNotificationOperations {
+        PanicNotificationOperations(
+            fenceExtension: { PushNotificationExtensionBridge.clearAll() },
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() },
+            syncPersistPrivateHistory: { persist in
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+            }
+        )
+    }
+}
+
 extension ChatViewModel {
 
     // MARK: - Emergency Functions
@@ -59,6 +113,7 @@ extension ChatViewModel {
         liveVoiceCoordinator.resetForPanic()
         lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
+        uncommittedPrivateMediaDeletionIDs.removeAll(keepingCapacity: false)
         cachedMyFriendInvite = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
@@ -115,23 +170,20 @@ extension ChatViewModel {
 
         // Clear favorites and peer mappings
         // Clear through SecureIdentityStateManager instead of directly
-        identityManager.clearAllIdentityData()
+        clearIdentityStore()
         peerIdentityStore.clearAll()
         unifiedPeerService.resetForPanic()
         allPeers = []
         peerIndex.removeAll(keepingCapacity: false)
         locationPresenceStore.reset()
         publicRateLimiter.reset()
-        TransferProgressManager.shared.resetForPanic()
         messageFormatter.resetForPanic()
+        MessageRenderCache.shared.resetForPanic()
         lastGeoNotificationAt.removeAll(keepingCapacity: false)
         clearGeoDeliveryAcksForPanic()
         if !TestEnvironment.isRunningTests {
             ClipboardHelper.clearForPanic()
         }
-
-        // Clear persistent favorites from keychain
-        FavoritesPersistenceService.shared.clearAllFavorites()
 
         // Drop courier mail carried for third parties (memory and disk),
         // our own queued outbox, encrypted private history, the carried
@@ -142,53 +194,41 @@ extension ChatViewModel {
         expirationSweepTask = nil
         encryptedHistoryStore.wipe()
         PrivacyModeSettings.resetForPanic(in: userDefaults)
-        CourierStore.shared.wipe()
-        BridgeCourierService.shared.wipe()
-        BridgeService.shared.resetForPanic()
-        GatewayService.shared.resetForPanic()
         messageRouter.wipeOutbox()
-        GossipMessageArchive.wipeDefault()
+        let gossipArchiveWipeCompleted = GossipMessageArchive.wipeDefault()
+        if !gossipArchiveWipeCompleted {
+            SecureLogger.error(
+                "Panic gossip archive cleanup incomplete; recovery remains pending",
+                category: .security
+            )
+        }
 
-        // Ambient-liveliness bookkeeping: sampled nearby-chat previews and
-        // legacy persisted activity keys
-        GeohashChatActivityTracker.shared.clear()
-        UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
-        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
-        MeshEchoSettings.reset()
-        NotificationPrivacySettings.reset()
+        // Ambient-liveliness bookkeeping and persisted preference resets
+        userDefaults.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
+        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: userDefaults)
+        MeshEchoSettings.reset(in: userDefaults)
+        NotificationPrivacySettings.reset(in: userDefaults)
         // The spam filter keeps recent message text and sender keys for its repeat checks
-        SpamFilterSettings.reset(filter: spamFilter)
+        SpamFilterSettings.reset(in: userDefaults, filter: spamFilter)
         ComposerDraftStore.reset()
         // A hand-added relay names an operator someone chose to route through,
         // which is the kind of trace a wipe should not leave behind.
-        NostrRelaySettings.reset()
+        NostrRelaySettings.reset(in: userDefaults)
         // Live voice streams before release and plays strangers out loud, so a
         // wiped device comes back with it off, like a fresh install.
-        PTTSettings.reset()
-        HomeFeedManager.shared.resetForPanic()
-        LocationNotesPool.shared.resetForPanic()
+        PTTSettings.reset(in: userDefaults)
         LocationNotesDependencies.clearCachedIdentitiesForPanic()
-        NostrFollowsStore.shared.resetForPanic()
-        NostrProfileStore.shared.resetForPanic()
-        BlossomMediaService.shared.resetForPanic()
-        WaveformCache.shared.resetForPanic()
-        VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
-        LocalWebOfTrustService.shared.resetForPanic()
-        ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
-        CashuMintClient.shared.resetForPanic()
-        CashuWalletStore.shared.wipe()
-        NostrPeerInteropStore.shared.resetForPanic()
-        CrewRadarStore.shared.wipe()
-        TriBandRadioCoordinator.shared.resetForPanic()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
-        DeviceLinkingService.shared.resetForPanic()
-        // Wipe all local push state & OS APNs registration synchronously now;
-        // the pre-signed revocation request is dispatched after `panicNetworkLifecycle.restart()`
-        // below so a freshly restarted Tor instance can transmit it fail-closed.
-        PushWakeupService.shared.wipeLocalStateForPanic()
-        PublicChatModel.clearPersistedLastViewedMeshTimestamp()
+        PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
         Color.clearPeerColorCache()
+
+        // Drain all registered singleton caches, persistent stores, and runtime
+        // services deterministically by phase (.caches -> .persistentStores -> .runtimeState).
+        // Note: PushWakeupService.shared.preparePanicRevocation() already ran above
+        // before Keychain wipe; the pre-signed revocation request is dispatched after
+        // `panicNetworkLifecycle.restart()` below.
+        let registryWipeCompleted = PanicWipeRegistry.shared.wipeAll()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)
         groupCoordinator.resetForPanic()
@@ -196,13 +236,6 @@ extension ChatViewModel {
         nostrPeerRouteStore.wipe()
         privateConversationCoordinator.resetForPanic()
         messageRouter.nostrTransport?.updateAdditionalNostrRoutes([:])
-        // Drop cached peers' prekey bundles (who we could write to is
-        // metadata too). Our own prekey privates are keychain-backed and go
-        // with deleteAllKeychainData above plus the identity reset below.
-        PrekeyBundleStore.shared.wipe()
-        // Drop bulletin-board posts and tombstones (memory and disk); board
-        // posts are signed with our identity key and persist for days.
-        BoardStore.shared.wipe()
 
         // Drop any share-extension handoff staged in the app group. The normal
         // panic path clears this through AppChromeModel.onPanicWipe, but the
@@ -213,8 +246,7 @@ extension ChatViewModel {
             SharedContentStore(defaults: sharedDefaults).discardAll()
         }
 
-        // Clear cached QR verification payload and pending verification state.
-        VerificationService.shared.resetForPanic()
+        // Clear instance-scoped verification coordinator state.
         verificationCoordinator.resetForPanic()
 
         // Clear autocomplete state
@@ -241,7 +273,7 @@ extension ChatViewModel {
         // Clear read receipt tracking
         clearReadReceiptsForPanic()
         flushPersistedReadReceiptsSynchronously()
-        deduplicationService.clearAll()
+        let processedEventWipeCompleted = deduplicationService.clearAll()
 
         // IMPORTANT: Clear Nostr-related state
         // Drop relay subscriptions, handlers, pending sends, paced ACKs, and
@@ -261,11 +293,11 @@ extension ChatViewModel {
         // Clear Nostr identity associations
         idBridge.clearAllAssociations()
 
-        // Wipe cached geo relay list and Arti Tor state on disk (keep unit
-        // tests away from the host user's Application Support tree).
+        // Wipe Arti Tor state on disk (keep unit tests away from the host
+        // user's Application Support tree). `GeoRelayDirectory.shared` is
+        // already drained above via `PanicWipeRegistry.shared.wipeAll()`.
         var torStateWipeCompleted = true
         if !TestEnvironment.isRunningTests {
-            GeoRelayDirectory.shared.resetForPanic()
             torStateWipeCompleted = TorManager.shared.wipeStateDirectoryForPanic()
         }
 
@@ -280,13 +312,30 @@ extension ChatViewModel {
             meshService.setNickname(nickname)
         }
 
+        // Wipe OS-managed transient caches (tmp media/PushToTalk copies,
+        // notification attachments, HTTP storages, WebKit website data) BEFORE
+        // committing the durable panic transaction so an error or crash retains
+        // recovery markers and retries deletion on next launch.
+        let transientContainersWipeCompleted = panicRecoveryOperations.wipeTransientContainers()
+        if !transientContainersWipeCompleted {
+            SecureLogger.error(
+                "Panic transient container cleanup incomplete; recovery remains pending",
+                category: .security
+            )
+        }
+
         // The wipe must finish before this security action returns. A detached
         // task could otherwise lose a race with a new capture or app exit and
         // leave pre-panic media behind.
         let panicCompleted: Bool
         do {
             try panicRecoveryOperations.wipeMedia(recoveryIntent)
-            if keychainWipeCompleted && torStateWipeCompleted {
+            if keychainWipeCompleted
+                && torStateWipeCompleted
+                && gossipArchiveWipeCompleted
+                && registryWipeCompleted
+                && transientContainersWipeCompleted
+                && processedEventWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
@@ -364,6 +413,39 @@ extension ChatViewModel {
         return true
     }
 
+    /// Re-evaluates panic-recovery state after an indeterminate startup check
+    /// (when storage was unreadable at launch). Never initiates a destructive
+    /// wipe without an affirmative `true` from `panicRecoveryOperations.isPending()`.
+    /// Returns `true` when services are unblocked (either no wipe was pending
+    /// or a confirmed pending wipe completed cleanly).
+    @MainActor
+    @discardableResult
+    func retryPanicRecoveryCheck(restartServices: Bool = true) -> Bool {
+        let isPending: Bool
+        do {
+            isPending = try panicRecoveryOperations.isPending()
+        } catch {
+            setPanicRecoveryBlocked(true)
+            SecureLogger.error(
+                "Panic-recovery recheck still indeterminate; keeping services suspended: \(error)",
+                category: .security
+            )
+            return false
+        }
+
+        if isPending {
+            return panicClearAllData(restartServices: restartServices)
+        }
+
+        setPanicRecoveryBlocked(false)
+        if let panicTransport = meshService as? PanicResettingTransport {
+            panicTransport.completePanicReset(restartServices: restartServices)
+        } else if restartServices {
+            meshService.startServices()
+        }
+        return true
+    }
+
     /// BCH-01-013: Clear iOS app switcher snapshots during panic mode
     /// iOS stores preview screenshots in Library/SplashBoard/Snapshots/
     /// (and historically Library/Caches/Snapshots/<bundle_id>/).
@@ -373,4 +455,208 @@ extension ChatViewModel {
         PrivacyScreen.clearCachedSnapshots()
     }
     #endif
+
+    /// True when the process runs inside a private per-app container (always on
+    /// iOS; on macOS only when App Sandbox is active). Prevents unsandboxed
+    /// macOS development builds from deleting shared user directories under
+    /// `~/Library` or `$TMPDIR`.
+    nonisolated static var hasPrivateAppContainer: Bool {
+        #if os(iOS)
+        return true
+        #else
+        return ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+        #endif
+    }
+
+    /// Clears transient OS- and framework-managed files during panic wipe:
+    /// `tmp/` (e.g. PushToTalk avatar JPEGs, picker/export copies),
+    /// `Library/Caches/Attachments`, `Library/HTTPStorages/<bundleID>`,
+    /// `Library/WebKit/WebsiteData`, `Library/Caches/WebKit`, and shared
+    /// `URLCache`/cookie storage.
+    @discardableResult
+    nonisolated static func clearTransientContainersForPanic(
+        temporaryDirectory: URL? = nil,
+        libraryDirectory: URL? = nil,
+        bundleID: String = BitchatApp.bundleID,
+        hasPrivateContainer: Bool = hasPrivateAppContainer,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        if temporaryDirectory == nil && libraryDirectory == nil {
+            URLCache.shared.removeAllCachedResponses()
+            HTTPCookieStorage.shared.removeCookies(since: .distantPast)
+        }
+
+        var allSucceeded = true
+        let allowUnscopedTempCleanup = temporaryDirectory != nil || hasPrivateContainer
+        let tempDir = temporaryDirectory ?? fileManager.temporaryDirectory
+        if allowUnscopedTempCleanup && fileManager.fileExists(atPath: tempDir.path) {
+            do {
+                let items = try fileManager.contentsOfDirectory(
+                    at: tempDir,
+                    includingPropertiesForKeys: nil
+                )
+                for item in items {
+                    do {
+                        try fileManager.removeItem(at: item)
+                    } catch where Self.isMissingFileError(error) {
+                        continue
+                    } catch {
+                        allSucceeded = false
+                        SecureLogger.warning(
+                            "Failed to remove temporary item during panic wipe (\(item.lastPathComponent)): \(error)",
+                            category: .session
+                        )
+                    }
+                }
+            } catch {
+                allSucceeded = false
+                SecureLogger.warning(
+                    "Failed to list temporary directory during panic wipe: \(error)",
+                    category: .session
+                )
+            }
+        }
+
+        let resolvedLibraryDir: URL?
+        if let libraryDirectory {
+            resolvedLibraryDir = libraryDirectory
+        } else {
+            resolvedLibraryDir = try? fileManager.url(
+                for: .libraryDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: false
+            )
+        }
+
+        if let resolvedLibraryDir {
+            var transientDirs = [
+                resolvedLibraryDir.appendingPathComponent("HTTPStorages/\(bundleID)", isDirectory: true)
+            ]
+            if libraryDirectory != nil || hasPrivateContainer {
+                transientDirs.append(contentsOf: [
+                    resolvedLibraryDir.appendingPathComponent("Caches/Attachments", isDirectory: true),
+                    resolvedLibraryDir.appendingPathComponent("WebKit/WebsiteData", isDirectory: true),
+                    resolvedLibraryDir.appendingPathComponent("Caches/WebKit", isDirectory: true)
+                ])
+            }
+            for dir in transientDirs where fileManager.fileExists(atPath: dir.path) {
+                do {
+                    try fileManager.removeItem(at: dir)
+                } catch where Self.isMissingFileError(error) {
+                    continue
+                } catch {
+                    allSucceeded = false
+                    SecureLogger.warning(
+                        "Failed to remove transient container during panic wipe (\(dir.lastPathComponent)): \(error)",
+                        category: .session
+                    )
+                }
+            }
+        }
+
+        return allSucceeded
+    }
+
+    private nonisolated static func isMissingFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXErrorCode.ENOENT.rawValue) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingFileError(underlying)
+        }
+        return false
+    }
+
+    /// Removes orphaned regular files in `tmp/` older than `maxAge` (default 24h),
+    /// such as leaked PushToTalk avatar JPEGs and picker/export copies, without
+    /// touching recently created files or framework subdirectories.
+    @discardableResult
+    nonisolated static func sweepStaleTemporaryFiles(
+        in temporaryDirectory: URL? = nil,
+        maxAge: TimeInterval = 24 * 3600,
+        now: Date = Date(),
+        hasPrivateContainer: Bool = hasPrivateAppContainer,
+        fileManager: FileManager = .default
+    ) -> Int {
+        guard temporaryDirectory != nil || hasPrivateContainer else {
+            return 0
+        }
+        let tempDir = temporaryDirectory ?? fileManager.temporaryDirectory
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsSubdirectoryDescendants]
+        ) else {
+            return 0
+        }
+        let cutoff = now.addingTimeInterval(-max(0, maxAge))
+        var removedCount = 0
+        for item in items {
+            guard let values = try? item.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate,
+                  modified < cutoff else {
+                continue
+            }
+            if (try? fileManager.removeItem(at: item)) != nil {
+                removedCount += 1
+            }
+        }
+        if removedCount > 0 {
+            SecureLogger.info("🧹 Swept \(removedCount) stale temporary file(s) from tmp/", category: .session)
+        }
+        return removedCount
+    }
+
+    // MARK: - Identity Replacement Cleanup
+
+    /// Fences the Notification Service Extension and clears pre-restore local UI
+    /// drafts, buffered public message batches, staged share-extension handoffs,
+    /// and in-flight history timers before the restored identity re-syncs its own
+    /// extension bridge payload. The caller clears Notification Center and the
+    /// inbox pins and mutes after this returns.
+    @MainActor
+    func resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: NotificationCenter = .default) {
+        let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+        panicNotificationOperations.fenceExtension()
+        panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
+
+        cancelPendingHistoryAndExpirationTasks()
+        publicMessagePipeline.reset()
+        lifecycleCoordinator.resetForPanic()
+        ComposerDraftStore.reset()
+        notificationCenter.post(
+            name: ComposerDraftModel.resetForIdentityChangeNotification,
+            object: self
+        )
+
+        autocompleteSuggestions.removeAll()
+        showAutocomplete = false
+        autocompleteRange = nil
+        selectedAutocompleteIndex = 0
+
+        notificationCenter.post(
+            name: SharedContentImportModel.resetForIdentityChangeNotification,
+            object: self,
+            userInfo: [SharedContentImportModel.ephemeralPrivacyModeUserInfoKey: !shouldPersistHistory]
+        )
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            let sharedStore = SharedContentStore(defaults: sharedDefaults)
+            sharedStore.discardAll()
+            sharedStore.setEphemeralPrivacyMode(!shouldPersistHistory)
+        }
+    }
+
+    @MainActor
+    func cancelPendingHistoryAndExpirationTasks() {
+        historyPersistTask?.cancel()
+        historyPersistTask = nil
+        expirationSweepTask?.cancel()
+        expirationSweepTask = nil
+    }
 }

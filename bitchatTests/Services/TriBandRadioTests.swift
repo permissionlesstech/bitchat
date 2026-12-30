@@ -18,6 +18,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Testing
 @testable import bitchat
@@ -99,6 +100,59 @@ private final class MockUWBBackend: UWBSessionBackend {
     }
 }
 
+/// Deterministic continuation gate for pausing `LoopbackWiFiBulkBackend.startSenderListener`
+/// on specific transfer IDs until a test finishes asserting or mutating state mid-startup.
+private final class ListenerStartGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pausedTransferIDs: Set<String>
+    private var enteredTransferIDs: Set<String> = []
+    private var continuations: [String: CheckedContinuation<Void, Never>] = [:]
+
+    init(pausing transferIDs: Set<String>) {
+        self.pausedTransferIDs = transferIDs
+    }
+
+    func waitIfPaused(transferID: String) async {
+        let shouldPause = lock.withLock { pausedTransferIDs.contains(transferID) }
+        guard shouldPause else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alreadyReleased = lock.withLock { () -> Bool in
+                enteredTransferIDs.insert(transferID)
+                guard pausedTransferIDs.contains(transferID) else {
+                    return true
+                }
+                continuations[transferID] = continuation
+                return false
+            }
+            if alreadyReleased {
+                continuation.resume()
+            }
+        }
+    }
+
+    func hasEntered(_ transferID: String) -> Bool {
+        lock.withLock { enteredTransferIDs.contains(transferID) }
+    }
+
+    func release(_ transferID: String) {
+        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            pausedTransferIDs.remove(transferID)
+            return continuations.removeValue(forKey: transferID)
+        }
+        cont?.resume()
+    }
+
+    func releaseAll() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            pausedTransferIDs.removeAll()
+            let all = Array(continuations.values)
+            continuations.removeAll()
+            return all
+        }
+        pending.forEach { $0.resume() }
+    }
+}
+
 private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
     var isWiFiAwareSupported: Bool = true
     var preferredTransportKind: WiFiBulkTransportKind { isWiFiAwareSupported ? .wifiAware : .awdlBonjour }
@@ -110,9 +164,10 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     private(set) var startedListenerTransferIDs: [String] = []
     private(set) var cancelledTransferIDs: [String] = []
     var failListener = false
-    /// Optional artificial delay inside `startSenderListener` to exercise
-    /// cancellation/teardown while listener startup is suspended in flight.
-    var delayListenerStartNanoseconds: UInt64 = 0
+    /// Optional deterministic async gate invoked inside `startSenderListener`
+    /// before returning, allowing tests to exercise cancellation/blocking/teardown
+    /// while listener startup is suspended in flight without wall-clock races.
+    var beforeListenerStartReturn: (@Sendable (_ transferID: String) async -> Void)?
     /// When true, `receiveFromPeer` throws before connecting (e.g. Local Network TCC denied).
     var failReceiveImmediately = false
     /// When true, `receiveFromPeer` suspends before connecting (e.g. awaiting TCC prompt / mDNS).
@@ -132,16 +187,12 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
     ) async throws -> UInt16 {
-        lock.withLock {
+        let startHook = lock.withLock { () -> (@Sendable (_ transferID: String) async -> Void)? in
             startedListenerTransferIDs.append(transferID)
+            return beforeListenerStartReturn
         }
-        if delayListenerStartNanoseconds > 0 {
-            // Deliberately ignore Task cancellation here to simulate a backend
-            // whose listener finishes registering right as teardown runs.
-            let end = Date().addingTimeInterval(Double(delayListenerStartNanoseconds) / 1_000_000_000.0)
-            while Date() < end {
-                try? await Task.sleep(nanoseconds: 5_000_000)
-            }
+        if let startHook {
+            await startHook(transferID)
         }
         if failListener {
             throw WiFiBulkLinkError.listenerFailed
@@ -395,6 +446,20 @@ private func makeIsolatedDefaults() -> UserDefaults {
     return defaults
 }
 
+/// The peer's answer to the Point-to-Verify commitment carried by `commitData`.
+private func proximityVerifyAnswer(toCommit commitData: Data, discoveryTokenData: Data, nonce: Data) -> Data {
+    guard case let .commit(commitment)? = UWBHandshakePayload.decode(commitData)?.proximityVerifyStep,
+          let answer = UWBHandshakePayload(
+              proximityVerify: .answer(nonce: nonce, inReplyToCommitment: commitment),
+              discoveryTokenData: discoveryTokenData,
+              timestampMs: 1_765_000_000_000
+          ) else {
+        Issue.record("Expected a Point-to-Verify commitment to answer")
+        return Data()
+    }
+    return answer.encode()
+}
+
 // MARK: - Protocol & Crypto Tests
 
 @Suite("TriBandRadioPayloads & LoRaFrameCodec")
@@ -585,18 +650,17 @@ struct UWBRangingServiceTests {
         #expect(sentHandshakes.count == 1)
         #expect(service.verificationState == .awaitingToken(peerID: peer))
 
-        // Peer replies with its UWB discovery token + fresh 16-byte nonce over Noise
+        // Peer answers our commitment with its UWB discovery token + fresh 16-byte nonce over Noise
         let peerNonce = Data(repeating: 0x55, count: 16)
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: sentHandshakes[0],
             discoveryTokenData: Data("remote-peer-token".utf8),
-            challengeNonce: peerNonce,
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply.encode(), from: peer)
+            nonce: peerNonce
+        )
+        service.handleInboundHandshakePayload(reply, from: peer)
         #expect(backend.ranPeers.count == 1)
-        // Must not ping-pong a second handshake after receiving the reply
-        #expect(sentHandshakes.count == 1)
+        // The answer is followed by one message only: the reveal of our nonce
+        #expect(sentHandshakes.count == 2)
 
         // Two close samples, then peer moves away (0.80 m) -> resets consecutive count
         backend.emitSample(for: peer, distance: 0.25)
@@ -741,8 +805,8 @@ struct UWBRangingServiceTests {
         #expect(alice.startProximityVerification(with: bobID))
 
         // Bob MUST reciprocate his existing token + fresh nonce exactly once (no loop),
-        // and Alice MUST call runSession on her replacement NISession!
-        #expect(aToBCount == 2)
+        // Alice MUST call runSession on her replacement NISession and then reveal her nonce!
+        #expect(aToBCount == 3)
         #expect(bToACount == 2)
         #expect(backendA.ranPeers.count == 2)
         #expect(backendB.ranPeers.count == 2)
@@ -815,10 +879,10 @@ struct UWBRangingServiceTests {
         let groupID = Data(repeating: 0x33, count: 16)
         let memberFP = String(repeating: "c", count: 64)
         var publishedSnapshots: [[String: UWBRangingSample]] = []
-        let cancellable = store.$uwbSamplesByFingerprint.sink { snapshot in
+        let observation = ObservationToken.observe({ store.uwbSamplesByFingerprint }) { snapshot in
             publishedSnapshots.append(snapshot)
         }
-        defer { cancellable.cancel() }
+        defer { observation.cancel() }
 
         // Record UWB fix with ZERO GPS/check-in pins in the store.
         let sample = UWBRangingSample(
@@ -835,11 +899,9 @@ struct UWBRangingServiceTests {
         #expect(store.activeUWBSample(forFingerprint: memberFP) == sample)
 
         // Wait until the store's autonomous expiry scheduler arms for the 10 s UWB TTL.
-        for _ in 0..<40 {
-            let armed = stateLock.withLock { $0.continuation != nil }
-            if armed { break }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        #expect(await TestHelpers.waitUntil {
+            stateLock.withLock { $0.continuation != nil }
+        })
         let armedSleep = stateLock.withLock { $0.requestedSleep }
         #expect(armedSleep == UWBProximityVerificationPolicy.sampleTTLSeconds)
 
@@ -853,9 +915,9 @@ struct UWBRangingServiceTests {
         }
         cont?.resume()
 
-        for _ in 0..<40 where !store.uwbSamplesByFingerprint.isEmpty {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        #expect(await TestHelpers.waitUntil {
+            store.uwbSamplesByFingerprint.isEmpty && publishedSnapshots.last?.isEmpty == true
+        })
         #expect(store.uwbSamplesByFingerprint.isEmpty)
         #expect(store.activeUWBSample(forFingerprint: memberFP) == nil)
         #expect(store.nextOverallExpiryDate() == nil)
@@ -943,9 +1005,9 @@ struct UWBRangingServiceTests {
         #expect(bobSentPayloads == 0)
         #expect(alice2.verificationState == .awaitingToken(peerID: bobID))
 
-        for _ in 0..<40 {
-            if case .failed = alice2.verificationState { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
+        _ = await TestHelpers.waitUntil {
+            if case .failed = alice2.verificationState { return true }
+            return false
         }
         if case .failed = alice2.verificationState {
             #expect(alice2.activeSessionPeers.isEmpty)
@@ -976,10 +1038,12 @@ struct UWBRangingServiceTests {
             userDefaults: defaultsA,
             tokenExchangeTimeoutSeconds: 0.04
         )
+        // Bob waits for Alice's reveal with the same kind of timeout. Only
+        // Alice's is under test here, so his must not run out first.
         let bob = UWBRangingService(
             backend: backendB,
             userDefaults: defaultsB,
-            tokenExchangeTimeoutSeconds: 0.04
+            tokenExchangeTimeoutSeconds: 3_600
         )
         alice.setEnabled(true)
         bob.setEnabled(true)
@@ -1011,9 +1075,9 @@ struct UWBRangingServiceTests {
         #expect(queue.count == 1) // Bob's reply is now sitting in flight
 
         // 2. Wait for Alice's token-exchange timeout to fire before Bob's reply arrives.
-        for _ in 0..<40 {
-            if case .failed = alice.verificationState { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
+        _ = await TestHelpers.waitUntil {
+            if case .failed = alice.verificationState { return true }
+            return false
         }
         guard case .failed = alice.verificationState else {
             Issue.record("Expected Alice to time out into .failed, got \(alice.verificationState)")
@@ -1064,7 +1128,7 @@ struct UWBRangingServiceTests {
             backend: backendB,
             now: { now },
             userDefaults: defaultsB,
-            tokenExchangeTimeoutSeconds: 1.0
+            tokenExchangeTimeoutSeconds: 3_600
         )
         aliceFIFO.setEnabled(true)
         bobFIFO.setEnabled(true)
@@ -1083,10 +1147,10 @@ struct UWBRangingServiceTests {
         bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
         #expect(bToA.count == 1) // Bob's stale reply queued in FIFO channel
 
-        for _ in 0..<40 {
-            if case .failed = aliceFIFO.verificationState { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil {
+            if case .failed = aliceFIFO.verificationState { return true }
+            return false
+        })
         #expect(aToB.count == 1) // Alice's timeout `.stop`
         bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
         #expect(bobFIFO.activeSessionPeers.isEmpty)
@@ -1097,13 +1161,15 @@ struct UWBRangingServiceTests {
         #expect(bobFIFO.startProximityVerification(with: aliceID))
         #expect(bToA.count == 2)
 
-        while !bToA.isEmpty {
-            aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+        // Bob's commitment, Alice's answer, Bob's reveal.
+        while !bToA.isEmpty || !aToB.isEmpty {
+            while !bToA.isEmpty {
+                aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+            }
+            while !aToB.isEmpty {
+                bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+            }
         }
-        while !aToB.isEmpty {
-            bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
-        }
-        #expect(aToB.isEmpty && bToA.isEmpty)
 
         for _ in 0..<3 {
             backendA.emitSample(for: bobID, distance: 0.18)
@@ -1228,9 +1294,9 @@ struct UWBRangingServiceTests {
 
         // Even after Alice's bounded grace timer fires and cleans up both NISessions,
         // Bob's `.readyToConfirm` confirmation card stays intact until Bob taps confirm!
-        for _ in 0..<40 where !backendA.activeRunningPeers.isEmpty || !backendB.activeRunningPeers.isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil {
+            backendA.activeRunningPeers.isEmpty && backendB.activeRunningPeers.isEmpty
+        })
         #expect(backendA.activeRunningPeers.isEmpty)
         #expect(backendB.activeRunningPeers.isEmpty)
         let bobConfirmed = bob.consumeConfirmedProximityVerification(confirmedSASCode: sasBob)
@@ -1315,13 +1381,12 @@ struct UWBRangingServiceTests {
         // `.readyToConfirm` MUST be cleared and SAS confirmation MUST fail silently.
         blockedPeers.remove(bob)
         #expect(service.startProximityVerification(with: bob))
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: sentHandshakes[sentHandshakes.count - 1].0,
             discoveryTokenData: Data("bob-verify-token".utf8),
-            challengeNonce: Data(repeating: 0x44, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply.encode(), from: bob)
+            nonce: Data(repeating: 0x44, count: 16)
+        )
+        service.handleInboundHandshakePayload(reply, from: bob)
         for _ in 0..<3 {
             backend.emitSample(for: bob, distance: 0.20)
             currentTime = currentTime.addingTimeInterval(0.3)
@@ -1340,13 +1405,12 @@ struct UWBRangingServiceTests {
         // Also confirm `handlePeerBlocked` clears `.readyToConfirm` directly.
         blockedPeers.remove(bob)
         #expect(service.startProximityVerification(with: bob))
-        let reply2 = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply2 = proximityVerifyAnswer(
+            toCommit: sentHandshakes[sentHandshakes.count - 1].0,
             discoveryTokenData: Data("bob-verify-token-2".utf8),
-            challengeNonce: Data(repeating: 0x45, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply2.encode(), from: bob)
+            nonce: Data(repeating: 0x45, count: 16)
+        )
+        service.handleInboundHandshakePayload(reply2, from: bob)
         for _ in 0..<3 {
             backend.emitSample(for: bob, distance: 0.20)
             currentTime = currentTime.addingTimeInterval(0.3)
@@ -1422,9 +1486,9 @@ struct WiFiBulkTransferServiceTests {
         #expect(started)
 
         // Allow async listener + loopback stream tasks to complete
-        for _ in 0..<50 where receivedFile == nil || !succeeded {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil {
+            receivedFile != nil && succeeded
+        })
 
         #expect(!fellBackToBLE)
         #expect(succeeded)
@@ -1462,20 +1526,16 @@ struct WiFiBulkTransferServiceTests {
             }
         }
         var declinedFallback = false
-        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true }))
-        for _ in 0..<30 where !declinedFallback {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(declinedFallback)
+        let startedDecline = sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true })
+        #expect(startedDecline)
+        #expect(await TestHelpers.waitUntil { declinedFallback })
 
         // Case 2: Peer never responds -> timeout triggers BLE fallback
         sender.sendOfferPayload = { _, _ in }
         var timeoutFallback = false
-        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true }))
-        for _ in 0..<40 where !timeoutFallback {
-            try await Task.sleep(nanoseconds: 15_000_000)
-        }
-        #expect(timeoutFallback)
+        let startedTimeout = sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true })
+        #expect(startedTimeout)
+        #expect(await TestHelpers.waitUntil { timeoutFallback })
     }
 
     @Test func stalledInboundTransferTimesOutAndPeerDisconnectReleasesAdmissionSlot() async throws {
@@ -1523,9 +1583,7 @@ struct WiFiBulkTransferServiceTests {
         #expect(acceptReplies.last?.declineReason == .busy)
 
         // Wait for inbound deadline -> stalled transfers cancel and release all slots!
-        for _ in 0..<40 where receiver.activeTransferCount > 0 {
-            try await Task.sleep(nanoseconds: 15_000_000)
-        }
+        #expect(await TestHelpers.waitUntil { receiver.activeTransferCount == 0 })
         #expect(receiver.activeTransferCount == 0)
         #expect(backend.cancelledTransferIDs.contains("stall-0"))
 
@@ -1563,10 +1621,12 @@ struct WiFiBulkTransferServiceTests {
             content: Data(repeating: 0x3C, count: 32_768)
         )
 
-        #expect(senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {}))
+        let startedPreExec = senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {})
+        #expect(startedPreExec)
         senderA.resetForPanic()
 
-        try await Task.sleep(nanoseconds: 40_000_000)
+        for _ in 0..<4 { await Task.yield() }
+        await TestHelpers.waitForMainQueueTurn()
         #expect(!backendA.startedListenerTransferIDs.contains("pre-exec-panic"))
         #expect(sentOffersA.isEmpty)
         #expect(senderA.activeTransferCount == 0)
@@ -1576,7 +1636,9 @@ struct WiFiBulkTransferServiceTests {
         let defaultsB = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaultsB)
         let backendB = LoopbackWiFiBulkBackend()
-        backendB.delayListenerStartNanoseconds = 60_000_000
+        let stealthGate = ListenerStartGate(pausing: ["in-flight-stealth"])
+        defer { stealthGate.releaseAll() }
+        backendB.beforeListenerStartReturn = { await stealthGate.waitIfPaused(transferID: $0) }
         let senderB = WiFiBulkTransferService(backend: backendB, userDefaults: defaultsB)
         senderB.setEnabled(true)
 
@@ -1584,27 +1646,29 @@ struct WiFiBulkTransferServiceTests {
         senderB.sendOfferPayload = { data, _ in sentOffersB.append(data) }
 
         var fallbackCalledB = false
-        #expect(senderB.startBulkSend(
+        let startedInFlight = senderB.startBulkSend(
             packet,
             to: bob,
             transferID: "in-flight-stealth",
             onFallbackToBLE: { fallbackCalledB = true }
-        ))
+        )
+        #expect(startedInFlight)
 
-        // Wait until `startSenderListener` has entered and is suspended.
-        for _ in 0..<20 where !backendB.startedListenerTransferIDs.contains("in-flight-stealth") {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        #expect(backendB.startedListenerTransferIDs.contains("in-flight-stealth"))
+        // Wait until `startSenderListener` has entered and is deterministically suspended.
+        #expect(await TestHelpers.waitUntil {
+            stealthGate.hasEntered("in-flight-stealth")
+        })
 
-        // Switch to Stealth Mode mid-startup.
+        // Switch to Stealth Mode mid-startup, then release the listener.
         PrivacyModeSettings.setMode(.stealth, in: defaultsB)
         senderB.refreshForPrivacyMode()
         #expect(fallbackCalledB)
+        stealthGate.release("in-flight-stealth")
 
-        // Let the delayed listener return -> Gate 2 MUST cancel it and emit no offer.
-        try await Task.sleep(nanoseconds: 90_000_000)
-        #expect(backendB.cancelledTransferIDs.contains("in-flight-stealth"))
+        // Once the listener returns, Gate 2 MUST cancel it and emit no offer.
+        #expect(await TestHelpers.waitUntil {
+            backendB.cancelledTransferIDs.contains("in-flight-stealth")
+        })
         #expect(sentOffersB.isEmpty)
         #expect(senderB.activeTransferCount == 0)
     }
@@ -1639,17 +1703,16 @@ struct WiFiBulkTransferServiceTests {
             mimeType: "image/jpeg",
             content: imageBytes
         )
-        #expect(sender.startBulkSend(
+        let startedAuthBurst = sender.startBulkSend(
             packet,
             to: bob,
             transferID: "auth-burst-1",
             onSucceeded: { senderSucceeded = true },
             onFallbackToBLE: { Issue.record("Unexpected BLE fallback") }
-        ))
+        )
+        #expect(startedAuthBurst)
 
-        for _ in 0..<20 where capturedOfferData == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil { capturedOfferData != nil })
         let offerData = try #require(capturedOfferData)
         let offer = try #require(WiFiBulkOfferPayload.decode(offerData))
 
@@ -1676,9 +1739,9 @@ struct WiFiBulkTransferServiceTests {
         // and receives the intact media burst cleanly.
         receiver.isPeerAuthorizedForAutoAccept = { _ in true }
         receiver.handleInboundOfferPayload(offerData, from: alice)
-        for _ in 0..<30 where receivedFile == nil || !senderSucceeded {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil {
+            receivedFile != nil && senderSucceeded
+        })
         #expect(senderSucceeded)
         #expect(receivedFile?.content == imageBytes)
     }
@@ -1788,7 +1851,9 @@ struct WiFiBulkTransferServiceTests {
         let senderDefaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: senderDefaults)
         let senderBackend = LoopbackWiFiBulkBackend()
-        senderBackend.delayListenerStartNanoseconds = 60_000_000
+        let outboundGate = ListenerStartGate(pausing: ["outbound-bob", "outbound-dave-gate2"])
+        defer { outboundGate.releaseAll() }
+        senderBackend.beforeListenerStartReturn = { await outboundGate.waitIfPaused(transferID: $0) }
         let progressManager = TransferProgressManager()
         let sender = WiFiBulkTransferService(
             backend: senderBackend,
@@ -1800,11 +1865,13 @@ struct WiFiBulkTransferServiceTests {
         sender.setEnabled(true)
 
         let cancelledProgressLock = OSAllocatedUnfairLock(initialState: [String]())
-        let progressCancellable = progressManager.publisher.sink { event in
-            if case .cancelled(let id, _, _) = event {
-                cancelledProgressLock.withLock { $0.append(id) }
+        let progressCancellable = progressManager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                if case .cancelled(let id, _, _) = event {
+                    cancelledProgressLock.withLock { $0.append(id) }
+                }
             }
-        }
         defer { progressCancellable.cancel() }
 
         let bob = PeerID(str: "2222222222222222")
@@ -1833,28 +1900,31 @@ struct WiFiBulkTransferServiceTests {
 
         var bobFallback = false
         var carolFallback = false
-        #expect(sender.startBulkSend(
+        let startedBob = sender.startBulkSend(
             packet,
             to: bob,
             transferID: "outbound-bob",
             onFallbackToBLE: { bobFallback = true }
-        ))
-        #expect(sender.startBulkSend(
+        )
+        #expect(startedBob)
+        let startedCarol = sender.startBulkSend(
             packet,
             to: carol,
             transferID: "outbound-carol",
             onFallbackToBLE: { carolFallback = true }
-        ))
+        )
+        #expect(startedCarol)
         #expect(progressManager.snapshot(id: "outbound-bob") != nil)
         #expect(progressManager.snapshot(id: "outbound-carol") != nil)
 
         let bobListenerStarted = await TestHelpers.waitUntil({
-            senderBackend.startedListenerTransferIDs.contains("outbound-bob")
+            outboundGate.hasEntered("outbound-bob")
         })
         #expect(bobListenerStarted)
 
         blockedPeers.insert(bob)
         let cancelledIDs = sender.handlePeerBlocked(bob)
+        outboundGate.release("outbound-bob")
 
         #expect(cancelledIDs == ["outbound-bob"])
         #expect(blockedCancelledCallbackIDs == ["outbound-bob"])
@@ -1880,17 +1950,19 @@ struct WiFiBulkTransferServiceTests {
         // Verify Gate 2 async `isPeerBlocked` check cancels without BLE fallback and notifies callback.
         let dave = PeerID(str: "4444444444444444")
         var daveFallback = false
-        #expect(sender.startBulkSend(
+        let startedDave = sender.startBulkSend(
             packet,
             to: dave,
             transferID: "outbound-dave-gate2",
             onFallbackToBLE: { daveFallback = true }
-        ))
+        )
+        #expect(startedDave)
         let daveListenerStarted = await TestHelpers.waitUntil({
-            senderBackend.startedListenerTransferIDs.contains("outbound-dave-gate2")
+            outboundGate.hasEntered("outbound-dave-gate2")
         })
         #expect(daveListenerStarted)
         blockedPeers.insert(dave)
+        outboundGate.release("outbound-dave-gate2")
         let daveCancelledAtGate2 = await TestHelpers.waitUntil({
             blockedCancelledCallbackIDs.contains("outbound-dave-gate2")
                 && progressManager.snapshot(id: "outbound-dave-gate2") == nil
@@ -1900,12 +1972,13 @@ struct WiFiBulkTransferServiceTests {
         #expect(!sentOffers.contains { $0.1 == dave })
 
         // Verify startBulkSend fails closed synchronously once peer is blocked.
-        #expect(!sender.startBulkSend(
+        let startedAfterBlock = sender.startBulkSend(
             packet,
             to: dave,
             transferID: "outbound-dave-after-block",
             onFallbackToBLE: { daveFallback = true }
-        ))
+        )
+        #expect(!startedAfterBlock)
 
         // Late decline from already-blocked Bob must NOT trigger BLE fallback.
         if let decline = WiFiBulkAcceptPayload(transferID: "outbound-bob", accepted: false, declineReason: .busy) {
@@ -1968,12 +2041,13 @@ struct WiFiBulkTransferServiceTests {
             senderB.handleInboundAcceptPayload(acceptData, from: bob)
         }
 
-        #expect(senderB.startBulkSend(
+        let startedRace = senderB.startBulkSend(
             packet,
             to: bob,
             transferID: "inbound-race-tx",
             onFallbackToBLE: {}
-        ))
+        )
+        #expect(startedRace)
 
         let reachedReturnGate = await TestHelpers.waitUntil({
             gateLock.withLock { $0.entered && $0.continuation != nil }
@@ -2070,11 +2144,9 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fellBack1 = false
-        #expect(sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true }))
-        for _ in 0..<30 where !fellBack1 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(fellBack1)
+        let startedDenied = sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true })
+        #expect(startedDenied)
+        #expect(await TestHelpers.waitUntil { fellBack1 })
         #expect(receivedAccepts1.count == 1)
         #expect(receivedAccepts1.first?.accepted == false)
         #expect(receivedAccepts1.first?.declineReason == .transportUnavailable)
@@ -2119,12 +2191,10 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fellBack2 = false
-        #expect(sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true }))
-        for _ in 0..<40 where !fellBack2 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        let startedHang = sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true })
+        #expect(startedHang)
+        #expect(await TestHelpers.waitUntil { fellBack2 })
         #expect(!prematureAcceptSent)
-        #expect(fellBack2)
         #expect(sender2.activeTransferCount == 0)
         receiver2.cancelTransfer("tcc-hang")
     }
@@ -2167,24 +2237,20 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fallbackCount = 0
-        #expect(sender.startBulkSend(
+        let startedDup = sender.startBulkSend(
             file,
             to: bob,
             transferID: "dup-accept-1",
             onFallbackToBLE: { fallbackCount += 1 }
-        ))
+        )
+        #expect(startedDup)
 
-        for _ in 0..<20 where !offerSent {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        #expect(offerSent)
+        #expect(await TestHelpers.waitUntil { offerSent })
         // Second duplicate `accepted: true` after `armOfferTimeout` has completed.
         sender.handleInboundAcceptPayload(acceptBytes, from: bob)
         #expect(sender.activeTransferCount == 1)
 
-        for _ in 0..<40 where fallbackCount == 0 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        #expect(await TestHelpers.waitUntil { fallbackCount > 0 })
         #expect(fallbackCount == 1)
         #expect(sender.activeTransferCount == 0)
         #expect(backend.cancelledTransferIDs.contains("dup-accept-1"))
@@ -2555,24 +2621,60 @@ struct LoRaBridgeServiceTests {
         bridge.setEnabled(true)
         bridge.connectToRadio(deviceID: "radio-1")
 
-        var bridgeEmissions = 0
-        var coordinatorEmissions = 0
-        let c1 = bridge.objectWillChange.sink { _ in bridgeEmissions += 1 }
-        let c2 = coordinator.objectWillChange.sink { _ in coordinatorEmissions += 1 }
-        defer {
-            c1.cancel()
-            c2.cancel()
+        @MainActor
+        final class SyncCounter {
+            private var cancelled = false
+            private let track: @MainActor () -> Void
+            var count = 0
+
+            init(_ track: @escaping @MainActor () -> Void) {
+                self.track = track
+                arm()
+            }
+
+            func cancel() { cancelled = true }
+
+            private func arm() {
+                guard !cancelled else { return }
+                withObservationTracking {
+                    track()
+                } onChange: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.cancelled else { return }
+                        self.count += 1
+                        self.arm()
+                    }
+                }
+            }
         }
 
-        // Reading view-facing computed properties must NEVER publish objectWillChange
+        let bridgeCounter = SyncCounter {
+            _ = bridge.isEnabled
+            _ = bridge.regionPreset
+            _ = bridge.connectionState
+            _ = bridge.discoveredDevices
+            _ = bridge.packetsBridgedOutbound
+            _ = bridge.packetsBridgedInbound
+            _ = bridge.pendingOutboundCount
+            _ = bridge.recentFramesInLastMinute
+        }
+        let coordinatorCounter = SyncCounter {
+            _ = coordinator.advertisedCapabilities
+        }
+        defer {
+            bridgeCounter.cancel()
+            coordinatorCounter.cancel()
+        }
+
+        // Reading view-facing computed properties must NEVER mutate observed state
         // (doing so inside SwiftUI `body` causes an infinite redraw freeze).
         #expect(bridge.airtimeUtilizationFraction == 0.0)
         #expect(TriBandRadioSheetView.activeBandsSummary(for: coordinator).contains("LoRa"))
-        #expect(bridgeEmissions == 0)
-        #expect(coordinatorEmissions == 0)
+        #expect(bridgeCounter.count == 0)
+        #expect(coordinatorCounter.count == 0)
 
         // Send a packet, then reset counters and verify repeated reads + clock expiry
-        // still do NOT publish during reads.
+        // still do NOT mutate observed state during reads.
         let msg = BitchatPacket(
             type: MessageType.message.rawValue,
             senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
@@ -2583,19 +2685,19 @@ struct LoRaBridgeServiceTests {
             ttl: 5
         )
         #expect(bridge.enqueueForLoRaBridge(msg))
-        bridgeEmissions = 0
-        coordinatorEmissions = 0
+        bridgeCounter.count = 0
+        coordinatorCounter.count = 0
 
         #expect(bridge.airtimeUtilizationFraction > 0.0)
         currentNow = currentNow.addingTimeInterval(65.0)
         #expect(bridge.airtimeUtilizationFraction == 0.0)
-        #expect(bridgeEmissions == 0)
-        #expect(coordinatorEmissions == 0)
+        #expect(bridgeCounter.count == 0)
+        #expect(coordinatorCounter.count == 0)
 
-        // Explicit lifecycle refresh (e.g. `.onAppear`) updates the published count once.
+        // Explicit lifecycle refresh (e.g. `.onAppear`) updates the observed count once.
         bridge.refreshAirtimeWindow()
         #expect(bridge.recentFramesInLastMinute == 0)
-        #expect(bridgeEmissions == 1)
+        #expect(bridgeCounter.count == 1)
     }
 }
 
@@ -2647,13 +2749,12 @@ struct TriBandRadioCoordinatorTests {
         // Drive UWB Point-to-Verify through coordinator commit and confirm exact SAS-bound fingerprint passes through
         let peer = PeerID(str: "0102030405060708")
         #expect(uwb.startProximityVerification(with: peer))
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: transport.sentUWB[transport.sentUWB.count - 1].0,
             discoveryTokenData: Data("peer-token".utf8),
-            challengeNonce: Data(repeating: 0x33, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+            nonce: Data(repeating: 0x33, count: 16)
+        )
+        uwb.handleInboundHandshakePayload(reply, from: peer)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
@@ -2669,7 +2770,12 @@ struct TriBandRadioCoordinatorTests {
         // If the live-session check rejects commit (e.g. rotated/disconnected session), coordinator returns false
         allowVerificationCommit = false
         #expect(uwb.startProximityVerification(with: peer))
-        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+        let secondReply = proximityVerifyAnswer(
+            toCommit: transport.sentUWB[transport.sentUWB.count - 1].0,
+            discoveryTokenData: Data("peer-token".utf8),
+            nonce: Data(repeating: 0x34, count: 16)
+        )
+        uwb.handleInboundHandshakePayload(secondReply, from: peer)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
@@ -2884,7 +2990,9 @@ struct TriBandRadioCoordinatorTests {
 
         let uwbBackend = MockUWBBackend()
         let wifiBackend = LoopbackWiFiBulkBackend()
-        wifiBackend.delayListenerStartNanoseconds = 60_000_000
+        let coordGate = ListenerStartGate(pausing: ["coord-bob-tx"])
+        defer { coordGate.releaseAll() }
+        wifiBackend.beforeListenerStartReturn = { await coordGate.waitIfPaused(transferID: $0) }
         let loraBackend = MockLoRaBackend()
 
         let fixedNow = Date(timeIntervalSince1970: 1_765_000_000)
@@ -2955,14 +3063,15 @@ struct TriBandRadioCoordinatorTests {
             content: Data(repeating: 0x2A, count: 24_000)
         )
         var bobFallback = false
-        #expect(wifi.startBulkSend(
+        let startedCoord = wifi.startBulkSend(
             filePacket,
             to: bobShort,
             transferID: "coord-bob-tx",
             onFallbackToBLE: { bobFallback = true }
-        ))
+        )
+        #expect(startedCoord)
         let listenerStarted = await TestHelpers.waitUntil({
-            wifiBackend.startedListenerTransferIDs.contains("coord-bob-tx")
+            coordGate.hasEntered("coord-bob-tx")
         })
         #expect(listenerStarted)
 
@@ -2970,6 +3079,7 @@ struct TriBandRadioCoordinatorTests {
         blockedPeers.insert(bobShort)
         // Call with full 64-hex PeerID to verify alias normalization clears short-keyed sessions and radar samples.
         let returnedCancelledIDs = coordinator.handlePeerBlocked(bobFull)
+        coordGate.release("coord-bob-tx")
 
         #expect(returnedCancelledIDs == ["coord-bob-tx"])
         #expect(blockedCancelledIDs == ["coord-bob-tx"])
@@ -3121,7 +3231,13 @@ struct TriBandRadioCoordinatorTests {
             let wifiDefaults = makeIsolatedDefaults()
             PrivacyModeSettings.setMode(.everyday, in: wifiDefaults)
             let wifiBackend = LoopbackWiFiBulkBackend()
-            wifiBackend.delayListenerStartNanoseconds = 60_000_000
+            let vmBlockGate = ListenerStartGate(pausing: [
+                "tx-bob-wifi-retained",
+                "tx-bob-wifi-unretained",
+                "tx-carol-wifi-retained"
+            ])
+            defer { vmBlockGate.releaseAll() }
+            wifiBackend.beforeListenerStartReturn = { await vmBlockGate.waitIfPaused(transferID: $0) }
             let wifi = WiFiBulkTransferService(
                 backend: wifiBackend,
                 userDefaults: wifiDefaults,
@@ -3244,9 +3360,12 @@ struct TriBandRadioCoordinatorTests {
             )
 
             var bobFallback = false
-            #expect(wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true }))
-            #expect(wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true }))
-            #expect(wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {}))
+            let startedRetained = wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true })
+            let startedUnretained = wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true })
+            let startedCarolPeer = wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {})
+            #expect(startedRetained)
+            #expect(startedUnretained)
+            #expect(startedCarolPeer)
 
             let progressActive = await TestHelpers.waitUntil({
                 if case .partiallyDelivered = viewModel.privateChats[bobID]?.first(where: { $0.id == bobRetainedMsgID })?.deliveryStatus,
@@ -3260,11 +3379,13 @@ struct TriBandRadioCoordinatorTests {
             #expect(progressActive)
 
             let cancelledLock = OSAllocatedUnfairLock(initialState: Set<String>())
-            let cancelSink = TransferProgressManager.shared.publisher.sink { event in
-                if case .cancelled(let id, _, _) = event {
-                    cancelledLock.withLock { _ = $0.insert(id) }
+            let cancelSink = TransferProgressManager.shared.publisher
+                .receive(on: DispatchQueue.main)
+                .sink { event in
+                    if case .cancelled(let id, _, _) = event {
+                        cancelledLock.withLock { _ = $0.insert(id) }
+                    }
                 }
-            }
             defer { cancelSink.cancel() }
 
             viewModel.blockMeshPeer(peerID: bobID, displayName: "bob")

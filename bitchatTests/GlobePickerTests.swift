@@ -1,6 +1,7 @@
-import Combine
 import CoreGraphics
 import Foundation
+import Observation
+import Synchronization
 import Testing
 @testable import bitchat
 
@@ -615,19 +616,28 @@ struct GeohashPickerTargetTests {
     @Test func cameraDragWithinCellDoesNotInvalidateChromeObservable() {
         let state = GlobeState(targetLat: 48.2, targetLon: 16.37, initialPrecision: 2, startZoomedOut: false)
         state.setViewport(baseRadius: 200, screenMin: 400, animateIntro: false)
-        var chromeInvalidations = 0
-        var cameraInvalidations = 0
-        let chromeSub = state.objectWillChange.sink { chromeInvalidations += 1 }
-        let cameraSub = state.camera.objectWillChange.sink { cameraInvalidations += 1 }
-        defer {
-            chromeSub.cancel()
-            cameraSub.cancel()
+        let chromeInvalidations = Mutex(0)
+        let cameraInvalidations = Mutex(0)
+
+        withObservationTracking {
+            _ = state.precision
+            _ = state.selectedGeohash
+            _ = state.baseRadius
+        } onChange: {
+            chromeInvalidations.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = state.camera.centerLat
+            _ = state.camera.centerLon
+            _ = state.camera.zoom
+        } onChange: {
+            cameraInvalidations.withLock { $0 += 1 }
         }
 
         // Tiny rotation stays within the same precision-2 geohash cell.
         state.rotateBy(dx: 0.5, dy: 0.5)
-        #expect(cameraInvalidations == 1)
-        #expect(chromeInvalidations == 0)
+        #expect(cameraInvalidations.withLock { $0 } == 1)
+        #expect(chromeInvalidations.withLock { $0 } == 0)
     }
 
     @Test func cameraMotionAndFrameDetailTransitionWithoutInvalidatingChromeObservable() {
@@ -635,13 +645,21 @@ struct GeohashPickerTargetTests {
         // so moving slightly within cell "u" keeps both precision and selectedGeohash stable.
         let state = GlobeState(targetLat: 65.0, targetLon: 20.0, initialPrecision: 1, startZoomedOut: false)
         state.setViewport(baseRadius: 200, screenMin: 400, animateIntro: false)
-        var chromeInvalidations = 0
-        var cameraInvalidations = 0
-        let chromeSub = state.objectWillChange.sink { chromeInvalidations += 1 }
-        let cameraSub = state.camera.objectWillChange.sink { cameraInvalidations += 1 }
-        defer {
-            chromeSub.cancel()
-            cameraSub.cancel()
+        let chromeInvalidations = Mutex(0)
+        let cameraInvalidations = Mutex(0)
+
+        withObservationTracking {
+            _ = state.precision
+            _ = state.selectedGeohash
+            _ = state.baseRadius
+        } onChange: {
+            chromeInvalidations.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = state.camera.isInMotion
+            _ = state.camera.frameDetail
+        } onChange: {
+            cameraInvalidations.withLock { $0 += 1 }
         }
 
         #expect(!state.camera.isInMotion)
@@ -671,7 +689,7 @@ struct GeohashPickerTargetTests {
         #expect(!state.camera.isInMotion)
         #expect(state.camera.frameDetail == GlobeMotionDetail.full.frame)
 
-        #expect(cameraInvalidations > 0)
-        #expect(chromeInvalidations == 0)
+        #expect(cameraInvalidations.withLock { $0 } > 0)
+        #expect(chromeInvalidations.withLock { $0 } == 0)
     }
 }

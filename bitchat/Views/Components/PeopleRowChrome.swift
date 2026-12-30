@@ -58,7 +58,7 @@ struct PeopleRowAvatar: View {
 
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(tint)
                 } else {
                     Text(verbatim: initial)
@@ -117,7 +117,7 @@ struct PeopleSectionHeader: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.bitchatSystem(size: 11, weight: .semibold))
                 .foregroundColor(iconColor)
 
             Text(verbatim: title.uppercased())
@@ -202,7 +202,7 @@ struct PeopleEmptyCard: View {
         ThemedCard {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.bitchatSystem(size: 18, weight: .semibold))
                     .foregroundColor(tint)
                     .frame(width: 40, height: 40)
                     .background(tint.opacity(0.14))
@@ -235,7 +235,7 @@ struct PeopleSearchBar: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
+                .font(.bitchatSystem(size: 13, weight: .medium))
                 .foregroundColor(palette.secondary)
 
             TextField(placeholder, text: $query)
@@ -253,7 +253,7 @@ struct PeopleSearchBar: View {
                     query = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.bitchatSystem(size: 14))
                         .foregroundColor(palette.secondary)
                 }
                 .buttonStyle(.plain)
