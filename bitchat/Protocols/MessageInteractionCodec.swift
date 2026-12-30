@@ -45,6 +45,7 @@ enum MessageInteractionCodec {
     static let quickReactionPalette: [String] = ["👍", "❤️", "😂", "😮", "😢", "🔥"]
     static let maxSnippetLength = 80
     static let reactionTargetPrefixLength = 8
+    static let maxReactionEmojiUTF8Bytes = 32
     static let maxDistinctEmojisPerMessage = 32
     static let maxActorsPerReaction = 500
 
@@ -389,8 +390,7 @@ enum MessageInteractionCodec {
         guard !targetShortID.isEmpty,
               targetShortID.count <= 16,
               !emoji.isEmpty,
-              emoji.count <= 4,
-              emoji.utf8.count <= 32 else {
+              emoji.count <= 4 else {
             return nil
         }
         return ParsedReaction(targetShortID: targetShortID, emoji: emoji)
@@ -490,6 +490,9 @@ enum MessageInteractionCodec {
                 continue
             }
             consumedIDs.insert(message.id)
+            guard parsed.emoji.utf8.count <= Self.maxReactionEmojiUTF8Bytes else {
+                continue
+            }
 
             let isMe = isCurrentUser(message)
             let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")

@@ -238,6 +238,9 @@ final class MessageReactionSummaryCache {
         isCurrentUser: (BitchatMessage) -> Bool
     ) {
         consumedControlMessageIDs.insert(message.id)
+        guard parsed.emoji.utf8.count <= MessageInteractionCodec.maxReactionEmojiUTF8Bytes else {
+            return
+        }
         let normalizedShort = parsed.targetShortID.lowercased()
         guard let targetMessageID = targetIDByShortID[normalizedShort] else {
             unresolvedTargetShortIDs.insert(normalizedShort)

@@ -238,6 +238,12 @@ struct ProductPolishTests {
             count: 1,
             includesCurrentUser: true
         ))
+
+        let bloatedEmoji = "👍" + String(repeating: "\u{0301}", count: 90)
+        let bloatedMsg = parityLine("cap-bloat", from: "spammer", reactionText(bloatedEmoji, to: target))
+        let bloatedSummary = expectReactionCacheParity([[target, bloatedMsg]])
+        #expect(bloatedSummary.consumedControlMessageIDs.contains(bloatedMsg.id))
+        #expect(bloatedSummary.reactionsByMessageID[target.id] == nil)
     }
 
     /// Gives the snapshots to one cache in order, as MessageListView does on each render.
