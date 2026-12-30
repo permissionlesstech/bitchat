@@ -109,6 +109,33 @@ struct BLEPrivateMediaReceiptStoreTests {
     }
 
     @Test
+    func forgettingReceiptsWithoutFilesFreesCapacityAndKeepsTheRest() throws {
+        let root = makeRoot("forget-without-files")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let deletedID = "media-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let deletedByUser = try makePayload(in: root, name: "deleted-by-user.jpg")
+        let purged = try makePayload(in: root, name: "purged.jpg")
+        let next = try makePayload(in: root, name: "next.jpg")
+        let store = BLEPrivateMediaReceiptStore(
+            baseDirectory: root,
+            capacity: 1,
+            persistenceEnabledProvider: { false }
+        )
+        #expect(store.commitAccepted(messageID: deletedID, storedURL: deletedByUser))
+        #expect(store.recordDeleted(messageID: deletedID))
+        #expect(store.commitAccepted(messageID: messageID, storedURL: purged))
+        try FileManager.default.removeItem(at: purged)
+        #expect(!store.commitAccepted(messageID: secondMessageID, storedURL: next))
+
+        store.forgetAcceptedReceiptsWithoutFiles()
+        #expect(store.commitAccepted(messageID: secondMessageID, storedURL: next))
+
+        store.forgetAcceptedReceiptsWithoutFiles()
+        #expect(store.state(for: secondMessageID) == .accepted(next))
+        #expect(store.state(for: deletedID) == .tombstoned)
+    }
+
+    @Test
     func incomingAllocationUsesUniqueUUIDPrefixForEverySave() throws {
         let root = makeRoot("uuid-filenames")
         defer { try? FileManager.default.removeItem(at: root) }

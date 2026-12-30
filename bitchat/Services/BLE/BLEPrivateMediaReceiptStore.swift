@@ -139,6 +139,27 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         runtime.lock.unlock()
     }
 
+    /// Forgets accepted receipts whose files are gone, so they do not count
+    /// toward `capacity`. Tombstones stay, and so do receipts with a file.
+    func forgetAcceptedReceiptsWithoutFiles() {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+
+        guard let ledgerURL = resolvedLedgerURL(),
+              loadSnapshotIfNeeded(ledgerURL: ledgerURL, at: now()),
+              let snapshot = runtime.snapshot else {
+            return
+        }
+
+        var updated = snapshot
+        updated.records = snapshot.records.filter { _, record in
+            record.kind == .tombstone
+                || record.relativePath.flatMap(existingPayload) != nil
+        }
+        guard updated != snapshot, persist(updated, to: ledgerURL) else { return }
+        runtime.snapshot = updated
+    }
+
     /// Writes any in-memory ledger state accumulated during an ephemeral
     /// session once disk persistence is re-enabled before exit.
     func flushPersistedSnapshotIfNeeded() {
