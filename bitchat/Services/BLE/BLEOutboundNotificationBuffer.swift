@@ -127,7 +127,8 @@ struct BLEOutboundNotificationBuffer<Target> {
     /// Pops and delivers pending notifications from `head` in O(sent) without
     /// copying/prepending the unsent tail when CoreBluetooth backpressures. A
     /// notification whose condition no longer holds is dropped and never
-    /// offered to `send`.
+    /// offered to `send`. Returns the number `send` took: 0 when `send`
+    /// refused the first one, and also when every one was dropped.
     @discardableResult
     mutating func drain(while send: (BLEPendingNotification<Target>) -> Bool) -> Int {
         var sent = 0
@@ -146,6 +147,10 @@ struct BLEOutboundNotificationBuffer<Target> {
     /// Gives Bluetooth what waits here: the queue, then the overflow backlog
     /// as the queue makes room for it, until `send` refuses a notification.
     /// Returns the number of notifications `send` took.
+    ///
+    /// A round that only dropped notifications is not a refusal. CoreBluetooth
+    /// reports that it is ready again only after it has refused an update, so
+    /// the backlog behind a dropped queue is offered in the same call.
     @discardableResult
     mutating func drainPromotingOverflow(
         capCount: Int,
@@ -155,11 +160,11 @@ struct BLEOutboundNotificationBuffer<Target> {
         var totalSent = 0
         while true {
             promoteOverflow(capCount: capCount, now: now)
-            let sentCount = drain(while: send)
-            totalSent &+= sentCount
-            if sentCount == 0 || overflowCount == 0 {
-                break
-            }
+            totalSent &+= drain(while: send)
+            // Something is left in the queue only when `send` refused it. An
+            // empty queue takes at least one entry from the backlog in the
+            // next round, so the rounds end.
+            guard count == 0, overflowCount > 0, capCount > 0 else { break }
         }
         promoteOverflow(capCount: capCount, now: now)
         return totalSent
