@@ -478,6 +478,46 @@ struct ChatGroupCoordinatorContextTests {
     }
 
     @Test
+    func coAdminInvitesNamingAnotherCreatorCountForTheSenderNotThatCreator() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        context.fingerprintsByPeerID[attacker.peerID] = attacker.fingerprint
+
+        func newGroupID(_ index: Int) -> Data { Data(repeating: UInt8(0x30 + index), count: 16) }
+        /// An invite to a new group that names `creator` as its creator. Only
+        /// the signer is authenticated: the attacker lists itself as co-admin.
+        func invite(_ index: Int, signedBy signer: TestIdentity) throws -> Data {
+            let group = BitchatGroup(
+                groupID: newGroupID(index),
+                name: "group \(index)",
+                epoch: 1,
+                members: [creator.member, attacker.member, me.member],
+                creatorFingerprint: creator.fingerprint,
+                adminFingerprints: [creator.fingerprint, attacker.fingerprint]
+            )
+            let payload = try #require(GroupStatePayload.makeSigned(
+                group: group,
+                key: groupKey,
+                signerFingerprint: signer.fingerprint,
+                sign: signer.sign
+            ))
+            return try #require(payload.encode())
+        }
+
+        // The attacker gets its own quota and no more.
+        let attackerInvites = BitchatGroup.maxUnsolicitedGroupsPerCreator + 1
+        for index in 0..<attackerInvites {
+            coordinator.handleGroupInvitePayload(from: attacker.peerID, payload: try invite(index, signedBy: attacker))
+        }
+        #expect(context.groupStore.groups.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+
+        // The named creator did not send those invites, so its own invite is accepted.
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: try invite(attackerInvites, signedBy: creator))
+        #expect(context.groupStore.group(withID: newGroupID(attackerInvites)) != nil)
+    }
+
+    @Test
     func backgroundedOpenGroup_marksUnreadAndNotifies() throws {
         let (context, coordinator, joined) = try makeJoinedGroup()
         context.selectedPrivateChatPeer = joined.peerID

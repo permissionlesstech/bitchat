@@ -109,7 +109,10 @@ final class GroupMessageInbox {
             }
             return false
         } catch {
-            SecureLogger.debug("Failed to open group message: \(error)", category: .encryption)
+            // The epoch key opened it, so a key holder sent it. The refusal is a
+            // bad signature or a missing field, for example no signatureV2 from
+            // a build up to v2.1.0. The message is consumed and not retried.
+            SecureLogger.warning("Dropping group message that failed verification: \(error)", category: .security)
             return true
         }
 
