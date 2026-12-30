@@ -16,7 +16,7 @@ import SwiftUI
 struct IdentitySyncSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var linkingService: DeviceLinkingService
+    private let linkingService: DeviceLinkingService
 
     let currentNickname: String
     let groupStore: GroupStore
@@ -47,7 +47,7 @@ struct IdentitySyncSheetView: View {
     ) {
         self.currentNickname = currentNickname
         self.groupStore = groupStore
-        self._linkingService = ObservedObject(wrappedValue: linkingService)
+        self.linkingService = linkingService
         self.onNicknameRestored = onNicknameRestored
         self.onIdentityReloaded = onIdentityReloaded
         self.onLinkedDevicesChanged = onLinkedDevicesChanged
@@ -343,6 +343,16 @@ struct IdentitySyncSheetView: View {
         }
     }
 
+    static func deviceSymbolName(for device: LinkedDeviceRecord) -> String {
+        if device.platform == "macOS" {
+            return "laptopcomputer"
+        }
+        if device.name.localizedCaseInsensitiveContains("ipad") {
+            return "ipad"
+        }
+        return "iphone"
+    }
+
     private var linkedDevicesListCard: some View {
         ThemedCard {
             VStack(alignment: .leading, spacing: 8) {
@@ -351,7 +361,7 @@ struct IdentitySyncSheetView: View {
 
                 ForEach(linkingService.linkedDevices) { device in
                     HStack {
-                        Image(systemName: device.platform == "macOS" ? "laptopcomputer" : "iphone")
+                        Image(systemName: Self.deviceSymbolName(for: device))
                             .foregroundColor(palette.accent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: device.name)

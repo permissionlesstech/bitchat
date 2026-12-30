@@ -16,8 +16,8 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
+import Observation
 
 struct TriBandPeerCapabilitiesSummary: Equatable, Sendable {
     let uwbPeers: [PeerID]
@@ -25,21 +25,22 @@ struct TriBandPeerCapabilitiesSummary: Equatable, Sendable {
     let loraBridgePeers: [PeerID]
 }
 
+@Observable
 @MainActor
-final class TriBandRadioCoordinator: ObservableObject {
+final class TriBandRadioCoordinator {
     static let shared = TriBandRadioCoordinator()
 
-    let uwbService: UWBRangingService
-    let wifiBulkService: WiFiBulkTransferService
-    let loraBridgeService: LoRaBridgeService
-    @Published private(set) var advertisedCapabilities: PeerCapabilities = []
-    private let crewRadarStore: CrewRadarStore
+    @ObservationIgnored let uwbService: UWBRangingService
+    @ObservationIgnored let wifiBulkService: WiFiBulkTransferService
+    @ObservationIgnored let loraBridgeService: LoRaBridgeService
+    private(set) var advertisedCapabilities: PeerCapabilities = []
+    @ObservationIgnored private let crewRadarStore: CrewRadarStore
 
-    private weak var transport: (any MeshTriBandTransporting)?
-    private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
-    private var cancellables = Set<AnyCancellable>()
-    private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID, _ confirmedFingerprint: String) -> Bool)?
-    private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
+    @ObservationIgnored private weak var transport: (any MeshTriBandTransporting)?
+    @ObservationIgnored private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
+    @ObservationIgnored private var observations = Set<ObservationToken>()
+    @ObservationIgnored private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID, _ confirmedFingerprint: String) -> Bool)?
+    @ObservationIgnored private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
 
     init(
         uwbService: UWBRangingService = .shared,
@@ -53,29 +54,18 @@ final class TriBandRadioCoordinator: ObservableObject {
         self.crewRadarStore = crewRadarStore
 
         // Observe only coarse capability-affecting state transitions rather than
-        // forwarding every child objectWillChange (which fires at 60–360 Hz during
-        // UWB ranging and on every Wi-Fi transfer progress tick), so views like
-        // AppInfoView do not redraw continuously.
-        uwbService.$isEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
-            .store(in: &cancellables)
-        wifiBulkService.$isEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
-            .store(in: &cancellables)
-        loraBridgeService.$isEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
-            .store(in: &cancellables)
-        loraBridgeService.$connectionState
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
-            .store(in: &cancellables)
+        // 60–360 Hz UWB ranging samples or Wi-Fi transfer progress ticks, so
+        // views like AppInfoView do not redraw continuously.
+        ObservationToken.observe({ [weak self] in
+            guard let self else { return }
+            _ = self.uwbService.isEnabled
+            _ = self.wifiBulkService.isEnabled
+            _ = self.loraBridgeService.isEnabled
+            _ = self.loraBridgeService.connectionState
+        }) { [weak self] in
+            self?.syncAdvertisedCapabilities()
+        }
+        .store(in: &observations)
         syncAdvertisedCapabilities()
 
         privacyObserver = NotificationCenter.default.addObserver(

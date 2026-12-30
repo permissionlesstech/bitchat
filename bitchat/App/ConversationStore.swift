@@ -916,9 +916,19 @@ final class ConversationStore {
         guard source != destination, let sourceConversation = conversationsByID[source] else { return }
 
         let destinationConversation = conversation(for: destination)
-        let batchResult = destinationConversation.insertBatch(sourceConversation.messages)
+        let sourceMessages = sourceConversation.messages
+        let batchResult = destinationConversation.insertBatch(sourceMessages)
         for message in batchResult.inserted {
             registerMessageID(message.id, in: destination)
+        }
+        // Preserve any higher delivery status (e.g. `.delivered`/`.read`) from
+        // source copies whose IDs already existed in destination with a weaker
+        // status (e.g. `.sent`), respecting `Conversation`'s no-downgrade rule.
+        if batchResult.inserted.count < sourceMessages.count {
+            let insertedIDs = Set(batchResult.inserted.map(\.id))
+            for message in sourceMessages where !insertedIDs.contains(message.id) {
+                _ = destinationConversation.applyDeliveryStatus(message.deliveryStatus, forMessageID: message.id)
+            }
         }
         unregisterMessageIDs(batchResult.trimmedMessageIDs, from: destination)
         for messageID in sourceConversation.messageIDs {
