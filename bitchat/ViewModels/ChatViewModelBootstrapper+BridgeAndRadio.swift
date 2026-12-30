@@ -108,6 +108,9 @@ extension ChatViewModelBootstrapper {
         }
         bridge.onEnabledChanged = { [weak viewModel] enabled in
             updateAdvertisement()
+            // The bridge clears only its own queues. Events that it already gave
+            // to the relay manager can still wait there for a relay.
+            if !enabled { relayManager.disconnectBridgeContexts() }
             // One switch collapses further: the bridge toggle also drives
             // the geohash-channel gateway — bridging with internet means
             // sharing it with the mesh around you, full stop.
