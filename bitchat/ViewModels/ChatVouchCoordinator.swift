@@ -14,6 +14,8 @@ protocol ChatVouchContext: AnyObject {
     // MARK: Identity & trust state
     func getFingerprint(for peerID: PeerID) -> String?
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
+    /// Whether the user blocked this identity. A blocked peer is sent no
+    /// vouches, is not vouched for, and its own vouches are ignored.
     func isBlockedFingerprint(_ fingerprint: String) -> Bool
     /// The peer's announce-bound Ed25519 signing key, if known this session.
     func signingKey(forFingerprint fingerprint: String) -> Data?
@@ -37,6 +39,11 @@ protocol ChatVouchContext: AnyObject {
     ) -> Int
     func lastVouchBatchSent(to fingerprint: String) -> Date?
     func markVouchBatchSent(to fingerprint: String, at date: Date)
+
+    // MARK: Sending policy
+    /// False in Stealth Mode and when the user turned vouching off. Nothing
+    /// is sent then; receiving vouches does not depend on it.
+    var isVouchingEnabled: Bool { get }
 
     // MARK: Transport
     func peerCapabilities(for peerID: PeerID) -> PeerCapabilities
@@ -103,6 +110,10 @@ extension ChatViewModel: ChatVouchContext {
     // requirements with the verification context and satisfied by existing
     // `ChatViewModel` members. The members below flatten nested service
     // accesses into intent-named calls.
+
+    var isVouchingEnabled: Bool {
+        VouchSettings.isEnabled(in: userDefaults)
+    }
 
     func isBlockedFingerprint(_ fingerprint: String) -> Bool {
         identityManager.isBlocked(fingerprint: fingerprint)
@@ -186,6 +197,11 @@ extension ChatViewModel: ChatVouchContext {
 /// to the other identities I have verified. Receivers accept such vouches
 /// only from peers *they* verified, giving a serverless
 /// verified-by-people-you-verified tier (`TrustLevel.vouched`).
+///
+/// A batch shows its receiver who else I verified, under signatures from my
+/// long-term key that the receiver can show to others. So nothing is sent in
+/// Stealth Mode or with vouching turned off, and nothing to or about a peer
+/// I blocked (`attemptVouch`).
 @MainActor
 final class ChatVouchCoordinator {
     /// Minimum spacing between vouch batches to the same peer (persisted).
@@ -255,10 +271,13 @@ final class ChatVouchCoordinator {
     /// Exchange policy shared by every trigger: to a peer I verified, send
     /// attestations for up to `VouchAttestation.maxBatchCount` *other* verified
     /// fingerprints (most recently verified first), at most once per peer per
-    /// `batchInterval`. Returns whether a batch was actually sent.
+    /// `batchInterval`. Never while vouching is off, and never to or about a
+    /// peer I blocked: blocking leaves a peer verified, so each is checked
+    /// here. Returns whether a batch was actually sent.
     @discardableResult
     func attemptVouch(to peerID: PeerID, fingerprint: String, now: Date = Date()) -> Bool {
         guard let context,
+              context.isVouchingEnabled,
               !context.isBlockedFingerprint(fingerprint),
               context.isVerifiedFingerprint(fingerprint) else { return false }
 

@@ -279,15 +279,22 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
     func apply(_ effect: BLELinkEffect) {
         switch effect {
-        case let .writePeripheral(data, peripheral, characteristic, priority):
-            writeOrEnqueue(data, to: peripheral, characteristic: characteristic, priority: priority)
+        case let .writePeripheral(data, peripheral, characteristic, priority, onlyIf):
+            writeOrEnqueue(
+                data,
+                to: peripheral,
+                characteristic: characteristic,
+                priority: priority,
+                onlyIf: onlyIf
+            )
 
-        case let .notifyCentrals(data, centrals, characteristic, context):
+        case let .notifyCentrals(data, centrals, characteristic, context, onlyIf):
             notifyOrEnqueueOnBLEQueue(
                 data: data,
                 centrals: centrals,
                 characteristic: characteristic,
-                context: context
+                context: context,
+                onlyIf: onlyIf
             )
 
         case let .beginFragmentScanPause(token, duration):
@@ -349,15 +356,21 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     }
 
     // MARK: - Outbound Physical Writes & Notifications
+    //
+    // Each function here asks `onlyIf` on `bleQueue`, in the turn that gives
+    // the bytes to CoreBluetooth or to a backpressure buffer. The buffers ask
+    // it again before they offer the bytes to a drain. Bytes that CoreBluetooth
+    // has accepted cannot be taken back.
 
     private func writeOrEnqueue(
         _ data: Data,
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
-        priority: BLEOutboundWritePriority
+        priority: BLEOutboundWritePriority,
+        onlyIf: BLEOutboundCondition?
     ) {
         bleQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, onlyIf?() != false else { return }
             let uuid = peripheral.identifier.uuidString
             if peripheral.canSendWriteWithoutResponse {
                 peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
@@ -366,7 +379,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
                     data: data,
                     for: uuid,
                     priority: priority,
-                    capBytes: TransportConfig.blePendingWriteBufferCapBytes
+                    capBytes: TransportConfig.blePendingWriteBufferCapBytes,
+                    onlyIf: onlyIf
                 )
 
                 switch result {
@@ -388,13 +402,15 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         _ data: Data,
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
-        priority: BLEOutboundWritePriority
+        priority: BLEOutboundWritePriority,
+        onlyIf: BLEOutboundCondition?
     ) -> Bool {
         let uuid = peripheral.identifier.uuidString
         let accept = { [self] in
             guard let state = linkStateStore.state(forPeripheralID: uuid),
                   state.isConnected,
-                  state.characteristic?.uuid == characteristic.uuid else {
+                  state.characteristic?.uuid == characteristic.uuid,
+                  onlyIf?() != false else {
                 return false
             }
 
@@ -407,7 +423,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
                 data: data,
                 for: uuid,
                 priority: priority,
-                capBytes: TransportConfig.blePendingWriteBufferCapBytes
+                capBytes: TransportConfig.blePendingWriteBufferCapBytes,
+                onlyIf: onlyIf
             )
             switch attempt.result {
             case .oversized(let bytes):
@@ -435,17 +452,20 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         data: Data,
         centrals: [CBCentral],
         characteristic: CBMutableCharacteristic,
-        context: String
+        context: String,
+        onlyIf: BLEOutboundCondition?
     ) -> Bool {
         guard !centrals.isEmpty else { return false }
         let accept = { [self] in
+            guard onlyIf?() != false else { return false }
             if peripheralManager?.updateValue(data, for: characteristic, onSubscribedCentrals: centrals) == true {
                 return true
             }
             return enqueuePendingNotificationIfAccepted(
                 data: data,
                 centrals: centrals,
-                context: context
+                context: context,
+                onlyIf: onlyIf
             )
         }
         if isOnBLEQueue {
@@ -460,11 +480,12 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         data: Data,
         centrals: [CBCentral],
         characteristic: CBMutableCharacteristic,
-        context: String
+        context: String,
+        onlyIf: BLEOutboundCondition?
     ) {
         guard !isPanicSuspended else { return }
         bleQueue.async { [weak self] in
-            guard let self = self, !self.isPanicSuspended else { return }
+            guard let self = self, !self.isPanicSuspended, onlyIf?() != false else { return }
             let success = self.peripheralManager?.updateValue(
                 data,
                 for: characteristic,
@@ -473,12 +494,22 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             if !success {
                 // Notification queue full - queue for retry to prevent silent
                 // packet loss. This is critical for fragment delivery.
-                self.enqueuePendingNotification(data: data, centrals: centrals, context: context)
+                self.enqueuePendingNotification(
+                    data: data,
+                    centrals: centrals,
+                    context: context,
+                    onlyIf: onlyIf
+                )
             }
         }
     }
 
-    private func enqueuePendingNotification(data: Data, centrals: [CBCentral]?, context: String) {
+    private func enqueuePendingNotification(
+        data: Data,
+        centrals: [CBCentral]?,
+        context: String,
+        onlyIf: BLEOutboundCondition?
+    ) {
         guard !isPanicSuspended else { return }
         bleQueue.async { [weak self] in
             guard let self = self else { return }
@@ -486,7 +517,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             let result = self.pendingNotifications.enqueue(
                 data: data,
                 targets: centrals,
-                capCount: TransportConfig.blePendingNotificationsCapCount
+                capCount: TransportConfig.blePendingNotificationsCapCount,
+                onlyIf: onlyIf
             )
 
             if case let .enqueued(count) = result {
@@ -508,7 +540,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
                 targets: centrals,
                 expiresAt: now.addingTimeInterval(retryWindowSeconds),
                 maxOverflowCount: max(TransportConfig.blePendingNotificationsCapCount * 8, 1024),
-                now: now
+                now: now,
+                onlyIf: onlyIf
             )
             if admitted {
                 self.logBackpressureSampled(
@@ -529,13 +562,15 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     private func enqueuePendingNotificationIfAccepted(
         data: Data,
         centrals: [CBCentral],
-        context: String
+        context: String,
+        onlyIf: BLEOutboundCondition?
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(bleQueue))
         let result = pendingNotifications.enqueue(
             data: data,
             targets: centrals,
-            capCount: TransportConfig.blePendingNotificationsCapCount
+            capCount: TransportConfig.blePendingNotificationsCapCount,
+            onlyIf: onlyIf
         )
         switch result {
         case let .enqueued(count):
@@ -554,6 +589,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             guard !self.isPanicSuspended else { return }
             guard let state = self.linkStateStore.state(forPeripheralID: uuid), let ch = state.characteristic else { return }
 
+            // The buffer drops a write whose condition no longer holds
+            // before it offers the write here.
             self.pendingPeripheralWrites.drain(for: uuid) { item in
                 guard peripheral.canSendWriteWithoutResponse else { return false }
                 peripheral.writeValue(item.data, for: ch, type: .withoutResponse)
@@ -735,7 +772,13 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
         for state in snapshot.peripheralStates where state.isConnected {
             if let characteristic = state.characteristic {
-                writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: priority)
+                writeOrEnqueue(
+                    data,
+                    to: state.peripheral,
+                    characteristic: characteristic,
+                    priority: priority,
+                    onlyIf: nil
+                )
             }
         }
 

@@ -33349,6 +33349,750 @@
         }
       }
     },
+    "app_info.settings.vouching.subtitle": {
+      "comment": "Subtitle explaining what the vouching toggle shares, and with whom",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ላረጋገጡት ለእያንዳንዱ እውቂያ ሌላ ማንን እንዳረጋገጡ ይነግራል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يُعلم كل جهة اتصال تحققت منها بجهات الاتصال الأخرى التي تحققت منها."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğruladığınız hər kontakta başqa kimləri doğruladığınızı bildirir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Паведамляе кожнаму пацверджанаму вамі кантакту, каго яшчэ вы пацвердзілі."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Съобщава на всеки потвърден от вас контакт кого още сте потвърдили."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "আপনার যাচাই করা প্রতিটি পরিচিতিকে জানায় যে আপনি আর কাদের যাচাই করেছেন।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بە هەر کۆنتاکتێک کە پشتڕاستت کردووەتەوە دەڵێت کێی ترت پشتڕاست کردووەتەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Každému kontaktu, který jste ověřili, sdělí, koho dalšího jste ověřili."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fortæller hver kontakt, du har bekræftet, hvem du ellers har bekræftet."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teilt jedem Kontakt, den du verifiziert hast, mit, wen du sonst noch verifiziert hast."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ενημερώνει κάθε επαφή που έχετε επαληθεύσει για το ποιον άλλον έχετε επαληθεύσει."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tells each contact you verified who else you verified."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indica a cada contacto que has verificado a quién más has verificado."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indica a cada contacto que verificaste a quién más verificaste."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "به هر مخاطبی که تأیید کرده‌اید می‌گوید چه کسان دیگری را تأیید کرده‌اید."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kertoo jokaiselle vahvistamallesi yhteystiedolle, keitä muita olet vahvistanut."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sinasabi sa bawat contact na na-verify mo kung sino pa ang na-verify mo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indique à chaque contact que vous avez vérifié qui d’autre vous avez vérifié."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "તમે ચકાસેલા દરેક સંપર્કને જણાવે છે કે તમે બીજા કોને ચકાસ્યા છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yana gaya wa kowane abokin hira da ka tabbatar su wane ne kuma ka tabbatar."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מודיע לכל איש קשר שאימתת את מי עוד אימתת."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपके द्वारा सत्यापित हर संपर्क को बताता है कि आपने और किसे सत्यापित किया है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Svakom kontaktu koji ste potvrdili javlja koga ste još potvrdili."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minden általad hitelesített kontaktnak megmondja, kit hitelesítettél még."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memberi tahu setiap kontak yang Anda verifikasi siapa lagi yang Anda verifikasi."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indica a ogni contatto che hai verificato chi altro hai verificato."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あなたが確認した各連絡先に、ほかに誰を確認したかを知らせます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "თქვენ მიერ დადასტურებულ თითოეულ კონტაქტს ატყობინებს, კიდევ ვინ დაადასტურეთ."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сіз растаған әр контактіге тағы кімдерді растағаныңызды хабарлайды."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ប្រាប់ទំនាក់ទំនងនីមួយៗដែលអ្នកបានផ្ទៀងផ្ទាត់ថា អ្នកបានផ្ទៀងផ្ទាត់អ្នកណាផ្សេងទៀត។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ನೀವು ಪರಿಶೀಲಿಸಿದ ಪ್ರತಿ ಸಂಪರ್ಕಕ್ಕೆ ನೀವು ಬೇರೆ ಯಾರನ್ನು ಪರಿಶೀಲಿಸಿದ್ದೀರಿ ಎಂದು ತಿಳಿಸುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "인증한 각 연락처에 내가 또 누구를 인증했는지 알려줍니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "നിങ്ങൾ സ്ഥിരീകരിച്ച ഓരോ കോൺടാക്റ്റിനെയും നിങ്ങൾ മറ്റാരെയെല്ലാം സ്ഥിരീകരിച്ചുവെന്ന് അറിയിക്കുന്നു."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तुम्ही पडताळलेल्या प्रत्येक संपर्काला तुम्ही आणखी कोणाला पडताळले आहे ते कळवते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memberitahu setiap kenalan yang anda sahkan siapa lagi yang anda sahkan."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သင်အတည်ပြုထားသော အဆက်အသွယ်တစ်ဦးစီအား သင် အခြားမည်သူတို့ကို အတည်ပြုထားကြောင်း ပြောပြသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forteller hver kontakt du har verifisert, hvem andre du har verifisert."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तपाईंले प्रमाणित गर्नुभएको प्रत्येक सम्पर्कलाई तपाईंले अरू कसलाई प्रमाणित गर्नुभएको छ भनेर बताउँछ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laat elk contact dat je hebt geverifieerd weten wie je nog meer hebt geverifieerd."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਤੁਹਾਡੇ ਵੱਲੋਂ ਪੁਸ਼ਟ ਕੀਤੇ ਹਰ ਸੰਪਰਕ ਨੂੰ ਦੱਸਦਾ ਹੈ ਕਿ ਤੁਸੀਂ ਹੋਰ ਕਿਸ ਦੀ ਪੁਸ਼ਟੀ ਕੀਤੀ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Każdemu zweryfikowanemu przez ciebie kontaktowi przekazuje, kto jeszcze jest przez ciebie zweryfikowany."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هرې هغې اړیکې ته چې تاسو تایید کړې وايي چې تاسو نور څوک تایید کړي دي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Informa a cada contato que você verificou quem mais você verificou."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indica a cada contacto que verificaste quem mais verificaste."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Îi spune fiecărui contact pe care l-ai verificat pe cine ai mai verificat."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сообщает каждому проверенному вами контакту, кого ещё вы проверили."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ඔබ සත්‍යාපනය කළ සෑම සම්බන්ධතාවකටම ඔබ තවත් කවුරුන් සත්‍යාපනය කර ඇත්දැයි දන්වයි."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сваком контакту који сте потврдили јавља кога сте још потврдили."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Berättar för varje kontakt du har verifierat vilka andra du har verifierat."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Humwambia kila mwasiliani uliyemthibitisha ni nani mwingine uliyemthibitisha."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "நீங்கள் சரிபார்த்த ஒவ்வொரு தொடர்புக்கும், நீங்கள் வேறு யாரைச் சரிபார்த்தீர்கள் என்பதைத் தெரிவிக்கும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మీరు ధృవీకరించిన ప్రతి కాంటాక్ట్‌కు మీరు ఇంకెవరిని ధృవీకరించారో తెలియజేస్తుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บอกผู้ติดต่อแต่ละรายที่คุณยืนยันแล้วว่าคุณยืนยันใครอีกบ้าง"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğruladığınız her kişiye başka kimleri doğruladığınızı bildirir."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повідомляє кожному перевіреному вами контакту, кого ще ви перевірили."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "آپ کے تصدیق کردہ ہر رابطے کو بتاتا ہے کہ آپ نے اور کس کس کی تصدیق کی ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Siz tasdiqlagan har bir kontaktga yana kimlarni tasdiqlaganingizni bildiradi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cho mỗi liên hệ bạn đã xác minh biết bạn còn xác minh những ai khác."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "告訴你驗證過的每位聯絡人，你還驗證了哪些人。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "告诉你验证过的每位联系人，你还验证了哪些人。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "告訴你驗證過的每位聯絡人，你還驗證了哪些人。"
+          }
+        }
+      }
+    },
+    "app_info.settings.vouching.title": {
+      "comment": "Title of the setting that controls whether the app tells each verified contact which other contacts the user verified",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ለተረጋገጡ እውቂያዎች መስክር"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تزكية جهات الاتصال المتحقَّق منها"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğrulanmış kontaktlara zəmanət ver"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ручацца за пацверджаныя кантакты"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Гарантирай за потвърдените контакти"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "যাচাইকৃত পরিচিতিদের সমর্থন করুন"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "گەواهیدان بۆ کۆنتاکتە پشتڕاستکراوەکان"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ručit za ověřené kontakty"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gå god for bekræftede kontakter"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für verifizierte Kontakte bürgen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Εγγύηση για επαληθευμένες επαφές"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vouch for Verified Contacts"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avalar contactos verificados"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avalar contactos verificados"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ضمانت مخاطبان تأییدشده"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Takaa vahvistetut yhteystiedot"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Garantiyahan ang Mga Na-verify na Contact"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se porter garant des contacts vérifiés"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ચકાસેલા સંપર્કોનું સમર્થન કરો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lamunce wa Abokan Hira da Aka Tabbatar"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ערבות לאנשי קשר מאומתים"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सत्यापित संपर्कों की अनुशंसा करें"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jamči za potvrđene kontakte"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hitelesített kontaktok ajánlása"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jamin Kontak Terverifikasi"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Garantisci per i contatti verificati"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認済みの連絡先を保証"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "დადასტურებული კონტაქტების დამოწმება"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Расталған контактілерге кепілдік беру"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ធានាអះអាងទំនាក់ទំនងដែលបានផ្ទៀងផ្ទាត់"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಪರಿಶೀಲಿಸಿದ ಸಂಪರ್ಕಗಳಿಗೆ ಭರವಸೆ ನೀಡಿ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "인증한 연락처 보증하기"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "സ്ഥിരീകരിച്ച കോൺടാക്റ്റുകളെ സാക്ഷ്യപ്പെടുത്തുക"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पडताळलेल्या संपर्कांची हमी द्या"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jamin Kenalan yang Disahkan"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "အတည်ပြုထားသော အဆက်အသွယ်များအတွက် အာမခံမည်"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gå god for verifiserte kontakter"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "प्रमाणित सम्पर्कहरूको जमानत दिनुहोस्"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instaan voor geverifieerde contacten"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਪੁਸ਼ਟ ਕੀਤੇ ਸੰਪਰਕਾਂ ਦਾ ਸਮਰਥਨ ਕਰੋ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Poręczaj za zweryfikowane kontakty"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د تایید شویو اړیکو تضمینول"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Endossar Contatos Verificados"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Atestar contactos verificados"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Garantează pentru contactele verificate"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ручаться за проверенные контакты"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "සත්‍යාපිත සම්බන්ධතා සඳහා සහතික වන්න"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Препоручуј потврђене контакте"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gå i god för verifierade kontakter"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dhamini Wawasiliani Waliothibitishwa"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "சரிபார்த்த தொடர்புகளுக்கு உத்தரவாதம் அளி"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ధృవీకరించిన కాంటాక్ట్‌లకు హామీ ఇవ్వు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "รับรองผู้ติดต่อที่ยืนยันแล้ว"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğrulanan Kişilere Kefil Ol"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ручатися за перевірені контакти"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تصدیق شدہ رابطوں کی ضمانت دیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasdiqlangan kontaktlarga kafolat berish"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bảo chứng cho liên hệ đã xác minh"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為已驗證的聯絡人擔保"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为已验证的联系人担保"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為已驗證的聯絡人擔保"
+          }
+        }
+      }
+    },
     "app_info.tab.info": {
       "extractionState": "manual",
       "localizations": {

@@ -243,7 +243,8 @@ extension BLEMeshEngine {
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
         priority: BLEOutboundWritePriority,
-        requiredAuthenticatedPeer: PeerID?
+        requiredAuthenticatedPeer: PeerID?,
+        onlyIf: BLEOutboundCondition?
     ) -> Bool {
         let uuid = peripheral.identifier.uuidString
         if let peerID = requiredAuthenticatedPeer {
@@ -257,7 +258,8 @@ extension BLEMeshEngine {
             data,
             to: peripheral,
             characteristic: characteristic,
-            priority: priority
+            priority: priority,
+            onlyIf: onlyIf
         )
     }
 
@@ -1087,10 +1089,10 @@ extension BLEMeshEngine {
             // cannot then miss a binding held in an in-flight drain's local list.
             return pending.filter { item in
                 guard item.payload.first == NoisePayloadType.nostrRouteExchange.rawValue else { return true }
-                guard canSendTypedNoisePayload(item.payload) else { return false }
+                guard canSendTypedNoisePayload(item.payload, to: peerID) else { return false }
                 do {
                     let packet = try makeEncryptedNoisePacket(item.payload, to: peerID)
-                    guard canSendTypedNoisePayload(item.payload) else { return false }
+                    guard canSendTypedNoisePayload(item.payload, to: peerID) else { return false }
                     broadcastPacket(packet)
                 } catch {
                     SecureLogger.error("Failed to send queued Nostr route exchange: \(error)")
@@ -1101,6 +1103,8 @@ extension BLEMeshEngine {
         guard !payloads.isEmpty else { return }
         SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .ble)
         for pending in payloads {
+            // The user can change a setting while the payload waits.
+            guard canSendTypedNoisePayload(pending.payload, to: peerID) else { continue }
             let isPrivateMedia = NoisePayloadType.isPrivateFile(rawValue: pending.payload.first)
             let isTriBandControl = NoisePayloadType.isTriBandControl(rawValue: pending.payload.first)
             let privateMediaTransferId = isPrivateMedia ? pending.transferId : nil
@@ -1157,7 +1161,8 @@ extension BLEMeshEngine {
                 broadcastPacket(
                     packet,
                     transferId: pending.transferId,
-                    requiresPrivateMediaAdmission: privateMediaTransferId != nil
+                    requiresPrivateMediaAdmission: privateMediaTransferId != nil,
+                    vouchFingerprints: vouchFingerprints(in: pending.payload, to: peerID)
                 )
             } catch {
                 SecureLogger.error("❌ Failed to send pending noise payload to \(peerID.id.prefix(8))…: \(error)")

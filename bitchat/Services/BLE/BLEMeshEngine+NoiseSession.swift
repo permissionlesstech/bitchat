@@ -528,9 +528,61 @@ extension BLEMeshEngine {
         onEngine { pendingNoiseSessionQueues.discardNostrRouteExchanges() }
     }
 
-    func canSendTypedNoisePayload(_ payload: Data) -> Bool {
-        payload.first != NoisePayloadType.nostrRouteExchange.rawValue
-            || PrivacyModeSettings.currentMode() != .stealth
+    func canSendTypedNoisePayload(_ payload: Data, to peerID: PeerID) -> Bool {
+        switch payload.first {
+        case NoisePayloadType.nostrRouteExchange.rawValue:
+            return PrivacyModeSettings.currentMode() != .stealth
+        case NoisePayloadType.vouch.rawValue:
+            guard let fingerprints = vouchFingerprints(in: payload, to: peerID) else { return false }
+            return isVouchAllowed(naming: fingerprints, to: peerID)
+        default:
+            return true
+        }
+    }
+
+    /// The fingerprints a vouch depends on: the Noise key it goes to, once a
+    /// session names it, and the contacts it lists. Nil for another payload.
+    func vouchFingerprints(in typedPayload: Data, to peerID: PeerID) -> [String]? {
+        guard typedPayload.first == NoisePayloadType.vouch.rawValue else { return nil }
+        let recipient = noiseService.getPeerPublicKeyData(peerID.toShort())?.sha256Fingerprint()
+        let listed = VouchAttestation.decodeList(from: Data(typedPayload.dropFirst())).map(\.voucheeFingerprintHex)
+        return (recipient.map { [$0] } ?? []) + listed
+    }
+
+    /// False with vouching off or in Stealth Mode, and when the user has
+    /// blocked, or no longer verifies, the recipient or a contact in the
+    /// list. A list can wait long for its handshake, and then for a link.
+    func isVouchAllowed(naming fingerprints: [String], to peerID: PeerID) -> Bool {
+        areVouchFingerprintsAllowed(fingerprints) && !isMeshPeerBlocked(peerID)
+    }
+
+    /// The part of the rule that reads only the settings and the identity
+    /// store. Both give the new answer as soon as the call that made a change
+    /// returns, and neither waits for the engine or for the Noise service.
+    private func areVouchFingerprintsAllowed(_ fingerprints: [String]) -> Bool {
+        guard VouchSettings.isEnabled() else { return false }
+        return fingerprints.allSatisfy {
+            identityManager.isVerified(fingerprint: $0) && !identityManager.isBlocked(fingerprint: $0)
+        }
+    }
+
+    /// What goes to the link layer with the bytes of a vouch, or of one of
+    /// its fragments. A link can be busy, and the bytes then wait there for
+    /// Bluetooth, so the link layer asks this in the turn that gives them to
+    /// CoreBluetooth. Nil for a packet that carries no vouch.
+    ///
+    /// It runs on `bleQueue`, which must not wait for the engine or for the
+    /// Noise service. So it is `isVouchAllowed` with one difference: the
+    /// recipient's Noise key is the one the vouch was encrypted for, the
+    /// first fingerprint, not the key of the session at that moment.
+    func vouchCondition(naming fingerprints: [String]?, in packet: BitchatPacket) -> BLEOutboundCondition? {
+        guard let fingerprints else { return nil }
+        let recipient = PeerID(hexData: packet.recipientID)?.toShort()
+        return { [weak self] in
+            guard let self, let recipient else { return false }
+            return self.areVouchFingerprintsAllowed(fingerprints)
+                && !self.isMeshPeerBlockedWithoutSession(recipient)
+        }
     }
 
     func sendOrQueueNoisePayload(
@@ -553,7 +605,7 @@ extension BLEMeshEngine {
             return
         }
         // Check the live mode on the engine, after the caller's async hop.
-        guard canSendTypedNoisePayload(typedPayload) else { return }
+        guard canSendTypedNoisePayload(typedPayload, to: peerID) else { return }
         // Sessions and pending Noise queues are keyed by the short 16-hex
         // routing ID; callers (e.g. couriered DMs, offline-favorite threads)
         // may pass the full 64-hex noise key.
@@ -577,7 +629,10 @@ extension BLEMeshEngine {
             return
         }
         do {
-            broadcastPacket(try makeEncryptedNoisePacket(typedPayload, to: peerID))
+            broadcastPacket(
+                try makeEncryptedNoisePacket(typedPayload, to: peerID),
+                vouchFingerprints: vouchFingerprints(in: typedPayload, to: peerID)
+            )
         } catch {
             SecureLogger.error("Failed to send \(logLabel): \(error)")
         }

@@ -6,17 +6,24 @@ struct BLEDirectedRelaySpoolEntry {
     let packet: BitchatPacket
     let enqueuedAt: Date
     let ingressPeerID: PeerID?
+    /// Set only for this device's own vouch: the fingerprints of the contact
+    /// it was encrypted for and of the contacts it lists. The packet is
+    /// ciphertext, so these stay beside it, in memory only, and the vouch is
+    /// checked against them before each replay.
+    let vouchFingerprints: [String]?
 
     init(
         recipient: PeerID,
         packet: BitchatPacket,
         enqueuedAt: Date = Date(),
-        ingressPeerID: PeerID? = nil
+        ingressPeerID: PeerID? = nil,
+        vouchFingerprints: [String]? = nil
     ) {
         self.recipient = recipient
         self.packet = packet
         self.enqueuedAt = enqueuedAt
         self.ingressPeerID = ingressPeerID
+        self.vouchFingerprints = vouchFingerprints
     }
 }
 
@@ -39,6 +46,7 @@ struct BLEDirectedRelaySpool {
         let packet: BitchatPacket
         let enqueuedAt: Date
         let ingressPeerID: PeerID?
+        let vouchFingerprints: [String]?
     }
 
     private let capacity: Int
@@ -77,7 +85,8 @@ struct BLEDirectedRelaySpool {
         recipient: PeerID,
         messageID: String,
         enqueuedAt: Date,
-        ingressPeerID: PeerID? = nil
+        ingressPeerID: PeerID? = nil,
+        vouchFingerprints: [String]? = nil
     ) -> Bool {
         let key = Key(recipient: recipient, messageID: messageID)
         let packetBytes = packet.retainedPayloadBytes
@@ -85,7 +94,12 @@ struct BLEDirectedRelaySpool {
             return false
         }
 
-        packets[key] = StoredPacket(packet: packet, enqueuedAt: enqueuedAt, ingressPeerID: ingressPeerID)
+        packets[key] = StoredPacket(
+            packet: packet,
+            enqueuedAt: enqueuedAt,
+            ingressPeerID: ingressPeerID,
+            vouchFingerprints: vouchFingerprints
+        )
         order.append(key)
         payloadBytes += packetBytes
         while activeOrderCount > capacity || payloadBytes > byteBudget {
@@ -116,7 +130,8 @@ struct BLEDirectedRelaySpool {
                 recipient: key.recipient,
                 packet: stored.packet,
                 enqueuedAt: stored.enqueuedAt,
-                ingressPeerID: stored.ingressPeerID
+                ingressPeerID: stored.ingressPeerID,
+                vouchFingerprints: stored.vouchFingerprints
             ))
         }
 

@@ -126,6 +126,40 @@ struct BLEOutboundWriteBufferTests {
     }
 
     @Test
+    func writeWhoseConditionNoLongerHoldsIsDroppedAndFreesItsBytes() {
+        final class Switch: @unchecked Sendable { var isOn = true }
+        let allowed = Switch()
+        var buffer = BLEOutboundWriteBuffer()
+        let peerID = "peer-1"
+        _ = buffer.enqueue(data: Data([1, 1]), for: peerID, priority: .high, capBytes: 4, onlyIf: { allowed.isOn })
+        _ = buffer.enqueue(data: Data([2, 2]), for: peerID, priority: .high, capBytes: 4)
+
+        // A busy link keeps both writes, and the first keeps its condition.
+        #expect(buffer.drain(for: peerID) { _ in false } == 0)
+        allowed.isOn = false
+
+        // The link is still busy. The first write is dropped all the same,
+        // and it is never offered.
+        var offered: [Data] = []
+        let sent = buffer.drain(for: peerID) { write in
+            offered.append(write.data)
+            return false
+        }
+        #expect(sent == 0)
+        #expect(offered == [Data([2, 2])])
+
+        // The dropped write no longer counts against the byte cap.
+        let attempt = buffer.enqueueReportingAcceptance(
+            data: Data([3, 3]),
+            for: peerID,
+            priority: .low,
+            capBytes: 4
+        )
+        #expect(attempt.accepted)
+        #expect(buffer.takeAll(for: peerID).map(\.data) == [Data([2, 2]), Data([3, 3])])
+    }
+
+    @Test
     func disconnectDiscardRemovesOnlyThatPeripheralQueue() {
         var buffer = BLEOutboundWriteBuffer()
         _ = buffer.enqueue(data: Data([1]), for: "gone", priority: .high, capBytes: 100)

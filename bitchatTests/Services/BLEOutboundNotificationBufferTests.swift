@@ -100,6 +100,142 @@ struct BLEOutboundNotificationBufferTests {
     }
 
     @Test
+    func notificationKeepsItsConditionThroughOverflowAndTheLossOfATarget() {
+        final class Switch: @unchecked Sendable { var isOn = true }
+        let allowed = Switch()
+        let later = Date().addingTimeInterval(60)
+        var buffer = BLEOutboundNotificationBuffer<String>()
+        _ = buffer.enqueue(data: Data([1]), targets: ["gone", "live"], capCount: 1, onlyIf: { allowed.isOn })
+        // The ring is full, so these two wait in the overflow backlog.
+        buffer.enqueueOverflow(
+            data: Data([2]),
+            targets: ["gone", "live"],
+            expiresAt: later,
+            maxOverflowCount: 4,
+            onlyIf: { allowed.isOn }
+        )
+        buffer.enqueueOverflow(data: Data([3]), targets: ["live"], expiresAt: later, maxOverflowCount: 4)
+
+        // Both rebuild a waiting notification.
+        buffer.removeTarget { $0 == "gone" }
+        #expect(buffer.drain { _ in false } == 0)
+        allowed.isOn = false
+
+        var offered: [Data] = []
+        while !buffer.isEmpty {
+            buffer.promoteOverflow(capCount: 1)
+            buffer.drain { notification in
+                offered.append(notification.data)
+                return true
+            }
+        }
+
+        #expect(offered == [Data([3])])
+    }
+
+    // MARK: - One drain through a queue of dropped notifications
+
+    private final class Permission: @unchecked Sendable { var holds = true }
+
+    private static let start = Date(timeIntervalSince1970: 1_000)
+
+    /// A buffer whose queue is full of notifications that wait on
+    /// `permission`, with `backlog` behind them in overflow.
+    private static func bufferWithAFullQueue(
+        of capCount: Int,
+        waitingOn permission: Permission,
+        backlog: [Data],
+        backlogExpiresAt: Date = start.addingTimeInterval(60)
+    ) -> BLEOutboundNotificationBuffer<String> {
+        var buffer = BLEOutboundNotificationBuffer<String>()
+        for _ in 0..<capCount {
+            _ = buffer.enqueue(data: Data([0]), targets: nil, capCount: capCount, onlyIf: { permission.holds })
+        }
+        for data in backlog {
+            buffer.enqueueOverflow(
+                data: data,
+                targets: nil,
+                expiresAt: backlogExpiresAt,
+                maxOverflowCount: backlog.count,
+                now: start
+            )
+        }
+        return buffer
+    }
+
+    /// CoreBluetooth says that it is ready again only after it has refused a
+    /// notification. A drain that drops the whole queue was refused nothing,
+    /// so what waits behind the queue has to leave in the same drain.
+    @Test(arguments: [(TransportConfig.blePendingNotificationsCapCount, 1), (2, 5)])
+    func backlogBehindAQueueOfDroppedNotificationsIsSentInTheSameDrain(capCount: Int, backlogCount: Int) {
+        let permission = Permission()
+        let backlog = (1...backlogCount).map { Data([UInt8($0)]) }
+        var buffer = Self.bufferWithAFullQueue(of: capCount, waitingOn: permission, backlog: backlog)
+        permission.holds = false
+
+        var offered: [Data] = []
+        let sent = buffer.drainPromotingOverflow(capCount: capCount, now: Self.start) { notification in
+            offered.append(notification.data)
+            return true
+        }
+
+        #expect(offered == backlog)
+        #expect(sent == backlogCount)
+        #expect(buffer.isEmpty)
+    }
+
+    /// The notification behind the dropped queue is offered, so a busy
+    /// Bluetooth refuses it and then owes the report that it is ready.
+    @Test
+    func bluetoothThatIsStillBusyIsAskedOnceAfterTheQueueIsDropped() {
+        let permission = Permission()
+        let backlog = [Data([1]), Data([2]), Data([3])]
+        var buffer = Self.bufferWithAFullQueue(of: 2, waitingOn: permission, backlog: backlog)
+        permission.holds = false
+
+        var refused: [Data] = []
+        let sent = buffer.drainPromotingOverflow(capCount: 2, now: Self.start) { notification in
+            refused.append(notification.data)
+            return false
+        }
+
+        #expect(refused == [Data([1])])
+        #expect(sent == 0)
+        #expect(buffer.count == 2)
+        #expect(buffer.overflowCount == 1)
+
+        var offered: [Data] = []
+        buffer.drainPromotingOverflow(capCount: 2, now: Self.start) { notification in
+            offered.append(notification.data)
+            return true
+        }
+        #expect(offered == backlog)
+        #expect(buffer.isEmpty)
+    }
+
+    @Test
+    func drainEndsWhenTheBacklogBehindADroppedQueueHasExpired() {
+        let permission = Permission()
+        var buffer = Self.bufferWithAFullQueue(
+            of: 2,
+            waitingOn: permission,
+            backlog: [Data([1]), Data([2])],
+            backlogExpiresAt: Self.start.addingTimeInterval(1)
+        )
+        permission.holds = false
+
+        var offered: [Data] = []
+        let sent = buffer.drainPromotingOverflow(capCount: 2, now: Self.start.addingTimeInterval(2)) { notification in
+            offered.append(notification.data)
+            return true
+        }
+
+        #expect(offered.isEmpty)
+        #expect(sent == 0)
+        #expect(buffer.isEmpty)
+    }
+
+    @Test
     func unsubscribeRemovesTargetSpecificCiphertextOnlyForThatCentral() {
         var buffer = BLEOutboundNotificationBuffer<String>()
         _ = buffer.enqueue(data: Data([1]), targets: ["gone"], capCount: 4)

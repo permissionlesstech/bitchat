@@ -50,11 +50,18 @@ extension BLEMeshEngine {
 
     func isMeshPeerBlocked(_ peerID: PeerID) -> Bool {
         let shortPeer = peerID.toShort()
-        if let staticKey = noiseService.getPeerPublicKeyData(shortPeer)
-            ?? peerRegistry.read({ $0.info(for: shortPeer)?.noisePublicKey }),
+        if let staticKey = noiseService.getPeerPublicKeyData(shortPeer),
            identityManager.isBlocked(fingerprint: staticKey.sha256Fingerprint()) {
             return true
         }
+        return isMeshPeerBlockedWithoutSession(shortPeer)
+    }
+
+    /// The blocks that need no Noise session: the key the peer announced, and
+    /// each stored identity with its peer ID. It reads the peer registry and
+    /// the identity store only, so `bleQueue` can ask it without a wait for
+    /// the engine or for the Noise service.
+    func isMeshPeerBlockedWithoutSession(_ shortPeer: PeerID) -> Bool {
         if let fingerprint = peerRegistry.fingerprint(for: shortPeer),
            identityManager.isBlocked(fingerprint: fingerprint) {
             return true

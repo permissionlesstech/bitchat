@@ -14,6 +14,9 @@ struct BLEOutboundFragmentTransferRequest {
     /// same file resent through another path (gossip-sync replay, retry)
     /// arrives with a different explicit transferId but identical payload.
     let contentKey: String?
+    /// Set when the packet is this device's own vouch: the fingerprints it
+    /// depends on, which each fragment is checked against before it leaves.
+    let vouchFingerprints: [String]?
 
     init(
         packet: BitchatPacket,
@@ -22,7 +25,8 @@ struct BLEOutboundFragmentTransferRequest {
         directedPeer: PeerID?,
         transferId: String?,
         requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false
+        requireNoiseAuthenticatedPeerLink: Bool = false,
+        vouchFingerprints: [String]? = nil
     ) {
         self.packet = packet
         self.pad = pad
@@ -31,6 +35,7 @@ struct BLEOutboundFragmentTransferRequest {
         self.transferId = transferId
         self.requireDirectPeerLink = requireDirectPeerLink
         self.requireNoiseAuthenticatedPeerLink = requireNoiseAuthenticatedPeerLink
+        self.vouchFingerprints = vouchFingerprints
         let payloadHash: String? = packet.type == MessageType.fileTransfer.rawValue
             ? packet.payload.sha256Hex()
             : nil

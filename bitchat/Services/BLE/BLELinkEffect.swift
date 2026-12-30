@@ -13,6 +13,14 @@ import BitFoundation
 @preconcurrency import CoreBluetooth
 import Foundation
 
+/// A condition that the mesh engine attaches to bytes that may leave only
+/// while it holds. `BLELinkLayer` asks it on `bleQueue`, in the turn that
+/// gives the bytes to CoreBluetooth: at the first attempt, and again each
+/// time it takes the bytes out of a backpressure buffer. It drops bytes
+/// whose condition no longer holds, and does not know what the condition
+/// means. The closure must not wait for the engine queue.
+typealias BLEOutboundCondition = @Sendable () -> Bool
+
 /// Downward physical commands issued by the mesh engine and executed on
 /// `BLELinkLayer`'s dedicated `bleQueue`. The CoreBluetooth managers and the
 /// write/notification buffers never leave `BLELinkLayer`. Peripheral, central
@@ -24,13 +32,15 @@ enum BLELinkEffect: @unchecked Sendable {
         data: Data,
         peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
-        priority: BLEOutboundWritePriority
+        priority: BLEOutboundWritePriority,
+        onlyIf: BLEOutboundCondition?
     )
     case notifyCentrals(
         data: Data,
         centrals: [CBCentral],
         characteristic: CBMutableCharacteristic,
-        context: String
+        context: String,
+        onlyIf: BLEOutboundCondition?
     )
     case beginFragmentScanPause(token: UUID, duration: TimeInterval)
     case endFragmentScanPause(token: UUID)
