@@ -146,11 +146,10 @@ struct IdentityCache: Codable {
     // such as `cryptographicIdentities` or the vouching fields) still load
     // instead of being discarded. Every field uses decodeIfPresent so a
     // missing key falls back to its default rather than throwing.
-    /// Lowercase hex for a hex or `npub1` key. Any other string is only
-    /// trimmed and lowercased.
-    static func canonicalNostrPubkey(_ raw: String) -> String {
+    /// Lowercase hex for a hex or `npub1` key. Anything else is rejected so a
+    /// mixed-case `npub1` or blank string cannot be stored as a block key.
+    static func canonicalNostrPubkey(_ raw: String) -> String? {
         NostrProtocol.normalizePubkeyHex(raw)
-            ?? raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     init(from decoder: Decoder) throws {
@@ -161,12 +160,12 @@ struct IdentityCache: Codable {
         // canonical form, so a saved entry must use it too or never unblock.
         blockedNostrPubkeys = Set(
             (try container.decodeIfPresent(Set<String>.self, forKey: .blockedNostrPubkeys) ?? [])
-                .map(Self.canonicalNostrPubkey)
+                .compactMap(Self.canonicalNostrPubkey)
         )
         blockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: String].self, forKey: .blockedNostrPubkeysByFingerprint)?
-            .mapValues(Self.canonicalNostrPubkey)
+            .compactMapValues(Self.canonicalNostrPubkey)
         additionalBlockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: Set<String>].self, forKey: .additionalBlockedNostrPubkeysByFingerprint)?
-            .mapValues { Set($0.map(Self.canonicalNostrPubkey)) }
+            .mapValues { Set($0.compactMap(Self.canonicalNostrPubkey)) }
         vouchesByVouchee = try container.decodeIfPresent([String: [VouchRecord]].self, forKey: .vouchesByVouchee)
         vouchBatchSentAt = try container.decodeIfPresent([String: Date].self, forKey: .vouchBatchSentAt)
         verifiedAt = try container.decodeIfPresent([String: Date].self, forKey: .verifiedAt)

@@ -333,7 +333,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
     func test_setNostrBlocked_normalizesToLowercaseAndPersists() async {
         let keychain = MockKeychain()
         let manager = SecureIdentityStateManager(keychain)
-        let pubkey = "ABCDEF1234"
+        let pubkey = String(repeating: "AB", count: 32)
 
         manager.setNostrBlocked(pubkey, isBlocked: true)
         let nostrBlocked = await waitUntil {
@@ -368,16 +368,18 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         var saved = IdentityCache()
         saved.blockedNostrPubkeys = [identity.npub, " \(hex) "]
         saved.blockedNostrPubkeysByFingerprint = ["fp": identity.npub]
+        saved.additionalBlockedNostrPubkeysByFingerprint = ["fp": [identity.npub, "not-a-key"]]
 
         let loaded = try JSONDecoder().decode(IdentityCache.self, from: JSONEncoder().encode(saved))
 
         XCTAssertEqual(loaded.blockedNostrPubkeys, [hex])
         XCTAssertEqual(loaded.blockedNostrPubkeysByFingerprint, ["fp": hex])
+        XCTAssertEqual(loaded.additionalBlockedNostrPubkeysByFingerprint, ["fp": [hex]])
     }
 
     func test_setNostrBlocked_falseRemovesExistingKey() async {
         let manager = SecureIdentityStateManager(MockKeychain())
-        let pubkey = "ABCDEF1234"
+        let pubkey = String(repeating: "AB", count: 32)
 
         manager.setNostrBlocked(pubkey, isBlocked: true)
         _ = await waitUntil { manager.isNostrBlocked(pubkeyHexLowercased: pubkey) }
@@ -407,7 +409,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let fingerprint = String(repeating: "12", count: 32)
 
         manager.setVerified(fingerprint: fingerprint, verified: true)
-        manager.setNostrBlocked("ABCD", isBlocked: true)
+        manager.setNostrBlocked(String(repeating: "cd", count: 32), isBlocked: true)
         let primed = await waitUntil {
             manager.isVerified(fingerprint: fingerprint)
         }
