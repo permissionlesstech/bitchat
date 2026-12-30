@@ -148,6 +148,22 @@ public final class ChessSessionManager {
         ratingStore.clearCorrectionJournal()
     }
 
+    /// Rewrites the saved correction journal after a chat's retention changes.
+    public func refreshPersistedCorrectionJournal() {
+        persistCorrectionJournal()
+    }
+
+    /// Drops journal rows that the current privacy gate no longer allows.
+    public func dropUnpersistedCorrectionJournalRows() {
+        let blocked = matches.values.filter { !correctionJournalMayPersist(peerKey: $0.peerKey) }.map(\.id)
+        for id in blocked {
+            matches.removeValue(forKey: id)
+            crossedResignOfferByGameID.removeValue(forKey: id)
+            localDrawAcceptByGameID.removeValue(forKey: id)
+        }
+        persistCorrectionJournal()
+    }
+
     private func restoreCorrectionJournal() {
         guard let journal = ratingStore.loadCorrectionJournal() else { return }
         if ratingStore.usesStandardDefaults && !PrivacyModeSettings.persistPrivateHistory {
@@ -703,6 +719,22 @@ public final class ChessSessionManager {
                 pendingResignByGameID[wire.g] = wire.ply ?? 0
                 return true
             }
+            if session.status == .finished,
+               case .win(let winner, let reason) = session.state.outcome,
+               reason == .resignation,
+               winner == session.localColor.opposite {
+                // Both players resigned before seeing the other packet. A draw
+                // is the only result both sides can record.
+                session.state.outcome = .ongoing
+                session.state = session.state.agreedDraw()
+                session.ratingApplied = false
+                session.localRatingUpdate = nil
+                finalizeSession(&session)
+                matches[wire.g] = session
+                rebuildRatingsFromEvents()
+                persistCorrectionJournal()
+                return true
+            }
             guard session.status == .active else { return true }
             let currentPly = session.state.moveHistory.count
             if let resignPly = wire.ply, resignPly > currentPly {
@@ -975,6 +1007,23 @@ public final class ChessSessionManager {
             matches[gameId] = finished
             rebuildRatingsFromEvents()
             persistCorrectionJournal()
+            return
+        }
+        if var finished = matches[gameId],
+           finished.peerKey == peerKey,
+           finished.status == .finished,
+           crossedResignOfferByGameID[gameId] != nil,
+           let uci = wire.u,
+           let move = ChessMove(uci: uci) {
+            let expectedPly = finished.state.moveHistory.count + 1
+            if let wirePly = wire.ply, wirePly != expectedPly { return }
+            var probe = finished.state
+            probe.outcome = .ongoing
+            guard probe.activeColor != finished.localColor,
+                  probe.applying(move) != nil else { return }
+            crossedResignOfferByGameID.removeValue(forKey: gameId)
+            persistCorrectionJournal()
+            pruneMatchesIfNeeded()
             return
         }
         guard var session = matches[gameId],

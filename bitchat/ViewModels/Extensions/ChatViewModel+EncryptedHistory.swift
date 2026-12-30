@@ -114,6 +114,7 @@ extension ChatViewModel {
             if hadDeferredSave {
                 self.persistPrivateHistoryImmediately()
             }
+            self.flushPendingChessDispatch()
         }
     }
 
@@ -126,6 +127,7 @@ extension ChatViewModel {
         if let snapshot {
             applyRestoredPrivateHistory(snapshot, scheduleFollowUpSave: false)
         }
+        flushPendingChessDispatch()
     }
 
     /// Waits for initial cold-launch async stores (processed Nostr event dedup,

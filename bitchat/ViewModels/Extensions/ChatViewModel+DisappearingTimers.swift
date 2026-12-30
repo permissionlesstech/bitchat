@@ -165,6 +165,7 @@ extension ChatViewModel {
         pruneAllExpiredPrivateMessages()
         scheduleNextExpirationSweep()
         flushPersistedPrivateHistorySynchronously()
+        ChessSessionManager.shared.refreshPersistedCorrectionJournal()
     }
 
     private func linkedDisappearingTimerAliases(for peerID: PeerID) -> [PeerID] {

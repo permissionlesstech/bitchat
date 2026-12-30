@@ -543,4 +543,46 @@ struct ChessEngineTests {
         #expect(manager.handleIncomingMessage(accept, messageID: "accept-local", fromPeer: "peer-a", senderName: "alice"))
         #expect(manager.matches["local001"]?.status == .active)
     }
+
+    @Test("Crossed resignations settle as a draw")
+    @MainActor
+    func crossedResignationsSettleAsADraw() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.crossed-resign.\(UUID().uuidString)")!
+        let local = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        local.onSendWireMessage = { _, _ in }
+        let invite = ChessWireMessage(t: .invite, g: "bothres1", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(local.handleIncomingMessage(invite, messageID: "invite-both", fromPeer: "peer-b", senderName: "bob"))
+        local.acceptInvite(gameId: "bothres1")
+        local.resign(in: "bothres1")
+        #expect(local.matches["bothres1"]?.state.outcome == .win(winner: .white, reason: .resignation))
+        let remoteResign = ChessWireMessage(t: .resign, g: "bothres1", ply: 0).encode()!
+        #expect(local.handleIncomingMessage(remoteResign, messageID: "resign-both", fromPeer: "peer-b", senderName: "bob"))
+        #expect(local.matches["bothres1"]?.state.outcome == .draw(reason: .drawAgreement))
+        #expect(local.ratingProfile.stats(for: .rapid).draws == 1)
+        #expect(local.ratingProfile.stats(for: .rapid).losses == 0)
+    }
+
+    @Test("A delayed move after a crossed resignation clears the prune marker")
+    @MainActor
+    func delayedMoveClearsCrossedResignationMarker() {
+        let defaults = UserDefaults(suiteName: "bitchat.chess.implicit-decline.\(UUID().uuidString)")!
+        let manager = ChessSessionManager(ratingStore: FideRatingStore(defaults: defaults))
+        manager.onSendWireMessage = { _, _ in }
+        for index in 0..<105 {
+            let gameId = String(format: "move%03d", index)
+            let invite = ChessWireMessage(t: .invite, g: gameId, tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+            #expect(manager.handleIncomingMessage(invite, messageID: "invite-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            manager.acceptInvite(gameId: gameId)
+            manager.offerDraw(in: gameId)
+            manager.resign(in: gameId)
+            let move = ChessWireMessage(t: .move, g: gameId, ply: 1, u: "e2e4", ms: 590_000).encode()!
+            #expect(manager.handleIncomingMessage(move, messageID: "move-\(index)", fromPeer: "peer-b", senderName: "bob"))
+            #expect(manager.matches[gameId]?.status == .finished)
+        }
+        let pending = ChessWireMessage(t: .invite, g: "keep-me", tc: 600, inc: 0, col: "w", elo: 1400).encode()!
+        #expect(manager.handleIncomingMessage(pending, messageID: "invite-keep", fromPeer: "peer-b", senderName: "bob"))
+        #expect(manager.matches.count == 101)
+        #expect(manager.matches["move000"] == nil)
+        #expect(manager.matches["keep-me"]?.status == .incomingInvite)
+    }
 }
