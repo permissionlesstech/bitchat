@@ -284,6 +284,85 @@ struct SecureIdentityStateManagerVouchTests {
         #expect(reloaded.validVouchers(for: vouchee).count == 1)
     }
 
+    // MARK: - Vouched signing keys
+
+    @Test
+    func vouchedSigningKey_isHeldButNotSessionBound() {
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain)
+        let vouchedKey = Data(repeating: 0x33, count: 32)
+        manager.setVerified(fingerprint: voucher, verified: true)
+
+        let accepted = manager.recordVouchesAndBindSigningKeys(
+            [(voucheeFingerprint: vouchee, signingKey: vouchedKey, timestamp: Date())],
+            voucherFingerprint: voucher,
+            now: Date()
+        )
+        #expect(accepted == 1)
+
+        let relaunched = SecureIdentityStateManager(keychain)
+        for store in [manager, relaunched] {
+            #expect(store.authenticatedSigningPublicKey(forFingerprint: vouchee) == vouchedKey)
+            #expect(store.sessionBoundSigningPublicKey(forFingerprint: vouchee) == nil)
+        }
+    }
+
+    @Test
+    func sessionBoundSigningKey_takesThePlaceOfAVouchedKey() {
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain)
+        let vouchedKey = Data(repeating: 0x33, count: 32)
+        let sessionKey = Data(repeating: 0x44, count: 32)
+        manager.setVerified(fingerprint: voucher, verified: true)
+        manager.recordVouchesAndBindSigningKeys(
+            [(voucheeFingerprint: vouchee, signingKey: vouchedKey, timestamp: Date())],
+            voucherFingerprint: voucher,
+            now: Date()
+        )
+
+        manager.applyAuthenticatedPeerState(
+            fingerprint: vouchee,
+            noisePublicKey: Data(repeating: 0x0b, count: 32),
+            signingPublicKey: sessionKey,
+            markPrivateMediaCapable: false
+        )
+
+        let relaunched = SecureIdentityStateManager(keychain)
+        for store in [manager, relaunched] {
+            #expect(store.sessionBoundSigningPublicKey(forFingerprint: vouchee) == sessionKey)
+            #expect(store.authenticatedSigningPublicKey(forFingerprint: vouchee) == sessionKey)
+        }
+    }
+
+    @Test
+    func identityCacheFromOlderBuild_treatsSigningKeyOfVouchedPeerAsVouched() throws {
+        // An older build kept a vouched key among the session-bound ones and
+        // wrote no `vouchedSigningKeysByFingerprint`.
+        let vouchedPeerKey = Data(repeating: 0x33, count: 32)
+        let otherPeer = String(repeating: "0c", count: 32)
+        let otherPeerKey = Data(repeating: 0x44, count: 32)
+        var cache = IdentityCache()
+        cache.verifiedFingerprints = [voucher]
+        cache.vouchesByVouchee = [vouchee: [VouchRecord(voucherFingerprint: voucher, timestamp: Date(timeIntervalSince1970: 1_700_000_000))]]
+        cache.authenticatedSigningKeysByFingerprint = [vouchee: vouchedPeerKey, otherPeer: otherPeerKey]
+        let encoded = try JSONEncoder().encode(cache)
+        let object = try JSONSerialization.jsonObject(with: encoded)
+        var fields = try #require(object as? [String: Any])
+        let vouchedKeysField = fields.removeValue(forKey: "vouchedSigningKeysByFingerprint")
+        #expect(vouchedKeysField != nil)
+        let olderCache = try JSONSerialization.data(withJSONObject: fields)
+
+        let decoded = try JSONDecoder().decode(IdentityCache.self, from: olderCache)
+        #expect(decoded.vouchedSigningKeysByFingerprint == [vouchee: vouchedPeerKey])
+        #expect(decoded.authenticatedSigningKeysByFingerprint == [otherPeer: otherPeerKey])
+
+        // A cache from this build says which keys are vouched, so the
+        // session-bound key of a vouched peer stays session-bound.
+        let current = try JSONDecoder().decode(IdentityCache.self, from: encoded)
+        #expect(current.vouchedSigningKeysByFingerprint.isEmpty)
+        #expect(current.authenticatedSigningKeysByFingerprint == cache.authenticatedSigningKeysByFingerprint)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

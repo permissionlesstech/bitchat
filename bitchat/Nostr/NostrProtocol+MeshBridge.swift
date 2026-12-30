@@ -1,3 +1,4 @@
+import BitNostrCore
 import BitLogger
 import BitSecp256k1
 import CryptoKit
