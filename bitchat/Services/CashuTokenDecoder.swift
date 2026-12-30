@@ -427,7 +427,11 @@ enum CashuTokenDecoder {
 
     private static func normalizedHost(from mint: String) -> String? {
         let trimmed = mint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count <= 512, let host = URL(string: trimmed)?.host, !host.isEmpty else { return nil }
+        guard trimmed.count <= 512,
+              let host = URL(string: CashuProtocol.canonicalMintURL(trimmed))?.host,
+              !host.isEmpty else {
+            return nil
+        }
         return host.lowercased()
     }
 
