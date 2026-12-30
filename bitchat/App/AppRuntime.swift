@@ -820,7 +820,12 @@ final class AppRuntime {
                       self.dependencies.activationAllowed(),
                       self.dependencies.userTorEnabled() else { return }
                 self.dependencies.resetAllNostrConnections()
+                self.chatViewModel.ensureCurrentGeohashSubscribed()
             }
+        }
+
+        if reconnectAction != .awaitTorAndReconnect {
+            chatViewModel.ensureCurrentGeohashSubscribed()
         }
 
         if includeActiveNotifications {
