@@ -79,6 +79,10 @@ struct BitchatApp: App {
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
         AppLanguageSettings.migrateLegacyOverrideIfNeeded()
+        #if os(iOS)
+        // The extensions ship with the iOS app only.
+        AppLanguageSettings.mirrorToExtensions(BitchatApp.sharedUserDefaults())
+        #endif
         let initialRuntime = AppRuntime()
         #endif
         #if os(iOS)

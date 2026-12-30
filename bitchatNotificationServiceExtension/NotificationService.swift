@@ -51,6 +51,8 @@ final class NotificationService: UNNotificationServiceExtension {
         let sharedDefaults = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil
             ? UserDefaults(suiteName: appGroupID)
             : nil
+        // After the fallback above is registered: this reads app-group defaults.
+        NotificationServiceProcessor.useLanguage(from: sharedDefaults)
         let lockFileURL = NotificationServiceProcessor.defaultLockFileURL(appGroupID: appGroupID)
         let initialPanicGeneration = NotificationServiceProcessor.currentPanicGeneration(
             in: sharedDefaults,
