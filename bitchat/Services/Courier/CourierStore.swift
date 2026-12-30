@@ -137,14 +137,22 @@ final class CourierStore: @unchecked Sendable {
     @ObservationIgnored private let fileStore: AppSupportFileStore
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let readData: (URL) throws -> Data
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var privacyModeObserver: NSObjectProtocol?
     /// A protected file can be present but unreadable during an iOS
     /// background restoration before first unlock. Keep that distinct from
     /// an absent file: mutations may proceed in memory, but must not replace
     /// the unreadable durable snapshot until it can be merged.
     @ObservationIgnored private var diskLoadDeferred = false
+    @ObservationIgnored private var fileScrubPending = false
     #if os(iOS)
     @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
     #endif
+
+    private var shouldPersistToDisk: Bool {
+        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
 
     /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
     ///   when `persistsToDisk` is false.
@@ -152,7 +160,9 @@ final class CourierStore: @unchecked Sendable {
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
         now: @escaping () -> Date = Date.init,
-        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }
+        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
+        notificationCenter: NotificationCenter = .default,
+        defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         self.now = now
         self.fileStore = AppSupportFileStore(
@@ -163,29 +173,57 @@ final class CourierStore: @unchecked Sendable {
             protection: .untilFirstUserAuthentication
         )
         self.readData = readData
+        self.notificationCenter = notificationCenter
+        self.defaults = defaults
         if self.fileStore.fileURL != nil {
-            // Restore off the calling thread (cold launch on MainActor) on the
-            // serial store queue. Every read/write serializes on `queue`, so
-            // callers are linearly ordered after restore without blocking init().
+            let initialPersistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+            // Restore or scrub off the calling thread (cold launch on MainActor)
+            // on the serial store queue. Every read/write serializes on `queue`,
+            // so callers are linearly ordered after startup without blocking init().
             queue.async { [self] in
-                loadFromDiskLocked()
+                if initialPersistenceEnabled && shouldPersistToDisk {
+                    loadFromDiskLocked()
+                } else {
+                    scrubForRamOnlyModeLocked()
+                }
             }
+            privacyModeObserver = notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                // Capture disabled transitions synchronously so a rapid off/on
+                // toggle cannot skip scrubbing or leave a deferred load armed.
+                let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: self.defaults)
+                self.queue.async { [weak self] in
+                    guard let self else { return }
+                    if !persistenceEnabled || !self.shouldPersistToDisk {
+                        self.scrubForRamOnlyModeLocked()
+                    } else if self.fileScrubPending {
+                        self.removeDurableFileLocked()
+                    }
+                }
+            }
+            #if os(iOS)
+            protectedDataObserver = notificationCenter.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.retryDeferredPersistence()
+            }
+            #endif
         }
-        #if os(iOS)
-        protectedDataObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.retryDeferredPersistence()
-        }
-        #endif
     }
 
     deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
         #if os(iOS)
         if let protectedDataObserver {
-            NotificationCenter.default.removeObserver(protectedDataObserver)
+            notificationCenter.removeObserver(protectedDataObserver)
         }
         #endif
     }
@@ -490,23 +528,46 @@ final class CourierStore: @unchecked Sendable {
         queue.sync {
             envelopes.removeAll()
             diskLoadDeferred = false
-            let removed = fileStore.removeVerifyingAbsence()
+            let removed = removeDurableFileLocked()
             publishCountLocked()
             return removed
         }
     }
 
-    /// Retries a protected-data read and merges any envelopes accepted while
-    /// the file was unavailable. Internal so persistence tests can drive the
-    /// same transition as iOS's protected-data notification.
+    /// Retries a pending RAM-only scrub or protected-data read and merges any
+    /// envelopes accepted while the file was unavailable. Internal so
+    /// persistence tests can drive the same transition as iOS's protected-data
+    /// notification.
     func retryDeferredPersistence() {
         queue.sync {
+            guard fileStore.fileURL != nil else { return }
+            guard shouldPersistToDisk else {
+                if diskLoadDeferred || fileScrubPending {
+                    scrubForRamOnlyModeLocked()
+                }
+                return
+            }
+            if fileScrubPending, !removeDurableFileLocked() {
+                return
+            }
             guard diskLoadDeferred, resolveDeferredLoadLocked() else { return }
             persistLocked()
         }
     }
 
     // MARK: - Internals (call only on `queue`)
+
+    private func scrubForRamOnlyModeLocked() {
+        diskLoadDeferred = false
+        removeDurableFileLocked()
+    }
+
+    @discardableResult
+    private func removeDurableFileLocked() -> Bool {
+        let removed = fileStore.removeVerifyingAbsence()
+        fileScrubPending = !removed
+        return removed
+    }
 
     @discardableResult
     private func pruneExpiredLocked(at date: Date) -> Bool {
@@ -530,6 +591,15 @@ final class CourierStore: @unchecked Sendable {
     private func persistLocked() {
         publishCountLocked()
         guard fileStore.fileURL != nil else { return }
+        guard shouldPersistToDisk else {
+            if diskLoadDeferred || fileScrubPending {
+                scrubForRamOnlyModeLocked()
+            }
+            return
+        }
+        if fileScrubPending, !removeDurableFileLocked() {
+            return
+        }
         // Never turn a transient protected-data read failure into an
         // authoritative empty/new file. Once readable, resolve first by
         // merging the durable and in-memory snapshots.
@@ -544,7 +614,11 @@ final class CourierStore: @unchecked Sendable {
     }
 
     private func loadFromDiskLocked() {
-        guard let fileURL = fileStore.fileURL else { return }
+        guard shouldPersistToDisk, let fileURL = fileStore.fileURL else {
+            scrubForRamOnlyModeLocked()
+            return
+        }
+        fileStore.drainPendingWrites()
         do {
             let data = try readData(fileURL)
             do {
@@ -570,6 +644,11 @@ final class CourierStore: @unchecked Sendable {
     /// Must be called on `queue`.
     private func resolveDeferredLoadLocked() -> Bool {
         guard diskLoadDeferred, let fileURL = fileStore.fileURL else { return true }
+        guard shouldPersistToDisk else {
+            scrubForRamOnlyModeLocked()
+            return false
+        }
+        fileStore.drainPendingWrites()
         do {
             let data = try readData(fileURL)
             let durable = try JSONDecoder().decode([StoredEnvelope].self, from: data)

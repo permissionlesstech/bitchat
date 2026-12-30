@@ -8,6 +8,7 @@
 
 import Testing
 import Foundation
+import os
 import BitFoundation
 @testable import bitchat
 
@@ -204,58 +205,43 @@ struct CourierStoreTests {
     // MARK: - Persistence
 
     @Test func persistsAndReloadsAcrossInstances() throws {
-        // Isolated on-disk location so the test never touches the real store.
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("courier-store-tests-\(UUID().uuidString)", isDirectory: true)
-            .appendingPathComponent("envelopes.json")
-        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
 
-        let first = CourierStore(persistsToDisk: true, fileURL: fileURL, now: { Self.baseDate })
+        let first = h.makeStore(isolatedObserver: true)
 
         let recipientKey = Data(repeating: 0xE0, count: 32)
         let envelope = makeEnvelope(recipientKey: recipientKey)
         #expect(first.deposit(envelope, from: depositorA))
 
-        let second = CourierStore(persistsToDisk: true, fileURL: fileURL, now: { Self.baseDate })
+        let second = h.makeStore(isolatedObserver: true)
         #expect(second.takeEnvelopes(for: recipientKey) == [envelope])
     }
 
     @Test func protectedDataReadFailureDoesNotOverwriteDurableMailAndMergesOnRecovery() {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("courier-protected-data-\(UUID().uuidString)", isDirectory: true)
-            .appendingPathComponent("envelopes.json")
-        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
 
         let durableRecipient = Data(repeating: 0xE1, count: 32)
         let wakeRecipient = Data(repeating: 0xE2, count: 32)
         let durableEnvelope = makeEnvelope(recipientKey: durableRecipient)
         let wakeEnvelope = makeEnvelope(recipientKey: wakeRecipient)
-        let seed = CourierStore(persistsToDisk: true, fileURL: fileURL, now: { Self.baseDate })
+        let seed = h.makeStore(isolatedObserver: true)
         #expect(seed.deposit(durableEnvelope, from: depositorA))
-        let durableBytes = try? Data(contentsOf: fileURL)
+        let durableBytes = try? Data(contentsOf: h.fileURL)
 
-        var protectedDataUnavailable = true
-        let restored = CourierStore(
-            persistsToDisk: true,
-            fileURL: fileURL,
-            now: { Self.baseDate },
-            readData: { url in
-                if protectedDataUnavailable {
-                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
-                }
-                return try Data(contentsOf: url)
-            }
-        )
+        h.locked.withLock { $0 = true }
+        let restored = h.makeStore(lockable: true, isolatedObserver: true)
         #expect(restored.deposit(wakeEnvelope, from: depositorB))
 
         // The locked wake accepted new work in memory but did not replace the
         // unreadable file with that partial view.
-        #expect((try? Data(contentsOf: fileURL)) == durableBytes)
+        #expect((try? Data(contentsOf: h.fileURL)) == durableBytes)
 
-        protectedDataUnavailable = false
+        h.locked.withLock { $0 = false }
         restored.retryDeferredPersistence()
 
-        let afterUnlock = CourierStore(persistsToDisk: true, fileURL: fileURL, now: { Self.baseDate })
+        let afterUnlock = h.makeStore(isolatedObserver: true)
         #expect(afterUnlock.takeEnvelopes(for: durableRecipient) == [durableEnvelope])
         #expect(afterUnlock.takeEnvelopes(for: wakeRecipient) == [wakeEnvelope])
     }
@@ -455,9 +441,9 @@ struct CourierStoreTests {
     // MARK: - Legacy persistence
 
     @Test func legacyPersistedFileLoadsAsFavoriteCarryOnly() throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("courier-legacy-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
+        try FileManager.default.createDirectory(at: h.rootDir, withIntermediateDirectories: true)
 
         // Envelope persisted by a pre-tier/pre-spray build: no tier, copies,
         // or spray bookkeeping fields.
@@ -471,12 +457,257 @@ struct CourierStoreTests {
             "storedAt": Self.baseDate.timeIntervalSinceReferenceDate
         ]]
         let data = try JSONSerialization.data(withJSONObject: legacy)
-        try data.write(to: fileURL)
+        try data.write(to: h.fileURL)
 
-        let store = CourierStore(persistsToDisk: true, fileURL: fileURL, now: { Self.baseDate })
+        let store = h.makeStore(isolatedObserver: true)
         // Carry-only, so never sprayed...
         #expect(store.takeSprayCopies(for: Data(repeating: 0xC1, count: 32)).isEmpty)
         // ...but still delivered on encounter.
         #expect(store.takeEnvelopes(for: recipientKey).count == 1)
+    }
+
+    // MARK: - Stealth and RAM-only persistence
+
+    private struct PrivacyStoreHarness {
+        let rootDir: URL
+        let fileURL: URL
+        let defaults: UserDefaults
+        let suiteName: String
+        let notificationCenter = NotificationCenter()
+        let locked = OSAllocatedUnfairLock(initialState: false)
+
+        init(subdirectory: String? = nil) {
+            let id = UUID().uuidString
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("courier-privacy-\(id)", isDirectory: true)
+            let parent = subdirectory.map { root.appendingPathComponent($0, isDirectory: true) } ?? root
+            rootDir = root
+            fileURL = parent.appendingPathComponent("envelopes.json")
+            suiteName = "courier-privacy-\(id)"
+            defaults = UserDefaults(suiteName: suiteName)!
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        var fileExists: Bool {
+            AppSupportFileStore.drainPendingWrites()
+            return FileManager.default.fileExists(atPath: fileURL.path)
+        }
+
+        func setStealth(notify: Bool = true) {
+            // Avoid setMode(.stealth), which purges the process-wide read-receipt queue.
+            defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            PrivacyModeSettings.setPersistPrivateHistory(
+                false,
+                in: defaults,
+                notificationCenter: notify ? notificationCenter : NotificationCenter()
+            )
+        }
+
+        func setModeEveryday(notify: Bool = true) {
+            PrivacyModeSettings.setMode(
+                .everyday,
+                in: defaults,
+                notificationCenter: notify ? notificationCenter : NotificationCenter()
+            )
+        }
+
+        func setPersistHistory(_ enabled: Bool, notify: Bool = true) {
+            PrivacyModeSettings.setPersistPrivateHistory(
+                enabled,
+                in: defaults,
+                notificationCenter: notify ? notificationCenter : NotificationCenter()
+            )
+        }
+
+        func makeStore(lockable: Bool = false, isolatedObserver: Bool = false) -> CourierStore {
+            let lockFlag = locked
+            let readData: (URL) throws -> Data = lockable
+                ? { url in
+                    if lockFlag.withLock({ $0 }) {
+                        throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+                    }
+                    return try Data(contentsOf: url)
+                }
+                : { try Data(contentsOf: $0) }
+            return CourierStore(
+                persistsToDisk: true,
+                fileURL: fileURL,
+                now: { CourierStoreTests.baseDate },
+                readData: readData,
+                notificationCenter: isolatedObserver ? NotificationCenter() : notificationCenter,
+                defaults: defaults
+            )
+        }
+
+        @MainActor func waitForFile(exists: Bool) async -> Bool {
+            await TestHelpers.waitUntil { fileExists == exists }
+        }
+
+        func cleanup() {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDir.path)
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: rootDir)
+        }
+    }
+
+    @MainActor @Test func disabledStartupIgnoresAndRemovesFileAndStaysInMemory() async {
+        let h = PrivacyStoreHarness(subdirectory: "courier")
+        defer { h.cleanup() }
+        let staleRecipient = Data(repeating: 0xE5, count: 32)
+        let ramRecipient = Data(repeating: 0xE6, count: 32)
+
+        for disable in [
+            { h.setStealth(notify: false) },
+            {
+                h.setModeEveryday(notify: false)
+                h.setPersistHistory(false, notify: false)
+            }
+        ] {
+            h.setModeEveryday(notify: false)
+            #expect(h.makeStore(isolatedObserver: true).deposit(makeEnvelope(recipientKey: staleRecipient), from: depositorA))
+            #expect(await h.waitForFile(exists: true))
+
+            disable()
+            let ramEnvelope = makeEnvelope(recipientKey: ramRecipient)
+            let store = h.makeStore()
+            #expect(store.isEmpty)
+            #expect(!h.fileExists)
+            #expect(store.deposit(ramEnvelope, from: depositorB))
+            #expect(!h.fileExists)
+            #expect(store.takeEnvelopes(for: ramRecipient) == [ramEnvelope])
+        }
+
+        try? FileManager.default.removeItem(at: h.rootDir)
+        h.setStealth(notify: false)
+        #expect(h.makeStore().deposit(makeEnvelope(recipientKey: ramRecipient), from: depositorA))
+        #expect(!FileManager.default.fileExists(atPath: h.fileURL.deletingLastPathComponent().path))
+    }
+
+    @MainActor @Test func liveDisableRemovesFileAndKeepsSessionMailInMemory() async {
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
+        let recipientA = Data(repeating: 0xE7, count: 32)
+        let recipientB = Data(repeating: 0xE8, count: 32)
+        let envelopeA = makeEnvelope(recipientKey: recipientA)
+        let envelopeB = makeEnvelope(recipientKey: recipientB)
+        let store = h.makeStore()
+        #expect(store.deposit(envelopeA, from: depositorA))
+        #expect(await h.waitForFile(exists: true))
+
+        h.setStealth()
+        #expect(await h.waitForFile(exists: false))
+        #expect(store.deposit(envelopeB, from: depositorB))
+        #expect(!h.fileExists)
+        #expect(store.takeEnvelopes(for: recipientA) == [envelopeA])
+        #expect(store.takeEnvelopes(for: recipientB) == [envelopeB])
+    }
+
+    @MainActor @Test func reenableWaitsForNextMutationToPersistAndReloadsCleanly() async {
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
+        let recipientA = Data(repeating: 0xE9, count: 32)
+        let recipientB = Data(repeating: 0xEA, count: 32)
+        let recipientC = Data(repeating: 0xEB, count: 32)
+        let envelopeA = makeEnvelope(recipientKey: recipientA)
+        let envelopeB = makeEnvelope(recipientKey: recipientB)
+        let envelopeC = makeEnvelope(recipientKey: recipientC)
+        let store = h.makeStore()
+        #expect(store.deposit(envelopeA, from: depositorA))
+        #expect(await h.waitForFile(exists: true))
+
+        h.setPersistHistory(false)
+        #expect(await h.waitForFile(exists: false))
+        #expect(store.deposit(envelopeB, from: depositorB))
+        #expect(!h.fileExists)
+
+        h.setPersistHistory(true)
+        _ = store.isEmpty
+        #expect(!h.fileExists)
+
+        #expect(store.deposit(envelopeC, from: depositorA))
+        #expect(await h.waitForFile(exists: true))
+        let reloaded = h.makeStore(isolatedObserver: true)
+        #expect(reloaded.takeEnvelopes(for: recipientA) == [envelopeA])
+        #expect(reloaded.takeEnvelopes(for: recipientB) == [envelopeB])
+        #expect(reloaded.takeEnvelopes(for: recipientC) == [envelopeC])
+    }
+
+    @MainActor @Test func deferredLoadFollowedByRapidDisableAndReenableCannotResurrectSnapshot() async {
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
+        let staleRecipient = Data(repeating: 0xEC, count: 32)
+        let wakeRecipient = Data(repeating: 0xED, count: 32)
+        let wakeEnvelope = makeEnvelope(recipientKey: wakeRecipient)
+        #expect(h.makeStore(isolatedObserver: true).deposit(makeEnvelope(recipientKey: staleRecipient), from: depositorA))
+        #expect(await h.waitForFile(exists: true))
+
+        h.locked.withLock { $0 = true }
+        let store = h.makeStore(lockable: true)
+        #expect(store.isEmpty)
+        #expect(store.deposit(wakeEnvelope, from: depositorB))
+        #expect(h.fileExists)
+
+        h.setStealth()
+        h.setModeEveryday()
+        #expect(await h.waitForFile(exists: false))
+
+        h.locked.withLock { $0 = false }
+        store.retryDeferredPersistence()
+        #expect(!h.fileExists)
+        #expect(store.takeEnvelopes(for: staleRecipient).isEmpty)
+        #expect(store.takeEnvelopes(for: wakeRecipient) == [wakeEnvelope])
+    }
+
+    @MainActor @Test func failedDeletionStaysPendingAndRetriesWithoutResurrectingStaleBudget() async throws {
+        let h = PrivacyStoreHarness()
+        defer { h.cleanup() }
+        let staleRecipient = Data(repeating: 0xEE, count: 32)
+        let sessionRecipient = Data(repeating: 0xEF, count: 32)
+        let courierX = Data(repeating: 0xC1, count: 32)
+        let courierY = Data(repeating: 0xC2, count: 32)
+        let courierZ = Data(repeating: 0xC3, count: 32)
+        let staleEnvelope = makeEnvelope(recipientKey: staleRecipient).withCopies(4)
+        let sessionEnvelope = makeEnvelope(recipientKey: sessionRecipient)
+        #expect(h.makeStore(isolatedObserver: true).deposit(staleEnvelope, from: depositorA))
+        #expect(await h.waitForFile(exists: true))
+
+        let store = h.makeStore()
+        #expect(!store.isEmpty)
+
+        // Block unlink and writes; spend budget in RAM while disk still holds copies=4.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: h.rootDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.rootDir.path) }
+        #expect(store.takeSprayCopies(for: courierX).map(\.copies) == [2])
+
+        h.setStealth()
+        h.setModeEveryday()
+        _ = store.isEmpty
+        #expect(h.fileExists)
+        #expect(store.deposit(sessionEnvelope, from: depositorB))
+        _ = store.isEmpty
+        #expect(h.fileExists)
+
+        // Unlock retry clears the pending scrub without auto-recreating the file.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.rootDir.path)
+        store.retryDeferredPersistence()
+        #expect(!h.fileExists)
+        #expect(h.makeStore(isolatedObserver: true).isEmpty)
+
+        // Next mutation persists the reduced budget (1 left, not stale 4).
+        #expect(store.takeSprayCopies(for: courierY).map(\.copies) == [1])
+        #expect(await h.waitForFile(exists: true))
+        let reloaded = h.makeStore(isolatedObserver: true)
+        #expect(reloaded.takeSprayCopies(for: courierX).isEmpty)
+        #expect(reloaded.takeSprayCopies(for: courierZ).isEmpty)
+        #expect(reloaded.takeEnvelopes(for: sessionRecipient) == [sessionEnvelope])
+
+        // Re-enable also retries a blocked scrub once unlink succeeds.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: h.rootDir.path)
+        h.setStealth()
+        _ = store.isEmpty
+        #expect(h.fileExists)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.rootDir.path)
+        h.setModeEveryday()
+        #expect(await h.waitForFile(exists: false))
     }
 }
