@@ -409,6 +409,95 @@ struct ChatViewModelBootstrapperTests {
         }
     }
 
+    // MARK: - Bridge messages that wait for a relay
+
+    enum StepBeforeReconnect: CaseIterable {
+        case bridgeStaysOn, stealthMode, bridgeSwitchedOff
+    }
+
+    @Test(arguments: StepBeforeReconnect.allCases)
+    func waitingBridgeMessageIsSentOnlyIfTheBridgeStaysOn(_ step: StepBeforeReconnect) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let center = NotificationCenter()
+            let harness = try makeBridgeWiringHarness(notificationCenter: center)
+            defer { harness.cleanup() }
+            _ = try await openBridgeWhileCellRelayIsDown(harness)
+
+            let content = "typed before the switch"
+            harness.bridge.bridgeOutgoing(
+                content: content,
+                senderPeerID: PeerID(str: "0011223344556677"),
+                timestamp: Date()
+            )
+            #expect(harness.relayManager.debugPendingMessageQueueCount == 1)
+
+            switch step {
+            case .bridgeStaysOn: break
+            case .stealthMode: PrivacyModeSettings.setMode(.stealth, in: harness.defaults, notificationCenter: center)
+            case .bridgeSwitchedOff: harness.bridge.setEnabled(false)
+            }
+            await drainMainQueue()
+            let staysOn = step == .bridgeStaysOn
+            #expect(harness.bridge.isEnabled == staysOn)
+            #expect(harness.relayManager.debugPendingMessageQueueCount == (staysOn ? 1 : 0))
+
+            harness.session.setUnreachable([])
+            harness.relayManager.resetForNetworkRecovery()
+            let sent = await TestHelpers.waitUntil(
+                { !harness.session.sentPayloads(containing: content).isEmpty },
+                timeout: staysOn ? TestConstants.settleTimeout : TestConstants.negativeWaitWindow
+            )
+            #expect(sent == staysOn)
+        }
+    }
+
+    /// Stealth Mode allows location channels, so a message that waits for one
+    /// must stay. A bridge event carried for a mesh peer must go.
+    @Test func stealthDropsCarriedBridgeEventsAndKeepsLocationChannelMessages() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let center = NotificationCenter()
+            let harness = try makeBridgeWiringHarness(notificationCenter: center)
+            defer { harness.cleanup() }
+            let cell = try await openBridgeWhileCellRelayIsDown(harness)
+
+            let peer = try NostrIdentity.generate()
+            let carried = try NostrProtocol.createBridgeMeshEvent(content: "from a peer", cell: cell, senderIdentity: peer)
+            harness.bridge.publishToRelays?(carried, cell, false)
+            let channelMessage = try NostrProtocol.createEphemeralGeohashEvent(
+                content: "to a location channel",
+                geohash: cell,
+                senderIdentity: peer
+            )
+            harness.relayManager.sendEvent(channelMessage, to: [Self.cellRelay])
+            #expect(harness.relayManager.messageQueue.map(\.event.id) == [carried.id, channelMessage.id])
+
+            PrivacyModeSettings.setMode(.stealth, in: harness.defaults, notificationCenter: center)
+            await drainMainQueue()
+            #expect(harness.relayManager.messageQueue.map(\.event.id) == [channelMessage.id])
+        }
+    }
+
+    private nonisolated static let cellRelay = "wss://geo-bridge-queue.example"
+
+    /// Opens the bridge in a cell whose only relay is down. Other relays are up.
+    private func openBridgeWhileCellRelayIsDown(_ harness: BridgeWiringHarness) async throws -> String {
+        let cell = Geohash.encode(latitude: 55.6761, longitude: 12.5683, precision: BridgeService.Limits.cellPrecision)
+        harness.session.setUnreachable([Self.cellRelay])
+        harness.closestRelaysBox.withLock { $0 = [cell: [Self.cellRelay]] }
+        harness.bridge.setEnabled(true)
+        harness.locationManager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 55.6761, longitude: 12.5683)]
+        )
+        let settled = await TestHelpers.waitUntil {
+            harness.bridge.activeCell == cell
+                && harness.relayManager.isConnected
+                && harness.relayManager.getRelayStatuses().contains { $0.url == Self.cellRelay && $0.reconnectAttempts > 0 }
+        }
+        try #require(settled)
+        return cell
+    }
+
     @Test("markLocallyParticipated notifies @Observable observers without relying on groups self-assignment")
     func groupLocalParticipationNotifiesObserversWithoutMutatingGroupsArray() async {
         let viewModel = makeViewModel()
@@ -664,10 +753,17 @@ private final class StubMeshBridgingTransport: MeshBridgingTransport {
 private final class RecordingBridgeRelaySession: NostrRelaySessionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var connectionsByURL: [String: [RecordingBridgeRelayConnection]] = [:]
+    private var unreachableURLs: Set<String> = []
+
+    /// New connections to these relays fail their first ping.
+    func setUnreachable(_ urls: Set<String>) {
+        lock.withLock { unreachableURLs = urls }
+    }
 
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
         lock.withLock {
-            let conn = RecordingBridgeRelayConnection()
+            let isUnreachable = unreachableURLs.contains(url.absoluteString)
+            let conn = RecordingBridgeRelayConnection(pingError: isUnreachable ? NSError(domain: "ping", code: 1) : nil)
             connectionsByURL[url.absoluteString, default: []].append(conn)
             return conn
         }
@@ -694,6 +790,11 @@ private final class RecordingBridgeRelaySession: NostrRelaySessionProtocol, @unc
 private final class RecordingBridgeRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var strings: [String] = []
+    private let pingError: NSError?
+
+    init(pingError: NSError?) {
+        self.pingError = pingError
+    }
 
     func resume() {}
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
@@ -707,7 +808,7 @@ private final class RecordingBridgeRelayConnection: NostrRelayConnectionProtocol
 
     func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {}
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
-        pongReceiveHandler(nil)
+        pongReceiveHandler(pingError)
     }
 
     func sentStrings() -> [String] {

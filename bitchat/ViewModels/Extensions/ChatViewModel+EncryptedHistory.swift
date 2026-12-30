@@ -30,6 +30,7 @@ extension ChatViewModel {
             scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) },
             synchronous: true
         )
     }
@@ -213,7 +214,7 @@ extension ChatViewModel {
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
-            let currentTimer = encryptedHistoryStore.timer(for: peerID)
+            let currentTimer = effectiveDisappearingTimer(for: peerID)
             guard currentTimer != .ephemeral else { continue }
             let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
             let retained = EncryptedHistoryStore.filterMessages(messages, timer: currentTimer, now: now)
@@ -293,7 +294,8 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
         )
     }
 
@@ -316,7 +318,8 @@ extension ChatViewModel {
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.persistedScopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
+                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs,
+                effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
             )
             self.historyPersistTask = nil
         }
