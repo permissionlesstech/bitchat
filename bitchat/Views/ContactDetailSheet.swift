@@ -140,7 +140,7 @@ struct ContactDetailSheet: View {
                             )
                         }
                     } else if !summary.isBridgedPeer {
-                        securityCard(fpState: fpState)
+                        securityCard(fpState: fpState, isBlocked: isBlocked)
                     }
 
                     if showsSafetyCard {
