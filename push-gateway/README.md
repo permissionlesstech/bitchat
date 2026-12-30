@@ -61,8 +61,10 @@ done
 Verify cluster membership and per-region shard ownership:
 ```sh
 curl "https://${APP}.fly.dev/health"
-# Example: {"cluster_peers":6,"connected_relays":4,"ok":true,"owned_pubkeys":18,"region":"sjc","registered_pubkeys":104,"relays":4}
+# Example: {"cluster_peers":6,"connected_relays":4,"ok":true,"owned_pubkeys":18,"region":"sjc","registered_pubkeys":104,"relays":4,"storage_ok":true}
 ```
+
+`storage_ok` is `false` while registrations cannot be written to disk. The status code stays `200`, because the machine can still send pushes.
 
 Cluster environment variables (configured in the shipped `fly.toml` by default):
 - `CLUSTER_SYNC_INTERVAL_SECONDS` — peer discovery + anti-entropy sync interval (default `15`; the shipped `fly.toml` sets `60`).

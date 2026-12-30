@@ -115,6 +115,10 @@ let store = RegistrationStore(
     persistenceURL: URL(fileURLWithPath: dataPath),
     registrationTTL: registrationTTL
 )
+// Serving with an empty store would accept registrations that a restart loses again.
+if let loadFailure = store.loadFailure {
+    fail("Could not read the registration database for \(dataPath): \(loadFailure)")
+}
 
 // Optional Fly.io 6PN (or static peer) multi-region clustering
 let clusterEnabled = env["CLUSTER_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false"

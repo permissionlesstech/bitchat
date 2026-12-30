@@ -217,6 +217,10 @@ public final class RegistrationStore: @unchecked Sendable {
     internal var pendingMutations = SQLitePendingMutations()
     internal var hasUncheckpointedWrites = false
     internal var pendingLegacyCleanup = false
+    internal var lastPersistError: String?
+    /// Why an existing database could not be read at startup, or `nil`. The file is left
+    /// alone and this store never writes, so the caller must not serve requests with it.
+    public internal(set) var loadFailure: String?
     internal var scheduledPersistWorkItem: DispatchWorkItem?
     internal var scheduledPersistIsUnmatchedOnly = false
     internal static let unmatchedPersistDebounceSeconds: TimeInterval = 5
@@ -279,6 +283,15 @@ public final class RegistrationStore: @unchecked Sendable {
 
     internal var diskWriteCount: Int {
         lock.withLock { completedDiskWrites }
+    }
+
+    /// `false` after a failed write, until a later write succeeds.
+    public var isStorageHealthy: Bool {
+        lock.withLock { lastPersistError == nil }
+    }
+
+    internal var hasScheduledWriteForTesting: Bool {
+        lock.withLock { scheduledPersistWorkItem != nil }
     }
 
     internal var sqliteDatabaseURL: URL? {
