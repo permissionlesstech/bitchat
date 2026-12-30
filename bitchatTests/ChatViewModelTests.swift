@@ -383,6 +383,83 @@ struct ChatViewModelCommandTests {
         #expect(viewModel.privateChats[peerID]?.last?.content == "started private chat with Alice")
         #expect(!viewModel.messages.contains { $0.content == "started private chat with Alice" })
     }
+
+    private static let panicCompletedMessage = String(
+        localized: "system.panic.completed",
+        defaultValue: "all data wiped — new identity created",
+        comment: "System message confirming a successful panic wipe"
+    )
+
+    @MainActor
+    private func withRestoredGlobalCommandState(_ body: @MainActor () async -> Void) async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousPins = InboxPinnedChats.pinnedKeys()
+            let previousMutes = InboxMutedChats.mutedKeys()
+            let previousClearedThrough = MeshEchoSettings.clearedThrough
+            defer {
+                InboxPinnedChats.clear()
+                for key in previousPins {
+                    _ = InboxPinnedChats.toggle(key)
+                }
+                InboxMutedChats.clear()
+                for key in previousMutes {
+                    _ = InboxMutedChats.toggle(key)
+                }
+                if let previousClearedThrough {
+                    MeshEchoSettings.setClearedThrough(previousClearedThrough)
+                } else {
+                    MeshEchoSettings.reset()
+                }
+            }
+            await body()
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_doesNotRunPreWipeSlashCommandsAfterWipe() async {
+        await withRestoredGlobalCommandState {
+            let (viewModel, transport) = makeTestableViewModel()
+            var prepareCalls = 0
+            viewModel.commandProcessor.cashuSpendableBalance = { _ in 100 }
+            viewModel.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                prepareCalls += 1
+                return "cashuAtest"
+            }
+
+            #expect(viewModel.sendMessage("/clear"))
+            #expect(viewModel.sendMessage("/pay 10 public"))
+            #expect(viewModel.commandProcessor.activePayTaskCount == 1)
+            #expect(viewModel.panicClearAllData())
+
+            let drained = await TestHelpers.waitUntil(
+                { viewModel.commandProcessor.activePayTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(drained)
+
+            #expect(viewModel.messages.map(\.content) == [Self.panicCompletedMessage])
+            #expect(prepareCalls == 0)
+            #expect(transport.sentMessages.isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_doesNotRunPreWipeGeohashEmoteAfterWipe() async {
+        await withRestoredGlobalCommandState {
+            let (viewModel, _) = makeTestableViewModel()
+            let geohash = "u4pruydq"
+            let pubkey = String(repeating: "ab", count: 32)
+            viewModel.activeChannel = .location(GeohashChannel(level: .city, geohash: geohash))
+            viewModel.currentGeohash = geohash
+            viewModel.geoNicknames = [pubkey: "alice"]
+
+            #expect(viewModel.sendMessage("/hug @alice"))
+            #expect(viewModel.cachedGeohashIdentity?.geohash == geohash)
+            #expect(viewModel.panicClearAllData())
+            #expect(viewModel.cachedGeohashIdentity == nil)
+            #expect(viewModel.messages.map(\.content) == [Self.panicCompletedMessage])
+        }
+    }
 }
 
 // MARK: - Composer Tests

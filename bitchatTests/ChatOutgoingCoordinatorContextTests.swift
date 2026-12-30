@@ -283,4 +283,14 @@ struct ChatOutgoingCoordinatorContextTests {
         #expect(context.sentGeohashContexts.map(\.event.id)
                 == context.appendedPublicMessages.map(\.message.id))
     }
+
+    @Test @MainActor
+    func sendMessage_executesSlashCommandsSynchronously() {
+        let context = MockChatOutgoingContext()
+        let coordinator = ChatOutgoingCoordinator(context: context)
+
+        #expect(coordinator.sendMessage("/who"))
+        #expect(coordinator.sendMessage("/clear"))
+        #expect(context.handledCommands == ["/who", "/clear"])
+    }
 }
