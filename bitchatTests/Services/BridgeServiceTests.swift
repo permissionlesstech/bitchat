@@ -68,6 +68,7 @@ struct BridgeServiceTests {
 
         init(
             enabled: Bool = true,
+            notificationCenter: NotificationCenter = .default,
             verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() }
         ) {
             let suite = "BridgeServiceTests-\(UUID().uuidString)"
@@ -81,7 +82,8 @@ struct BridgeServiceTests {
             service = BridgeService(
                 defaults: defaults,
                 now: { clock.now },
-                verifyEventSignature: verifyEventSignature
+                verifyEventSignature: verifyEventSignature,
+                notificationCenter: notificationCenter
             )
             service.publishToRelays = { [weak self] event, cell, fromOwnLocation in
                 self?.published.append((event, cell))
@@ -662,6 +664,63 @@ struct BridgeServiceTests {
         try #require(pending.count == 2)
         pending[1](tag)
         #expect(fixture.publishedMessages.count == 1)
+    }
+
+    /// How the bridge goes off and comes on again while a tag is awaited.
+    enum OffAndOnAgain: CaseIterable {
+        case switchedOffAndOn
+        case stealthModeEnteredAndLeft
+        case panicWipeThenSwitchedOn
+    }
+
+    @Test(arguments: OffAndOnAgain.allCases, [true, false])
+    func copyFromBeforeTheBridgeWentOffIsNotPublishedOnceItIsOnAgain(
+        _ interruption: OffAndOnAgain,
+        relaysConnected: Bool
+    ) throws {
+        // The transport hands the tag back on a later main-actor turn, with
+        // no bound on how much later. The bridge can go off and come on again
+        // in the same cell before that, and after a panic wipe it signs with
+        // another identity. What was sent before must not follow.
+        let center = NotificationCenter()
+        let fixture = Fixture(enabled: true, notificationCenter: center)
+        fixture.service.refreshRendezvous()
+        fixture.relaysConnected = relaysConnected
+        fixture.bridgePeers = [PeerID(str: "abcdef0123456789")]
+        var pending: [@MainActor @Sendable (String?) -> Void] = []
+        fixture.service.sentRadioCopyTag = { _, completion in pending.append(completion) }
+        let sender = PeerID(str: "0011223344556677")
+
+        fixture.service.bridgeOutgoing(content: "before", senderPeerID: sender, timestamp: Date())
+        switch interruption {
+        case .switchedOffAndOn:
+            fixture.service.setEnabled(false)
+            fixture.service.setEnabled(true)
+        case .stealthModeEnteredAndLeft:
+            // The stored switch stays on, so leaving Stealth Mode is enough.
+            for mode in [PrivacyMode.stealth, .everyday] {
+                fixture.defaults.set(mode.rawValue, forKey: PrivacyModeSettings.modeKey)
+                center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+                #expect(fixture.service.isEnabled == (mode == .everyday))
+            }
+        case .panicWipeThenSwitchedOn:
+            fixture.service.resetForPanic()
+            fixture.service.setEnabled(true)
+        }
+        #expect(fixture.service.isEnabled)
+        #expect(fixture.service.activeCell == Self.cell)
+        fixture.service.bridgeOutgoing(content: "after", senderPeerID: sender, timestamp: Date())
+
+        try #require(pending.count == 2)
+        pending[0](try radioCopyTag(signatureByte: 0x52))
+        pending[1](try radioCopyTag(signatureByte: 0x53))
+
+        let published = fixture.publishedMessages.map(\.event.content)
+        let deposited = try fixture.uplinkSends.map {
+            try #require(NostrCarrierPacket.decode($0.payload)?.event()).content
+        }
+        #expect(published == (relaysConnected ? ["after"] : []))
+        #expect(deposited == (relaysConnected ? [] : ["after"]))
     }
 
     @Test func meshTagStaysPerMessageUniqueForOldParsers() throws {
