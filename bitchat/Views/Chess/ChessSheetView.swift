@@ -538,6 +538,8 @@ struct ChessMatchView: View {
 
                 if session.status == .awaitingAccept {
                     statusOverlay(title: "Waiting for \(session.opponentName)…", subtitle: "Challenge sent over bitchat")
+                } else if session.status == .declined {
+                    statusOverlay(title: "Challenge declined", subtitle: "\(session.opponentName) declined this game")
                 } else if session.status == .finished && isViewingLive {
                     gameOverOverlay
                 }
@@ -559,7 +561,7 @@ struct ChessMatchView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 if session.state.moveHistory.isEmpty {
-                    Text(session.status == .awaitingAccept ? "Awaiting opponent…" : "White to move")
+                    Text(verbatim: session.status == .declined ? "Challenge declined" : (session.status == .awaitingAccept ? "Awaiting opponent…" : "White to move"))
                         .font(.bitchatSystem(size: 12, weight: .medium))
                         .foregroundColor(ChessTheme.textSecondary)
                 } else {
