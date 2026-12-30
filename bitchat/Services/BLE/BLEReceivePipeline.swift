@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import Synchronization
 
 struct BLEReceivedPacketContext: Equatable {
     let senderID: PeerID
@@ -16,11 +17,13 @@ struct BLEReceivePipeline {
         precomputedMessageID: String? = nil
     ) -> BLEReceivedPacketContext {
         let senderID = PeerID(hexData: packet.senderID)
-        // Include a payload digest so that distinct packets sharing the same
+        // Include a content digest so that distinct packets sharing the same
         // sender/timestamp(ms)/type are not collapsed as duplicates. The
         // post-handshake flush sends queued messages, delivery and read receipts
         // back-to-back within a single millisecond; without the digest every
-        // packet after the first would be silently dropped.
+        // packet after the first would be silently dropped. The digest also
+        // covers recipient, route and signature, so a forged copy of a packet
+        // is not a duplicate of it.
         let messageID = precomputedMessageID ?? BLEIngressLinkRegistry.messageID(for: packet)
         let messageType = MessageType(rawValue: packet.type)
         let allowSelfSyncReplay = packet.isRSR && packet.ttl == 0 && senderID == localPeerID
@@ -104,24 +107,23 @@ struct BLEReceivePipeline {
 /// Lock-backed traffic-level signal: the receive pipeline records packets,
 /// and the radio layer (maintenance and scan-duty adaptation on bleQueue)
 /// reads the level without crossing onto a transport queue.
-final class BLERecentTrafficMonitor: @unchecked Sendable {
-    private let lock = NSLock()
-    private var tracker = BLERecentTrafficTracker()
+final class BLERecentTrafficMonitor: Sendable {
+    private let tracker = Mutex(BLERecentTrafficTracker())
 
     func recordPacket(at now: Date) {
-        lock.withLock { tracker.recordPacket(at: now) }
+        tracker.withLock { $0.recordPacket(at: now) }
     }
 
     func hasTraffic(within seconds: TimeInterval, now: Date) -> Bool {
-        lock.withLock { tracker.hasTraffic(within: seconds, now: now) }
+        tracker.withLock { $0.hasTraffic(within: seconds, now: now) }
     }
 
     func removeAll() {
-        lock.withLock { tracker.removeAll() }
+        tracker.withLock { $0.removeAll() }
     }
 }
 
-struct BLERecentTrafficTracker: Equatable {
+struct BLERecentTrafficTracker: Equatable, Sendable {
     private var packetTimestamps: [Date] = []
     private var head: Int = 0
 

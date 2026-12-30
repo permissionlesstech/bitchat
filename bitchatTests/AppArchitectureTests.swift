@@ -1019,7 +1019,7 @@ struct AppArchitectureTests {
             )
         ]
         viewModel.peerIdentityStore.setEncryptionStatus(.noiseSecured, for: peerID)
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
         // No DM is open, so unrelated peer/status refreshes must not invalidate.
@@ -1454,7 +1454,7 @@ struct AppArchitectureTests {
             refreshes.increment()
         }
 
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         await waitUntil { refreshes.value > 0 }
         #expect(refreshes.value == 1)
     }
@@ -1724,7 +1724,7 @@ struct AppArchitectureTests {
             invalidations.increment()
         }
 
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         await waitUntil { invalidations.value > 0 }
 
         #expect(invalidations.value == 1)
