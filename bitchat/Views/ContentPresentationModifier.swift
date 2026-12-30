@@ -266,6 +266,9 @@ struct ContentPresentationModifier: ViewModifier {
                     // some iOS versions (#1558). Re-inject every model the sheet tree
                     // reads so ContentPeopleListView / PrivateMessageListView never crash.
                     .installAppEnvironment(models)
+                    #if os(iOS)
+                    .presentationSizing(.page)
+                    #endif
                 }
             }
             .sheet(isPresented: $sheets.showAddFriend) {
