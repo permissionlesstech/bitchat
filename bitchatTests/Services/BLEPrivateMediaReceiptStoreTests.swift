@@ -363,13 +363,13 @@ struct BLEPrivateMediaReceiptStoreTests {
     }
 
     @Test
-    func pathlessNewDeletionFailsWithoutChangingReceiverState() {
+    func pathlessNewDeletionCommitsATombstoneWithNothingToUnlink() {
         let root = makeRoot("pathless-delete")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
 
-        #expect(!store.recordDeleted(messageID: messageID))
-        #expect(store.state(for: messageID) == .absent)
+        #expect(store.recordDeleted(messageID: messageID))
+        #expect(store.state(for: messageID) == .tombstoned)
     }
 
     @Test
@@ -387,14 +387,18 @@ struct BLEPrivateMediaReceiptStoreTests {
         try Data([0x02]).write(to: outgoing)
 
         let store = BLEPrivateMediaReceiptStore(baseDirectory: root)
-        #expect(!store.recordDeleted(
+        // A path that is not a safe target is left alone. The deletion of the
+        // message itself is still recorded.
+        #expect(store.recordDeleted(
             messageIDs: [messageID],
             payloadRelativePaths: [messageID: "images/incoming/archive"]
         ))
-        #expect(!store.recordDeleted(
-            messageIDs: [messageID],
-            payloadRelativePaths: [messageID: "images/outgoing/victim.jpg"]
+        #expect(store.recordDeleted(
+            messageIDs: [secondMessageID],
+            payloadRelativePaths: [secondMessageID: "images/outgoing/victim.jpg"]
         ))
+        #expect(store.state(for: messageID) == .tombstoned)
+        #expect(store.state(for: secondMessageID) == .tombstoned)
         #expect(FileManager.default.fileExists(atPath: child.path))
         #expect(FileManager.default.fileExists(atPath: outgoing.path))
     }
