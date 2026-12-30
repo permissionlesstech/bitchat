@@ -338,9 +338,12 @@ struct PrivateMessagePacket {
 
             switch type {
             case .messageID:
+                // A private-media ID is derived by each device from the file
+                // it received. No client sends one as a text message's ID.
                 guard messageID == nil,
                       let decoded = String(data: value, encoding: .utf8),
-                      !decoded.isEmpty else { return nil }
+                      !decoded.isEmpty,
+                      !PrivateMediaMessageIdentity.isStableID(decoded) else { return nil }
                 messageID = decoded
             case .content, .extendedContent:
                 guard content == nil,

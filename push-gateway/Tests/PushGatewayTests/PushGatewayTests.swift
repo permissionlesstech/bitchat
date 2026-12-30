@@ -1966,8 +1966,9 @@ struct PushGatewayTests {
             #expect(resp.statusCode == expectedStatus)
         }
 
-        // 3. Global bucket (capacity 4) is now exhausted -> a brand-new 3rd IP gets 429 immediately.
-        let globalLimited = await router.handle(
+        // 3. Requests that failed the signature check used none of the shared budget
+        //    (capacity 4): a brand-new 3rd IP still reaches the auth check.
+        let thirdClient = await router.handle(
             HTTPRequest(
                 method: "POST",
                 path: "/v1/test-push",
@@ -1976,7 +1977,7 @@ struct PushGatewayTests {
             ),
             now: baseNow
         )
-        #expect(globalLimited.statusCode == 429)
+        #expect(thirdClient.statusCode == 401)
 
         // 4. After 60 seconds, token buckets refill and requests proceed to auth check again.
         let later = baseNow.addingTimeInterval(60)
@@ -2026,13 +2027,13 @@ struct PushGatewayTests {
             store: store, apns: apns, allowedOrigins: [], maxRateBuckets: 8
         )
         for index in 0..<7 {
-            #expect(capped.allowRateLimited(bucketKey: "saturated-\(index)", limitPerMinute: 1, now: baseNow))
+            #expect(capped.allowRateLimitedLocked(bucketKey: "saturated-\(index)", limitPerMinute: 1, now: baseNow))
         }
-        #expect(capped.allowRateLimited(bucketKey: "other", limitPerMinute: 2, now: baseNow))
-        #expect(capped.allowRateLimited(bucketKey: "new", limitPerMinute: 1, now: baseNow))
-        #expect(!capped.allowRateLimited(bucketKey: "saturated-0", limitPerMinute: 1, now: baseNow))
-        #expect(!capped.allowRateLimited(bucketKey: "over-cap", limitPerMinute: 1, now: baseNow))
-        #expect(capped.allowRateLimited(bucketKey: "after-expiry", limitPerMinute: 1, now: baseNow.addingTimeInterval(60)))
+        #expect(capped.allowRateLimitedLocked(bucketKey: "other", limitPerMinute: 2, now: baseNow))
+        #expect(capped.allowRateLimitedLocked(bucketKey: "new", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimitedLocked(bucketKey: "saturated-0", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimitedLocked(bucketKey: "over-cap", limitPerMinute: 1, now: baseNow))
+        #expect(capped.allowRateLimitedLocked(bucketKey: "after-expiry", limitPerMinute: 1, now: baseNow.addingTimeInterval(60)))
 
         let targetKey = try BitSecp256k1.SchnorrPrivateKey()
         let targetPub = targetKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
