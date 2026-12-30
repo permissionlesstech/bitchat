@@ -56,6 +56,7 @@ extension RelayWatcher {
         state.slotBySubID.removeAll()
         state.replacesLiveSubID.removeAll()
         state.pendingIsFullRebuild = true
+        state.hasOutdatedChunkLayout = false
         state.pendingGeneration &+= 1
         subStateByRelay[key] = state
         return allIDs.map { makeCloseFrame(subID: $0) }
@@ -94,6 +95,7 @@ extension RelayWatcher {
         state.pendingSubIDs = Set(newChunks.map(\.subID))
         state.pendingEOSEDSubIDs.removeAll()
         state.pendingIsFullRebuild = true
+        state.hasOutdatedChunkLayout = false
         state.slotPendingSubID.removeAll()
         state.replacesLiveSubID.removeAll()
         for chunk in newChunks {
@@ -199,6 +201,11 @@ extension RelayWatcher {
         if isFullRebuild {
             return openPendingSubscriptionsLocked(newChunks: globalBuiltChunks, forRelayKey: relayKey)
         }
+        if subStateByRelay[relayKey]?.hasOutdatedChunkLayout == true {
+            // The recovery rebuilds this relay from the current pubkeys.
+            scheduleClosedRecoveryLocked(forRelayKey: relayKey)
+            return []
+        }
         return applyIncrementalChunkUpdateLocked(
             dirtyChunks: globalBuiltChunks,
             removedSlotIDs: removedSlotIDs,
@@ -257,7 +264,18 @@ extension RelayWatcher {
         return slots
     }
 
+    /// True when a relay complains about what is inside one filter, for example
+    /// "too many tags in filter". Larger chunks would make that worse.
+    internal static func isFilterClosedReason(_ reason: String) -> Bool {
+        let words = Set(reason.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+        return !words.isDisjoint(with: [
+            "filter", "filters", "tag", "tags", "pubkey", "pubkeys", "author", "authors",
+            "value", "values", "item", "items", "element", "elements"
+        ])
+    }
+
     internal static func isSubscriptionLimitClosedReason(_ reason: String) -> Bool {
+        guard !isFilterClosedReason(reason) else { return false }
         let lowered = reason.lowercased()
         if lowered.contains("too many")
             || lowered.contains("max_sub")

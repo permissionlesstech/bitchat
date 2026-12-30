@@ -520,10 +520,14 @@ extension RelayWatcher {
             // coalesce chunks adaptively for this relay, and back off recovery
             // instead of force-reconnecting in a tight thrash loop with identical chunks.
             state.preferCloseBeforeOpen = true
-            state.subscriptionLimitClosedCount += 1
-            let currentEffective = max(maxPubkeysPerSubscription, state.adaptiveChunkSize ?? maxPubkeysPerSubscription)
-            let cap = max(Self.maxAdaptivePubkeysPerSubscription, maxPubkeysPerSubscription)
-            state.adaptiveChunkSize = min(cap, currentEffective * 2)
+            // A relay sends one CLOSED per rejected chunk. Until the scheduled
+            // recovery runs, they all describe the same attempt: count it once.
+            if closedRecoveryWorkItemsByRelay[relayKey] == nil {
+                state.subscriptionLimitClosedCount += 1
+                let currentEffective = max(maxPubkeysPerSubscription, state.adaptiveChunkSize ?? maxPubkeysPerSubscription)
+                let cap = max(Self.maxAdaptivePubkeysPerSubscription, maxPubkeysPerSubscription)
+                state.adaptiveChunkSize = min(cap, currentEffective * 2)
+            }
             if state.liveSubIDs.isEmpty && state.subscriptionLimitClosedCount >= 5 && hasRealTransport {
                 shouldForceReconnect = true
             } else {
@@ -532,10 +536,17 @@ extension RelayWatcher {
                     backoffExponent: state.subscriptionLimitClosedCount - 1
                 )
             }
-        } else if state.consecutiveClosedCount >= 3 && hasRealTransport {
-            shouldForceReconnect = true
         } else {
-            scheduleClosedRecoveryLocked(forRelayKey: relayKey)
+            if Self.isFilterClosedReason(reason), state.adaptiveChunkSize != nil {
+                // The grown chunks may be too large for this relay.
+                state.adaptiveChunkSize = nil
+                state.hasOutdatedChunkLayout = true
+            }
+            if state.consecutiveClosedCount >= 3 && hasRealTransport {
+                shouldForceReconnect = true
+            } else {
+                scheduleClosedRecoveryLocked(forRelayKey: relayKey)
+            }
         }
         subStateByRelay[relayKey] = state
         return (closeFrames, shouldForceReconnect)
