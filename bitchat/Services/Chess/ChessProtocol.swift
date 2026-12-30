@@ -102,6 +102,16 @@ public struct ChessWireMessage: Codable, Hashable, Sendable {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(Self.prefix)
     }
 
+    /// Invites and rematches should still notify; move packets stay silent.
+    public static func isChessChallenge(_ raw: String) -> Bool {
+        guard let decoded = decode(raw) else { return false }
+        return decoded.t == .invite || decoded.t == .rematch
+    }
+
+    public static func isSilentChessPacket(_ raw: String) -> Bool {
+        isChessWireMessage(raw) && !isChessChallenge(raw)
+    }
+
     /// Deterministic color resolution for challenger so both iOS and Android agree
     /// without contradiction when `col == "r"`. Uses FNV-1a 32-bit hash of `gameId`.
     public static func resolveChallengerColor(preference: ChessColorPreference, gameId: String) -> ChessColor {

@@ -147,4 +147,18 @@ struct ChessEngineTests {
         #expect(MessageInteractionCodec.formattedPreview(for: encoded) == "Chess")
         #expect(!MessageInteractionCodec.formattedPreview(for: encoded).contains("[BCCHESS:"))
     }
+
+    @Test("Invites and rematches notify while move packets stay silent")
+    func chessChallengesAreNotSilent() {
+        let invite = ChessWireMessage(t: .invite, g: "abc12345", tc: 180, inc: 10, col: "w", elo: 1400).encode()!
+        let rematch = ChessWireMessage(t: .rematch, g: "abc12345", ng: "def67890").encode()!
+        let move = ChessWireMessage(t: .move, g: "abc12345", ply: 1, u: "e2e4").encode()!
+        #expect(ChessWireMessage.isChessChallenge(invite))
+        #expect(ChessWireMessage.isChessChallenge(rematch))
+        #expect(!ChessWireMessage.isChessChallenge(move))
+        #expect(ChessWireMessage.isSilentChessPacket(move))
+        #expect(!ChessWireMessage.isSilentChessPacket(invite))
+        #expect(NotificationServiceProcessor.isChessChallengeContent(invite))
+        #expect(!NotificationServiceProcessor.isChessChallengeContent(move))
+    }
 }
