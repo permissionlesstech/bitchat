@@ -2120,15 +2120,33 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(sentGeoRecipients.withLock { $0 } == [survivingRecipient.publicKeyHex])
     }
 
-    @Test("Clear Chat in Contact Info deletes the chat's media, keeps media another chat shows, and saves the cleared chat")
+    private func makeClearChatTempDir(_ prefix: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    private func makePrivateTestMessage(
+        _ id: String, _ content: String? = nil, from sender: PeerID, timestamp: Date = Date(), status: DeliveryStatus? = nil
+    ) -> BitchatMessage {
+        BitchatMessage(
+            id: id, sender: "Peer", content: content ?? id, timestamp: timestamp,
+            isRelay: false, isPrivate: true, senderPeerID: sender, deliveryStatus: status
+        )
+    }
+
+    private func makeFailingHistoryStore(
+        in root: URL, name: String = "unavailable.enc",
+        readData: @escaping @Sendable (URL) throws -> Data = { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)) }
+    ) -> EncryptedHistoryStore {
+        EncryptedHistoryStore(keychain: MockKeychain(), persistsToDisk: true, fileURL: root.appendingPathComponent(name), persistenceEnabledProvider: { true }, readData: readData)
+    }
+
+    @Test("Clear Chat in Contact Info deletes media, drops unsent outbox entries, keeps shared copies, and saves the cleared chat")
     func contactInfoClearChatDeletesMediaAndSavesClearedChat() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let root = FileManager.default.temporaryDirectory
-                .appendingPathComponent("cvm-contact-clear-\(UUID().uuidString)", isDirectory: true)
-            let appSupport = try FileManager.default.url(
-                for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-            )
-            let outgoing = appSupport.appendingPathComponent("files/images/outgoing", isDirectory: true)
+            let root = makeClearChatTempDir("cvm-contact-clear")
+            let outgoing = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                .appendingPathComponent("files/images/outgoing", isDirectory: true)
             try FileManager.default.createDirectory(at: outgoing, withIntermediateDirectories: true)
             let sentImage = outgoing.appendingPathComponent("clear-sent-\(UUID().uuidString).jpg")
             let sharedImage = outgoing.appendingPathComponent("clear-shared-\(UUID().uuidString).jpg")
@@ -2137,8 +2155,7 @@ struct ChatViewModelEncryptedHistoryTests {
             func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
 
             try BlossomMediaCacheTestScope.$directoryOverride.withValue(root.appendingPathComponent("cache")) {
-                let keychain = MockKeychain()
-                let historyURL = root.appendingPathComponent("history.enc")
+                let (keychain, historyURL) = (MockKeychain(), root.appendingPathComponent("history.enc"))
                 let (vm, _, _, defaults, suiteName) = makeViewModel(keychain: keychain, historyURL: historyURL)
                 defer { defaults.removePersistentDomain(forName: suiteName) }
                 let (internetImage, plaintext) = try makeRemoteDescriptor(filename: "internet.jpg")
@@ -2146,165 +2163,158 @@ struct ChatViewModelEncryptedHistoryTests {
 
                 let transport = try #require(vm.meshService as? MockTransport)
                 transport.deferDeletedPrivateMediaPersistence = true
-                let peer = PeerID(str: String(repeating: "1", count: 64))
-                let otherPeer = PeerID(str: String(repeating: "2", count: 64))
+                let (peer, otherPeer) = (PeerID(str: String(repeating: "1", count: 64)), PeerID(str: String(repeating: "2", count: 64)))
                 let receivedID = "media-\(String(repeating: "a", count: 32))"
-                func message(_ id: String, _ content: String, from sender: PeerID) -> BitchatMessage {
-                    BitchatMessage(id: id, sender: "sender", content: content, timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: sender)
-                }
-                let shared = message("shared", "[image] \(sharedImage.lastPathComponent)", from: vm.myPeerID)
+                let shared = makePrivateTestMessage("shared", "[image] \(sharedImage.lastPathComponent)", from: vm.myPeerID)
+                let unsentRefused = makePrivateTestMessage("unsent-refused", "stays on refusal", from: vm.myPeerID)
+                let unsentCleared = makePrivateTestMessage("unsent-cleared", "dropped on clear", from: vm.myPeerID)
                 vm.seedPrivateChat([
-                    shared,
-                    message(receivedID, "[image] received.jpg", from: peer),
-                    message("internet", try EncryptedRemoteMedia.encodeMarker(internetImage), from: peer),
-                    message("sent", "[image] \(sentImage.lastPathComponent)", from: vm.myPeerID)
+                    shared, unsentRefused, unsentCleared,
+                    makePrivateTestMessage(receivedID, "[image] received.jpg", from: peer),
+                    makePrivateTestMessage("internet", try EncryptedRemoteMedia.encodeMarker(internetImage), from: peer),
+                    makePrivateTestMessage("sent", "[image] \(sentImage.lastPathComponent)", from: vm.myPeerID, status: .sending)
                 ], for: peer)
                 vm.seedPrivateChat([shared], for: otherPeer)
                 vm.registerTransfer(transferId: "sending", messageID: "sent")
+                for (id, body) in [(unsentRefused.id, unsentRefused.content), (unsentCleared.id, unsentCleared.content), (shared.id, shared.content), ("sent", "[image] \(sentImage.lastPathComponent)")] {
+                    vm.messageRouter.sendPrivate(body, to: peer, recipientNickname: "Peer", messageID: id)
+                }
+                vm.messageRouter.sendPrivate(shared.content, to: otherPeer, recipientNickname: "Other", messageID: shared.id)
                 vm.flushPersistedPrivateHistorySynchronously()
 
                 let model = PrivateConversationModel(chatViewModel: vm, conversations: vm.conversations)
                 #expect(model.clearHistory(for: peer))
+                transport.resolveNextDeletedPrivateMediaPersistence(false)
+                #expect(vm.privateMessages(for: peer).contains(where: { $0.id == unsentRefused.id }) && vm.messageRouter.markDelivered(unsentRefused.id, for: [peer]) && exists(sentImage))
+
+                #expect(model.clearHistory(for: peer))
                 transport.resolveNextDeletedPrivateMediaPersistence(true)
-                #expect(transport.cancelledTransfers == ["sending"])
-                #expect(transport.deletedPrivateMediaRelativePaths.last == [receivedID: "images/incoming/received.jpg"])
-                #expect(vm.privateMessages(for: peer).isEmpty)
-                #expect(!exists(sentImage))
-                #expect(BlossomMediaService.cachedDecryptedFileURL(for: internetImage) == nil)
-                #expect(vm.privateMessages(for: otherPeer).map(\.id) == ["shared"])
-                #expect(exists(sharedImage))
+                #expect(transport.cancelledTransfers == ["sending"] && transport.deletedPrivateMediaRelativePaths.last == [receivedID: "images/incoming/received.jpg"])
+                #expect(vm.privateMessages(for: peer).isEmpty && !exists(sentImage) && BlossomMediaService.cachedDecryptedFileURL(for: internetImage) == nil)
+                for id in [unsentCleared.id, "sent", shared.id] { #expect(!vm.messageRouter.markDelivered(id, for: [peer])) }
+                #expect(vm.messageRouter.markDelivered(shared.id, for: [otherPeer]) && vm.privateMessages(for: otherPeer).map(\.id) == ["shared"] && exists(sharedImage))
 
                 let (reloaded, _, _, defaults2, suiteName2) = makeViewModel(keychain: keychain, historyURL: historyURL)
                 defer { defaults2.removePersistentDomain(forName: suiteName2) }
                 reloaded.completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
-                #expect(reloaded.privateMessages(for: peer).isEmpty)
-                #expect(reloaded.privateMessages(for: otherPeer).map(\.id) == ["shared"])
+                #expect(reloaded.privateMessages(for: peer).isEmpty && reloaded.privateMessages(for: otherPeer).map(\.id) == ["shared"])
             }
         }
     }
 
-    @Test("Clear Chat refuses without dismissing while history loads or is unavailable, and still works in RAM-only mode")
-    func clearChatGuardsHistoryLoadInFlightUnavailableAndAllowsRamOnly() async throws {
-        try await SharedStateTestGate.shared.withExclusiveAccess {
-            let root = FileManager.default.temporaryDirectory
-                .appendingPathComponent("cvm-cold-clear-\(UUID().uuidString)", isDirectory: true)
+    @Test("Clear Chat guards loading/unavailable history, flushes Contact Info synchronously, and allows RAM-only mode")
+    func clearChatGuardsHistoryLoadFlushPolicyAndAllowsRamOnly() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let root = makeClearChatTempDir("cvm-clear-guards")
             defer { try? FileManager.default.removeItem(at: root) }
-
             try await BlossomMediaCacheTestScope.$directoryOverride.withValue(root.appendingPathComponent("cache")) {
-                let keychain = MockKeychain()
-                let historyURL = root.appendingPathComponent("history.enc")
-                let peer = PeerID(str: String(repeating: "3", count: 64))
-                let baseTime = Date()
-                func msg(_ id: String, _ content: String, offset: TimeInterval = 0) -> BitchatMessage {
-                    BitchatMessage(id: id, sender: "Peer", content: content, timestamp: baseTime.addingTimeInterval(offset), isRelay: false, isPrivate: true, senderPeerID: peer)
-                }
-
-                let (seeder, _, _, d0, s0) = makeViewModel(keychain: keychain, historyURL: historyURL)
-                defer { d0.removePersistentDomain(forName: s0) }
-                seeder.seedPrivateChat([msg("disk-text", "from yesterday", offset: -60)], for: peer)
-                seeder.flushPersistedPrivateHistorySynchronously()
-
-                let (coldVM, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: historyURL)
-                defer { d1.removePersistentDomain(forName: s1) }
-                #expect(coldVM.isInitialPrivateHistoryRestorePending)
-                #expect(coldVM.encryptedHistoryStore.isLoadInFlight)
-                _ = coldVM.conversations.append(msg("live-msg", "arrived cold"), to: .directPeer(peer))
-
-                let coldModel = PrivateConversationModel(chatViewModel: coldVM, conversations: coldVM.conversations)
-                #expect(!coldModel.canClearHistory)
-                #expect(!coldModel.clearHistory(for: peer))
-                #expect(coldVM.isInitialPrivateHistoryRestorePending)
-                #expect(coldVM.privateMessages(for: peer).map(\.id) == ["live-msg"])
-                let verifier = EncryptedHistoryStore(keychain: keychain, persistsToDisk: true, fileURL: historyURL, persistenceEnabledProvider: { true })
-                #expect(try #require(verifier.load()).messagesByPeerID[peer.id]?.map(\.id) == ["disk-text"])
-
-                let unavailableStore = EncryptedHistoryStore(
-                    keychain: MockKeychain(),
-                    persistsToDisk: true,
-                    fileURL: root.appendingPathComponent("unavailable.enc"),
-                    persistenceEnabledProvider: { true },
-                    readData: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)) }
+                let (peer, peerB, survivingPeer, emptyPeer) = (
+                    PeerID(str: String(repeating: "3", count: 64)), PeerID(str: String(repeating: "6", count: 64)),
+                    PeerID(str: String(repeating: "8", count: 64)), PeerID(str: String(repeating: "7", count: 64))
                 )
+                let (keychain, historyURL, now) = (MockKeychain(), root.appendingPathComponent("history.enc"), Date())
+
+                // 1. In-flight load blocks both Contact Info and /clear without mutating rows, then recovers.
+                let releaseLoad = DispatchSemaphore(value: 0)
+                let loadingStore = makeFailingHistoryStore(in: root, name: "loading.enc") { _ in releaseLoad.wait(); throw CocoaError(.fileReadNoSuchFile) }
+                let (loadingVM, _, _, d1, s1) = makeViewModel(encryptedHistoryStore: loadingStore)
+                defer { d1.removePersistentDomain(forName: s1); releaseLoad.signal() }
+                loadingVM.seedPrivateChat([makePrivateTestMessage("live-0", from: peer, timestamp: now)], for: peer)
+                loadingVM.selectedPrivateChatPeer = peer
+                let loadingModel = PrivateConversationModel(chatViewModel: loadingVM, conversations: loadingVM.conversations)
+                #expect(loadingStore.isLoadInFlight && !loadingModel.canClearHistory && !loadingModel.clearHistory(for: peer))
+                loadingVM.handleCommand("/clear")
+                #expect(loadingVM.privateMessages(for: peer).map(\.id) == ["live-0"])
+                releaseLoad.signal()
+                #expect(await TestHelpers.waitUntil({ !loadingStore.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+                #expect(loadingModel.canClearHistory)
+
+                // 2. Unavailable history blocks clear; RAM-only mode still clears rows and remote cache.
+                let unavailableStore = makeFailingHistoryStore(in: root)
                 let (unavailableVM, _, _, d2, s2) = makeViewModel(encryptedHistoryStore: unavailableStore)
                 defer { d2.removePersistentDomain(forName: s2) }
-                let unavailableSettled = await TestHelpers.waitUntil({ !unavailableStore.isLoadInFlight }, timeout: TestConstants.settleTimeout)
-                #expect(unavailableSettled)
-                #expect(!unavailableStore.isLoadInFlight)
-                #expect(unavailableStore.isLoadUnavailable)
-                unavailableVM.seedPrivateChat([msg("kept", "stay")], for: peer)
+                #expect(await TestHelpers.waitUntil({ !unavailableStore.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+                unavailableVM.seedPrivateChat([makePrivateTestMessage("disk-0", from: peer, timestamp: now)], for: peer)
+                unavailableVM.selectedPrivateChatPeer = peer
                 let unavailableModel = PrivateConversationModel(chatViewModel: unavailableVM, conversations: unavailableVM.conversations)
-                #expect(!unavailableModel.canClearHistory)
-                #expect(!unavailableModel.clearHistory(for: peer))
-                #expect(unavailableVM.privateMessages(for: peer).map(\.id) == ["kept"])
+                #expect(unavailableStore.isLoadUnavailable && !unavailableModel.canClearHistory && !unavailableModel.clearHistory(for: peer))
+                unavailableVM.handleCommand("/clear")
+                #expect(unavailableVM.privateMessages(for: peer).map(\.id) == ["disk-0"])
 
                 let (ramImage, ramPlaintext) = try makeRemoteDescriptor(filename: "ram-only.jpg")
                 let ramStore = EncryptedHistoryStore(keychain: MockKeychain(), persistsToDisk: false, fileURL: nil, persistenceEnabledProvider: { false })
                 let (ramVM, _, _, d3, s3) = makeViewModel(encryptedHistoryStore: ramStore)
                 defer { d3.removePersistentDomain(forName: s3) }
                 _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: ramPlaintext, descriptor: ramImage, defaults: d3))
-                ramVM.seedPrivateChat([msg("ram-msg", try EncryptedRemoteMedia.encodeMarker(ramImage))], for: peer)
+                ramVM.seedPrivateChat([makePrivateTestMessage("ram-msg", try EncryptedRemoteMedia.encodeMarker(ramImage), from: peer, timestamp: now)], for: peer)
                 let ramModel = PrivateConversationModel(chatViewModel: ramVM, conversations: ramVM.conversations)
-                #expect(ramModel.canClearHistory)
-                #expect(ramModel.clearHistory(for: peer))
-                #expect(ramVM.privateMessages(for: peer).isEmpty)
-                #expect(BlossomMediaService.cachedDecryptedFileURL(for: ramImage) == nil)
+                #expect(ramModel.canClearHistory && ramModel.clearHistory(for: peer) && ramVM.privateMessages(for: peer).isEmpty && BlossomMediaService.cachedDecryptedFileURL(for: ramImage) == nil)
+
+                // 3. Contact Info flushes synchronously, /clear stays debounced, and empty clear does not flush.
+                let (vm, _, _, d4, s4) = makeViewModel(keychain: keychain, historyURL: historyURL)
+                defer { d4.removePersistentDomain(forName: s4) }
+                vm.completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
+                for (id, target) in [("a1", peer), ("b1", peerB), ("s1", survivingPeer)] { vm.seedPrivateChat([makePrivateTestMessage(id, from: target, timestamp: now)], for: target) }
+                vm.flushPersistedPrivateHistorySynchronously()
+                let verifier = EncryptedHistoryStore(keychain: keychain, persistsToDisk: true, fileURL: historyURL, persistenceEnabledProvider: { true })
+                vm.clearPrivateChat(peerB)
+                let model = PrivateConversationModel(chatViewModel: vm, conversations: vm.conversations)
+                let dirtyBeforeEmpty = vm.privateHistoryDirtyGeneration
+                #expect(model.clearHistory(for: emptyPeer) && vm.historyPersistTask != nil && vm.privateHistoryDirtyGeneration == dirtyBeforeEmpty)
+                let beforeContactClear = try #require(verifier.load())
+                #expect(vm.privateMessages(for: peerB).isEmpty && beforeContactClear.messagesByPeerID[peerB.id]?.map(\.id) == ["b1"])
+                #expect(model.clearHistory(for: peer) && vm.privateMessages(for: peer).isEmpty && vm.historyPersistTask == nil)
+                let saved = try #require(verifier.load())
+                #expect(saved.messagesByPeerID[peer.id] == nil && saved.messagesByPeerID[peerB.id] == nil && saved.messagesByPeerID[survivingPeer.id]?.map(\.id) == ["s1"])
             }
         }
     }
 
-    @Test("Contact Info Clear Chat flushes synchronously while /clear stays debounced and empty clear does not flush")
-    func contactInfoClearChatFlushesSynchronouslyWhileSlashClearStaysDebouncedAndEmptyClearDoesNotFlush() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cvm-flush-policy-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+    @Test("Clear Chat retires cached offline and learned-route outbox aliases while keeping GeoDMs and surviving copies")
+    func clearChatRetiresAliasOutboxEntriesWithoutAffectingUnrelatedClears() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer { NostrPeerInteropStore.shared.resetForPanic(); try? FileManager.default.removeItem(at: url.deletingLastPathComponent()); defaults.removePersistentDomain(forName: suiteName) }
+            vm.completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
+            let stableNoiseKey = Data(repeating: 0xaa, count: 32)
+            let (stable, other) = (PeerID(hexData: stableNoiseKey), PeerID(str: String(repeating: "b", count: 64)))
+            let short = stable.toShort()
 
-        let keychain = MockKeychain()
-        let historyURL = root.appendingPathComponent("history.enc")
-        let peerA = PeerID(str: String(repeating: "5", count: 64))
-        let peerB = PeerID(str: String(repeating: "6", count: 64))
-        let survivingPeer = PeerID(str: String(repeating: "8", count: 64))
-        let emptyPeer = PeerID(str: String(repeating: "7", count: 64))
-        let now = Date()
-        func msg(_ id: String, from sender: PeerID) -> BitchatMessage {
-            BitchatMessage(id: id, sender: "Peer", content: id, timestamp: now, isRelay: false, isPrivate: true, senderPeerID: sender)
+            // 1. Cached-only offline short -> stable identity retires stable outbox while unrelated peer stays queued.
+            vm.cacheStablePeerID(stable, for: short)
+            let cachedQueued = makePrivateTestMessage("cached-queued", "drop stable", from: vm.myPeerID)
+            vm.seedPrivateChat([cachedQueued], for: short)
+            vm.messageRouter.sendPrivate(cachedQueued.content, to: stable, recipientNickname: "Peer", messageID: cachedQueued.id)
+            vm.messageRouter.sendPrivate(cachedQueued.content, to: other, recipientNickname: "Other", messageID: cachedQueued.id)
+            vm.clearPrivateChat(short)
+            #expect(!vm.messageRouter.markDelivered(cachedQueued.id, for: [stable]) && vm.messageRouter.markDelivered(cachedQueued.id, for: [other]))
+
+            // 2. Learned-route Nostr account DM retires while a location GeoDM stays isolated.
+            let accountPubkey = String(repeating: "c", count: 64)
+            let accountPeer = PeerID(nostr_: accountPubkey)
+            let geoPeer = PeerID(nostr_: accountPubkey, geohash: "u4pru")
+            vm.registerGeoDMGeohash("u4pru", for: geoPeer)
+            let migrated = makePrivateTestMessage("nostr-migrated", "drop migrated", from: vm.myPeerID)
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: accountPubkey)
+            vm.registerNostrKeyMapping(accountPubkey, for: accountPeer)
+            vm.seedPrivateChat([migrated], for: accountPeer)
+            vm.messageRouter.sendPrivate(migrated.content, to: accountPeer, recipientNickname: "Peer", messageID: migrated.id)
+            vm.messageRouter.sendPrivate(migrated.content, to: geoPeer, recipientNickname: "Geo", messageID: migrated.id)
+            vm.storeNostrPeerRoute(noiseKey: stableNoiseKey, nostrPubkey: accountPubkey, nickname: "Peer", authenticatedOverNoise: true)
+            #expect(vm.privateMessages(for: accountPeer).isEmpty && vm.privateMessages(for: stable).map(\.id) == [migrated.id])
+            vm.clearPrivateChat(stable)
+            #expect(!vm.messageRouter.markDelivered(migrated.id, for: [accountPeer]) && vm.messageRouter.markDelivered(migrated.id, for: [geoPeer]))
+
+            // 3. Surviving same-contact copy under a second alias stays queued while the cleared alias is retired.
+            let sharedAlias = makePrivateTestMessage("shared-alias", "keep short copy", from: vm.myPeerID)
+            vm.seedPrivateChat([sharedAlias], for: stable)
+            vm.seedPrivateChat([sharedAlias], for: short)
+            vm.messageRouter.sendPrivate(sharedAlias.content, to: stable, recipientNickname: "Peer", messageID: sharedAlias.id)
+            vm.messageRouter.sendPrivate(sharedAlias.content, to: short, recipientNickname: "Peer", messageID: sharedAlias.id)
+            vm.clearPrivateChat(stable)
+            #expect(vm.privateMessages(for: stable).isEmpty && vm.privateMessages(for: short).map(\.id) == [sharedAlias.id])
+            #expect(!vm.messageRouter.markDelivered(sharedAlias.id, for: [stable]) && vm.messageRouter.markDelivered(sharedAlias.id, for: [short]))
         }
-
-        let (vm, _, _, defaults, suiteName) = makeViewModel(keychain: keychain, historyURL: historyURL)
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        vm.seedPrivateChat([msg("a1", from: peerA)], for: peerA)
-        vm.seedPrivateChat([msg("b1", from: peerB)], for: peerB)
-        vm.seedPrivateChat([msg("s1", from: survivingPeer)], for: survivingPeer)
-        vm.flushPersistedPrivateHistorySynchronously()
-
-        // /clear keeps the 600 ms debounced write.
-        vm.clearPrivateChat(peerB)
-        #expect(vm.privateMessages(for: peerB).isEmpty)
-        #expect(vm.historyPersistTask != nil)
-        let verifier = EncryptedHistoryStore(keychain: keychain, persistsToDisk: true, fileURL: historyURL, persistenceEnabledProvider: { true })
-        #expect(try #require(verifier.load()).messagesByPeerID[peerB.id]?.map(\.id) == ["b1"])
-
-        // Contact Info Clear Chat flushes synchronously after clearing rows.
-        let model = PrivateConversationModel(chatViewModel: vm, conversations: vm.conversations)
-        #expect(model.clearHistory(for: peerA))
-        #expect(vm.privateMessages(for: peerA).isEmpty)
-        #expect(vm.historyPersistTask == nil)
-        let afterContactClear = try #require(verifier.load())
-        #expect(afterContactClear.messagesByPeerID[peerA.id] == nil)
-        #expect(afterContactClear.messagesByPeerID[peerB.id] == nil)
-        #expect(afterContactClear.messagesByPeerID[survivingPeer.id]?.map(\.id) == ["s1"])
-
-        // Empty clear does not flush an unrelated pending save or create a history file on disk.
-        let emptyURL = root.appendingPathComponent("empty.enc")
-        let (emptyVM, _, _, emptyDefaults, emptySuite) = makeViewModel(historyURL: emptyURL)
-        defer { emptyDefaults.removePersistentDomain(forName: emptySuite) }
-        let emptyReady = await TestHelpers.waitUntil({ !emptyVM.encryptedHistoryStore.isLoadInFlight }, timeout: TestConstants.settleTimeout)
-        #expect(emptyReady)
-        emptyVM.seedPrivateChat([msg("other", from: survivingPeer)], for: survivingPeer)
-        #expect(emptyVM.historyPersistTask != nil)
-        let emptyModel = PrivateConversationModel(chatViewModel: emptyVM, conversations: emptyVM.conversations)
-        #expect(emptyModel.clearHistory(for: emptyPeer))
-        #expect(emptyVM.historyPersistTask != nil)
-        #expect(!FileManager.default.fileExists(atPath: emptyURL.path))
     }
 
     @Test("Disappearing-message expiration discards queued offline GeoDMs before relay reconnect")

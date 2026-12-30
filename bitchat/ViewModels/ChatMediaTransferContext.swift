@@ -325,7 +325,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     /// Resolves every conversation peer ID alias that shares this peer's
     /// identity (16-hex short ID, 64-hex Noise key, and linked account Nostr DM
     /// ID) while keeping location-bound GeoDMs isolated.
-    private func privatePrivacyAliases(
+    func privatePrivacyAliases(
         for peerID: PeerID,
         ephemeralCandidates: [PeerID]
     ) -> [PeerID] {

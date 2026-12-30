@@ -714,16 +714,15 @@ final class PrivateConversationModel {
 
     var canClearHistory: Bool {
         _ = settingsRevision
-        let historyStore = chatViewModel.encryptedHistoryStore
-        return !historyStore.isLoadInFlight && !historyStore.isLoadUnavailable
+        return !chatViewModel.encryptedHistoryStore.isLoadInFlight
+            && !chatViewModel.encryptedHistoryStore.isLoadUnavailable
     }
 
     @discardableResult
     func clearHistory(for peerID: PeerID) -> Bool {
-        guard canClearHistory else {
+        guard chatViewModel.clearPrivateChat(peerID, flushSynchronously: true) else {
             return false
         }
-        chatViewModel.clearPrivateChat(peerID, flushSynchronously: true)
         settingsRevision &+= 1
         return true
     }
