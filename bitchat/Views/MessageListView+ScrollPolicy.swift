@@ -604,15 +604,12 @@ extension MessageListContentView {
     ) {
         let all = liveMessages(privatePeer)
         let searchLimit = all.firstIndex(where: { $0.id == beforeMessageID }) ?? all.count
-        let prefix = all.prefix(searchLimit)
-        guard let match = prefix.last(where: { candidate in
-            guard candidate.sender != "system",
-                  MessageInteractionCodec.parseReaction(from: candidate.content) == nil else {
-                return false
-            }
-            return candidate.sender.caseInsensitiveCompare(sender) == .orderedSame
-                && MessageInteractionCodec.matchesQuotedSnippet(snippet, in: candidate.content)
-        }) else { return }
+        let isSource: (BitchatMessage) -> Bool = {
+            MessageInteractionCodec.isQuoteSource($0, sender: sender, snippet: snippet)
+        }
+        // Clocks differ between phones, so the source can also be sorted after the reply.
+        guard let match = all.prefix(searchLimit).last(where: isSource)
+            ?? all.dropFirst(searchLimit + 1).first(where: isSource) else { return }
 
         quoteHighlightTask?.cancel()
         quoteHighlightMessageID = match.id

@@ -234,6 +234,7 @@ struct MessageListContentView: View {
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
     @State var reactionCache = MessageReactionSummaryCache()
+    @State private var quoteVerifier = QuotedReplyVerifier()
     @Environment(\.appTheme) var theme
     @ThemedPalette var palette
 
@@ -242,6 +243,12 @@ struct MessageListContentView: View {
         let currentWindowCount = liveWindowCount(privatePeer)
         let reactionSummary = reactionCache.summary(
             contextKey: contextKey,
+            messages: messages,
+            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+        )
+        let verifiedReplyIDs = quoteVerifier.verifiedReplyIDs(
+            contextKey: contextKey,
+            revision: timelineRevision,
             messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
@@ -304,6 +311,7 @@ struct MessageListContentView: View {
                 proxy: proxy,
                 messageItems: messageItems,
                 reactionSummary: reactionSummary,
+                verifiedReplyIDs: verifiedReplyIDs,
                 activeHighlightID: activeHighlightID,
                 unreadBoundary: unreadBoundary,
                 firstRowID: firstRowID,
@@ -445,6 +453,7 @@ struct MessageListContentView: View {
         proxy: ScrollViewProxy,
         messageItems: [MessageDisplayItem],
         reactionSummary: MessageInteractionCodec.ReactionSummary,
+        verifiedReplyIDs: Set<String>,
         activeHighlightID: String?,
         unreadBoundary: MessageListScrollPolicy.UnreadBoundary?,
         firstRowID: String?,
@@ -477,6 +486,7 @@ struct MessageListContentView: View {
                                         message: message,
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
+                                        isQuoteVerified: verifiedReplyIDs.contains(message.id),
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
                                         actionsTargetThisList: actionsTargetThisList,

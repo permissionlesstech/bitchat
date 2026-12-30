@@ -78,6 +78,12 @@ struct TextMessageViewEqualityTests {
     }
 
     @Test
+    func verifiedQuoteComparesDifferent() {
+        let message = makeMessage()
+        #expect(TextMessageView(message: message) != TextMessageView(message: message, isQuoteVerified: true))
+    }
+
+    @Test
     func changedHighlightComparesDifferent() {
         let message = makeMessage()
         let before = TextMessageView(message: message)
