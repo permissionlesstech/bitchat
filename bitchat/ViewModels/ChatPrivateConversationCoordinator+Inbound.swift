@@ -215,6 +215,7 @@ extension ChatPrivateConversationCoordinator {
             let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
             let aliases = Set(accountConversationAliases(for: convKey, accountPubkey: senderPubkey))
             if isViewing,
+               context.networkActivationAllowed,
                !context.isOutgoingPrivateMessage(messageId, toAny: aliases),
                !context.hasHandledRead(messageId, in: conversationPeerID) {
                 if context.sendReadReceiptsEnabled {
@@ -270,7 +271,7 @@ extension ChatPrivateConversationCoordinator {
             context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
         }
 
-        if isViewing {
+        if isViewing, context.networkActivationAllowed {
             if context.sendReadReceiptsEnabled {
                 sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
             } else {
@@ -313,7 +314,11 @@ extension ChatPrivateConversationCoordinator {
         convKey: PeerID,
         messageTimestamp: Date
     ) -> (conversationPeerID: PeerID, didInsert: Bool) {
-        guard let context else { return (convKey, false) }
+        // Same rule as `PrivateMessagePacket.decode`, which this path skips:
+        // a sender cannot choose a private-media message ID.
+        guard let context, !PrivateMediaMessageIdentity.isStableID(messageID) else {
+            return (convKey, false)
+        }
         let normalizedSender = senderPubkey.lowercased()
         if context.isNostrBlocked(pubkeyHexLowercased: normalizedSender)
             || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
@@ -438,7 +443,7 @@ extension ChatPrivateConversationCoordinator {
         PushNotificationExtensionBridge.recordSeenEventIDs([processedMessage.id])
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == peerID
-        if isViewing {
+        if isViewing, context.networkActivationAllowed {
             if !context.sendReadReceiptsEnabled {
                 // Receipts are off: record the read as handled, so turning
                 // receipts on later never sends a READ for it after the fact.
@@ -453,7 +458,7 @@ extension ChatPrivateConversationCoordinator {
                     context.markReadReceiptSent(processedMessage.id, in: peerID)
                 }
             }
-        } else {
+        } else if !isViewing {
             context.markPrivateChatUnread(peerID, firstUnreadMessageID: processedMessage.id)
             let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
                 content: message.content,

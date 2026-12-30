@@ -352,13 +352,20 @@ extension BLEMeshEngine {
         }
     }
     
-    func initiateNoiseHandshake(with peerID: PeerID) {
+    /// `ingress` is set when an unauthenticated inbound packet is the reason
+    /// for the handshake. The attempt is then charged to where that packet
+    /// arrived and not to the budget for handshakes this device starts.
+    func initiateNoiseHandshake(
+        with peerID: PeerID,
+        inReactionTo ingress: NoiseHandshakeIngress? = nil
+    ) {
         let peerID = peerID.toShort()
         let service = noiseService
         do {
             guard let initiation = try service.initiateHandshakeIfNeeded(
                 with: peerID,
-                retryOnTimeout: true
+                retryOnTimeout: true,
+                inReactionTo: ingress
             ) else {
                 return
             }
@@ -652,14 +659,16 @@ extension BLEMeshEngine {
         // their bound link right after a faster relayed copy already
         // completed the handshake (either within `bleIngressRecordLifetimeSeconds`
         // or after the short ingress record expires while `messageDeduplicator`
-        // still deduplicates the packet). Promote that direct link so a
-        // follow-up announce does not tear down the fresh session.
+        // still deduplicates the packet). Note that link so a follow-up
+        // announce does not tear down the fresh session. The copy is no link
+        // proof: TTL is unsigned, so another device can repeat the packet.
         if packet.type == MessageType.noiseHandshake.rawValue,
            packet.ttl == messageTTL,
            linkBindings.boundPeer(for: link) == claimedSenderID,
            noiseService.hasEstablishedSession(with: claimedSenderID),
+           !hasCurrentNoiseAuthenticatedLink(to: claimedSenderID),
            authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
-            linkAuth.markAuthenticated(link, owner: claimedSenderID)
+            linkAuth.noteHandshakeCopy(on: link, from: claimedSenderID, now: Date())
         }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {

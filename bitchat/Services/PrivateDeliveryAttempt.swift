@@ -12,6 +12,9 @@ struct PrivateDeliveryAttempt {
 
     private var relay: RelayState = .idle
     private var bridgeToken: UUID?
+    /// Set while a bridge deposit is open. Kept here because the recipient's
+    /// key can no longer be looked up after a block.
+    private(set) var bridgeRecipientKey: Data?
 
     /// Only a router-owned secure transmission needs another attempt after
     /// authentication. BLE drains its own pre-handshake queue.
@@ -39,17 +42,23 @@ struct PrivateDeliveryAttempt {
         return true
     }
 
-    mutating func beginBridgeDeposit() -> UUID? {
+    mutating func beginBridgeDeposit(to recipientKey: Data) -> UUID? {
         guard bridgeToken == nil else { return nil }
         let token = UUID()
         bridgeToken = token
+        bridgeRecipientKey = recipientKey
         return token
     }
 
     mutating func finishBridgeDeposit(_ token: UUID) -> Bool {
         guard bridgeToken == token else { return false }
-        bridgeToken = nil
+        cancelBridgeDeposit()
         return true
+    }
+
+    mutating func cancelBridgeDeposit() {
+        bridgeToken = nil
+        bridgeRecipientKey = nil
     }
 
     mutating func cancelFailover() {

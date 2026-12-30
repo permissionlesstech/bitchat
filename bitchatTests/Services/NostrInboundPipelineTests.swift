@@ -418,6 +418,33 @@ struct NostrInboundPipelineTests {
         #expect(ctx.keyMappings.isEmpty)
     }
 
+    @Test("A geohash event dated at or before 1970 is dropped before it reaches the timeline",
+          arguments: [-1, 0, -4_102_444_800])
+    func geoEventDatedBeforeTheEpochIsDropped(createdAt: Int) throws {
+        let me = try NostrIdentity.generate()
+        let sender = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: me)
+        ctx.currentGeohash = "u4pru"
+        ctx.derivedGeoIdentity = me
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+
+        // Correctly signed: a signature says who wrote the event, not that
+        // its date is sane.
+        let event = try NostrEvent(
+            pubkey: sender.publicKeyHex,
+            createdAt: Date(timeIntervalSince1970: TimeInterval(createdAt)),
+            kind: .ephemeralEvent,
+            tags: [["n", "Mallory"]],
+            content: "hello"
+        ).sign(with: sender.schnorrSigningKey())
+        #expect(event.created_at == createdAt)
+
+        pipeline.handleNostrEvent(event)
+
+        #expect(ctx.publicMessages.isEmpty)
+        #expect(ctx.recordedGeoParticipants.isEmpty)
+    }
+
     @Test("Geo public event pipeline handles blocking, self-echo, nicknames, teleport history, and mentions")
     func geoPublicEventPipelineBranches() throws {
         let me = try NostrIdentity.generate()
