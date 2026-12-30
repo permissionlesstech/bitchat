@@ -280,6 +280,48 @@ struct UnifiedPeerServiceTests {
         #expect(!service.isBlocked(peerID))
     }
 
+    /// `/block` and the Block button share `setBlocked`, so both store the
+    /// same name for a blocked peer: the live one first, the typed one last.
+    @Test @MainActor
+    func setBlocked_storesLiveNicknameFirstAndCallerFallbackLast() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+
+            let liveKey = TestHelpers.generateRandomData(length: 32)
+            let liveFingerprint = liveKey.sha256Fingerprint()
+            favoritesService.addFavorite(peerNoisePublicKey: liveKey, peerNickname: "stored-name")
+            defer { favoritesService.clearFavoriteRelationship(peerNoisePublicKey: liveKey) }
+            let meshID = PeerID(publicKey: liveKey)
+            transport.peerFingerprints[meshID] = liveFingerprint
+            let snapshots = [TransportPeerSnapshot(
+                peerID: meshID,
+                nickname: "live-name",
+                isConnected: true,
+                noisePublicKey: liveKey,
+                lastSeen: Date()
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            #expect(service.setBlocked(meshID, blocked: true, fallbackNickname: "typed-name") == liveFingerprint)
+            #expect(identity.getSocialIdentity(for: liveFingerprint)?.claimedNickname == "live-name")
+            #expect(favoritesService.getFavoriteStatus(for: liveKey) == nil)
+
+            // An offline key nobody else names keeps the caller's typed name.
+            let offlineKey = TestHelpers.generateRandomData(length: 32)
+            let offlineFingerprint = offlineKey.sha256Fingerprint()
+            #expect(service.setBlocked(
+                PeerID(hexData: offlineKey),
+                blocked: true,
+                fallbackNickname: "typed-name"
+            ) == offlineFingerprint)
+            #expect(identity.getSocialIdentity(for: offlineFingerprint)?.claimedNickname == "typed-name")
+        }
+    }
+
     @Test @MainActor
     func toggleFavorite_rejectsPeerWithMissingNoiseKey() async {
         let transport = MockTransport()
@@ -965,14 +1007,23 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
     }
 
     func updateSocialIdentity(_ identity: SocialIdentity) {
+        let wasBlocked = socialIdentities[identity.fingerprint]?.isBlocked ?? false
         socialIdentities[identity.fingerprint] = identity
+        if wasBlocked != identity.isBlocked { postBlockedUsersDidChange() }
     }
 
     func isBlocked(fingerprint: String) -> Bool {
         socialIdentities[fingerprint]?.isBlocked ?? false
     }
 
+    /// Mirrors `SecureIdentityStateManager`: block-state changes post the
+    /// block-list notification (these tests run on the main actor).
+    private func postBlockedUsersDidChange() {
+        NotificationCenter.default.post(name: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil)
+    }
+
     func setBlocked(_ fingerprint: String, isBlocked: Bool) {
+        var changed = (socialIdentities[fingerprint]?.isBlocked ?? false) != isBlocked
         var identity = socialIdentities[fingerprint] ?? SocialIdentity(
             fingerprint: fingerprint,
             localPetname: nil,
@@ -986,9 +1037,10 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
         socialIdentities[fingerprint] = identity
         if !isBlocked, let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint) {
             for hex in associated where !blockedNostrByFingerprint.values.contains(where: { $0.contains(hex) }) {
-                blockedNostr.remove(hex)
+                if blockedNostr.remove(hex) != nil { changed = true }
             }
         }
+        if changed { postBlockedUsersDidChange() }
     }
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
@@ -997,11 +1049,13 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
 
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
         let key = pubkeyHexLowercased.lowercased()
+        var changed: Bool
         if isBlocked {
-            blockedNostr.insert(key)
+            changed = blockedNostr.insert(key).inserted
         } else {
-            blockedNostr.remove(key)
+            changed = blockedNostr.remove(key) != nil
             for (fp, var keys) in blockedNostrByFingerprint where keys.remove(key) != nil {
+                changed = true
                 if keys.isEmpty {
                     blockedNostrByFingerprint.removeValue(forKey: fp)
                 } else {
@@ -1009,12 +1063,14 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
                 }
             }
         }
+        if changed { postBlockedUsersDidChange() }
     }
 
     func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
         let key = nostrPubkeyHex.lowercased()
-        blockedNostr.insert(key)
-        blockedNostrByFingerprint[fingerprint, default: []].insert(key)
+        let inserted = blockedNostr.insert(key).inserted
+        let linked = blockedNostrByFingerprint[fingerprint, default: []].insert(key).inserted
+        if inserted || linked { postBlockedUsersDidChange() }
     }
 
     func getBlockedNostrPubkeys() -> Set<String> {
