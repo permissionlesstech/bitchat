@@ -3,6 +3,7 @@
 // bitchatTests
 //
 
+import Foundation
 import Testing
 @testable import bitchat
 
