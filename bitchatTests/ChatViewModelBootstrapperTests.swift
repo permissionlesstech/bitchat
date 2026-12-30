@@ -172,6 +172,38 @@ struct ChatViewModelBootstrapperTests {
         }
     }
 
+    /// The bridge keeps the tag of a radio message for as long as the
+    /// message has a row, and asks the view model whether it has one. A row
+    /// counts while it waits in the batch that commits rows to the timeline
+    /// and while it is in the timeline, and no longer once it is gone.
+    @Test func bridgeAsksTheViewModelWhetherARadioMessageStillHasARow() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = try makeBridgeWiringHarness()
+            defer { harness.cleanup() }
+            let rowIsPresent = try #require(harness.bridge.isInjectedInboundPresent)
+            let heard = BitchatMessage(
+                id: "heard on the radio",
+                sender: "alice",
+                content: "meet at the fountain",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: PeerID(str: "0011223344556677")
+            )
+            #expect(!rowIsPresent(heard.id))
+
+            harness.viewModel.publicMessagePipeline.enqueue(heard, to: .mesh)
+            #expect(rowIsPresent(heard.id))
+            #expect(!harness.viewModel.publicConversationContainsMessage(withID: heard.id, in: .mesh))
+
+            harness.viewModel.publicMessagePipeline.flushIfNeeded()
+            #expect(harness.viewModel.publicConversationContainsMessage(withID: heard.id, in: .mesh))
+            #expect(rowIsPresent(heard.id))
+
+            harness.viewModel.clearPublicConversation(.mesh)
+            #expect(!rowIsPresent(heard.id))
+        }
+    }
+
     // MARK: - Bridge Rendezvous No-Default-DM-Relay Fallback
 
     @Test func bridgeRendezvousDoesNotFallBackToDefaultDMRelaysWhenGeoRelaysEmpty() async throws {

@@ -190,12 +190,19 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertTrue(service.isEnabled)
         XCTAssertEqual(defaults.bool(forKey: "bridge.userEnabled"), true)
         XCTAssertEqual(service.activeCell, "u4pruy")
+        // The tag of a radio message heard before the wipe.
+        service.handleAuthenticatedRadioMessage(
+            messageID: "heard before the wipe",
+            radioCopyTag: MeshMessageIdentity.radioCopyTag(signature: Data(repeating: 0xAB, count: 64))
+        )
+        XCTAssertEqual(service.rowRadioCopyTagCount, 1)
 
         service.resetForPanic()
 
         XCTAssertFalse(service.isEnabled)
         XCTAssertNil(defaults.object(forKey: "bridge.userEnabled"))
         XCTAssertNil(service.activeCell)
+        XCTAssertEqual(service.rowRadioCopyTagCount, 0)
         XCTAssertTrue(service.subscribedCells.isEmpty)
         XCTAssertTrue(service.queuedUplinks.isEmpty)
         XCTAssertEqual(service.bridgedPeerCount, 0)

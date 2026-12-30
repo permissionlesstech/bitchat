@@ -167,11 +167,13 @@ struct BridgeServiceTests {
 
         /// A public message arrives over the radio, in the order the app
         /// handles it: the bridge is told first, with the tag of the packet,
-        /// and then the app decides about the row.
+        /// and then the app decides about the row. A sender can put one
+        /// message into several packets; each `packet` is signed anew.
         @discardableResult
         func hearOnRadio(
             _ content: String,
             sentAt: Date,
+            packet: Int = 0,
             row: RadioRow = .shown
         ) throws -> (messageID: String, tag: String) {
             let messageID = MeshMessageIdentity.stableID(
@@ -179,7 +181,8 @@ struct BridgeServiceTests {
                 timestampMs: MeshMessageIdentity.millisecondTimestamp(sentAt),
                 content: content
             )
-            let tag = try #require(MeshMessageIdentity.radioCopyTag(signature: Data("signature of \(content)".utf8)))
+            let signature = Data("signature \(packet) of \(content)".utf8)
+            let tag = try #require(MeshMessageIdentity.radioCopyTag(signature: signature))
             service.handleAuthenticatedRadioMessage(messageID: messageID, radioCopyTag: tag)
             let message = BitchatMessage(
                 id: messageID,
@@ -998,8 +1001,9 @@ struct BridgeServiceTests {
 
     /// A message the app hides, as from a blocked sender, has no row to go
     /// by, and its bridged copy must not bring it in through the bridge. Its
-    /// tag is kept through as many later messages as a timeline has rows,
-    /// also when each of them becomes a row and the timeline is full.
+    /// tag is kept while it is one of the latest tags heard, as many as a
+    /// timeline has rows, also when every later message becomes a row and
+    /// the timeline is full.
     @Test func hiddenRadioMessageKeepsItsTagThroughATimelineOfLaterMessages() throws {
         let fixture = Fixture(enabled: true)
         fixture.service.refreshRendezvous()
@@ -1017,6 +1021,93 @@ struct BridgeServiceTests {
         #expect(fixture.meshTimeline.conversation(for: .mesh).messages.count == rowCap)
 
         try expectBridgedCopyIsADuplicate(of: "from a blocked sender", tag: hiddenTag, on: fixture)
+    }
+
+    /// The row leaves the batch for the timeline, and the tag stays with
+    /// it: before the commit, across it and after it.
+    @Test func radioMessageKeepsItsTagFromTheBatchIntoTheTimeline() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let now = Date()
+        let recent = try fixture.hearOnRadio("sent just now", sentAt: now, row: .waiting)
+
+        for index in 1...Self.moreThanTheTimelineHolds {
+            try fixture.hearOnRadio("flood \(index)", sentAt: now.addingTimeInterval(TimeInterval(index)), row: .hidden)
+        }
+        fixture.commitWaitingRows()
+        #expect(fixture.rowsWaitingForTheTimeline.isEmpty)
+        #expect(fixture.meshTimeline.conversation(for: .mesh).messages.map(\.id) == [recent.messageID])
+        for index in 1...Self.moreThanTheTimelineHolds {
+            try fixture.hearOnRadio("later flood \(index)", sentAt: now.addingTimeInterval(TimeInterval(index)), row: .hidden)
+        }
+
+        try expectBridgedCopyIsADuplicate(of: "sent just now", tag: recent.tag, on: fixture)
+    }
+
+    /// A room that goes on talking: each message becomes the last row and,
+    /// once the timeline is full, pushes the first row out. The tags the
+    /// bridge keeps for rows follow the rows. They do not grow with the
+    /// number of messages heard, and they go when the rows go.
+    @Test func tagsKeptForRowsAreReleasedWhenTheRowsLeave() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let rowCap = TransportConfig.meshTimelineCap
+        // A quarter of a timeline may gather on top of the rows before the
+        // bridge next lets tags go.
+        let slack = rowCap / 4
+        let start = Date()
+        var heard: [(content: String, tag: String)] = []
+        var mostTagsHeld = 0
+        func hear(_ row: Fixture.RadioRow) throws {
+            let content = "room \(heard.count)"
+            let sentAt = start.addingTimeInterval(TimeInterval(heard.count))
+            let tag = try fixture.hearOnRadio(content, sentAt: sentAt, row: row).tag
+            heard.append((content, tag))
+            mostTagsHeld = max(mostTagsHeld, fixture.service.rowRadioCopyTagCount)
+        }
+
+        // Rows leave because newer rows take their place.
+        for _ in 0..<Self.moreThanTheTimelineHolds { try hear(.shown) }
+        #expect(fixture.meshTimeline.conversation(for: .mesh).messages.count == rowCap)
+        #expect(fixture.service.rowRadioCopyTagCount >= rowCap)
+        #expect(mostTagsHeld <= rowCap + slack)
+
+        // Rows leave because the user clears the channel, and the messages
+        // that follow are hidden: no row is left, and no tag is kept for one.
+        fixture.meshTimeline.clear(.mesh)
+        for _ in 0..<Self.moreThanTheTimelineHolds { try hear(.hidden) }
+        #expect(fixture.service.rowRadioCopyTagCount <= slack)
+
+        // The room talks on, and then a run of hidden messages follows, as
+        // long as the timeline, so that only a tag kept for a row is left.
+        mostTagsHeld = 0
+        for _ in 0..<Self.moreThanTheTimelineHolds { try hear(.shown) }
+        let oldestShown = heard[heard.count - rowCap]
+        for _ in 0..<rowCap { try hear(.hidden) }
+        #expect(mostTagsHeld <= rowCap + slack)
+        #expect(fixture.meshTimeline.conversation(for: .mesh).messages.first?.content == oldestShown.content)
+        try expectBridgedCopyIsADuplicate(of: oldestShown.content, tag: oldestShown.tag, on: fixture)
+    }
+
+    /// Only its sender can sign a message, and the sender can sign the same
+    /// one as often as it likes: every packet has its own tag, and all of
+    /// them belong to one row. The row keeps one tag, the first heard.
+    @Test func rowKeepsOneTagHoweverOftenItsSenderSignsTheMessage() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let now = Date()
+        let first = try fixture.hearOnRadio("said once", sentAt: now)
+        var mostTagsHeld = 0
+        for packet in 1...Self.moreThanTheTimelineHolds {
+            try fixture.hearOnRadio("said once", sentAt: now, packet: packet)
+            mostTagsHeld = max(mostTagsHeld, fixture.service.rowRadioCopyTagCount)
+        }
+        #expect(fixture.meshTimeline.conversation(for: .mesh).messages.map(\.id) == [first.messageID])
+        // The one row, and the quarter of a timeline that may gather on top
+        // before the bridge next lets tags go.
+        #expect(mostTagsHeld <= 1 + TransportConfig.meshTimelineCap / 4)
+
+        try expectBridgedCopyIsADuplicate(of: "said once", tag: first.tag, on: fixture)
     }
 
     @Test func taggedBridgedCopyIsReplacedWhenItsRadioPacketArrives() throws {

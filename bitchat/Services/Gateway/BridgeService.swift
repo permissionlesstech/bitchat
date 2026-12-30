@@ -192,9 +192,12 @@ final class BridgeService {
     /// Removes a previously injected bridge row when an authenticated radio
     /// copy arrives later. The UI hook also discards a not-yet-flushed row.
     @ObservationIgnored var removeInjectedInbound: (@MainActor (String) -> Void)?
-    /// Exact liveness check for a bridge row in either the pending UI pipeline
-    /// or bounded conversation store. Alias pruning may discard proof only
-    /// after the corresponding row is already gone.
+    /// Exact liveness check for a mesh timeline row, by message ID, in either
+    /// the pending UI pipeline or bounded conversation store: a bridge row
+    /// this service injected, or the row of a radio message it was told
+    /// about. Alias pruning may discard proof only after the corresponding
+    /// row is already gone, and the radio-copy tag of a radio row is kept
+    /// until then.
     @ObservationIgnored var isInjectedInboundPresent: (@MainActor (String) -> Bool)?
     /// True when the mesh timeline already holds this message ID (the radio
     /// copy) — used to skip pointless downlink airtime.
@@ -228,9 +231,25 @@ final class BridgeService {
     /// Authenticated radio IDs observed this session. These close the
     /// bridge-first race even before the UI pipeline flushes its radio row.
     @ObservationIgnored private var observedRadioMessageIDs: BoundedIDSet
-    /// The radio-copy tags of those messages, as hints. The timeline lookup
-    /// knows message IDs only, so this set is as large as the timeline.
+    /// The radio-copy tags of those messages, as hints: the latest arrivals,
+    /// as many as the timeline has rows, whether or not the message became
+    /// a row.
     @ObservationIgnored private var observedRadioCopyTags: BoundedIDSet
+    /// hint -> the message ID of the radio row its packet became. The
+    /// timeline lookup knows message IDs only, and the timeline does not let
+    /// rows go in the order they arrived, so the set above can forget the
+    /// tag of a row that is still shown. A row that is in the timeline, or
+    /// on its way there, keeps its tag here. In memory only: a tag is never
+    /// logged or stored.
+    @ObservationIgnored private var rowRadioCopyTags: [String: String] = [:]
+    /// The same hints, first heard first.
+    @ObservationIgnored private var rowRadioCopyTagOrder: [String] = []
+    @ObservationIgnored private var nextRowRadioCopyTagPruneThreshold: Int = BridgeService.rowRadioCopyTagPruneThreshold(keeping: 0)
+    /// How many radio-copy tags are held for rows: a count, so that the
+    /// bound can be checked without handing out a tag.
+    var rowRadioCopyTagCount: Int {
+        rowRadioCopyTags.count
+    }
     /// event ID -> untrusted radio hint. Event IDs own bridge
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
@@ -404,6 +423,9 @@ final class BridgeService {
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
+        rowRadioCopyTags.removeAll(keepingCapacity: false)
+        rowRadioCopyTagOrder.removeAll(keepingCapacity: false)
+        nextRowRadioCopyTagPruneThreshold = Self.rowRadioCopyTagPruneThreshold(keeping: 0)
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
@@ -720,6 +742,7 @@ final class BridgeService {
         if let tag = radioCopyTag.flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
             let hint = Self.radioCopyHint(forTag: tag)
             observedRadioCopyTags.insert(hint)
+            recordRowRadioCopyTag(hint: hint, radioMessageID: messageID)
             removeBridgedCopies(claiming: hint)
         }
     }
@@ -942,7 +965,56 @@ final class BridgeService {
     private func radioCopyAlreadyPresent(_ hint: String) -> Bool {
         observedRadioMessageIDs.contains(hint)
             || observedRadioCopyTags.contains(hint)
+            || rowRadioCopyTags[hint] != nil
             || (isMessageSeenLocally?(hint) ?? false)
+    }
+
+    private func recordRowRadioCopyTag(hint: String, radioMessageID: String) {
+        guard rowRadioCopyTags[hint] == nil else { return }
+        // Prune before the new tag goes in: the row of every tag already
+        // here has been decided, and the caller enqueues this one's next.
+        if rowRadioCopyTagOrder.count >= nextRowRadioCopyTagPruneThreshold {
+            pruneRowRadioCopyTags()
+        }
+        rowRadioCopyTags[hint] = radioMessageID
+        rowRadioCopyTagOrder.append(hint)
+    }
+
+    private func pruneRowRadioCopyTags() {
+        // Arrival order and message timestamps are independent, and the
+        // conversation cap trims by timestamp: a sync replay delivers older
+        // messages after newer ones, and a message the app hides never
+        // becomes a row. A cache that evicts the oldest arrival therefore
+        // forgets the tag of a row that is still visible, and the bridged
+        // copy of that row is then shown again and sent back to the mesh.
+        // So this keeps the tag of every row that is present and releases
+        // the others, which `observedRadioCopyTags` remembers as before. A
+        // row keeps one tag, the first heard: a sender can sign the same
+        // message any number of times, and every packet has its own tag.
+        // The scan is amortized by a high-water threshold that grows with
+        // what is kept, so a burst stays O(1) amortized per message.
+        var retained: [String] = []
+        retained.reserveCapacity(rowRadioCopyTagOrder.count)
+        var rowsWithTag = Set<String>()
+        for hint in rowRadioCopyTagOrder {
+            if let radioMessageID = rowRadioCopyTags[hint],
+               !rowsWithTag.contains(radioMessageID),
+               isInjectedInboundPresent?(radioMessageID) ?? false {
+                rowsWithTag.insert(radioMessageID)
+                retained.append(hint)
+            } else {
+                rowRadioCopyTags.removeValue(forKey: hint)
+            }
+        }
+        rowRadioCopyTagOrder = retained
+        nextRowRadioCopyTagPruneThreshold = Self.rowRadioCopyTagPruneThreshold(keeping: retained.count)
+    }
+
+    /// The count of row tags at which the next pruning pass runs: a quarter
+    /// above what the last pass kept, and no less than a quarter of a
+    /// timeline above it.
+    private nonisolated static func rowRadioCopyTagPruneThreshold(keeping kept: Int) -> Int {
+        kept + max(1, TransportConfig.meshTimelineCap / 4, kept / 4)
     }
 
     private func recordRadioAlias(
