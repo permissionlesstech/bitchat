@@ -72,6 +72,15 @@ extension ChatLiveVoiceCoordinator {
         switch scope {
         case .directMessage:
             context.handlePrivateMessage(message)
+            let acceptedPeerID = context.directConversationPeerID(containingMessageID: message.id) ?? peerID
+            guard context.containsPrivateMessage(withID: message.id, in: acceptedPeerID) else {
+                canceledBursts.set(assembly.key, value: [], now: Date())
+                assembly.fileWriter?.closeSynchronously()
+                assembly.fileWriter = nil
+                createdCaptureFileNames.remove(fileURL.lastPathComponent)
+                try? fileManager.removeItem(at: fileURL)
+                return nil
+            }
         case .group(let groupPeerID):
             context.appendGroupLiveVoiceMessage(message, to: groupPeerID)
         case .publicMesh:
@@ -335,7 +344,7 @@ extension ChatLiveVoiceCoordinator {
             // still be playing out its tail — or still acquiring the audio
             // session off-main — so it must stay alive until it stops.
             let id = ObjectIdentifier(player)
-            drainingPlayers[id] = player
+            drainingPlayers[id] = (key: assembly.key, player: player)
             player.onStopped = { [weak self] in
                 self?.drainingPlayers.removeValue(forKey: id)
             }

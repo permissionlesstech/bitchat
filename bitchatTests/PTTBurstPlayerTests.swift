@@ -45,7 +45,7 @@ private final class StubExclusivePlayback: ExclusivePlayback {
 
 /// Blocks activation until released, so a test can land events inside the
 /// window where the (off-main) session acquire is still in flight.
-private final class GatedAudioSession: SessionApplying, @unchecked Sendable {
+final class GatedAudioSession: SessionApplying, @unchecked Sendable {
     private let gate = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var _categoryCallCount = 0
@@ -69,7 +69,7 @@ private final class GatedAudioSession: SessionApplying, @unchecked Sendable {
 }
 
 @MainActor
-private final class MockPlaybackEngine: PTTPlaybackEngine {
+final class MockPlaybackEngine: PTTPlaybackEngine {
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var scheduledBuffers: [AVAudioPCMBuffer] = []
