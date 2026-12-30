@@ -19,21 +19,34 @@ import Foundation
 /// `replenishThreshold`, the batch tops back up and the bundle's
 /// `generatedAt` bumps so peers replace their cached copy.
 ///
-/// Redelivery grace: spray-and-wait means the same prekey-sealed ciphertext
-/// (or a re-seal of the same message to the same prekey ID) can arrive via
-/// several couriers days apart. A consumed prekey's private key is therefore
-/// retained for `consumedGraceSeconds` after first use and only then deleted.
-/// Tradeoff: during the grace window a compromise of the device still exposes
-/// mail sealed to that prekey — the forward-secrecy clock starts at deletion,
-/// not at first open. Refusing new ciphertexts while accepting redeliveries
-/// is not possible (the recipient cannot distinguish them), so the window is
-/// kept short and fixed.
+/// Retention after use: a prekey leaves the published bundle when mail
+/// sealed to it is opened, or when it is rotated out unused. Its private key
+/// stays until no mail sealed to it can still arrive. Every sender picks from
+/// its own cached copy of a bundle and seals to that copy for
+/// `PrekeyBundleStore.Limits.maxBundleAgeForSealingSeconds`, so a second
+/// sender, or one who was away, can still seal to a prekey that someone
+/// else's mail already used. The key therefore lives until the last bundle
+/// that offered it can no longer be sealed to and its envelopes have expired
+/// (`Policy.sealedMailArrivalSeconds`), and at least `consumedGraceSeconds`
+/// after it left the bundle for redeliveries of the same ciphertext.
+/// Tradeoff: until the key is deleted, a compromise of the device still
+/// exposes mail sealed to it. The forward-secrecy clock starts at deletion,
+/// not at first open, and that is up to about eight days after the bundle's
+/// stamp. Deleting sooner loses mail and tells nobody: the recipient cannot
+/// tell late mail from a redelivery, and the sender never learns that the
+/// key is gone.
 final class LocalPrekeyStore {
     struct Record: Codable, Equatable, Sendable {
         let id: UInt32
         let privateKey: Data
         let createdAt: Date
+        /// When the prekey left the published bundle: opened mail used it up,
+        /// or it was rotated out unused.
         var consumedAt: Date?
+        /// `generatedAt` of the last bundle that offered the prekey, recorded
+        /// when it leaves the bundle. Nil for a key that an earlier build
+        /// marked consumed.
+        var lastBundleGeneratedAt: UInt64?
     }
 
     private struct Persisted: Codable, Equatable, Sendable {
@@ -45,12 +58,21 @@ final class LocalPrekeyStore {
     enum Policy {
         static let batchSize = PrekeyBundle.maxPrekeys
         static let replenishThreshold = 3
-        /// How long a consumed prekey private survives for duplicate courier
-        /// deliveries of mail sealed to it.
+        /// The least time a consumed prekey private survives, for duplicate
+        /// courier deliveries of mail sealed to it.
         static let consumedGraceSeconds: TimeInterval = 48 * 60 * 60
-        /// Unconsumed prekeys older than this are rotated out: no honest
-        /// sender seals to a bundle that stale (see
-        /// `PrekeyBundleStore.Limits.maxBundleAgeForSealingSeconds`).
+        /// How long after a bundle's `generatedAt` mail sealed to one of its
+        /// prekeys can still arrive: a sender seals to its cached copy for
+        /// `maxBundleAgeForSealingSeconds`, the envelope then lives for
+        /// `CourierEnvelope.maxLifetimeSeconds`, and the sender's clock may
+        /// run behind by the skew the bundle store accepts.
+        static let sealedMailArrivalSeconds: TimeInterval =
+            PrekeyBundleStore.Limits.maxBundleAgeForSealingSeconds
+            + CourierEnvelope.maxLifetimeSeconds
+            + PrekeyBundleStore.Limits.maxFutureClockSkewSeconds
+        /// Unconsumed prekeys older than this leave the published bundle. A
+        /// bundle stamped a few days ago can still offer a prekey minted long
+        /// before, so their private keys are kept like consumed ones.
         static let unconsumedRetentionSeconds: TimeInterval = 30 * 24 * 60 * 60
         static let maxSerializedBytes = 64 * 1024
         static let maxSerializedRecords = 256
@@ -94,31 +116,31 @@ final class LocalPrekeyStore {
 
     // MARK: - Opening (private prekeys)
 
-    /// Private key for a prekey ID: unconsumed, or consumed within the
-    /// redelivery grace window.
+    /// Private key for a prekey ID: still published, or out of the bundle
+    /// while mail sealed to it can still arrive.
     func privateKey(for id: UInt32) -> Curve25519.KeyAgreement.PrivateKey? {
         queue.sync {
             guard loadLocked() else { return nil }
             let date = now()
             guard let record = records.first(where: { $0.id == id }) else { return nil }
             if let consumedAt = record.consumedAt,
-               elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds {
+               elapsed(since: consumedAt, now: date) > retention(of: record, leftBundleAt: consumedAt) {
                 return nil
             }
             return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: record.privateKey)
         }
     }
 
-    /// Marks a prekey consumed (starts its grace clock). Idempotent: a
-    /// redelivery within the grace window does not restart the clock.
+    /// Marks a prekey consumed (starts its retention clock). Idempotent: a
+    /// redelivery, or later mail to the same prekey, does not restart it.
     ///
     /// Returns true when this call actually retired a prekey, i.e. the
     /// published bundle shrank. Consuming a prekey drops it from
     /// `currentBundlePrekeys()`, so `generatedAt` must advance strictly too:
     /// otherwise peers that cached the old bundle reject the same-`generatedAt`
-    /// replacement in `PrekeyBundleStore.ingest`, keep assigning the consumed
-    /// ID, and their mail starts failing `unknownPrekey` once the 48h grace
-    /// lapses. The caller re-gossips on a true result.
+    /// replacement in `PrekeyBundleStore.ingest` and keep assigning the
+    /// consumed ID for as long as their copy stays fresh. The caller
+    /// re-gossips on a true result.
     @discardableResult
     func markConsumed(_ id: UInt32) -> Bool {
         queue.sync {
@@ -126,6 +148,8 @@ final class LocalPrekeyStore {
             guard let index = records.firstIndex(where: { $0.id == id }),
                   records[index].consumedAt == nil else { return false }
             records[index].consumedAt = now()
+            // The bundle published until now is the last one that offers it.
+            records[index].lastBundleGeneratedAt = generatedAt
             advanceGeneratedAtLocked()
             persistLocked()
             return true
@@ -266,23 +290,50 @@ final class LocalPrekeyStore {
         return 0
     }
 
+    /// How long a prekey private key is kept after it left the published
+    /// bundle: the redelivery grace, or longer while mail sealed from the
+    /// last bundle that offered it can still arrive.
+    private func retention(of record: Record, leftBundleAt consumedAt: Date) -> TimeInterval {
+        // An earlier build did not record the stamp: the bundle may have
+        // offered the key until the moment it was consumed. A stamp further
+        // ahead than the skew peers accept was not sealable at that moment,
+        // and following it would stretch the window by a clock step.
+        let lastOffered = min(
+            record.lastBundleGeneratedAt.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) }
+                ?? consumedAt,
+            consumedAt.addingTimeInterval(PrekeyBundleStore.Limits.maxFutureClockSkewSeconds)
+        )
+        let sealedMailWindow = lastOffered
+            .addingTimeInterval(Policy.sealedMailArrivalSeconds)
+            .timeIntervalSince(consumedAt)
+        return max(Policy.consumedGraceSeconds, sealedMailWindow)
+    }
+
     // MARK: - Internals (call only on `queue`)
 
     private func replenishLocked() -> Bool {
         let date = now()
 
-        // Consumed prekeys past the grace window are gone for good; stale
-        // unconsumed ones rotate out (their bundle is too old to seal to).
         let recordsBefore = records.count
         let unconsumedBefore = records.filter { $0.consumedAt == nil }.count
+        // Stale unconsumed prekeys leave the published bundle. A sender may
+        // still hold the bundle that offered them, so their private keys stay
+        // on the same terms as consumed ones.
+        var rotatedOut = false
+        for index in records.indices where records[index].consumedAt == nil
+            && elapsed(since: records[index].createdAt, now: date) > Policy.unconsumedRetentionSeconds {
+            records[index].consumedAt = date
+            records[index].lastBundleGeneratedAt = generatedAt
+            rotatedOut = true
+        }
+        // A key that left the bundle is gone for good once no mail sealed to
+        // it can still arrive.
         records.removeAll { record in
-            if let consumedAt = record.consumedAt {
-                return elapsed(since: consumedAt, now: date) > Policy.consumedGraceSeconds
-            }
-            return elapsed(since: record.createdAt, now: date) > Policy.unconsumedRetentionSeconds
+            guard let consumedAt = record.consumedAt else { return false }
+            return elapsed(since: consumedAt, now: date) > retention(of: record, leftBundleAt: consumedAt)
         }
         // Only a change to the *unconsumed* set alters the published bundle;
-        // grace-expired consumed keys were never in it.
+        // expired consumed keys were never in it.
         let unconsumed = records.filter { $0.consumedAt == nil }.count
         var bundleChanged = unconsumed != unconsumedBefore
 
@@ -295,6 +346,10 @@ final class LocalPrekeyStore {
             advanceGeneratedAtLocked()
             bundleChanged = true
             SecureLogger.debug("🔑 Replenished one-time prekeys (unconsumed was \(unconsumed))", category: .security)
+        } else if rotatedOut {
+            // The bundle shrank: peers replace their copy only under a newer
+            // stamp, and until then they keep assigning the rotated-out IDs.
+            advanceGeneratedAtLocked()
         }
 
         if bundleChanged || records.count != recordsBefore { _ = persistLocked() }
