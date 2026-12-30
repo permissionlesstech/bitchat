@@ -19,8 +19,8 @@ import SwiftUI
 struct CrewRadarSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var radarStore: CrewRadarStore
-    @ObservedObject private var locationManager: LocationStateManager
+    private let radarStore: CrewRadarStore
+    private let locationManager: LocationStateManager
     private let triBandRadio: TriBandRadioCoordinator
 
     let group: BitchatGroup
@@ -49,8 +49,8 @@ struct CrewRadarSheetView: View {
     ) {
         self.group = group
         self.crewInviteURL = crewInviteURL
-        _radarStore = ObservedObject(wrappedValue: radarStore)
-        _locationManager = ObservedObject(wrappedValue: locationManager)
+        self.radarStore = radarStore
+        self.locationManager = locationManager
         self.triBandRadio = triBandRadio
         self.onSendLocationBeacon = onSendLocationBeacon
         self.onSendCheckIn = onSendCheckIn

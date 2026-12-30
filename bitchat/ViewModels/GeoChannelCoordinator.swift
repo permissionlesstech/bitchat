@@ -2,11 +2,12 @@
 // GeoChannelCoordinator.swift
 // bitchat
 //
-// Centralizes Combine wiring for location channel selection and sampling.
+// Centralizes observation wiring for location channel selection and sampling.
 //
 
 import Combine
 import Foundation
+import Observation
 import Tor
 
 /// The narrow surface `GeoChannelCoordinator` needs from its owner.
@@ -33,22 +34,26 @@ final class GeoChannelCoordinator {
     private let locationManager: LocationChannelManager
     private let bookmarksStore: GeohashBookmarksStore
     private let torManager: TorManager
+    private let notificationCenter: NotificationCenter
 
     private weak var context: (any GeoChannelContext)?
 
-    private var cancellables = Set<AnyCancellable>()
+    private var observations = Set<ObservationToken>()
+    private var privacyModeObserver: AnyCancellable?
     private var permissionState: LocationChannelManager.PermissionState
 
     init(
         locationManager: LocationChannelManager? = nil,
         bookmarksStore: GeohashBookmarksStore? = nil,
         torManager: TorManager? = nil,
+        notificationCenter: NotificationCenter = .default,
         context: any GeoChannelContext
     ) {
         let resolvedLocationManager = locationManager ?? Self.defaultLocationManager()
         self.locationManager = resolvedLocationManager
         self.bookmarksStore = bookmarksStore ?? GeohashBookmarksStore.shared
         self.torManager = torManager ?? Self.defaultTorManager()
+        self.notificationCenter = notificationCenter
         self.permissionState = resolvedLocationManager.permissionState
         self.context = context
 
@@ -56,53 +61,58 @@ final class GeoChannelCoordinator {
     }
 
     func start() {
-        locationManager.$selectedChannel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channel in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.context?.switchLocationChannel(to: channel)
-                    self.updateSampling()
-                }
-            }
-            .store(in: &cancellables)
+        observations.removeAll()
+        privacyModeObserver = Self.subscribePrivacyModeChanges(
+            center: notificationCenter,
+            coordinator: self
+        )
 
-        // These sinks run one main-queue turn after the change, and a panic
+        ObservationToken.observe({ [weak self] in
+            self?.locationManager.selectedChannel
+        }) { [weak self] channel in
+            guard let self, let channel else { return }
+            self.context?.switchLocationChannel(to: channel)
+            self.updateSampling()
+        }
+        .store(in: &observations)
+
+        // These callbacks run one main-queue turn after the change, and a panic
         // wipe clears both lists in one go. `updateSampling` reads both lists
-        // live, so whichever sink runs first already sees the wipe and never
-        // opens the old cells again.
-        locationManager.$availableChannels
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateSampling()
-            }
-            .store(in: &cancellables)
+        // live, so whichever fires already sees the wipe and never opens the
+        // old cells again.
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.locationManager.availableChannels
+            _ = self.bookmarksStore.bookmarks
+        } onChange: { [weak self] in
+            self?.updateSampling()
+        }
+        .store(in: &observations)
 
-        bookmarksStore.$bookmarks
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateSampling()
+        ObservationToken.observe({ [weak self] in
+            self?.locationManager.permissionState
+        }) { [weak self] state in
+            guard let self, let state else { return }
+            self.permissionState = state
+            if state == .authorized {
+                self.locationManager.refreshChannels()
             }
-            .store(in: &cancellables)
+            // Revocation also clears the cached channels, but recompute
+            // regardless of direction so tearing down regional sampling
+            // never depends on that list being current.
+            self.updateSampling()
+        }
+        .store(in: &observations)
 
-        locationManager.$permissionState
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                guard let self else { return }
-                self.permissionState = state
-                if state == .authorized {
-                    self.locationManager.refreshChannels()
-                }
-                // Revocation also clears the cached channels, but recompute
-                // regardless of direction so tearing down regional sampling
-                // never depends on that list being current.
+        let initialChannel = locationManager.selectedChannel
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.locationManager.selectedChannel == initialChannel else { return }
+                self.context?.switchLocationChannel(to: initialChannel)
                 self.updateSampling()
             }
-            .store(in: &cancellables)
+        }
 
         permissionState = locationManager.permissionState
         if permissionState == .authorized {
@@ -111,16 +121,37 @@ final class GeoChannelCoordinator {
         updateSampling()
     }
 
-    /// Regional geohashes eligible for background sampling.
-    /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city)
-    /// per `docs/GeohashPresenceSpec.md` so neighborhood (6), block (7, ~153m),
-    /// and building (8) cells are never subscribed passively while the user stays
-    /// on Mesh. Bookmarks are explicit user choices and remain eligible.
+    /// Regional geohashes eligible for automatic foreground sampling.
+    /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city),
+    /// matching the broadcast cap in `docs/GeohashPresenceSpec.md`, so neighborhood (6),
+    /// block (7, ~153m), and building (8) cells are never subscribed passively while
+    /// the user stays on Mesh. Automatic regional subscriptions stop completely in
+    /// Stealth Mode per `docs/privacy-assessment.md`. Bookmarks are explicit user
+    /// choices and remain eligible.
     private var sampledRegionalGeohashes: [String] {
-        guard permissionState == .authorized else { return [] }
+        guard permissionState == .authorized, !locationManager.isStealthMode else { return [] }
         return locationManager.availableChannels
             .filter { $0.level.precision <= GeohashChannelLevel.city.precision }
             .map { $0.geohash }
+    }
+
+    private nonisolated static func subscribePrivacyModeChanges(
+        center: NotificationCenter,
+        coordinator: GeoChannelCoordinator
+    ) -> AnyCancellable {
+        center
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak coordinator] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        coordinator?.updateSampling()
+                    }
+                } else {
+                    Task { @MainActor [weak coordinator] in
+                        coordinator?.updateSampling()
+                    }
+                }
+            }
     }
 
     private func updateSampling() {

@@ -16,6 +16,60 @@ import Foundation
 import SwiftUI
 import Tor
 
+struct PanicNetworkLifecycle: Sendable {
+    let stop: @MainActor @Sendable () -> Void
+    let restart: @MainActor @Sendable () -> Void
+
+    static let noop = PanicNetworkLifecycle(stop: {}, restart: {})
+
+    static var live: PanicNetworkLifecycle {
+        PanicNetworkLifecycle(
+            stop: {
+                GeohashPresenceService.shared.stopForPanic()
+                NetworkActivationService.shared.stopForPanic()
+            },
+            restart: {
+                NetworkActivationService.shared.start()
+                GeohashPresenceService.shared.start()
+            }
+        )
+    }
+}
+
+/// Panic-wipe steps that keep pre-wipe alerts off the Lock Screen.
+///
+/// `fenceExtension` must run before `clear`. The Notification Service
+/// Extension is a separate process: until its shared key is gone and its
+/// generation has advanced, it can still post a decrypted banner after
+/// Notification Center was emptied.
+struct PanicNotificationOperations: Sendable {
+    let fenceExtension: @MainActor @Sendable () -> Void
+    let clear: @MainActor @Sendable () -> Void
+    let syncPersistPrivateHistory: @MainActor @Sendable (Bool) -> Void
+
+    init(
+        fenceExtension: @escaping @MainActor @Sendable () -> Void,
+        clear: @escaping @MainActor @Sendable () -> Void,
+        syncPersistPrivateHistory: @escaping @MainActor @Sendable (Bool) -> Void = { persist in
+            PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+        }
+    ) {
+        self.fenceExtension = fenceExtension
+        self.clear = clear
+        self.syncPersistPrivateHistory = syncPersistPrivateHistory
+    }
+
+    static var live: PanicNotificationOperations {
+        PanicNotificationOperations(
+            fenceExtension: { PushNotificationExtensionBridge.clearAll() },
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() },
+            syncPersistPrivateHistory: { persist in
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+            }
+        )
+    }
+}
+
 extension ChatViewModel {
 
     // MARK: - Emergency Functions
@@ -59,6 +113,7 @@ extension ChatViewModel {
         liveVoiceCoordinator.resetForPanic()
         lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
+        uncommittedPrivateMediaDeletionIDs.removeAll(keepingCapacity: false)
         cachedMyFriendInvite = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
@@ -115,7 +170,7 @@ extension ChatViewModel {
 
         // Clear favorites and peer mappings
         // Clear through SecureIdentityStateManager instead of directly
-        identityManager.clearAllIdentityData()
+        clearIdentityStore()
         peerIdentityStore.clearAll()
         unifiedPeerService.resetForPanic()
         allPeers = []
@@ -149,23 +204,23 @@ extension ChatViewModel {
         }
 
         // Ambient-liveliness bookkeeping and persisted preference resets
-        UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
-        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
-        MeshEchoSettings.reset()
-        NotificationPrivacySettings.reset()
+        userDefaults.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
+        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: userDefaults)
+        MeshEchoSettings.reset(in: userDefaults)
+        NotificationPrivacySettings.reset(in: userDefaults)
         // The spam filter keeps recent message text and sender keys for its repeat checks
-        SpamFilterSettings.reset(filter: spamFilter)
+        SpamFilterSettings.reset(in: userDefaults, filter: spamFilter)
         ComposerDraftStore.reset()
         // A hand-added relay names an operator someone chose to route through,
         // which is the kind of trace a wipe should not leave behind.
-        NostrRelaySettings.reset()
+        NostrRelaySettings.reset(in: userDefaults)
         // Live voice streams before release and plays strangers out loud, so a
         // wiped device comes back with it off, like a fresh install.
-        PTTSettings.reset()
+        PTTSettings.reset(in: userDefaults)
         LocationNotesDependencies.clearCachedIdentitiesForPanic()
         CashuTokenDecoder.resetForPanic()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
-        PublicChatModel.clearPersistedLastViewedMeshTimestamp()
+        PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
         Color.clearPeerColorCache()
 
         // Drain all registered singleton caches, persistent stores, and runtime
@@ -218,7 +273,7 @@ extension ChatViewModel {
         // Clear read receipt tracking
         clearReadReceiptsForPanic()
         flushPersistedReadReceiptsSynchronously()
-        deduplicationService.clearAll()
+        let processedEventWipeCompleted = deduplicationService.clearAll()
 
         // IMPORTANT: Clear Nostr-related state
         // Drop relay subscriptions, handlers, pending sends, paced ACKs, and
@@ -279,7 +334,8 @@ extension ChatViewModel {
                 && torStateWipeCompleted
                 && gossipArchiveWipeCompleted
                 && registryWipeCompleted
-                && transientContainersWipeCompleted {
+                && transientContainersWipeCompleted
+                && processedEventWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
@@ -555,5 +611,52 @@ extension ChatViewModel {
             SecureLogger.info("🧹 Swept \(removedCount) stale temporary file(s) from tmp/", category: .session)
         }
         return removedCount
+    }
+
+    // MARK: - Identity Replacement Cleanup
+
+    /// Fences the Notification Service Extension and clears pre-restore local UI
+    /// drafts, buffered public message batches, staged share-extension handoffs,
+    /// and in-flight history timers before the restored identity re-syncs its own
+    /// extension bridge payload. The caller clears Notification Center and the
+    /// inbox pins and mutes after this returns.
+    @MainActor
+    func resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: NotificationCenter = .default) {
+        let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+        panicNotificationOperations.fenceExtension()
+        panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
+
+        cancelPendingHistoryAndExpirationTasks()
+        publicMessagePipeline.reset()
+        lifecycleCoordinator.resetForPanic()
+        ComposerDraftStore.reset()
+        notificationCenter.post(
+            name: ComposerDraftModel.resetForIdentityChangeNotification,
+            object: self
+        )
+
+        autocompleteSuggestions.removeAll()
+        showAutocomplete = false
+        autocompleteRange = nil
+        selectedAutocompleteIndex = 0
+
+        notificationCenter.post(
+            name: SharedContentImportModel.resetForIdentityChangeNotification,
+            object: self,
+            userInfo: [SharedContentImportModel.ephemeralPrivacyModeUserInfoKey: !shouldPersistHistory]
+        )
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            let sharedStore = SharedContentStore(defaults: sharedDefaults)
+            sharedStore.discardAll()
+            sharedStore.setEphemeralPrivacyMode(!shouldPersistHistory)
+        }
+    }
+
+    @MainActor
+    func cancelPendingHistoryAndExpirationTasks() {
+        historyPersistTask?.cancel()
+        historyPersistTask = nil
+        expirationSweepTask?.cancel()
+        expirationSweepTask = nil
     }
 }
