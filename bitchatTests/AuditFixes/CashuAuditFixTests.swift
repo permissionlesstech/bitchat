@@ -474,6 +474,94 @@ struct CashuAuditFixTests {
         #expect(freshStore.spendableBalance(unit: "sat") == 16)
     }
 
+    // The mock mint advertises sats only. Seed separate holdings for exact offline sends.
+    private func holding(_ unit: String, mint: AuditTestMint) throws -> StoredCashuProof {
+        StoredCashuProof(
+            mintURL: "https://\(unit).example.com", unit: unit,
+            proof: try mint.mintProof(amount: 8, secret: "held-\(unit)"),
+            status: .unspent, dleqVerifiedOffline: false, addedAt: Date(), sentTokenID: nil
+        )
+    }
+
+    @Test(arguments: [["sat", "usd"], ["usd"], ["sat"]], [false, true]) @MainActor
+    func walletSheetRecoversBeforeUsingDefaultSat(units: [String], loadedBeforeRetry: Bool) async throws {
+        let mint = try AuditTestMint()
+        let keychain = LockableKeychainMock()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = makeFileStore(in: directory)
+        let writer = CashuWalletStore(keychain: keychain, fileStore: file, mintClient: mint)
+        writer.proofs = try units.map { try holding($0, mint: mint) }
+        try #require(writer.persistToDisk())
+
+        keychain.isDeviceLocked = true
+        let wallet = CashuWalletStore(keychain: keychain, fileStore: file, mintClient: mint)
+        let sheet = CashuWalletSheetView.ActionCoordinator()
+        var copied: [String] = []
+        sheet.copyToClipboard = { copied.append($0) }
+        sheet.sendAmountInput = "8"
+        func create() async throws {
+            sheet.createSendToken(wallet: wallet, onSendTokenToActiveChat: nil, onDismiss: {})
+            try #require(await TestHelpers.waitUntil { !sheet.isBusy })
+        }
+
+        try #require(wallet.loadUnavailable && wallet.proofs.isEmpty)
+        try await create()
+        #expect(sheet.errorBanner == CashuWalletError.storageUnavailable.localizedDescription)
+        #expect(sheet.sendAmountInput == "8")
+        #expect(copied.isEmpty && wallet.transactions.isEmpty)
+
+        keychain.isDeviceLocked = false
+        // Either another access restores the wallet before the tap, or Create must do it.
+        if loadedBeforeRetry { try #require(wallet.reloadIfNeeded()) }
+        try await create()
+        #expect(sheet.errorBanner == nil)
+        if units.contains("usd") {
+            #expect(copied.isEmpty && sheet.generatedToken == nil)
+            #expect(wallet.transactions.isEmpty)
+            #expect(wallet.spendableBalance(unit: "sat") == (units.contains("sat") ? 8 : 0))
+            #expect(wallet.spendableBalance(unit: "usd") == 8)
+            #expect(sheet.showsUnitPicker && sheet.sendUnit == (units.count == 1 ? "usd" : nil))
+            #expect(sheet.sendAmountInput.isEmpty)
+            if units.count > 1 {
+                sheet.selectSendUnit("usd")
+            }
+            sheet.sendAmountInput = "8"
+            try await create()
+        }
+        try #require(copied.count == 1)
+        let token = try #require(CashuProtocol.decodeTokens(from: copied[0]).first)
+        #expect(token.unit == (units.contains("usd") ? "usd" : "sat"))
+        #expect(token.totalAmount == 8)
+        #expect(wallet.transactions.filter { $0.direction == .sent }.count == 1)
+        #expect(wallet.spendableBalance(unit: "sat") == (units.count == 2 ? 8 : 0))
+        #expect(wallet.spendableBalance(unit: "usd") == 0)
+        #expect(mint.totalNetworkCalls == 0)
+    }
+
+    @Test @MainActor
+    func walletSheetHonorsUnitChoiceAtTap() async throws {
+        let mint = try AuditTestMint()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wallet = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: directory), mintClient: mint)
+        wallet.proofs = [try holding("sat", mint: mint), try holding("usd", mint: mint)]
+
+        let sheet = CashuWalletSheetView.ActionCoordinator()
+        var copied = false
+        sheet.copyToClipboard = { _ in copied = true }
+        sheet.sendAmountInput = "8"
+        sheet.createSendToken(wallet: wallet, onSendTokenToActiveChat: nil, onDismiss: {})
+        try #require(await TestHelpers.waitUntil { !sheet.isBusy })
+        #expect(sheet.showsUnitPicker && sheet.sendUnit == nil)
+        #expect(sheet.sendAmountInput.isEmpty && sheet.errorBanner == nil)
+        #expect(!copied && sheet.generatedToken == nil)
+        #expect(wallet.transactions.isEmpty)
+        #expect(wallet.spendableBalance(unit: "sat") == 8)
+        #expect(wallet.spendableBalance(unit: "usd") == 8)
+        #expect(mint.totalNetworkCalls == 0)
+    }
+
     // MARK: - 2. [H5 — #10-H3] recoverPendingSwaps Resolution on .spent & .pending Inputs
 
     @Test("H5: recoverPendingSwaps marks .spent inputs, reconciles transactions, unlocks co-batched .unspent, and retains .pending")
