@@ -85,6 +85,7 @@ struct ContentHeaderView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "chevron.left")
                                     .font(.bitchatSystem(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                                    .dynamicTypeSize(...ChromeMetrics.maxIconTypeSize)
                                     .flipsForRightToLeftLayoutDirection(true)
                                     .frame(width: 28, height: ChromeMetrics.iconTapSize)
                                 VStack(alignment: .leading, spacing: 0) {
@@ -222,6 +223,7 @@ struct ContentHeaderView: View {
                             } label: {
                                 Image(systemName: "ellipsis")
                                     .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
+                                    .dynamicTypeSize(...ChromeMetrics.maxIconTypeSize)
                                     .foregroundColor(locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary)
                                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                                     .contentShape(Rectangle())
