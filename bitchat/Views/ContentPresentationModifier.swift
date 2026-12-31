@@ -23,6 +23,13 @@ struct ContentSheetState {
     var showOnboarding = false
     var isImagePreviewPresented = false
     var mediaPickerMode: MediaPickerMode?
+
+    /// Clears People sheets that would otherwise stay presented over a
+    /// destination Place room after a geohash link or deep link closes an open DM.
+    mutating func dismissForPlaceRoomNavigation() {
+        showSidebar = false
+        showPlacePeople = false
+    }
 }
 
 /// One presenter per window keeps the order of the root sheets, competing

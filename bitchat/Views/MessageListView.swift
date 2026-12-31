@@ -621,11 +621,6 @@ struct MessageListContentView: View {
                     .padding(.bottom, bottomContentInset)
             }
         }
-        .onOpenURL { url in
-            if url.scheme == "bitchat", url.host == "geohash" {
-                handleOpenURL(url)
-            }
-        }
         .onTapGesture(count: 3) {
             if actionsTargetThisList {
                 showClearConfirmation = true
