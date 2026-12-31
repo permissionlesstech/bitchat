@@ -384,7 +384,7 @@ struct PrivateChatManagerTests {
     }
 
     @Test @MainActor
-    func consolidateMessages_mergesShortBluetoothHistoryIntoStableNostrPeerID() async {
+    func consolidateMessages_mergesShortBluetoothHistoryIntoStableNostrPeerID() {
         // Reproduces the field bug: chatting over BLE stores history under the
         // 16-hex short ID; once the peer goes out of BLE range, opening their
         // Nostr chat passes the 64-hex Noise-key PeerID and must immediately
@@ -403,14 +403,36 @@ struct PrivateChatManagerTests {
         let t0 = Date().addingTimeInterval(-300)
         let t1 = Date().addingTimeInterval(-10)
 
-        store.append(
+        func makeMessage(
+            id: String,
+            sender: String,
+            content: String,
+            timestamp: Date,
+            recipientNickname: String,
+            senderPeerID: PeerID,
+            deliveryStatus: DeliveryStatus? = nil,
+            isBridged: Bool = false
+        ) -> BitchatMessage {
             BitchatMessage(
-                id: "ble-mine",
-                sender: "Me",
-                content: "smell really really bad",
-                timestamp: t0,
+                id: id,
+                sender: sender,
+                content: content,
+                timestamp: timestamp,
                 isRelay: false,
                 isPrivate: true,
+                recipientNickname: recipientNickname,
+                senderPeerID: senderPeerID,
+                deliveryStatus: deliveryStatus,
+                isBridged: isBridged
+            )
+        }
+
+        store.append(
+            makeMessage(
+                id: "ble-mine",
+                sender: "Me",
+                content: "first over ble",
+                timestamp: t0,
                 recipientNickname: "lulu",
                 senderPeerID: transport.myPeerID,
                 deliveryStatus: .delivered(to: "lulu", at: t0)
@@ -418,13 +440,11 @@ struct PrivateChatManagerTests {
             to: .directPeer(shortPeerID)
         )
         store.append(
-            BitchatMessage(
+            makeMessage(
                 id: "ble-theirs",
                 sender: "lulu",
                 content: "hello from ble",
                 timestamp: t1,
-                isRelay: false,
-                isPrivate: true,
                 recipientNickname: "Me",
                 senderPeerID: shortPeerID,
                 isBridged: true
@@ -451,13 +471,11 @@ struct PrivateChatManagerTests {
         // Send a message while on Nostr, then come back on BLE and consolidate
         // back to the short peer ID using the fallback resolver.
         store.append(
-            BitchatMessage(
+            makeMessage(
                 id: "nostr-mine",
                 sender: "Me",
-                content: "like bad man",
+                content: "reply over nostr",
                 timestamp: Date(),
-                isRelay: false,
-                isPrivate: true,
                 recipientNickname: "lulu",
                 senderPeerID: transport.myPeerID,
                 deliveryStatus: .sent
@@ -472,6 +490,26 @@ struct PrivateChatManagerTests {
 
         #expect(manager.privateChats[stablePeerID] == nil)
         #expect(manager.privateChats[shortPeerID]?.map(\.id) == ["ble-mine", "ble-theirs", "nostr-mine"])
+    }
+
+    @Test @MainActor
+    func setStablePeerID_rejectsEmptyAndMalformedMappings() {
+        let store = PeerIdentityStore()
+        let noiseKey = Data((0..<32).map { UInt8($0 &+ 3) })
+        let validStable = PeerID(hexData: noiseKey)
+        let validShort = PeerID(str: "0123456789abcdef")
+
+        store.setStablePeerID(PeerID(str: ""), forShortID: validShort)
+        store.setStablePeerID(validShort, forShortID: validShort)
+        store.setStablePeerID(validStable, forShortID: validStable)
+        store.setStablePeerID(validShort, forShortID: validStable)
+        store.setStablePeerID(PeerID(nostr_: String(repeating: "a", count: 64)), forShortID: validShort)
+        #expect(store.stablePeerID(forShortID: validShort) == nil)
+        #expect(store.shortPeerID(forStablePeerID: validStable) == nil)
+
+        store.setStablePeerID(validStable, forShortID: validShort)
+        #expect(store.stablePeerID(forShortID: validShort) == validStable)
+        #expect(store.shortPeerID(forStablePeerID: validStable) == validShort)
     }
 
     @Test @MainActor
