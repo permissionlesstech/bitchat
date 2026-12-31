@@ -685,12 +685,14 @@ extension BLEMeshEngine {
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
-            // Fragments, directed packets, and live types that gossip sync
-            // never stores (voice frames, gateway/bridge carriers) are
-            // excluded: a leaf behind this node has no other way to get them.
+            // Fragments, directed packets, live types that gossip sync never
+            // stores (voice frames, gateway/bridge carriers), and signed
+            // unknown types are excluded: a leaf behind this node has no
+            // other way to get them.
             if packet.type != MessageType.fragment.rawValue,
                packet.type != MessageType.voiceFrame.rawValue,
                packet.type != MessageType.nostrCarrier.rawValue,
+               MessageType(rawValue: packet.type) != nil,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
@@ -819,6 +821,7 @@ extension BLEMeshEngine {
         if dropDuplicatePacketIfNeeded(
             context: context,
             messageID: messageID,
+            packetType: packet.type,
             isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
         ) { return }
         
@@ -928,10 +931,16 @@ extension BLEMeshEngine {
             guard handleLeave(packet, from: senderID) else { return }
 
         case .none:
-            // Drop unrecognized wire types instead of blindly relaying up to
-            // the default 128 KiB payload limit with no authentication.
-            SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
-            return
+            // Other clients allocate types this build does not know. Relay a
+            // packet only when the claimed sender's announce key signed it,
+            // under the normal broadcast relay limits. Unsigned packets and
+            // failed signatures stay dropped so an unauthenticated frame
+            // cannot be amplified up to the 128 KiB unknown-type cap (#1924).
+            let auth = verifyKnownPeerSignature(for: packet, peerID: senderID)
+            guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
+                SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
+                return
+            }
         }
 
         // Per-peer protocol version: originated source routes only use hops
@@ -968,6 +977,7 @@ extension BLEMeshEngine {
     func dropDuplicatePacketIfNeeded(
         context: BLEReceivedPacketContext,
         messageID: String,
+        packetType: UInt8,
         isBroadcast: Bool
     ) -> Bool {
         guard context.shouldDeduplicate, messageDeduplicator.isDuplicate(messageID) else {
@@ -979,7 +989,13 @@ extension BLEMeshEngine {
         }
 
         let connectedCount = peerRegistry.connectedCount
+        // Unknown types are never gossip-synced, so cancelling the scheduled
+        // relay would drop them for a leaf that only reaches this hub.
         if isBroadcast,
+           MessageType(rawValue: packetType) != nil,
+           packetType != MessageType.fragment.rawValue,
+           packetType != MessageType.voiceFrame.rawValue,
+           packetType != MessageType.nostrCarrier.rawValue,
            BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
             if scheduledRelays.cancel(messageID: messageID), context.logsHandlingDetails {
                 SecureLogger.debug(

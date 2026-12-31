@@ -212,6 +212,9 @@ enum BLEFanoutSelector {
             // causes permanent loss for the nodes behind it.
             && packetType != MessageType.voiceFrame.rawValue
             && packetType != MessageType.nostrCarrier.rawValue
+            // Signed unknown types are relayed but never gossip-synced, so a
+            // subsetted hop would drop them for good.
+            && MessageType(rawValue: packetType) != nil
     }
 
     private static func subsetSize(for count: Int) -> Int {

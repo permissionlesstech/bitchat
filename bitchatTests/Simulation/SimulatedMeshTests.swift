@@ -478,6 +478,49 @@ struct SimulatedMeshTests {
     }
 
     @Test
+    func denseGraphUnknownBroadcastDuplicateDoesNotCancelScheduledRelay() {
+        let mesh = SimulatedMesh()
+        let hub = mesh.addNode(nickname: "hub")
+        let alice = mesh.addNode(nickname: "alice")
+        let carol = mesh.addNode(nickname: "carol")
+        _ = mesh.addNode(nickname: "dave")
+        mesh.connect(0, 1)
+        mesh.connect(0, 2)
+        mesh.connect(0, 3)
+
+        mesh.announceAll()
+        mesh.advanceTime(by: 2)
+        #expect(hub.service.getConnectedPeers().count == 3)
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let unknown = BitchatPacket(
+            type: 0x50,
+            senderID: Data(hexString: alice.service.myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: Data("unknown-keep".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        let signedUnknown = alice.service.signPacketForBroadcast(unknown)
+
+        let aliceLinkOnHub = BLEIngressLinkID.central(mesh.linkUUID(from: 1, at: 0))
+        let carolLinkOnHub = BLEIngressLinkID.central(mesh.linkUUID(from: 2, at: 0))
+
+        hub.service._test_ingestFrame(signedUnknown, link: aliceLinkOnHub)
+        mesh.pump()
+        hub.service._test_ingestFrame(signedUnknown, link: carolLinkOnHub)
+        mesh.pump()
+        mesh.advanceTime(by: 2)
+
+        let relayed = mesh.emittedPackets(from: 0).filter {
+            $0.type == 0x50 && $0.payload == signedUnknown.payload
+        }
+        #expect(relayed.count == 1)
+        _ = carol
+    }
+
+    @Test
     func fragmentedTrainOnAnUnboundLinkIsJudgedByItsOwnSenderEvenWhenItNamesAnAskedPeer() async throws {
         // Same two-hop mesh, but the fragments arrive on an unbound link that
         // never announced, claiming Bob (whom Carol asked) as outer senderID
