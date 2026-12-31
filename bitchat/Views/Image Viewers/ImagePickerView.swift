@@ -8,6 +8,7 @@
 
 #if os(iOS)
 
+import BitLogger
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -67,10 +68,133 @@ struct ImagePickerView: UIViewControllerRepresentable {
     }
 }
 
-/// Modern out-of-process photo library picker (`PHPickerViewController`),
-/// adapting cleanly to native sheet presentation on both iPhone and iPad.
-struct PhotoLibraryPickerView: UIViewControllerRepresentable {
+/// Photo library picker that stays open until the picked photo is loaded.
+///
+/// The system picker reports a pick at once, but the photo itself can still
+/// have to come from iCloud. Until then this view shows that it loads, and it
+/// says so when the photo cannot be loaded.
+struct PhotoLibraryPickerView: View {
+    /// Gets the photo, or nil when the user cancelled.
     let completion: @MainActor (UIImage?) -> Void
+
+    @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
+    @ThemedPalette private var palette
+    @State private var loader = PickedPhotoLoader()
+    /// The system picker takes one pick, so another try needs a new picker.
+    @State private var attempt = 0
+
+    var body: some View {
+        SystemPhotoPicker(onPick: load)
+            .id(attempt)
+            .ignoresSafeArea()
+            .accessibilityHidden(loader.phase != .picking)
+            .overlay {
+                if loader.phase != .picking {
+                    status
+                        // A photo that is on the device loads before this shows.
+                        .transition(.opacity.animation(.easeIn(duration: 0.2).delay(0.3)))
+                }
+            }
+            .interactiveDismissDisabled(loader.phase == .loading)
+            .onDisappear { loader.cancel() }
+    }
+
+    private var status: some View {
+        VStack(spacing: 20) {
+            if loader.phase == .loading {
+                ProgressView()
+                    .controlSize(.large)
+            } else {
+                Label(
+                    String(localized: "media.image.accessibility.unavailable"),
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .bitchatFont(size: 15, weight: .semibold)
+                .foregroundColor(palette.alertRed)
+
+                Button(String(localized: "content.accessibility.choose_photo")) {
+                    loader.cancel()
+                    attempt += 1
+                }
+                .bitchatFont(size: 15, weight: .semibold)
+                .foregroundColor(palette.accent)
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                loader.cancel()
+                completion(nil)
+            }
+            .bitchatFont(size: 15)
+            .foregroundColor(palette.secondary)
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemedRootBackground())
+    }
+
+    private func load(_ provider: NSItemProvider?) {
+        guard let provider else {
+            completion(nil)
+            return
+        }
+        let chrome = appChromeModel
+        loader.load(from: provider, panicToken: { chrome?.panicResetToken }, onLoaded: completion)
+    }
+}
+
+/// Loads the picked photo. After `cancel()` or a newer `load`, the result of
+/// an older load is dropped.
+@Observable
+@MainActor
+final class PickedPhotoLoader {
+    enum Phase {
+        case picking
+        case loading
+        case failed
+    }
+
+    private(set) var phase = Phase.picking
+    @ObservationIgnored private var generation: UInt = 0
+    @ObservationIgnored private var progress: Progress?
+
+    /// `panicToken` changes on a panic wipe. The sheet stays on screen for a
+    /// moment after a wipe, and a photo that loads in that time must not go out.
+    func load(
+        from provider: NSItemProvider,
+        panicToken: @escaping @MainActor () -> UInt?,
+        onLoaded: @escaping @MainActor (UIImage) -> Void
+    ) {
+        cancel()
+        phase = .loading
+        let current = generation
+        let tokenAtPick = panicToken()
+        progress = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, error in
+            let image = data.flatMap(UIImage.init(data:))
+            let reason = error?.localizedDescription ?? "not an image"
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == current, panicToken() == tokenAtPick else { return }
+                self.progress = nil
+                if let image {
+                    onLoaded(image)
+                } else {
+                    SecureLogger.warning("Picked photo did not load: \(reason)", category: .media)
+                    self.phase = .failed
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        generation &+= 1
+        progress?.cancel()
+        progress = nil
+        phase = .picking
+    }
+}
+
+/// Out-of-process system picker (`PHPickerViewController`). Reports the picked
+/// item, or nil when the user cancelled.
+private struct SystemPhotoPicker: UIViewControllerRepresentable {
+    let onPick: @MainActor (NSItemProvider?) -> Void
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var configuration = PHPickerConfiguration()
@@ -86,37 +210,19 @@ struct PhotoLibraryPickerView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(completion: completion)
+        Coordinator(onPick: onPick)
     }
 
     @MainActor
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        private let completion: @MainActor (UIImage?) -> Void
-        private var didFinish = false
+        private let onPick: @MainActor (NSItemProvider?) -> Void
 
-        init(completion: @escaping @MainActor (UIImage?) -> Void) {
-            self.completion = completion
-        }
-
-        private func finish(with image: UIImage?) {
-            guard !didFinish else { return }
-            didFinish = true
-            completion(image)
+        init(onPick: @escaping @MainActor (NSItemProvider?) -> Void) {
+            self.onPick = onPick
         }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            guard let provider = results.first?.itemProvider,
-                  provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else {
-                finish(with: nil)
-                return
-            }
-
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
-                Task { @MainActor [weak self] in
-                    let image = data.flatMap(UIImage.init(data:))
-                    self?.finish(with: image)
-                }
-            }
+            onPick(results.first?.itemProvider)
         }
     }
 }
