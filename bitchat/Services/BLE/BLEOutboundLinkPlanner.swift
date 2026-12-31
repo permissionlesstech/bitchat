@@ -60,7 +60,7 @@ enum BLEOutboundLinkPlanner {
             var minLimit: Int?
             updateMinimumLimit(&minLimit, ids: peripheralIDs, limits: peripheralWriteLimits, selected: selectedLinks.peripheralIDs)
             updateMinimumLimit(&minLimit, ids: centralIDs, limits: centralNotifyLimits, selected: selectedLinks.centralIDs)
-            if let minLimit, dataCount > minLimit {
+            if let minLimit, dataCount > BLEOutboundPacketPolicy.frameLimit(forLinkLimit: minLimit) {
                 return BLEOutboundLinkPlan(
                     directedPeerHint: directedPeerHint,
                     fragmentChunkSize: BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: minLimit),
