@@ -38,7 +38,18 @@ extension ChatViewModel {
     @MainActor
     @discardableResult
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool {
-        conversations.append(message, to: .directPeer(peerID))
+        let inserted = conversations.append(message, to: .directPeer(peerID))
+        if inserted,
+           ChessWireMessage.isChessWireMessage(message.content),
+           message.senderPeerID != meshService.myPeerID {
+            dispatchChessPacket(
+                message.content,
+                messageID: message.id,
+                peerID: peerID,
+                senderName: message.sender
+            )
+        }
+        return inserted
     }
 
     /// Replace-or-append a private message by ID (media progress, mirrored
@@ -46,6 +57,43 @@ extension ChatViewModel {
     @MainActor
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
         conversations.upsertByID(message, in: .directPeer(peerID))
+        if ChessWireMessage.isChessWireMessage(message.content),
+           message.senderPeerID != meshService.myPeerID {
+            dispatchChessPacket(
+                message.content,
+                messageID: message.id,
+                peerID: peerID,
+                senderName: message.sender
+            )
+        }
+    }
+
+    @MainActor
+    func dispatchChessPacket(_ content: String, messageID: String, peerID: PeerID, senderName: String) {
+        if isInitialPrivateHistoryRestorePending {
+            pendingChessDispatch.append((content, messageID, peerID, senderName))
+            return
+        }
+        ChessSessionManager.shared.handleIncomingMessage(
+            content,
+            messageID: messageID,
+            fromPeer: peerID.id,
+            senderName: senderName
+        )
+    }
+
+    @MainActor
+    func flushPendingChessDispatch() {
+        let pending = pendingChessDispatch
+        pendingChessDispatch.removeAll()
+        for packet in pending {
+            ChessSessionManager.shared.handleIncomingMessage(
+                packet.content,
+                messageID: packet.messageID,
+                fromPeer: packet.peerID.id,
+                senderName: packet.senderName
+            )
+        }
     }
 
     @MainActor
@@ -428,6 +476,7 @@ extension ChatViewModel {
                 || encryptedHistoryStore.timer(for: oldPeerID) != .off else { return }
         encryptedHistoryStore.migrateTimer(from: oldPeerID, to: newPeerID)
         conversations.migrateConversation(from: .directPeer(oldPeerID), to: .directPeer(newPeerID))
+        ChessSessionManager.shared.migratePeerKey(from: oldPeerID.id, to: newPeerID.id)
         pruneExpiredPrivateMessages(for: newPeerID)
         scheduleNextExpirationSweep()
     }

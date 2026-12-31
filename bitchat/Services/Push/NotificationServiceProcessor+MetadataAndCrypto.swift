@@ -193,7 +193,9 @@ extension NotificationServiceProcessor {
             )
         }
         let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.hasPrefix("verify:") {
+        if trimmed.isEmpty
+            || trimmed.hasPrefix("verify:")
+            || (trimmed.hasPrefix("[BCCHESS:v1]") && !Self.isChessChallengeContent(trimmed)) {
             return DecryptedPushDM(
                 recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
@@ -206,7 +208,7 @@ extension NotificationServiceProcessor {
             )
         }
 
-        let preview = sanitizePreviewText(trimmed)
+        let preview = Self.isChessChallengeContent(trimmed) ? "Chess" : sanitizePreviewText(trimmed)
         return DecryptedPushDM(
             recipientPubkeyHex: ownPubHex,
             senderPubkeyHex: senderHex,
@@ -549,11 +551,13 @@ extension NotificationServiceProcessor {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty
                     || isFavoriteControlContent(trimmed)
-                    || trimmed.hasPrefix("verify:") {
+                    || trimmed.hasPrefix("verify:")
+                    || (trimmed.hasPrefix("[BCCHESS:v1]") && !Self.isChessChallengeContent(trimmed)) {
                     return (nil, nil, decoded.messageID, false, true)
                 }
                 let handoffContent = text.utf8.count <= maxPlaintextBytes ? text : nil
-                return (handoffContent, sanitizePreviewText(trimmed), decoded.messageID, false, false)
+                let preview = Self.isChessChallengeContent(trimmed) ? "Chess" : sanitizePreviewText(trimmed)
+                return (handoffContent, preview, decoded.messageID, false, false)
             }
             return (nil, nil, decoded.messageID, false, false)
         case 0x06:
@@ -569,6 +573,19 @@ extension NotificationServiceProcessor {
     /// not a favorite update. Only a colon can introduce a control payload.
     static func isFavoriteControlContent(_ trimmed: String) -> Bool {
         EmbeddedBitChatCodec.isFavoriteControlContent(trimmed)
+    }
+
+    /// NSE only compiles this file, so invite detection cannot call ChessWireMessage.
+    /// Parse the top-level `t` field so whitespace around the colon still counts.
+    static func isChessChallengeContent(_ trimmed: String) -> Bool {
+        guard trimmed.hasPrefix("[BCCHESS:v1]") else { return false }
+        let json = String(trimmed.dropFirst("[BCCHESS:v1]".count))
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let kind = object["t"] as? String else {
+            return false
+        }
+        return kind == "invite" || kind == "rematch"
     }
 
     static func decompressEmbeddedPayload(_ payload: Data.SubSequence, version: UInt8) -> Data? {

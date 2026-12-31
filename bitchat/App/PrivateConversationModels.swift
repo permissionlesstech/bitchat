@@ -302,6 +302,14 @@ final class PrivateConversationModel {
         return ok
     }
 
+    var localNickname: String {
+        chatViewModel.nickname
+    }
+
+    func sendPrivateMessage(_ content: String, to peerID: PeerID) {
+        chatViewModel.sendPrivateMessage(content, to: peerID)
+    }
+
     func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
         chatViewModel.groupCoordinator.sendCrewLocationBeacon(beacon, to: groupPeerID)
     }
@@ -370,6 +378,7 @@ final class PrivateConversationModel {
         } ?? false
         let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
         if didIdentityChange {
+            ChessSessionManager.shared.resetAllData()
             chatViewModel.commandProcessor.invalidateInFlightPays()
             chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()

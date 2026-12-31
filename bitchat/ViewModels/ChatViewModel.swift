@@ -527,6 +527,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
     @ObservationIgnored var isRestoringPersistedHistory = false
+    @ObservationIgnored var pendingChessDispatch: [(content: String, messageID: String, peerID: PeerID, senderName: String)] = []
     /// Observed, because the identity store waits for the first restore to
     /// end, and a read that was cancelled ends it without any other change.
     var isInitialPrivateHistoryRestorePending = false
@@ -865,6 +866,14 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         self.messageRouter.shouldPersistOutboxForPeer = { [weak self] peerID in
             guard let self else { return false }
             return !self.isRAMOnlyConversation(for: peerID)
+        }
+        ChessSessionManager.shared.peerAllowsPersistedHistory = { [weak self] peerKey in
+            guard let self else { return false }
+            return !self.isRAMOnlyConversation(for: PeerID(str: peerKey))
+        }
+        ChessSessionManager.shared.dropUnpersistedCorrectionJournalRows()
+        ChessSessionManager.shared.onSendWireMessage = { [weak self] payload, targetPeerKey in
+            self?.sendPrivateMessage(payload, to: PeerID(str: targetPeerKey))
         }
         self.groupOutboxStore?.isRAMOnlyGroup = { [weak self] groupID in
             guard let self else { return true }

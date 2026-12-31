@@ -155,6 +155,10 @@ final class MessageReactionSummaryCache {
 
         var reactionEntries: [(parsed: ParsedReaction, message: BitchatMessage)] = []
         for message in messages where message.sender != "system" {
+            if ChessWireMessage.isChessWireMessage(message.content) {
+                consumedControlMessageIDs.insert(message.id)
+                continue
+            }
             if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
                 reactionEntries.append((parsed, message))
             }
@@ -202,6 +206,10 @@ final class MessageReactionSummaryCache {
         isCurrentUser: (BitchatMessage) -> Bool
     ) -> Bool {
         guard message.sender != "system" else { return false }
+        if ChessWireMessage.isChessWireMessage(message.content) {
+            consumedControlMessageIDs.insert(message.id)
+            return false
+        }
         if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
             if !hasIndexedTargets {
                 return true

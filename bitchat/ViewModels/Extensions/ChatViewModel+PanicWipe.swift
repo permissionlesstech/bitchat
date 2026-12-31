@@ -90,6 +90,7 @@ extension ChatViewModel {
         // state. These services cancel their subscriptions and delayed tasks,
         // so old callbacks cannot reconnect during the transaction.
         panicNetworkLifecycle.stop()
+        ChessSessionManager.shared.resetAllData()
 
         // Establish both independent durable intents before erasing anything.
         // `wipeMedia` will still attempt deletion if neither write succeeds.

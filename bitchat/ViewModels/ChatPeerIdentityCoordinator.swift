@@ -123,10 +123,51 @@ extension ChatViewModel: ChatPeerIdentityContext {
         let aliasReads = scopedReadReceipts.lazy
             .filter { $0.threadID == aliasThreadID }
             .map(\.messageID)
-        return privateChatManager.consolidateMessages(
+        let consolidated = privateChatManager.consolidateMessages(
             for: peerID,
             persistedReadReceipts: sentReadReceipts.union(aliasReads)
         )
+        // Consolidation moves the store directly and can remove the source
+        // chat, so migratePrivateChat's later guard would skip chess.
+        migrateChessPeerKeys(into: peerID)
+        return consolidated
+    }
+
+    /// Folds chess sessions onto the same aliases `consolidateMessages` joins.
+    private func migrateChessPeerKeys(into peerID: PeerID) {
+        var sourcePeerIDs: [PeerID] = []
+        if let noiseKey = peerID.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let unprefixedPeerID = PeerID(hexData: noiseKey)
+            if unprefixedPeerID != peerID {
+                sourcePeerIDs.append(unprefixedPeerID)
+            }
+            let shortPeerID = unprefixedPeerID.toShort()
+            if shortPeerID != peerID, !sourcePeerIDs.contains(shortPeerID) {
+                sourcePeerIDs.append(shortPeerID)
+            }
+        } else if peerID.isShort {
+            if let peer = unifiedPeerService.getPeer(by: peerID),
+               peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
+                if noiseKeyHex != peerID {
+                    sourcePeerIDs.append(noiseKeyHex)
+                }
+            } else if let stablePeerID = privateChatManager.resolveStablePeerID?(peerID),
+                      stablePeerID.isNoiseKeyHex,
+                      stablePeerID != peerID {
+                sourcePeerIDs.append(stablePeerID)
+            }
+        }
+        if let nostrPeerID = peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+           nostrPeerID.isGeoDM,
+           nostrPeerID != peerID,
+           !sourcePeerIDs.contains(nostrPeerID) {
+            sourcePeerIDs.append(nostrPeerID)
+        }
+        for sourcePeerID in sourcePeerIDs {
+            ChessSessionManager.shared.migratePeerKey(from: sourcePeerID.id, to: peerID.id)
+        }
     }
 
     func beginPrivateChatSession(with peerID: PeerID) {

@@ -54,6 +54,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        ChessSessionManager.shared.clearPersistedCorrectionJournal()
         if isStealthMode {
             (meshService as? MeshGroupMessaging)?.discardPendingNostrRouteExchanges()
             privateConversationCoordinator.resetNostrRouteExchangesForStealth(
@@ -113,6 +114,7 @@ extension ChatViewModel {
             if hadDeferredSave {
                 self.persistPrivateHistoryImmediately()
             }
+            self.flushPendingChessDispatch()
         }
     }
 
@@ -125,6 +127,7 @@ extension ChatViewModel {
         if let snapshot {
             applyRestoredPrivateHistory(snapshot, scheduleFollowUpSave: false)
         }
+        flushPendingChessDispatch()
     }
 
     /// Waits for initial cold-launch async stores (processed Nostr event dedup,
@@ -229,6 +232,17 @@ extension ChatViewModel {
             guard !retained.isEmpty else { continue }
             let convID = ConversationID.directPeer(peerID)
             conversations.mergeRestoredPrivateMessages(retained, into: convID)
+            let chessPackets = retained.compactMap { message -> (raw: String, messageID: String, peerKey: String, senderName: String, isLocal: Bool)? in
+                guard ChessWireMessage.isChessWireMessage(message.content) else { return nil }
+                return (
+                    raw: message.content,
+                    messageID: message.id,
+                    peerKey: peerID.id,
+                    senderName: message.sender,
+                    isLocal: message.senderPeerID == meshService.myPeerID
+                )
+            }
+            ChessSessionManager.shared.restoreHistoricalPackets(chessPackets)
             if unreadSet.contains(rawPeerID) {
                 restoredUnreadPeers.insert(peerID)
                 if let firstUnreadID = snapshot.firstUnreadMessageIDByPeerID[rawPeerID] {
