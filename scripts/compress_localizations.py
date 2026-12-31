@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compress non-plural entries of Localizable.xcstrings into a raw-deflate blob.
 
-Keeps Localizable.xcstrings as the single source of truth while avoiding 30
-uncompressed binary-plist .lproj/Localizable.strings files (~1.48 MB) inside
+Keeps Localizable.xcstrings as the single source of truth while avoiding 61
+uncompressed binary-plist .lproj/Localizable.strings files (~3.5+ MB) inside
 the app bundle. Plural/substitution keys stay in LocalizablePlurals.xcstrings
 so Apple's native CLDR .stringsdict engine handles pluralization for all
 supported locales (~21 KB total).
@@ -36,8 +36,8 @@ def build_compressed_blob(catalog: dict) -> bytes:
       [4B magic "BL10"][4B BE index_len][index JSON][keys.zlib][loc0.zlib]...
 
     Cold launch only decompresses & JSON-decodes `keys` + the active locale
-    (and `en` fallback if different) — ~55 KB instead of ~1.20 MB across all
-    30 locales.
+    (and `en` fallback if different) — ~55–85 KB instead of ~3.13 MB across all
+    61 locales.
     """
     strings = catalog.get("strings", {})
     plain_keys = sorted(
