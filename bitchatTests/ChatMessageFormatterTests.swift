@@ -180,6 +180,30 @@ struct ChatMessageFormatterTests {
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
+    /// A dash typed after a Cashu token belongs to the sender's text, not to
+    /// the chip, so it stays visible.
+    @Test func dashTypedAfterACashuTokenStaysInTheText() throws {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let token = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [CashuProof(
+                id: "00ad268c4d1f5826",
+                amount: 8,
+                secret: "secret",
+                C: "02" + String(repeating: "ab", count: 32)
+            )]
+        ))
+        let message = BitchatMessage(sender: "alice", content: "pay \(token)- thanks", timestamp: Date(), isRelay: false)
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        #expect(String(body.characters) == "pay  - thanks")
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        #expect(String(text.characters).contains("pay  - thanks"))
+    }
+
     /// The payment chip stands in for a Cashu token, so no part of the token
     /// may stay in the text. A token ending in `-` used to leave the `-`.
     @Test func cashuTokenEndingInDashLeavesNothingInTheText() {
