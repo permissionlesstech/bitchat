@@ -693,6 +693,15 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
 
 // MARK: - LoRaBridgeService
 
+struct LoRaAirtimeBudgetSnapshot: Equatable, Sendable {
+    let usedFrames: Int
+    let maxFrames: Int
+
+    var utilizationFraction: Double {
+        min(1.0, Double(usedFrames) / Double(max(1, maxFrames)))
+    }
+}
+
 @Observable
 @MainActor
 final class LoRaBridgeService {
@@ -749,21 +758,27 @@ final class LoRaBridgeService {
             && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
     }
 
-    /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
-    /// during SwiftUI view updates without mutating observed state.
-    var airtimeUtilizationFraction: Double {
+    /// Read the clock once for both the label and progress bar. Never publish during a view read.
+    var airtimeBudgetSnapshot: LoRaAirtimeBudgetSnapshot {
         _ = recentFramesInLastMinute
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         let activeCount = sentFrameTimestamps.reduce(into: 0) { count, timestamp in
             if timestamp >= cutoff { count += 1 }
         }
-        let cap = max(1, regionPreset.maxFramesPerMinute)
-        return min(1.0, Double(activeCount) / Double(cap))
+        return LoRaAirtimeBudgetSnapshot(
+            usedFrames: activeCount,
+            maxFrames: regionPreset.maxFramesPerMinute
+        )
+    }
+
+    /// Wall-clock changes must not reset the rolling frame budget.
+    nonisolated private static func monotonicNow() -> Date {
+        Date(timeIntervalSinceReferenceDate: TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000)
     }
 
     init(
         backend: (any LoRaRadioBackend)? = nil,
-        now: @escaping () -> Date = Date.init,
+        now: @escaping () -> Date = LoRaBridgeService.monotonicNow,
         userDefaults: UserDefaults = .standard
     ) {
         self.backend = backend ?? LiveCoreBluetoothLoRaBackend()
@@ -794,15 +809,18 @@ final class LoRaBridgeService {
 
     func setEnabled(_ enabled: Bool) {
         let effective = enabled && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+        let storedEnabled = TriBandRadioSettings.storedLoRaBridgeEnabled(in: userDefaults)
+        guard isEnabled != effective || storedEnabled != enabled else { return }
         TriBandRadioSettings.setLoRaBridgeEnabled(enabled, in: userDefaults)
         if isEnabled != effective {
             isEnabled = effective
         }
         if !effective {
+            // Keep sent timestamps so toggling the bridge cannot reset the frame budget.
             disconnectRadio()
             clearQueues()
         } else {
-            pruneAirtimeWindow()
+            drainOutboundQueue()
         }
         onAvailabilityChanged?(shouldAdvertiseCapability)
     }
@@ -817,12 +835,14 @@ final class LoRaBridgeService {
             clearQueues()
         } else if !isEnabled {
             isEnabled = true
-            pruneAirtimeWindow()
+            drainOutboundQueue()
         }
         onAvailabilityChanged?(shouldAdvertiseCapability)
     }
 
     func setRegionPreset(_ preset: LoRaRegionPreset) {
+        let storedPreset = TriBandRadioSettings.loraRegionPreset(in: userDefaults)
+        guard regionPreset != preset || storedPreset != preset else { return }
         TriBandRadioSettings.setLoRaRegionPreset(preset, in: userDefaults)
         if regionPreset != preset {
             regionPreset = preset
@@ -905,22 +925,19 @@ final class LoRaBridgeService {
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
             return lhs.enqueuedAt < rhs.enqueuedAt
         }
-        pendingOutboundCount = outboundQueue.count
         drainOutboundQueue()
         return true
     }
 
     /// Transmits queued LoRa chunks up to the rolling 60-second airtime cap.
     func drainOutboundQueue() {
-        guard isEnabled,
-              let device = connectionState.connectedDevice else {
-            return
-        }
-
+        guard isEnabled else { return }
         pruneAirtimeWindow()
         let limit = regionPreset.maxFramesPerMinute
+        var completedPackets = 0
 
-        while !outboundQueue.isEmpty && sentFrameTimestamps.count < limit {
+        while let device = connectionState.connectedDevice,
+              !outboundQueue.isEmpty, sentFrameTimestamps.count < limit {
             var head = outboundQueue[0]
             guard let chunk = head.remainingChunks.first,
                   let encodedChunk = chunk.encode() else {
@@ -940,22 +957,27 @@ final class LoRaBridgeService {
             guard sent else { break }
 
             sentFrameTimestamps.append(now())
-            recentFramesInLastMinute = sentFrameTimestamps.count
             head.remainingChunks.removeFirst()
 
             if head.remainingChunks.isEmpty {
                 outboundQueue.removeFirst()
-                packetsBridgedOutbound += 1
+                completedPackets += 1
             } else {
                 outboundQueue[0] = head
             }
         }
 
-        pendingOutboundCount = outboundQueue.count
-
-        if !outboundQueue.isEmpty {
-            scheduleNextDrain()
+        if recentFramesInLastMinute != sentFrameTimestamps.count {
+            recentFramesInLastMinute = sentFrameTimestamps.count
         }
+        if completedPackets > 0 {
+            packetsBridgedOutbound += completedPackets
+        }
+        if pendingOutboundCount != outboundQueue.count {
+            pendingOutboundCount = outboundQueue.count
+        }
+
+        scheduleNextDrain()
     }
 
     // MARK: - Inbound Bridge (LoRa -> Local BLE Mesh)
@@ -1000,6 +1022,7 @@ final class LoRaBridgeService {
     /// replaced local identity without altering the user's radio preference.
     func resetForIdentityChange() {
         clearQueues()
+        if isEnabled { scheduleNextDrain() }
         seenPacketIDs.removeAll(keepingCapacity: false)
         seenPacketIDSet.removeAll(keepingCapacity: false)
         packetsBridgedOutbound = 0
@@ -1094,9 +1117,13 @@ final class LoRaBridgeService {
     private func scheduleNextDrain() {
         let delay: TimeInterval
         if let oldest = sentFrameTimestamps.first {
-            delay = max(1.0, Limits.airtimeWindowSeconds - now().timeIntervalSince(oldest) + 0.1)
-        } else {
+            // Refresh the meter when the oldest frame expires, even with an empty queue.
+            let elapsed = max(0, now().timeIntervalSince(oldest))
+            delay = max(0, Limits.airtimeWindowSeconds - elapsed) + 0.1
+        } else if connectionState.isConnected && !outboundQueue.isEmpty {
             delay = 5.0
+        } else {
+            return
         }
 
         if let scheduleDrain {
@@ -1118,7 +1145,9 @@ final class LoRaBridgeService {
         drainTask?.cancel()
         drainTask = nil
         outboundQueue.removeAll()
-        pendingOutboundCount = 0
+        if pendingOutboundCount != 0 {
+            pendingOutboundCount = 0
+        }
         reassembler.reset()
     }
 }
