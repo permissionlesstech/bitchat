@@ -36,9 +36,9 @@ struct BLECarrierRelayGateTests {
     }
 
     /// `#expect` cannot call a mutating method, so each check uses this.
-    private static func accepts(_ payload: Data, now: Date = Date()) -> Bool {
+    private static func accepts(_ payload: Data, date: Date = Date()) -> Bool {
         var gate = BLECarrierRelayGate()
-        return gate.accepts(payload, now: now)
+        return gate.accepts(payload, date: date)
     }
 
     @Test(arguments: [NostrProtocol.EventKind.ephemeralEvent.rawValue, NostrProtocol.EventKind.geohashPresence.rawValue])
@@ -74,7 +74,7 @@ struct BLECarrierRelayGateTests {
         #expect(!Self.accepts(Data("junk".utf8)))
         #expect(!Self.accepts(wrongCell))
         #expect(!Self.accepts(wrongTag))
-        #expect(!Self.accepts(valid, now: later))
+        #expect(!Self.accepts(valid, date: later))
         #expect(!Self.accepts(forged))
     }
 
@@ -84,15 +84,33 @@ struct BLECarrierRelayGateTests {
         forged.sig = String(repeating: "0", count: 128)
         let junk = try Self.payload(forged)
         let valid = try Self.payload(Self.event())
-        let start = Date()
+        let start = ContinuousClock.now
 
         for _ in 0..<Int(BLECarrierRelayGate.verificationsPerMinute) {
             _ = gate.accepts(junk, now: start)
         }
         let whenEmpty = gate.accepts(valid, now: start)
-        let afterRefill = gate.accepts(valid, now: start.addingTimeInterval(1))
+        let afterRefill = gate.accepts(valid, now: start.advanced(by: .seconds(1)))
 
         #expect(!whenEmpty)
         #expect(afterRefill)
+    }
+
+    @Test func wallClockStepDoesNotRefillSignatureChecks() throws {
+        var gate = BLECarrierRelayGate()
+        var forged = try Self.event()
+        forged.sig = String(repeating: "0", count: 128)
+        let junk = try Self.payload(forged)
+        let valid = try Self.payload(Self.event())
+        let start = ContinuousClock.now
+        let date = Date()
+
+        for _ in 0..<Int(BLECarrierRelayGate.verificationsPerMinute) {
+            _ = gate.accepts(junk, date: date, now: start)
+        }
+        // The wall clock jumps 2 minutes ahead; no time passes on the budget's clock.
+        let afterStep = gate.accepts(valid, date: date.addingTimeInterval(120), now: start)
+
+        #expect(!afterStep)
     }
 }
