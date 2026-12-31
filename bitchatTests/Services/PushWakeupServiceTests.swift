@@ -1494,6 +1494,21 @@ struct PushWakeupServiceTests {
         #expect(syncedPayloads.value.count == countBeforeStealth)
     }
 
+    private static func panicTorSession(
+        _ activation: NetworkActivationService,
+        finished: MutableFlag
+    ) -> @Sendable (@escaping @Sendable () async -> Void) async -> Void {
+        { work in
+            await PushWakeupService.Dependencies.runWithPanicTorSession(
+                beginHold: { await activation.beginTemporaryTorForPanicRevocation() },
+                endHold: { await activation.endTemporaryTorForPanicRevocation($0) },
+                work: work
+            )
+            // Signal only after the hold has been refused or released.
+            finished.value = true
+        }
+    }
+
     @Test @MainActor func panicWipeWithoutLocationPermissionBootstrapsTorForUnregisterAndShutsDownAfter() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-panic-noloc-\(UUID().uuidString)"
@@ -1533,7 +1548,7 @@ struct PushWakeupServiceTests {
         let activeIdentity = MutableBox<NostrIdentity?>(identity)
         let requestBox = RequestRecorder()
         let unregisterSentOverReadyTor = MutableFlag(false)
-        let unregisterArrived = AsyncGate()
+        let sessionFinished = MutableFlag(false)
 
         let service = PushWakeupService(
             keychain: keychain,
@@ -1559,21 +1574,7 @@ struct PushWakeupServiceTests {
                         }
                     )
                 },
-                withPanicTorSession: { work in
-                    await PushWakeupService.Dependencies.runWithPanicTorSession(
-                        beginHold: {
-                            await MainActor.run {
-                                networkActivation.beginTemporaryTorForPanicRevocation()
-                            }
-                        },
-                        endHold: { holdID in
-                            await MainActor.run {
-                                networkActivation.endTemporaryTorForPanicRevocation(holdID)
-                            }
-                        },
-                        work: work
-                    )
-                },
+                withPanicTorSession: Self.panicTorSession(networkActivation, finished: sessionFinished),
                 isStealthMode: { false },
                 performRequest: { req in
                     requestBox.record(req)
@@ -1584,7 +1585,6 @@ struct PushWakeupServiceTests {
                     let torWasReady = await MainActor.run { torManager.isReady }
                     unregisterSentOverReadyTor.value = torWasReady
                     requestBox.record(req)
-                    await unregisterArrived.open()
                     return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
                 },
                 currentNostrIdentity: { activeIdentity.value },
@@ -1619,7 +1619,7 @@ struct PushWakeupServiceTests {
 
         service.dispatchPanicRevocation(plan)
 
-        await unregisterArrived.wait()
+        try #require(await TestHelpers.waitUntil { sessionFinished.value })
         #expect(unregisterSentOverReadyTor.value)
         #expect(artiState.snapshot().startCalls > torStartsBeforeDispatch)
         #expect(!networkActivation.activationAllowed)
@@ -1670,7 +1670,7 @@ struct PushWakeupServiceTests {
         let keychain = PreviewKeychainManager()
         let defaultsBox = MutableBox(defaults)
         let requestBox = RequestRecorder()
-        let sessionAttempted = AsyncGate()
+        let sessionFinished = MutableFlag(false)
         let awaitTorReadyCalled = MutableFlag(false)
 
         let service = PushWakeupService(
@@ -1694,23 +1694,7 @@ struct PushWakeupServiceTests {
                         }
                     )
                 },
-                withPanicTorSession: { work in
-                    await PushWakeupService.Dependencies.runWithPanicTorSession(
-                        beginHold: {
-                            let holdID = await MainActor.run {
-                                networkActivation.beginTemporaryTorForPanicRevocation()
-                            }
-                            await sessionAttempted.open()
-                            return holdID
-                        },
-                        endHold: { holdID in
-                            await MainActor.run {
-                                networkActivation.endTemporaryTorForPanicRevocation(holdID)
-                            }
-                        },
-                        work: work
-                    )
-                },
+                withPanicTorSession: Self.panicTorSession(networkActivation, finished: sessionFinished),
                 isStealthMode: { false },
                 performRequest: { req in
                     requestBox.record(req)
@@ -1742,8 +1726,7 @@ struct PushWakeupServiceTests {
         let startsBeforeDispatch = artiState.snapshot().startCalls
 
         service.dispatchPanicRevocation(plan)
-        await sessionAttempted.wait()
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try #require(await TestHelpers.waitUntil { sessionFinished.value })
 
         #expect(!awaitTorReadyCalled.value)
         #expect(artiState.snapshot().startCalls == startsBeforeDispatch)

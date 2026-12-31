@@ -567,6 +567,46 @@ final class GeoRelayDirectoryTests: XCTestCase {
         XCTAssertFalse(directory.debugHasRetryTask)
     }
 
+    func test_prefetchIfNeeded_cancelsWithoutRetryWhenActivationClosesDuringTorWait() async {
+        for ready in [true, false] {
+            let allowed = OSAllocatedUnfairLock(initialState: true)
+            let harness = makeHarness(
+                awaitTorReady: {
+                    allowed.withLock { $0 = false }
+                    return ready
+                },
+                isNetworkActivationAllowed: { allowed.withLock { $0 } }
+            )
+            let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+            directory.prefetchIfNeeded(force: true)
+            let finished = await waitUntil { !directory.debugIsFetching }
+            XCTAssertTrue(finished)
+            XCTAssertFalse(allowed.withLock { $0 }, "Expected a Tor readiness wait")
+            let requests = await harness.fetcher.recordedRequestCount()
+            XCTAssertEqual(requests, 0)
+            XCTAssertEqual(directory.debugRetryAttempt, 0)
+            XCTAssertFalse(directory.debugHasRetryTask)
+        }
+    }
+
+    func test_prefetchIfNeeded_retriesWhenTorIsNotReadyAndActivationRemainsAllowed() async {
+        let ready = OSAllocatedUnfairLock(initialState: false)
+        let harness = makeHarness(
+            awaitTorReady: { ready.withLock { $0 } },
+            retrySleepObserver: { ready.withLock { $0 = true } }
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        directory.prefetchIfNeeded(force: true)
+        let refreshed = await waitUntil { !directory.entries.isEmpty }
+        XCTAssertTrue(refreshed)
+        let delays = await harness.retryRecorder.recordedDelays()
+        let requests = await harness.fetcher.recordedRequestCount()
+        XCTAssertEqual(delays, [harness.dependencies.retryInitialSeconds])
+        XCTAssertEqual(requests, 1)
+    }
+
     func test_resetForPanic_clearsCachedGeohashLookups() {
         let harness = makeHarness(
             bundleCSV: """
