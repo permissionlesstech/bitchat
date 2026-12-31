@@ -1,0 +1,68 @@
+name: libsecp256k1 Provenance
+
+# The repo vendors the C sources of libsecp256k1. swift-tests.yml checks them
+# against the hash manifest scripts/secp256k1.sha256. That check passes when a
+# pull request changes a C file and the manifest together.
+# This workflow adds one rule: a pull request from another repository (a fork)
+# must not change the vendored files or the manifest. A maintainer updates
+# them from upstream. See docs/SECP256K1-PROVENANCE.md.
+
+on:
+  pull_request:
+    paths:
+      - "localPackages/BitSecp256k1/Sources/CLibSecp256k1/**"
+      - "scripts/secp256k1.sha256"
+      - ".github/workflows/secp256k1-provenance.yml"
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  reject-fork-changes:
+    name: Fork pull requests must not change vendored libsecp256k1
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check changed files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MERGE_GROUP_BASE_SHA" ]; then
+            base="$MERGE_GROUP_BASE_SHA"
+          else
+            base="origin/$BASE_REF"
+          fi
+          # --no-renames: git also lists the old path of a moved file.
+          changed=$(git diff --name-only --no-renames "$base"...HEAD)
+          echo "Changed files:"
+          echo "$changed"
+
+          # A here-string, not "echo | grep -q". The pipe form reports "no match"
+          # for a long list: grep stops at the first match, echo fails, and
+          # pipefail turns that into a failure.
+          if ! grep -Eq '^(localPackages/BitSecp256k1/Sources/CLibSecp256k1/|scripts/secp256k1\.sha256$)' <<< "$changed"; then
+            echo "No vendored libsecp256k1 changes; nothing to check."
+            exit 0
+          fi
+
+          # An empty HEAD_REPO means the head repository was deleted. Fail closed.
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; }; then
+            echo "::error::Fork pull requests must not modify localPackages/BitSecp256k1/Sources/CLibSecp256k1 or scripts/secp256k1.sha256. Name the upstream tag you want in an issue or in the pull request text; a maintainer will update the vendored files from upstream. See docs/SECP256K1-PROVENANCE.md."
+            exit 1
+          fi
+
+          echo "Not a fork pull request; the rule does not apply."
