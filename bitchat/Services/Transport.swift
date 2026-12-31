@@ -167,6 +167,9 @@ protocol Transport: AnyObject {
     // Connectivity and peers
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
+    /// Whether the peer is reachable for a better reason than retention. The
+    /// mesh keeps a peer "reachable" for up to a minute after they walk away.
+    func hasLiveRoute(to peerID: PeerID) -> Bool
     /// Whether a send to this peer is likely to leave the device promptly.
     /// Distinct from reachability: Nostr claims any favorite with a known
     /// npub as reachable even with no relay connection, where a send only
@@ -270,6 +273,9 @@ extension Transport {
     func triggerHandshake(with peerID: PeerID) {}
     func sendMessage(_ content: String, mentions: [String]) {}
     func sendBroadcastAnnounce() {}
+
+    // Only the BLE mesh retains peers after they leave.
+    func hasLiveRoute(to peerID: PeerID) -> Bool { isPeerReachable(peerID) }
 
     // Reachability implies prompt delivery for transports that hand packets
     // straight to the radio; queue-backed transports override this.

@@ -41,8 +41,8 @@ struct MessageRoutesTests {
         #expect(routes.receiptTransport(for: peer) == nil)
     }
 
-    @Test("receiptTransport prefers live Nostr over stale disconnected BLE reachability retention window")
-    func receiptTransportPrefersLiveNostrOverStaleBLERetentionWindow() async throws {
+    @Test("receiptTransport prefers a live mesh route over Nostr, and live Nostr over a retained mesh peer")
+    func receiptTransportPrefersLiveMeshThenLiveNostrThenRetainedMesh() async throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let relaySubject = CurrentValueSubject<Bool, Never>(true)
@@ -74,12 +74,17 @@ struct MessageRoutesTests {
         ble.securePeers = [peer]
         #expect(routes.receiptTransport(for: peer) === ble)
 
-        // 2. Peer walks out of BLE range (60s reachability retention + lingering Noise session):
-        //    live Nostr MUST beat stale disconnected BLE.
+        // 2. A live multi-hop peer: the mesh still wins, so a sender without
+        //    internet gets the receipt.
         ble.connectedPeers = []
+        #expect(routes.receiptTransport(for: peer) === ble)
+
+        // 3. Peer walks out of BLE range (60s reachability retention + lingering Noise session):
+        //    live Nostr MUST beat stale disconnected BLE.
+        ble.retainedPeers = [peer]
         #expect(routes.receiptTransport(for: peer) === nostr)
 
-        // 3. If Nostr relays disconnect, multi-hop BLE mesh remains available.
+        // 4. If Nostr relays disconnect, the retained mesh route is the only one left.
         relaySubject.send(false)
         #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
         #expect(routes.receiptTransport(for: peer) === ble)

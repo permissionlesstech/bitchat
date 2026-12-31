@@ -305,6 +305,7 @@ extension BLEMeshEngine {
                         ) == generation
                     }
                 )
+                self.peerRegistry.mutate { $0.markAuthenticated(peerID, at: Date()) }
                 return BLENoiseDecryptionResult(
                     plaintext: result.plaintext,
                     sessionGeneration: result.sessionGeneration

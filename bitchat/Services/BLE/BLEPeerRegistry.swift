@@ -13,6 +13,9 @@ struct BLEPeerInfo: Equatable, Sendable {
     var capabilities: PeerCapabilities = []
     /// Rendezvous cell from the peer's announce when it advertises `.bridge`.
     var bridgeGeohash: String?
+    /// Last verified announce or decrypted message. `lastSeen` also moves
+    /// on frames that nobody authenticated.
+    var lastAuthenticatedAt: Date?
 }
 
 struct BLEPeerAnnounceUpdate: Equatable {
@@ -56,6 +59,9 @@ struct BLEPeerRegistry: Sendable {
     /// after reconnect so MainActor can observe how long the mesh stayed empty
     /// even if iOS suspended between disconnect and reconnect.
     private(set) var lastCompletedEmptyInterval: MeshEmptyInterval? = nil
+    /// When we last lost a direct link to any peer. A route over several
+    /// hops can have used that link.
+    private(set) var lastDirectLinkEndedAt: Date?
 
     var isEmpty: Bool {
         peers.isEmpty
@@ -80,6 +86,7 @@ struct BLEPeerRegistry: Sendable {
     }
 
     private mutating func updateDisconnectTransitionTimestamp(previousCount: Int, now: Date) {
+        if connectedCount < previousCount { lastDirectLinkEndedAt = now }
         if previousCount == 0 && connectedCount > 0 {
             if let disconnectedAt = lastAllPeersDisconnectedAt {
                 lastCompletedEmptyInterval = MeshEmptyInterval(
@@ -159,6 +166,21 @@ struct BLEPeerRegistry: Sendable {
             ? TransportConfig.bleReachabilityRetentionVerifiedSeconds
             : TransportConfig.bleReachabilityRetentionUnverifiedSeconds
         return now.timeIntervalSince(info.lastSeen) <= retention
+    }
+
+    /// Reachable, and not only because of retention: the peer is connected,
+    /// or proved itself over the mesh after we last lost a direct link. The
+    /// proof expires, because forged frames can keep a peer reachable.
+    func hasLiveRoute(to peerID: PeerID, now: Date) -> Bool {
+        guard isReachable(peerID, now: now), let info = peers[peerID.toShort()] else { return false }
+        if info.isConnected { return true }
+        guard let provenAt = info.lastAuthenticatedAt,
+              now.timeIntervalSince(provenAt) <= TransportConfig.bleReachabilityRetentionVerifiedSeconds else {
+            return false
+        }
+        // The same time is enough: one relayed announce can both end the
+        // connected state and prove the new route.
+        return lastDirectLinkEndedAt.map { provenAt >= $0 } ?? true
     }
 
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {
@@ -246,6 +268,12 @@ struct BLEPeerRegistry: Sendable {
         peers[peerID] = peer
     }
 
+    mutating func markAuthenticated(_ peerID: PeerID, at date: Date) {
+        guard var peer = peers[peerID.toShort()] else { return }
+        peer.lastAuthenticatedAt = date
+        peers[peer.peerID] = peer
+    }
+
     /// Replaces the announcement signing key only after the surrounding Noise
     /// session proved possession of this peer's static key.
     mutating func bindAuthenticatedSigningPublicKey(_ key: Data, for peerID: PeerID) {
@@ -314,7 +342,8 @@ struct BLEPeerRegistry: Sendable {
                 isVerifiedNickname: true,
                 lastSeen: now,
                 capabilities: effectiveCapabilities,
-                bridgeGeohash: bridgeGeohash
+                bridgeGeohash: bridgeGeohash,
+                lastAuthenticatedAt: now
             ),
             for: peerID,
             now: now
@@ -391,6 +420,10 @@ final class BLEPeerRegistryStore: Sendable {
 
     func isReachable(_ peerID: PeerID, now: Date) -> Bool {
         read { $0.isReachable(peerID, now: now) }
+    }
+
+    func hasLiveRoute(to peerID: PeerID, now: Date) -> Bool {
+        read { $0.hasLiveRoute(to: peerID, now: now) }
     }
 
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {

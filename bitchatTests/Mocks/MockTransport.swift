@@ -66,6 +66,8 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     var connectedPeers: Set<PeerID> = []
     var reachablePeers: Set<PeerID> = []
+    /// Reachable peers whose direct link ended and who were not heard since.
+    var retainedPeers: Set<PeerID> = []
     /// Mirrors `NostrTransport.canDeliverPromptly`: when `false`, `reachablePeers`
     /// still report reachable (known npub) while prompt delivery is unavailable
     /// (relays down / offline).
@@ -119,6 +121,10 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         reachablePeers.contains(peerID) || connectedPeers.contains(peerID)
+    }
+
+    func hasLiveRoute(to peerID: PeerID) -> Bool {
+        isPeerReachable(peerID) && !retainedPeers.contains(peerID)
     }
 
     func canDeliverPromptly(to peerID: PeerID) -> Bool {

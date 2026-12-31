@@ -74,13 +74,14 @@ final class MessageRoutes {
         return nostr.isPeerReachable(peerID)
     }
 
-    /// Prefer a directly connected secure link (live BLE), then live Nostr
-    /// (avoiding stale 60s BLE reachability retention windows when a peer just
-    /// walked out of Bluetooth range), then any other reachable secure link
-    /// (multi-hop mesh), then connected / prompt fallbacks.
+    /// Prefer a secure route that is live now, the mesh before Nostr. A sender
+    /// without internet can get the receipt only over the mesh, and relays
+    /// should not learn about a chat that stayed there. Live Nostr still wins
+    /// for a peer who just walked out of Bluetooth range: the mesh only
+    /// retains them. Then any reachable secure link, then connected / prompt
+    /// fallbacks.
     func receiptTransport(for peerID: PeerID) -> Transport? {
-        transports.first { isTransportAllowed($0) && $0.isPeerConnected(peerID) && $0.canDeliverSecurely(to: peerID) }
-            ?? transports.first { $0 is NostrTransport && isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
+        transports.first { isTransportAllowed($0) && $0.hasLiveRoute(to: peerID) && $0.canDeliverSecurely(to: peerID) }
             ?? transports.first { isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
             ?? connectedTransport(for: peerID)
             ?? promptTransport(for: peerID)
