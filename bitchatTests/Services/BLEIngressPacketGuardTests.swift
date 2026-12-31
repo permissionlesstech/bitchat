@@ -124,7 +124,7 @@ struct BLEIngressPacketGuardTests {
         let local = PeerID(str: "0011223344556677")
         let bound = PeerID(str: "1122334455667788")
         let sender = PeerID(str: "8899aabbccddeeff")
-        var packet = makePacket(sender: sender, timestamp: 1)
+        var packet = makePacket(sender: sender, timestamp: 1, ttl: 0)
         packet.isRSR = true
 
         let context = try #require(success(BLEIngressPacketGuard.evaluate(
@@ -151,8 +151,9 @@ struct BLEIngressPacketGuardTests {
         let nowMs: UInt64 = 1_000_000
         let skewMs: UInt64 = 120_000
 
+        var syncWindowQueries = 0
         func evaluateRSR(timestamp: UInt64) -> Result<BLEIngressPacketContext, BLEIngressPacketGuard.Rejection> {
-            var packet = makePacket(sender: sender, timestamp: timestamp)
+            var packet = makePacket(sender: sender, timestamp: timestamp, ttl: 0)
             packet.isRSR = true
             return BLEIngressPacketGuard.evaluate(
                 packet: packet,
@@ -162,7 +163,10 @@ struct BLEIngressPacketGuardTests {
                 directAnnounceTTL: 7,
                 nowMs: nowMs,
                 maxTimestampSkewMs: skewMs,
-                isValidSyncResponse: { $0 == bound }
+                isValidSyncResponse: {
+                    syncWindowQueries += 1
+                    return $0 == bound
+                }
             )
         }
 
@@ -176,6 +180,8 @@ struct BLEIngressPacketGuardTests {
             skewMs: skewMs + 1,
             maxSkewMs: skewMs
         )))
+        // Rejected future-dated RSR frames must not consult or slide RequestSyncManager.
+        #expect(syncWindowQueries == 0)
         // The edge of the window is still tolerated clock skew.
         let edgeContext = try #require(success(evaluateRSR(timestamp: nowMs + skewMs)))
         #expect(edgeContext.validationPeerID == bound)
@@ -201,7 +207,7 @@ struct BLEIngressPacketGuardTests {
         let local = PeerID(str: "0011223344556677")
         let bound = PeerID(str: "1122334455667788")
         let sender = PeerID(str: "8899aabbccddeeff")
-        var packet = makePacket(sender: sender, timestamp: 1)
+        var packet = makePacket(sender: sender, timestamp: 1, ttl: 0)
         packet.isRSR = true
 
         let result = BLEIngressPacketGuard.evaluate(
@@ -414,6 +420,96 @@ struct BLEIngressPacketGuardTests {
                 )))
                 #expect(fragmentContext.validationPeerID == bound)
             }
+
+            // Foreign-directed outer RSR fragments (e.g. directed sync fallback for another peer)
+            // must be rejected at ingress before touching the local sync window or assembly buffer.
+            let foreignPeer = PeerID(str: "fedcba9876543210")
+            var foreignQueries = 0
+            let foreignFragment = makeFragmentWrapping(originalType: type.rawValue, recipient: foreignPeer)
+            #expect(BLEIngressPacketGuard.evaluate(
+                packet: foreignFragment,
+                claimedSenderID: author,
+                boundPeerID: bound,
+                localPeerID: local,
+                directAnnounceTTL: 7,
+                nowMs: nowMs,
+                isValidSyncResponse: { _ in
+                    foreignQueries += 1
+                    return true
+                }
+            ) == .failure(.invalidRSR(peerID: bound)))
+            #expect(foreignQueries == 0)
+
+            // Wire RSR frames are strictly link-local (ttl == 0); nonzero TTLs must not
+            // enter the pipeline, trigger direct-announce binding, or relay multi-hop.
+            for nonzeroTTL: UInt8 in [1, 3, 7] {
+                var relayedRSR = makePacket(type: type, sender: author, recipient: nil, timestamp: 1, ttl: nonzeroTTL)
+                relayedRSR.isRSR = true
+                var ttlQueries = 0
+                #expect(BLEIngressPacketGuard.evaluate(
+                    packet: relayedRSR,
+                    claimedSenderID: author,
+                    boundPeerID: bound,
+                    localPeerID: local,
+                    directAnnounceTTL: 7,
+                    nowMs: nowMs,
+                    isValidSyncResponse: { _ in
+                        ttlQueries += 1
+                        return true
+                    }
+                ) == .failure(.invalidRSR(peerID: bound)))
+                #expect(ttlQueries == 0)
+
+                var relayedFragment = makeFragmentWrapping(originalType: type.rawValue, recipient: local)
+                relayedFragment.ttl = nonzeroTTL
+                #expect(BLEIngressPacketGuard.evaluate(
+                    packet: relayedFragment,
+                    claimedSenderID: author,
+                    boundPeerID: bound,
+                    localPeerID: local,
+                    directAnnounceTTL: 7,
+                    nowMs: nowMs,
+                    isValidSyncResponse: { _ in
+                        ttlQueries += 1
+                        return true
+                    }
+                ) == .failure(.invalidRSR(peerID: bound)))
+                #expect(ttlQueries == 0)
+            }
+        }
+
+        // Malformed RSR fragment headers (empty chunk data, total == 0, index >= total)
+        // must fail before consulting or sliding RequestSyncManager.
+        let malformedFragmentPayloads: [Data] = [
+            Data([0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x02, MessageType.fileTransfer.rawValue]),
+            Data([0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00, MessageType.fileTransfer.rawValue, 0x01]),
+            Data([0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x00, 0x02, 0x00, 0x02, MessageType.fileTransfer.rawValue, 0x01])
+        ]
+        for badPayload in malformedFragmentPayloads {
+            var malformedQueries = 0
+            let badFragment = BitchatPacket(
+                type: MessageType.fragment.rawValue,
+                senderID: author.routingData ?? Data(),
+                recipientID: local.routingData,
+                timestamp: 1,
+                payload: badPayload,
+                signature: nil,
+                ttl: 0,
+                isRSR: true
+            )
+            #expect(BLEIngressPacketGuard.evaluate(
+                packet: badFragment,
+                claimedSenderID: author,
+                boundPeerID: bound,
+                localPeerID: local,
+                directAnnounceTTL: 7,
+                nowMs: nowMs,
+                isValidSyncResponse: { _ in
+                    malformedQueries += 1
+                    return true
+                }
+            ) == .failure(.invalidRSR(peerID: bound)))
+            #expect(malformedQueries == 0)
         }
 
         for type in nonSyncableTypes {

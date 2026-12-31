@@ -425,7 +425,7 @@ extension BLEMeshEngine {
             localPeerID: myPeerID,
             directAnnounceTTL: messageTTL,
             isValidSyncResponse: { [requestSyncManager] peerID in
-                requestSyncManager.isValidResponse(from: peerID, isRSR: true)
+                requestSyncManager.isValidResponse(from: peerID, isRSR: true, recordActivity: false)
             }
         ) {
         case .success(let context):
@@ -458,9 +458,10 @@ extension BLEMeshEngine {
         switch BLEIngressPacketGuard.validatePayload(
             packet,
             from: peerID,
+            localPeerID: myPeerID,
             nowMs: nowMs,
             isValidSyncResponse: { [requestSyncManager] peerID in
-                requestSyncManager.isValidResponse(from: peerID, isRSR: true)
+                requestSyncManager.isValidResponse(from: peerID, isRSR: true, recordActivity: false)
             }
         ) {
         case .success:

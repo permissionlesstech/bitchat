@@ -80,7 +80,7 @@ enum LoRaRelayPolicy {
     /// Evaluates eligibility and returns both the assigned priority and the
     /// unpadded wire encoding so callers avoid re-encoding the packet.
     static func admittedPacket(for packet: BitchatPacket) -> (priority: LoRaTrafficPriority, rawBytes: Data)? {
-        guard packet.ttl > 0 else { return nil }
+        guard packet.ttl > 0, !packet.isRSR else { return nil }
         guard let type = MessageType(rawValue: packet.type) else { return nil }
         let priority: LoRaTrafficPriority
         let maxEncodedBytes: Int

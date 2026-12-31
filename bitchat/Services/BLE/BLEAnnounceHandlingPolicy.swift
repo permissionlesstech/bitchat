@@ -19,6 +19,9 @@ enum BLEAnnouncePreflightDecision {
 }
 
 enum BLEAnnouncePreflightPolicy {
+    static let rsrMaxAgeSeconds: TimeInterval = TransportConfig.syncStalePeerTimeoutSeconds
+        + TimeInterval(TransportConfig.bleMaxTimestampSkewMs) / 1_000
+
     static func evaluate(
         packet: BitchatPacket,
         from peerID: PeerID,
@@ -38,7 +41,14 @@ enum BLEAnnouncePreflightPolicy {
             return .reject(.selfAnnounce)
         }
 
-        guard !BLEPacketFreshnessPolicy.isStale(timestampMilliseconds: packet.timestamp, now: now) else {
+        let maxAgeSeconds = packet.isRSR
+            ? rsrMaxAgeSeconds
+            : BLEPacketFreshnessPolicy.defaultMaxAgeSeconds
+        guard !BLEPacketFreshnessPolicy.isStale(
+            timestampMilliseconds: packet.timestamp,
+            now: now,
+            maxAgeSeconds: maxAgeSeconds
+        ) else {
             return .reject(.stale(ageSeconds: BLEPacketFreshnessPolicy.ageSeconds(
                 timestampMilliseconds: packet.timestamp,
                 now: now

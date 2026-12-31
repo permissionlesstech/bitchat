@@ -175,7 +175,10 @@ final class BLEAnnounceHandler {
         var isReconnectedPeer = false
         var didChangeObservableState = false
         let directLinkState = env.linkState(peerID)
-        let isDirectAnnounce = packet.ttl == env.messageTTL
+        let isDirectAnnounce = BLEIngressLinkRegistry.isDirectAnnounce(
+            packet,
+            directAnnounceTTL: env.messageTTL
+        )
         // A "direct" announce arriving on a link that another peer already
         // owns is either a rotation heal or a replay with its TTL restored;
         // both are ambiguous, so only the rebind (which containment-checks

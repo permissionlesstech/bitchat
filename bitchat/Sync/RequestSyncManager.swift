@@ -22,15 +22,19 @@ final class RequestSyncManager {
         var lastActivityAt: TimeInterval
     }
 
+    private struct ClockBox: @unchecked Sendable {
+        let now: () -> TimeInterval
+    }
+
     private struct State {
         var pendingRequests: [PeerID: PendingRequest] = [:]
         var lastBroadcastRequest: TimeInterval?
+        var clock: ClockBox
     }
 
-    private let state = Mutex(State())
+    private let state: Mutex<State>
     private let responseWindow: TimeInterval
     private let maxResponseLifetime: TimeInterval
-    private let now: () -> TimeInterval
 
     init(
         responseWindow: TimeInterval = 30.0,
@@ -39,13 +43,13 @@ final class RequestSyncManager {
     ) {
         self.responseWindow = responseWindow
         self.maxResponseLifetime = max(responseWindow, maxResponseLifetime)
-        self.now = now
+        self.state = Mutex(State(clock: ClockBox(now: now)))
     }
 
     /// Register that we are sending a sync request to a peer.
     /// - Parameter peerID: The peer we are requesting sync from
     func registerRequest(to peerID: PeerID) {
-        let now = self.now()
+        let now = state.withLock { $0.clock }.now()
         state.withLock { state in
             state.pendingRequests[peerID] = PendingRequest(requestedAt: now, lastActivityAt: now)
         }
@@ -54,7 +58,7 @@ final class RequestSyncManager {
 
     /// Register that we are broadcasting a link-local sync request during discovery.
     func registerBroadcastRequest() {
-        let now = self.now()
+        let now = state.withLock { $0.clock }.now()
         state.withLock { state in
             state.lastBroadcastRequest = now
         }
@@ -66,10 +70,14 @@ final class RequestSyncManager {
     /// Unicast sync windows slide on active RSR arrivals up to `maxResponseLifetime`
     /// so multi-fragment synced media (~60s for 1 MiB over BLE) is not cut off mid-stream,
     /// while discovery broadcast windows stay strictly bounded to `responseWindow`.
-    func isValidResponse(from peerID: PeerID, isRSR: Bool) -> Bool {
+    func isValidResponse(
+        from peerID: PeerID,
+        isRSR: Bool,
+        recordActivity: Bool = true
+    ) -> Bool {
         guard isRSR else { return false }
 
-        let currentTime = self.now()
+        let currentTime = state.withLock { $0.clock }.now()
         let responseWindow = self.responseWindow
         let maxResponseLifetime = self.maxResponseLifetime
         enum Evaluation {
@@ -81,7 +89,7 @@ final class RequestSyncManager {
             if var entry = state.pendingRequests[peerID] {
                 if currentTime - entry.lastActivityAt <= responseWindow,
                    currentTime - entry.requestedAt <= maxResponseLifetime {
-                    if currentTime > entry.lastActivityAt {
+                    if recordActivity, currentTime > entry.lastActivityAt {
                         entry.lastActivityAt = currentTime
                         state.pendingRequests[peerID] = entry
                     }
@@ -108,9 +116,27 @@ final class RequestSyncManager {
         }
     }
 
+    /// Advances `lastActivityAt` for an active unicast sync request once an
+    /// incoming RSR packet has passed ingress, duplicate, and payload validation.
+    func recordResponseActivity(from peerID: PeerID) {
+        let currentTime = state.withLock { $0.clock }.now()
+        let responseWindow = self.responseWindow
+        let maxResponseLifetime = self.maxResponseLifetime
+        state.withLock { state in
+            guard var entry = state.pendingRequests[peerID],
+                  currentTime - entry.lastActivityAt <= responseWindow,
+                  currentTime - entry.requestedAt <= maxResponseLifetime,
+                  currentTime > entry.lastActivityAt else {
+                return
+            }
+            entry.lastActivityAt = currentTime
+            state.pendingRequests[peerID] = entry
+        }
+    }
+
     /// Periodic cleanup of expired requests
     func cleanup() {
-        let now = self.now()
+        let now = state.withLock { $0.clock }.now()
         let responseWindow = self.responseWindow
         let maxResponseLifetime = self.maxResponseLifetime
         let removed: Int = state.withLock { state in
@@ -138,6 +164,11 @@ final class RequestSyncManager {
     #if DEBUG
     var debugPendingRequestCount: Int {
         state.withLock { $0.pendingRequests.count }
+    }
+
+    func _test_overrideClock(_ clock: @escaping () -> TimeInterval) {
+        let box = ClockBox(now: clock)
+        state.withLock { $0.clock = box }
     }
     #endif
 }
