@@ -137,6 +137,10 @@ extension BLEMeshEngine {
 
     func rebindLinkAfterVerifiedDirectAnnounce(_ packet: BitchatPacket, to peerID: PeerID) {
         guard let link = ingressLinks.link(for: packet) else { return }
+        rebindLinkAfterVerifiedDirectAnnounce(link, to: peerID)
+    }
+
+    func rebindLinkAfterVerifiedDirectAnnounce(_ link: BLEIngressLinkID, to peerID: PeerID) {
         let linkUUID: String
         let previousPeerID: PeerID?
         switch link {
@@ -170,6 +174,16 @@ extension BLEMeshEngine {
         // never steal an identity another live link already owns, and
         // allow at most one rebind per link per cooldown window so two
         // identities can't fight over a link in a replay flip-flop.
+        // A rebind also retires the previous identity on all of its links. When
+        // that identity holds a Noise-authenticated link, only such a link may
+        // announce its rotation. An unauthenticated link keeps its binding, and
+        // the copy of this announce on the authenticated link completes the
+        // rotation (see `attributeAndHandlePacket`).
+        guard linkAuth.isAuthenticated(link, for: previousPeerID)
+                || !hasCurrentNoiseAuthenticatedLink(to: previousPeerID) else {
+            SecureLogger.warning("🚫 Refusing link rebind to \(peerID.id.prefix(8))…: \(previousPeerID.id.prefix(8))… holds an authenticated link and this one is not", category: .security)
+            return
+        }
         guard linkBindings.links(to: peerID).isEmpty else {
             SecureLogger.warning("🚫 Refusing link rebind to \(peerID.id.prefix(8))…: identity already owns another live link", category: .security)
             return
@@ -379,6 +393,11 @@ extension BLEMeshEngine {
     /// instead of letting a ghost duplicate linger for the reachability
     /// retention window.
     func retireRotatedPeer(_ peerID: PeerID) {
+        // A late copy of an announce from before the rotation must not bind a
+        // link to the retired identity again.
+        for (messageID, owner) in verifiedDirectAnnounceOwners.allValues where owner == peerID {
+            verifiedDirectAnnounceOwners.remove(messageID)
+        }
         let removed = peerRegistry.mutate { $0.remove(peerID) != nil }
         guard removed else { return }
         gossipSyncManager?.removeAnnouncementForPeer(peerID)
