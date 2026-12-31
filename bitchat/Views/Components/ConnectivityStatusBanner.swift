@@ -96,9 +96,6 @@ enum ConnectivityBannerAction: Equatable {
 /// panic wipes, or transient Tor startup/reconnect progress.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
-    /// Set `true` when the parent container already applies card-aligned
-    /// horizontal padding (for example inside `PlacesTabView`'s padded scroll stack).
-    var isInset: Bool = false
     var onRetryTor: (() -> Void)? = nil
     @Environment(\.appViewServices) private var viewServices
     @Environment(\.appTheme) private var theme
@@ -205,8 +202,8 @@ struct ConnectivityStatusBanner: View {
                 alertBanner
             }
         }
-        .padding(.horizontal, isInset ? 0 : 14)
-        .padding(.vertical, isInset ? 0 : 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
         .accessibilityElement(children: .combine)
     }
 

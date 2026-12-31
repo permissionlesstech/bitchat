@@ -7,7 +7,13 @@
 //
 
 import CoreBluetooth
+import SwiftUI
 import Testing
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 @testable import bitchat
 
 struct ConnectivityIssueTests {
@@ -60,5 +66,105 @@ struct ConnectivityIssueTests {
         #expect(ConnectivityBannerAction.resolve(for: .torRestarting) == .none)
         #expect(ConnectivityBannerAction.resolve(for: .bluetoothUnsupported) == .none)
         #expect(ConnectivityBannerAction.resolve(for: .panicWipeBlocked) == .none)
+    }
+
+    @Test("Places directory chrome policy and banner strip surface panic-wipe and Tor banners in both Explore and Feed modes")
+    @MainActor
+    func placesDirectoryChromePolicyResolvesBannersAndTopInset() {
+        for mode in PlacesTabMode.allCases {
+            #expect(
+                PlacesTabSplitPolicy.directoryBannerIssues(
+                    for: mode,
+                    panicWipeBlocked: false,
+                    torBlocked: false,
+                    torTransientStatus: nil
+                ).isEmpty
+            )
+            #expect(
+                PlacesTabSplitPolicy.directoryBannerIssues(
+                    for: mode,
+                    panicWipeBlocked: false,
+                    torBlocked: false,
+                    torTransientStatus: .starting
+                ) == [.torStarting]
+            )
+            #expect(
+                PlacesTabSplitPolicy.directoryBannerIssues(
+                    for: mode,
+                    panicWipeBlocked: false,
+                    torBlocked: true,
+                    torTransientStatus: .restarting
+                ) == [.torBlocked]
+            )
+            #expect(
+                PlacesTabSplitPolicy.directoryBannerIssues(
+                    for: mode,
+                    panicWipeBlocked: true,
+                    torBlocked: true,
+                    torTransientStatus: .restarting
+                ) == [.panicWipeBlocked, .torBlocked]
+            )
+        }
+
+        // Liquid Glass overlay uses measured header+banner height (falling back to topBar+10);
+        // vertical rail and stacked non-Glass chrome use 0 content-margin inset.
+        #expect(
+            PlacesTabSplitPolicy.directoryTopContentInset(
+                usesVerticalChromeRail: false,
+                usesGlassChrome: true,
+                measuredTopChromeHeight: nil,
+                fallbackTopInset: 54
+            ) == 54
+        )
+        #expect(
+            PlacesTabSplitPolicy.directoryTopContentInset(
+                usesVerticalChromeRail: false,
+                usesGlassChrome: true,
+                measuredTopChromeHeight: 86,
+                fallbackTopInset: 54
+            ) == 86
+        )
+        #expect(
+            PlacesTabSplitPolicy.directoryTopContentInset(
+                usesVerticalChromeRail: true,
+                usesGlassChrome: true,
+                measuredTopChromeHeight: 86,
+                fallbackTopInset: 54
+            ) == 0
+        )
+        #expect(
+            PlacesTabSplitPolicy.directoryTopContentInset(
+                usesVerticalChromeRail: false,
+                usesGlassChrome: false,
+                measuredTopChromeHeight: 86,
+                fallbackTopInset: 54
+            ) == 0
+        )
+
+        func measuredHeight(mode: PlacesTabMode, panic: Bool, blocked: Bool, transient: TorTransientStatus?) -> CGFloat {
+            let view = PlacesDirectoryBannersView(
+                mode: mode,
+                panicWipeBlocked: panic,
+                torBlocked: blocked,
+                torTransientStatus: transient
+            )
+            .frame(width: 390)
+            #if os(iOS)
+            return UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 390, height: 400)).height
+            #else
+            let host = NSHostingView(rootView: view)
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+            #endif
+        }
+
+        #expect(measuredHeight(mode: .feed, panic: false, blocked: false, transient: nil) == 0)
+        let feedTransientHeight = measuredHeight(mode: .feed, panic: false, blocked: false, transient: .restarting)
+        let exploreTransientHeight = measuredHeight(mode: .explore, panic: false, blocked: false, transient: .restarting)
+        #expect(feedTransientHeight > 0)
+        #expect(feedTransientHeight == exploreTransientHeight)
+
+        let feedStackedHeight = measuredHeight(mode: .feed, panic: true, blocked: true, transient: .restarting)
+        #expect(feedStackedHeight > feedTransientHeight)
     }
 }
