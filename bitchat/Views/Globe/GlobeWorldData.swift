@@ -18,6 +18,14 @@ struct GlobeRing: Sendable {
     let edgeDLon: [Double]
     let minLat: Double
     let maxLat: Double
+    /// Longitude bounds of the vertices. Valid as a reject box only when
+    /// `crossesAntimeridian` is false; a ring that jumps the ±180° seam
+    /// stores the raw min/max and must still walk every edge.
+    let minLon: Double
+    let maxLon: Double
+    /// True when any edge takes the long way in raw longitude, i.e. the
+    /// ring crosses the antimeridian.
+    let crossesAntimeridian: Bool
     /// True when the ring encloses a pole (`|sum(edgeDLon)| > 180°`, e.g. Antarctica).
     let wrapsPole: Bool
     /// Unit-sphere bounding cap center and horizon cull threshold. If
@@ -39,6 +47,9 @@ struct GlobeRing: Sendable {
         var builtEdgeDLon = Array(repeating: 0.0, count: n)
         var minLatVal = Double.greatestFiniteMagnitude
         var maxLatVal = -Double.greatestFiniteMagnitude
+        var minLonVal = Double.greatestFiniteMagnitude
+        var maxLonVal = -Double.greatestFiniteMagnitude
+        var crossesAntimeridianVal = false
         var dLonSum = 0.0
         var sumX = 0.0
         var sumY = 0.0
@@ -49,6 +60,8 @@ struct GlobeRing: Sendable {
             let lon = lons[i]
             if lat < minLatVal { minLatVal = lat }
             if lat > maxLatVal { maxLatVal = lat }
+            if lon < minLonVal { minLonVal = lon }
+            if lon > maxLonVal { maxLonVal = lon }
             let t = GlobeMath.Terms(lat: lat, lon: lon)
             builtTerms.append(t)
             sumX += t.cosLat * t.cosLon
@@ -56,7 +69,9 @@ struct GlobeRing: Sendable {
             sumZ += t.sinLat
 
             let prev = i == 0 ? n - 1 : i - 1
-            let dLon = GlobeMath.normalizeLon(lon - lons[prev])
+            let rawDLon = lon - lons[prev]
+            if abs(rawDLon) > 180.0 { crossesAntimeridianVal = true }
+            let dLon = GlobeMath.normalizeLon(rawDLon)
             builtEdgeDLon[i] = dLon
             dLonSum += dLon
         }
@@ -65,6 +80,9 @@ struct GlobeRing: Sendable {
         self.edgeDLon = builtEdgeDLon
         self.minLat = n > 0 ? minLatVal : 0
         self.maxLat = n > 0 ? maxLatVal : 0
+        self.minLon = n > 0 ? minLonVal : 0
+        self.maxLon = n > 0 ? maxLonVal : 0
+        self.crossesAntimeridian = crossesAntimeridianVal
         self.wrapsPole = abs(dLonSum) > 180.0
 
         let len = (sumX * sumX + sumY * sumY + sumZ * sumZ).squareRoot()

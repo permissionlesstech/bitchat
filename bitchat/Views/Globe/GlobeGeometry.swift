@@ -309,6 +309,17 @@ enum GlobeGeometry {
         // and for non-polar rings probes south of minLat cross an even number of edges.
         if lat > ring.maxLat { return false }
         if !ring.wrapsPole && lat < ring.minLat { return false }
+        // Non-polar rings that stay on one side of the antimeridian cannot
+        // contain a probe whose longitude sits outside the vertex span.
+        // Map the probe onto (-180, 180] first: bundled land stores 180° as
+        // either sign, and eastern Chukotka is split so maxLon is west of 180.
+        var probeLon = GlobeMath.normalizeLon(lon)
+        if probeLon == 180 { probeLon = -180 }
+        let verticesStayInRange = ring.minLon >= -180 && ring.maxLon <= 180
+        if !ring.wrapsPole && !ring.crossesAntimeridian && verticesStayInRange
+            && (probeLon < ring.minLon || probeLon > ring.maxLon) {
+            return false
+        }
 
         let lats = ring.lats
         let lons = ring.lons
@@ -316,7 +327,7 @@ enum GlobeGeometry {
         var inside = false
         var previousIndex = count - 1
         for index in 0..<count {
-            var start = lons[previousIndex] - lon
+            var start = lons[previousIndex] - probeLon
             if start > 180 {
                 start -= 360
                 if start > 180 { start = GlobeMath.normalizeLon(start) }
