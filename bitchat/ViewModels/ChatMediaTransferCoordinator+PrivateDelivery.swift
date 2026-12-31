@@ -91,6 +91,7 @@ extension ChatMediaTransferCoordinator {
             let isAudio = (packet.mimeType ?? "").lowercased().hasPrefix("audio/")
             let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: packet.fileName ?? "") != nil
             if isAudio, streamedLive {
+                clearTransferMapping(for: messageID)
                 context.updateMessageDeliveryStatus(messageID, status: .sent)
             } else {
                 handleMediaSendFailure(

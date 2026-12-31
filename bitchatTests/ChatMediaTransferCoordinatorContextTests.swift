@@ -727,6 +727,102 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func cancelMediaTransferForConversationClearReportsIdleReconnectRetryAndSkipsLocallyCompletedSend()
+        async throws {
+        let context = MockChatMediaTransferContext()
+        let peerID = PeerID(str: "1122334455667788")
+        context.selectedPrivateChatPeer = peerID
+        context.supportsAuthenticatedPrivateMediaReceipts = true
+
+        let droppedFileName = "voice_1111222233334444.m4a"
+        let rejectedFileName = "voice_5555666677778888.m4a"
+        let completedFileName = "voice_9999888877776666.m4a"
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareVoiceNotePacket: { url in
+                try StaticVoiceNotePreparer(fileName: url.lastPathComponent).prepare(url)
+            }
+        )
+        let droppedURL = try makeCoordinatorVoiceURL(fileName: droppedFileName)
+        let rejectedURL = try makeCoordinatorVoiceURL(fileName: rejectedFileName)
+        let completedURL = try makeCoordinatorVoiceURL(fileName: completedFileName)
+        defer {
+            try? FileManager.default.removeItem(at: droppedURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: rejectedURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: completedURL.deletingLastPathComponent())
+        }
+
+        coordinator.sendVoiceNote(at: droppedURL)
+        #expect(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 1 },
+            timeout: TestConstants.longTimeout
+        ))
+        let droppedMessageID = try #require(context.privateChats[peerID]?.first?.id)
+        let droppedTransferID = try #require(context.privateFileSends.first?.transferId)
+        coordinator.handleTransferEvent(.cancelled(
+            id: droppedTransferID,
+            sentFragments: 0,
+            totalFragments: 2
+        ))
+        #expect(coordinator.messageIDToTransferId[droppedMessageID] == nil)
+        #expect(coordinator.retainedReconnectRetryCount == 1)
+
+        let droppedReason = coordinator.cancelMediaTransferForConversationClear(
+            messageID: droppedMessageID
+        )
+        #expect(droppedReason == coordinator.privateMediaNotDeliveredReason)
+        #expect(coordinator.retainedReconnectRetryCount == 0)
+
+        coordinator.sendVoiceNote(at: rejectedURL)
+        #expect(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 2 },
+            timeout: TestConstants.longTimeout
+        ))
+        let rejectedMessageID = try #require(context.privateChats[peerID]?.last?.id)
+        let rejectedTransferID = try #require(context.privateFileSends.last?.transferId)
+        let customRejectionReason = "Peer queue full"
+        coordinator.handleTransferEvent(.rejected(
+            id: rejectedTransferID,
+            reason: customRejectionReason
+        ))
+        #expect(coordinator.messageIDToTransferId[rejectedMessageID] == nil)
+        #expect(coordinator.retainedReconnectRetryCount == 1)
+        #expect(
+            coordinator.cancelMediaTransferForConversationClear(messageID: rejectedMessageID)
+                == customRejectionReason
+        )
+        #expect(coordinator.retainedReconnectRetryCount == 0)
+
+        coordinator.sendVoiceNote(at: completedURL)
+        #expect(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 3 },
+            timeout: TestConstants.longTimeout
+        ))
+        let completedMessageID = try #require(context.privateChats[peerID]?.last?.id)
+        let completedTransferID = try #require(context.privateFileSends.last?.transferId)
+        coordinator.handleTransferEvent(.completed(
+            id: completedTransferID,
+            totalFragments: 1
+        ))
+        #expect(coordinator.messageIDToTransferId[completedMessageID] == nil)
+        #expect(coordinator.retainedReconnectRetryCount == 1)
+
+        // Even after a precautionary receipt retry starts on reconnect, an
+        // already-transmitted `.sent` bubble keeps `.sent` when `/clear` stops
+        // the background retry.
+        coordinator.peerDidReconnect(peerID)
+        #expect(context.privateFileReceiptRetryTransferIDs.count == 1)
+        #expect(coordinator.messageIDToTransferId[completedMessageID] != nil)
+
+        let completedReason = coordinator.cancelMediaTransferForConversationClear(
+            messageID: completedMessageID
+        )
+        #expect(completedReason == nil)
+        #expect(coordinator.retainedReconnectRetryCount == 0)
+        #expect(coordinator.messageIDToTransferId[completedMessageID] == nil)
+    }
+
+    @Test @MainActor
     func legacyCleanupNeverRecursivelyDeletesDirectoryTarget() throws {
         let context = MockChatMediaTransferContext()
         let coordinator = ChatMediaTransferCoordinator(context: context)
@@ -1993,6 +2089,11 @@ struct ChatMediaTransferCoordinatorContextTests {
             { context.deliveryStatusUpdates.contains { $0.status == .sent } },
             timeout: TestConstants.settleTimeout
         ))
+        let liveMessageID = try #require(
+            context.deliveryStatusUpdates.first { $0.status == .sent }?.messageID
+        )
+        #expect(coordinator.messageIDToTransferId[liveMessageID] == nil)
+        #expect(coordinator.cancelMediaTransferForConversationClear(messageID: liveMessageID) == nil)
 
         // 3. handleTransferEvent(.started, .updated, .completed) drives progress -> .sent on a tracked transfer.
         let meshPeer = PeerID(str: "aabbccddeeff0011")
