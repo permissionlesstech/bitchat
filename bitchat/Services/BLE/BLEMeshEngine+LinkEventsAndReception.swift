@@ -830,11 +830,7 @@ extension BLEMeshEngine {
             )
         }
         
-        if dropDuplicatePacketIfNeeded(
-            context: context,
-            messageID: messageID,
-            isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
-        ) { return }
+        if dropDuplicatePacketIfNeeded(packet, context: context, messageID: messageID) { return }
         
         // Update peer info without verbose logging - update the peer we received from, not the original sender
         updatePeerLastSeen(peerID)
@@ -980,9 +976,9 @@ extension BLEMeshEngine {
     }
 
     func dropDuplicatePacketIfNeeded(
+        _ packet: BitchatPacket,
         context: BLEReceivedPacketContext,
-        messageID: String,
-        isBroadcast: Bool
+        messageID: String
     ) -> Bool {
         guard context.shouldDeduplicate, messageDeduplicator.isDuplicate(messageID) else {
             return false
@@ -992,9 +988,13 @@ extension BLEMeshEngine {
             SecureLogger.debug("⚠️ Duplicate packet ignored pkt=\(Self.packetLogKey(messageID))", category: .ble)
         }
 
+        // A copy that was reassembled from fragments or came over LoRa skips
+        // the per-link check, so the same rule for the relay applies here.
         let connectedCount = peerRegistry.connectedCount
-        if isBroadcast,
-           BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
+        if BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
+           BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount),
+           scheduledRelays.contains(messageID: messageID),
+           otherPeersCanGetBroadcastWithoutUs(packet, messageID: messageID) {
             if scheduledRelays.cancel(messageID: messageID), context.logsHandlingDetails {
                 SecureLogger.debug(
                     "🔁 Relay cancelled (dup suppress) pkt=\(Self.packetLogKey(messageID)) deg=\(connectedCount)",

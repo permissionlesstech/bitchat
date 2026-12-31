@@ -554,6 +554,82 @@ struct SimulatedMeshTests {
         })
     }
 
+    enum CopyOutsideTheLinkCheck: CaseIterable {
+        case fragmentsAfterBluetooth
+        case loRaAfterBluetooth
+        case loRaBeforeBluetooth
+    }
+
+    /// The per-link check does not see a copy that comes in fragments or over
+    /// LoRa. The later duplicate check sees it, and must follow the same rule:
+    /// cancel the relay only when no peer depends on it.
+    @Test(arguments: CopyOutsideTheLinkCheck.allCases, [true, false])
+    func laterDuplicateCheckCancelsOnlyARelayNobodyDependsOn(
+        copy: CopyOutsideTheLinkCheck,
+        daveHasASecondLink: Bool
+    ) async throws {
+        let mesh = SimulatedMesh()
+        let hub = mesh.addNode(nickname: "hub")
+        let alice = mesh.addNode(nickname: "alice")
+        mesh.addNode(nickname: "carol")
+        mesh.addNode(nickname: "dave")
+        mesh.connect(0, 1)
+        mesh.connect(0, 2)
+        mesh.connect(1, 2)
+        mesh.connect(0, 3)
+        if daveHasASecondLink {
+            mesh.connect(1, 3)
+        }
+
+        settleNeighborLists(mesh)
+        #expect(hub.service.getConnectedPeers().count == 3)
+
+        let timestamp = UInt64(Date().timeIntervalSince1970 * 1000)
+        let message = alice.service.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: alice.service.myPeerIDData,
+            recipientID: nil,
+            timestamp: timestamp,
+            payload: Data("second-check".utf8),
+            signature: nil,
+            ttl: 5
+        ))
+        let aliceLinkOnHub = BLEIngressLinkID.central(mesh.linkUUID(from: 1, at: 0))
+        let carolLinkOnHub = BLEIngressLinkID.central(mesh.linkUUID(from: 2, at: 0))
+
+        switch copy {
+        case .fragmentsAfterBluetooth:
+            hub.service._test_ingestFrame(message, link: aliceLinkOnHub)
+            mesh.pump()
+            hub.service._test_ingestFrame(Self.makeRawFragment(
+                fragmentID: Data(repeating: 0xA5, count: 8),
+                index: 0,
+                total: 1,
+                originalType: message.type,
+                chunk: try #require(message.toBinaryData(padding: false)),
+                senderID: message.senderID,
+                timestamp: timestamp,
+                ttl: 0
+            ), link: carolLinkOnHub)
+        case .loRaAfterBluetooth:
+            hub.service._test_ingestFrame(message, link: aliceLinkOnHub)
+            mesh.pump()
+            hub.service.injectExternalMeshPacket(message)
+        case .loRaBeforeBluetooth:
+            hub.service.injectExternalMeshPacket(message)
+            mesh.pump()
+            hub.service._test_ingestFrame(message, link: aliceLinkOnHub)
+        }
+        mesh.pump()
+        await hub.service._test_drainAllPipelines()
+        mesh.advanceTime(by: 2)
+
+        let relayed = mesh.emittedPackets(from: 0).filter {
+            $0.type == MessageType.message.rawValue && !$0.isRSR && $0.payload == message.payload
+        }
+        #expect(relayed.count == (daveHasASecondLink ? 0 : 1))
+    }
+
     /// Two announce rounds: the first connects the peers, the second carries
     /// the neighbor lists that name them.
     private func settleNeighborLists(_ mesh: SimulatedMesh) {
