@@ -456,7 +456,9 @@ final class AppRuntime {
     }
 
     func handleDidBecomeActiveNotification() {
-        if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
+        let returningFromBackground = !dependencies.isApplicationBackgrounded()
+            && (didEnterBackground || !chatViewModel.isAppActive)
+        if returningFromBackground {
             restoreForegroundFromBackground(includeActiveNotifications: false)
         }
         guard chatViewModel.networkActivationAllowed else { return }
@@ -464,6 +466,10 @@ final class AppRuntime {
         routes.drainPendingHandoffs()
         routes.clearSuppressedExtensionNotifications()
         flushDeferredBackgroundGeoWorkIfNeeded()
+        // Background return already refreshes sampling after the Nostr reconnect.
+        if !returningFromBackground {
+            chatViewModel.geoChannelCoordinator?.refreshSampling()
+        }
         routes.checkForSharedContent()
         chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: dependencies.hasLinkedDevices)
         let syncCashu = dependencies.syncPendingCashuWithMints
@@ -794,10 +800,12 @@ final class AppRuntime {
                 dependencies.recoverFailedNostrRelays()
                 dependencies.connectNostrRelays()
             }
+            chatViewModel.geoChannelCoordinator?.refreshSampling()
         case .reconnectDirect:
             cancelForegroundTorReconnectTask()
             dependencies.rebuildTorURLSession()
             dependencies.resetAllNostrConnections()
+            chatViewModel.geoChannelCoordinator?.refreshSampling()
         case .awaitTorAndReconnect:
             cancelForegroundTorReconnectTask()
             let reconnectGen = foregroundTorReconnectGeneration
@@ -820,6 +828,7 @@ final class AppRuntime {
                       self.dependencies.activationAllowed(),
                       self.dependencies.userTorEnabled() else { return }
                 self.dependencies.resetAllNostrConnections()
+                self.chatViewModel.geoChannelCoordinator?.refreshSampling()
             }
         }
 
@@ -987,6 +996,7 @@ private extension AppRuntime {
                 // whose subscribe() was dropped while offline or before default
                 // relays were permitted.
                 self.chatViewModel.ensureCurrentGeohashSubscribed()
+                self.chatViewModel.geoChannelCoordinator?.refreshSampling()
             }
             .store(in: &cancellables)
 

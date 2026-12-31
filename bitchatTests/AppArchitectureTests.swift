@@ -1654,6 +1654,71 @@ struct AppArchitectureTests {
         )
     }
 
+    @MainActor
+    private final class SamplingRefreshRecorder: GeoChannelContext {
+        var beginSamplingCalls: [[String]] = []
+        var endSamplingCount = 0
+        func switchLocationChannel(to channel: ChannelID) {}
+        func beginGeohashSampling(for geohashes: [String]) { beginSamplingCalls.append(geohashes) }
+        func endGeohashSampling() { endSamplingCount += 1 }
+    }
+
+    @Test("AppRuntime restarts geohash sampling when network activation opens in the foreground")
+    @MainActor
+    func appRuntimeRefreshesSamplingWhenActivationOpens() async {
+        let locationManager = makeArchitectureLocationManager()
+        locationManager.addBookmark("u4pru")
+        let activationSubject = PassthroughSubject<Bool, Never>()
+        let nostrConnectedSubject = PassthroughSubject<Bool, Never>()
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { activationSubject.eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { nostrConnectedSubject.eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            // The simulator may background the test host. This fixture models
+            // a foreground launch, which prefetches relays immediately.
+            isApplicationBackgrounded: { false }
+        )
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        runtime.chatViewModel.setAppActive(true)
+        let sampling = SamplingRefreshRecorder()
+        runtime.chatViewModel.geoChannelCoordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            context: sampling
+        )
+        // Let the coordinator's own first updates pass.
+        for _ in 0..<3 {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        sampling.beginSamplingCalls = []
+        sampling.endSamplingCount = 0
+
+        // No relay connects, so only the activation change can refresh sampling.
+        activationSubject.send(true)
+        await waitUntil { !sampling.beginSamplingCalls.isEmpty }
+
+        #expect(sampling.beginSamplingCalls.last == ["u4pru"])
+        #expect(sampling.endSamplingCount == 0)
+    }
+
     @Test("AppRuntime wires startup and observers through injected AppRuntimeDependencies")
     @MainActor
     func appRuntimeUsesInjectedDependenciesWithoutTouchingSingletons() {
