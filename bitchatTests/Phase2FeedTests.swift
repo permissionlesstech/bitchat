@@ -433,7 +433,8 @@ struct Phase2StoresAndHomeFeedTests {
             sendDefaultRelays: { sentGlobal.append($0) },
             publicIdentity: { me },
             ensureProfiles: { _ in },
-            now: { now }
+            now: { now },
+            isPublicHandleEnabled: { true }
         )
 
         let feed = HomeFeedManager(dependencies: homeDeps)
