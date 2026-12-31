@@ -3,7 +3,8 @@
 On a pull request the iOS simulator job runs only the listed suites; pushes to
 main run every suite. A test under `#if os(iOS)` or `#if canImport(UIKit)` does
 not compile in the SwiftPM job on macOS, so it runs on no pull request unless
-its suite is on the list.
+its suite is on the list. The names of the macOS host-bundle suites are checked
+here too.
 """
 
 import re
@@ -17,6 +18,7 @@ SWIFT_TESTS_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/swift-tests.yml"
 TESTS_DIR = REPOSITORY_ROOT / "bitchatTests"
 
 SUITE_LOOP = re.compile(r"for suite in \\\n(.*?); do", re.DOTALL)
+MACOS_SUITE = re.compile(r"-only-testing:bitchatTests_macOS/(\w+)")
 TOP_LEVEL_TYPE = re.compile(
     r"^(?:@\w+\s+)*(?:(?:final|public|internal|private|fileprivate)\s+)*"
     r"(?:class|struct|enum|actor|extension)\s+(\w+)"
@@ -86,7 +88,9 @@ class IosPullRequestSuiteListTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.listed = listed_suites(SWIFT_TESTS_WORKFLOW.read_text(encoding="utf-8"))
+        workflow = SWIFT_TESTS_WORKFLOW.read_text(encoding="utf-8")
+        cls.listed = listed_suites(workflow)
+        cls.macos_listed = MACOS_SUITE.findall(workflow)
         cls.sources = {
             path: path.read_text(encoding="utf-8")
             for path in sorted(TESTS_DIR.rglob("*.swift"))
@@ -104,7 +108,10 @@ class IosPullRequestSuiteListTests(unittest.TestCase):
             for line in source.splitlines()
             if (match := TOP_LEVEL_TYPE.match(line))
         }
-        unknown = [name for name in self.listed if name not in declared]
+        self.assertTrue(self.macos_listed, "no macOS suite list found")
+        unknown = [
+            name for name in self.listed + self.macos_listed if name not in declared
+        ]
         self.assertEqual([], unknown, "no type with these names in bitchatTests")
 
     def test_every_ios_only_test_is_in_a_listed_suite(self) -> None:

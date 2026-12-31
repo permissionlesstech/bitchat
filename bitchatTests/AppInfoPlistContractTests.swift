@@ -59,4 +59,12 @@ final class AppInfoPlistContractTests: XCTestCase {
             "NSPhotoLibraryAddUsageDescription is required when ImagePreviewView ShareLink saves images to Photos."
         )
     }
+
+    /// The tests above read the source file. This one reads the plist of the built app.
+    func test_builtAppKeepsEverySourceInfoPlistKey() throws {
+        try XCTSkipUnless(Bundle.main.bundlePath.hasSuffix(".app"), "Needs the app as the test host")
+        let builtKeys = try XCTUnwrap(Bundle.main.infoDictionary).keys
+        let missingKeys = Set(try loadAppInfoPlist().keys).subtracting(builtKeys)
+        XCTAssertEqual(missingKeys, [])
+    }
 }
