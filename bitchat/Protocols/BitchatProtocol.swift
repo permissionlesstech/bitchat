@@ -81,6 +81,8 @@ enum NoisePayloadType: UInt8, Sendable {
     case groupKeyUpdate = 0x07      // Creator-signed group state (key rotation / roster update)
     // Live voice (push-to-talk)
     case voiceFrame = 0x08          // One live voice-burst packet (see VoiceBurstPacket)
+    // LIVE_VIDEO_V1 private stream. Reserved: a DM video frame rides Noise
+    // payload `0x0A`. Not decoded yet; do not allocate this value.
     // Finalized private media. `0x20` is the value already deployed by the
     // Android client. The complete BitchatFilePacket is encrypted inside
     // Noise before the outer noiseEncrypted packet is fragmented.
