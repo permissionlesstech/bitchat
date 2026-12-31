@@ -369,53 +369,61 @@ public struct BinaryProtocol {
             }
 
             guard payloadLength >= 0 else { return nil }
-            guard payloadLength <= FileTransferLimits.maxFramedFileBytes else {
-                SecureLogger.warning(
-                    "🚫 Framed payload length \(payloadLength) exceeds cap \(FileTransferLimits.maxFramedFileBytes)",
-                    category: .security
-                )
-                return nil
-            }
 
-            guard offset &+ senderIDSize <= validCount else { return nil }
-            let senderID = Data(bytes: base.advanced(by: offset), count: senderIDSize)
+            let senderOffset = offset
             offset &+= senderIDSize
 
-            var recipientID: Data? = nil
+            let recipientOffset = offset
             if hasRecipient {
                 guard offset &+ recipientIDSize <= validCount else { return nil }
-                recipientID = Data(bytes: base.advanced(by: offset), count: recipientIDSize)
                 offset &+= recipientIDSize
             }
 
             // Route (optional, v2+ only): route bytes are NOT included in payloadLength
-            var route: [Data]? = nil
+            var routeCount = 0
+            var routeHopsOffset = 0
             if hasRoute {
                 guard offset < validCount else { return nil }
-                let routeCount = Int(bytes[offset])
+                routeCount = Int(bytes[offset])
                 offset &+= 1
+                routeHopsOffset = offset
                 if routeCount > 0 {
                     let routeBytes = routeCount &* senderIDSize
                     guard offset &+ routeBytes <= validCount else { return nil }
-                    var hops: [Data] = []
-                    hops.reserveCapacity(routeCount)
-                    for _ in 0..<routeCount {
-                        hops.append(Data(bytes: base.advanced(by: offset), count: senderIDSize))
-                        offset &+= senderIDSize
-                    }
-                    route = hops
+                    offset &+= routeBytes
                 }
+            }
+
+            // Require `validCount` to match the exact unpadded frame length before
+            // evaluating payload-cap warnings, decompressing, or allocating fields.
+            // Truncated or trailing-garbage buffers stay silent, and `decode(_:)`'s
+            // two-pass PKCS#7 retry reaches payload checks (and any cap warning) on
+            // at most the single pass whose `validCount` matches the frame.
+            let signatureBytes = hasSignature ? signatureSize : 0
+            guard validCount &- offset >= signatureBytes,
+                  payloadLength == validCount &- offset &- signatureBytes else {
+                return nil
             }
 
             // Payload: payloadLength is exactly the payload size (+ compression preamble if compressed)
             // Per-type ceiling on the decoded payload, compressed or not,
             // checked before any allocation: see PacketPayloadLimits for why
             // one frame-wide cap is not enough.
-            let maxPayloadSize = PacketPayloadLimits.maxPayloadBytes(forType: type)
+            let maxPayloadSize = min(
+                PacketPayloadLimits.maxPayloadBytes(forType: type),
+                FileTransferLimits.maxFramedFileBytes
+            )
             let payload: Data
             let wirePayload: WirePayloadEncoding
             if isCompressed {
-                guard payloadLength >= lengthFieldBytes, offset &+ payloadLength <= validCount else { return nil }
+                guard payloadLength >= lengthFieldBytes else { return nil }
+                guard payloadLength <= FileTransferLimits.maxFramedFileBytes else {
+                    SecureLogger.warning(
+                        "🚫 Compressed wire payload for type \(type) is \(payloadLength) bytes (cap \(FileTransferLimits.maxFramedFileBytes))",
+                        category: .security
+                    )
+                    return nil
+                }
                 let originalSize: Int
                 if version == 2 {
                     originalSize = Int(buf.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
@@ -455,18 +463,33 @@ public struct BinaryProtocol {
                 // Uncompressed payloads get the same ceiling, or a large frame
                 // could arrive as small compressed fragments and be reassembled.
                 guard payloadLength <= maxPayloadSize else {
-                    SecureLogger.debug("🚫 Payload for type \(type) is \(payloadLength) bytes (cap \(maxPayloadSize))", category: .security)
+                    SecureLogger.warning("🚫 Payload for type \(type) is \(payloadLength) bytes (cap \(maxPayloadSize))", category: .security)
                     return nil
                 }
-                guard offset &+ payloadLength <= validCount else { return nil }
                 payload = Data(bytes: base.advanced(by: offset), count: payloadLength)
                 offset &+= payloadLength
                 wirePayload = .uncompressed
             }
 
+            let senderID = Data(bytes: base.advanced(by: senderOffset), count: senderIDSize)
+            let recipientID: Data? = hasRecipient
+                ? Data(bytes: base.advanced(by: recipientOffset), count: recipientIDSize)
+                : nil
+
+            var route: [Data]? = nil
+            if hasRoute && routeCount > 0 {
+                var hops: [Data] = []
+                hops.reserveCapacity(routeCount)
+                var hopOffset = routeHopsOffset
+                for _ in 0..<routeCount {
+                    hops.append(Data(bytes: base.advanced(by: hopOffset), count: senderIDSize))
+                    hopOffset &+= senderIDSize
+                }
+                route = hops
+            }
+
             var signature: Data? = nil
             if hasSignature {
-                guard offset &+ signatureSize <= validCount else { return nil }
                 signature = Data(bytes: base.advanced(by: offset), count: signatureSize)
                 offset &+= signatureSize
             }
