@@ -282,6 +282,7 @@ public final class NIOHTTPServer: @unchecked Sendable {
         private let maxInternalSyncBodyBytes: Int
         private let readDeadline: TimeAmount
         private let writeTimeout: TimeAmount
+        private let noteAnswer: @Sendable (Int) -> Void
 
         private var state: RequestState = .awaitingHead
         private var boundIP: String?
@@ -302,7 +303,8 @@ public final class NIOHTTPServer: @unchecked Sendable {
             maxPublicBodyBytes: Int,
             maxInternalSyncBodyBytes: Int,
             readDeadline: TimeAmount,
-            writeTimeout: TimeAmount
+            writeTimeout: TimeAmount,
+            noteAnswer: @escaping @Sendable (Int) -> Void
         ) {
             self.peerIP = peerIP
             self.alreadyBoundIP = alreadyBoundIP
@@ -314,6 +316,7 @@ public final class NIOHTTPServer: @unchecked Sendable {
             self.maxInternalSyncBodyBytes = maxInternalSyncBodyBytes
             self.readDeadline = readDeadline
             self.writeTimeout = writeTimeout
+            self.noteAnswer = noteAnswer
         }
 
         func handlerAdded(context: ChannelHandlerContext) {
@@ -584,6 +587,9 @@ public final class NIOHTTPServer: @unchecked Sendable {
         private func writeResponseAndClose(context: ChannelHandlerContext, response: HTTPResponse) {
             guard !isClosed, !responseSent else { return }
             responseSent = true
+            // Every answer of this server goes through this write, so one call here
+            // counts all rejections. The closure gets only the status code.
+            noteAnswer(response.statusCode)
             state = .writingResponse
             readDeadlineTask?.cancel()
             readDeadlineTask = nil
@@ -712,6 +718,8 @@ public final class NIOHTTPServer: @unchecked Sendable {
 
     private let connectionLimiter: ConnectionLimiter
     private let activeChannels = ActiveChannelRegistry()
+    /// Counts one answer by its status and logs the summary line when one is due.
+    private let noteAnswer: @Sendable (Int) -> Void
 
     public init(
         port: UInt16,
@@ -726,7 +734,8 @@ public final class NIOHTTPServer: @unchecked Sendable {
         idleReadTimeoutSeconds: TimeInterval = NIOHTTPServer.defaultIdleReadTimeoutSeconds,
         writeTimeoutSeconds: TimeInterval = NIOHTTPServer.defaultWriteTimeoutSeconds,
         shutdownDrainTimeoutSeconds: TimeInterval = NIOHTTPServer.defaultShutdownDrainTimeoutSeconds,
-        numberOfThreads: Int = NIOHTTPServer.defaultEventLoopThreads
+        numberOfThreads: Int = NIOHTTPServer.defaultEventLoopThreads,
+        logLine: @escaping @Sendable (String) -> Void = { print($0) }
     ) {
         self.port = port
         let trimmedHost = bindHost?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -744,6 +753,12 @@ public final class NIOHTTPServer: @unchecked Sendable {
             maxTotal: maxConcurrentConnections,
             maxPerIP: maxConnectionsPerIP
         )
+        let rejectionTally = RejectionTally()
+        self.noteAnswer = { status in
+            if let line = rejectionTally.record(status: status, now: Date()) {
+                logLine(line)
+            }
+        }
     }
 
     public var boundPort: UInt16 {
@@ -882,6 +897,7 @@ public final class NIOHTTPServer: @unchecked Sendable {
         let readDeadline = Self.timeAmount(seconds: self.readDeadlineSeconds)
         let idleReadTimeout = Self.timeAmount(seconds: self.idleReadTimeoutSeconds)
         let writeTimeout = Self.timeAmount(seconds: self.writeTimeoutSeconds)
+        let noteAnswer = self.noteAnswer
 
         var bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 256)
@@ -932,7 +948,8 @@ public final class NIOHTTPServer: @unchecked Sendable {
                     maxPublicBodyBytes: publicBodyCap,
                     maxInternalSyncBodyBytes: syncBodyCap,
                     readDeadline: readDeadline,
-                    writeTimeout: writeTimeout
+                    writeTimeout: writeTimeout,
+                    noteAnswer: noteAnswer
                 )
                 let loopBoundHandler = NIOLoopBound(handler, eventLoop: channel.eventLoop)
                 let onGracefulShutdown: @Sendable () -> Void = {
