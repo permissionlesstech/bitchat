@@ -30,8 +30,14 @@ enum MessageFormattingEngine {
         // Ends on a base64url character, not `\b`: `-` is not a word character,
         // so a trailing `\b` stopped one short of a token whose encoding ends in
         // `-`, and that token no longer decoded. A `.` after the token is still
-        // left out, and the minimum length is unchanged.
-        static let cashu = SafeRegex.compile("\\bcashu[AB][A-Za-z0-9._-]{39,}[A-Za-z0-9_-]")
+        // left out, and the minimum length is unchanged. `+` and `/` are not
+        // base64url and end the match, so a token in a URL or query string stays
+        // separate.
+        //
+        // Group 1 is the token. The whole match also takes up to two `=` of
+        // padding, which NUT-00 allows, so the message text hides them. They stay
+        // out of the token because its `cashu:` link would carry them as `%3D`.
+        static let cashu = SafeRegex.compile("\\b(cashu[AB][A-Za-z0-9._-]{39,}[A-Za-z0-9_-])={0,2}")
 
         static let bolt11 = SafeRegex.compile("(?i)\\bln(bc|tb|bcrt)[0-9][a-z0-9]{50,}\\b")
 

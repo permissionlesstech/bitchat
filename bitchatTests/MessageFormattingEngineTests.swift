@@ -80,24 +80,43 @@ struct MessageFormattingEngineTests {
         #expect(matches.count == 1)
     }
 
-    @Test func cashuPattern_endsOnTheTokenNotOnPunctuationAfterIt() {
-        func matchedText(_ content: String) -> [String] {
-            let nsContent = content as NSString
-            let range = NSRange(location: 0, length: nsContent.length)
-            return MessageFormattingEngine.Patterns.cashu.matches(in: content, options: [], range: range)
-                .map { nsContent.substring(with: $0.range) }
-        }
+    private func matchedCashuText(_ content: String) -> [String] {
+        let nsContent = content as NSString
+        let range = NSRange(location: 0, length: nsContent.length)
+        return MessageFormattingEngine.Patterns.cashu.matches(in: content, options: [], range: range)
+            .map { nsContent.substring(with: $0.range) }
+    }
 
+    @Test func cashuPattern_endsOnTheTokenNotOnPunctuationAfterIt() {
         let body = "cashuB" + String(repeating: "x", count: 39)
         // A token may end in any base64url character, `-` included.
         for token in [body + "Q", body + "_", body + "-"] {
             for content in [token, "pay \(token)", "pay \(token).", "(\(token))", "\(token)..."] {
-                #expect(matchedText(content) == [token], "\(content)")
+                #expect(matchedCashuText(content) == [token], "\(content)")
             }
         }
         // The minimum is still 40 characters after the prefix.
-        #expect(matchedText(body).isEmpty)
-        #expect(matchedText(body + ".").isEmpty)
+        #expect(matchedCashuText(body).isEmpty)
+        #expect(matchedCashuText(body + ".").isEmpty)
+    }
+
+    @Test func cashuPattern_keepsPaddingAndStopsAtStandardBase64Characters() {
+        let body = "cashuB" + String(repeating: "x", count: 40)
+        // NUT-00 lets a token keep its `=` padding, and CDK writes it.
+        for token in [body + "=", body + "=="] {
+            for content in [token, "pay \(token)", "pay \(token).", "(\(token))", "?token=\(token)&amount=5"] {
+                #expect(matchedCashuText(content) == [token], "\(content)")
+            }
+        }
+        // Padding is at most two characters.
+        #expect(matchedCashuText(body + "===") == [body + "=="])
+
+        // `+` and `/` are not base64url, so no NUT-00 token contains them. They
+        // separate a token from what follows in URLs and query strings, as in
+        // cashu-ts's findCashuPayload.
+        #expect(matchedCashuText(body + "/receive") == [body])
+        #expect(matchedCashuText("?token=\(body)+thanks") == [body])
+        #expect(matchedCashuText("https://github.com/cashuBTC/nuts/blob/main/specs/00-cryptography.md").isEmpty)
     }
 
     // MARK: - URL Detection Tests
