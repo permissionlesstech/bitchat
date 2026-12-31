@@ -68,12 +68,30 @@ enum ContentNormalizer {
         _ content: String,
         prefixLength: Int = TransportConfig.contentKeyPrefixLength
     ) -> String {
+        if prefixLength >= TransportConfig.contentKeyPrefixLength,
+           let reply = MessageInteractionCodec.parseReply(from: content) {
+            let maxSenderLength = max(prefixLength, TransportConfig.nostrMaxEventTagValueBytes + 5)
+            let sender = normalized(reply.quotedSender, prefixLength: maxSenderLength, simplifyURLs: false)
+            let snippet = normalized(reply.quotedSnippet, prefixLength: prefixLength)
+            let body = normalized(reply.body, prefixLength: prefixLength)
+            // `normalized` collapses every whitespace scalar (including `\n`) to a space,
+            // so joining with `\n` keeps reply components unambiguous and disjoint from plain text.
+            return formatHashKey("\(sender)\n\(snippet)\n\(body)".djb2())
+        }
+        return formatHashKey(normalized(content, prefixLength: prefixLength).djb2())
+    }
+
+    private static func normalized(
+        _ content: String,
+        prefixLength: Int,
+        simplifyURLs: Bool = true
+    ) -> String {
         // Lowercase for case-insensitive comparison
         let lowered = content.lowercased()
 
         // Fast path: skip NSString bridging + URL regex when no scheme separator is present
         let simplified: String
-        if lowered.contains("://") {
+        if simplifyURLs && lowered.contains("://") {
             let ns = lowered as NSString
             let range = NSRange(location: 0, length: ns.length)
             var out = ""
@@ -123,9 +141,7 @@ enum ContentNormalizer {
         }
 
         let collapsed = String(collapsedScalars)
-        let prefix = prefixLength > 0 ? String(collapsed.prefix(prefixLength)) : ""
-        let hash = prefix.djb2()
-        return formatHashKey(hash)
+        return prefixLength > 0 ? String(collapsed.prefix(prefixLength)) : ""
     }
 
     private static func formatHashKey(_ hash: UInt64) -> String {

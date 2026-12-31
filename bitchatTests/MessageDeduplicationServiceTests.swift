@@ -282,6 +282,48 @@ struct ContentNormalizerTests {
         #expect(trailing == plain)
         #expect(both == plain)
     }
+
+    @Test func normalizedKey_longReplyNicknameKeepsDistinctBodiesAndSnippetsSeparate() {
+        let longNick = String(repeating: "a", count: TransportConfig.contentKeyPrefixLength + 44)
+        let first = ContentNormalizer.normalizedKey("> @\(longNick): original message\nfirst reply")
+        let second = ContentNormalizer.normalizedKey("> @\(longNick): original message\nsecond reply")
+        let otherSnippet = ContentNormalizer.normalizedKey("> @\(longNick): different quote\nfirst reply")
+        #expect(first.hasPrefix("h:"))
+        #expect(first.count == 18)
+        #expect(first != second)
+        #expect(first != otherSnippet)
+    }
+
+    @Test func normalizedKey_distinctLongReplyNicknamesAndDuplicateVariants() {
+        let key: (String) -> String = { ContentNormalizer.normalizedKey($0) }
+        let nick1024 = String(repeating: "a", count: TransportConfig.nostrMaxEventTagValueBytes)
+        let cjk85 = String(repeating: "あ", count: 85)
+        #expect(key("> @\(nick1024)#1111: quote\nsame") != key("> @\(nick1024)#2222: quote\nsame"))
+        #expect(key("> @\(cjk85)#1111: quote\nsame") != key("> @\(cjk85)#2222: quote\nsame"))
+        #expect(key("> @https://example.com#1111: quote\nsame") != key("> @https://example.com#2222: quote\nsame"))
+        #expect(
+            key("> @\(nick1024.uppercased())#1111:   Check https://example.com/p?a=1\n  See\thttps://example.com/q#top  ")
+                == key("> @\(nick1024)#1111: check https://example.com/p?a=2\nsee https://example.com/q#bottom")
+        )
+        let flags = String(repeating: "🇺🇸", count: 29)
+        let spaces = String(repeating: " ", count: TransportConfig.contentKeyPrefixLength)
+        #expect(key("> @alice: \(flags) https://x.co?q=12345678 ok\nreply") == key("> @alice: \(flags) https://x.co?q=1 ok\nreply"))
+        #expect(key("> @alice: hello\(spaces)world\nbody") != key("> @alice: hello\(spaces)there\nbody"))
+    }
+
+    @Test func normalizedKey_replySeparatorsZalgoPrefixAndFallbacks() {
+        let key: (String) -> String = { ContentNormalizer.normalizedKey($0) }
+        let nick250 = String(repeating: "a", count: 250)
+        let zalgo = "x" + String(repeating: "\u{0301}", count: 200)
+        #expect(key("> @alice: hi\nyes") != key("alice\nhi\nyes"))
+        #expect(
+            ContentNormalizer.normalizedKey("> @alice: quote\nfirst", prefixLength: 16)
+                == ContentNormalizer.normalizedKey("> @alice: quote\nsecond", prefixLength: 16)
+        )
+        #expect(key("> @\(nick250): \(zalgo)\nfirst reply") != key("> @\(nick250): \(zalgo)\nsecond reply"))
+        #expect(key("> @\(nick250): \r \nfirst reply") != key("> @\(nick250): \r \nsecond reply"))
+        #expect(key("> @alice: missing newline").hasPrefix("h:"))
+    }
 }
 
 // MARK: - Message Deduplication Service Tests
