@@ -994,7 +994,7 @@ extension BLEMeshEngine {
             }
             do {
                 let typedPayload = NoisePayload(type: .voiceFrame, data: burstContent).encode()
-                self.broadcastPacket(try self.makeEncryptedNoisePacket(typedPayload, to: peerID))
+                self.broadcastPacket(try self.makeEncryptedNoisePacket(typedPayload, to: peerID), isLiveVoice: true)
             } catch {
                 SecureLogger.error("Failed to send voice frame: \(error)", category: .ble)
             }
