@@ -183,6 +183,26 @@ final class ContentSplitLayoutTests: XCTestCase {
         XCTAssertEqual(layout.leadingWidth + layout.gapWidth + layout.trailingWidth, 1600, accuracy: 0.01)
     }
 
+    func test_iPadSplitStartsAt900PointsEvenWhenBothPanesFitEarlier() throws {
+        func layout(at width: CGFloat) -> ContentSplitLayout? {
+            ContentSplitLayout.resolve(
+                isRegularWidth: true,
+                width: width,
+                height: 1194,
+                leadingInset: 0,
+                trailingInset: 0,
+                isPad: true,
+                division: nil
+            )
+        }
+
+        XCTAssertNil(layout(at: 899))
+        let split = try XCTUnwrap(layout(at: 900))
+        XCTAssertEqual(split.leadingWidth, 410)
+        XCTAssertEqual(split.gapWidth, 12)
+        XCTAssertEqual(split.trailingWidth, 478)
+    }
+
     func test_iPadPortraitSmallAndMediumStaySingleColumnWhile13InchSplits() throws {
         // Portrait iPad mini (744pt), iPad Air / A16 (820pt), and 11" iPad Pro
         // (834pt) stay single-column so neither pane shrinks narrower than an

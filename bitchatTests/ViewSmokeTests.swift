@@ -246,6 +246,23 @@ private func makeTemporaryImageURL() throws -> URL {
 @Suite("View Smoke Tests", .serialized)
 @MainActor
 struct ViewSmokeTests {
+    @Test("Long Place mode labels yield to icons only when space runs out", arguments: AppTheme.allCases, PlaceRoomMode.allCases)
+    func compactPlaceModeToggle(theme: AppTheme, mode: PlaceRoomMode) throws {
+        // Hungarian titles from the catalog. In a 320 pt Glass room the other
+        // controls leave at most 86 pt for the toggle, even before the title.
+        let toggle = PlaceRoomModeToggle(selection: .constant(mode), chatTitle: "Csevegés", feedTitle: "Hírfolyam")
+            .environment(\.appTheme, theme)
+        let renderer = ImageRenderer(content: toggle)
+        renderer.scale = 1
+        renderer.proposedSize = ProposedViewSize(width: 86, height: nil)
+        let compact = try #require(renderer.cgImage)
+        #expect(compact.width <= 86)
+
+        renderer.proposedSize = ProposedViewSize(width: 320, height: nil)
+        let wide = try #require(renderer.cgImage)
+        #expect(wide.width > 86)
+    }
+
     #if os(iOS)
     @Test("Places filtering and chat navigation fit the same compact header")
     func compactSearchHeaders() {
