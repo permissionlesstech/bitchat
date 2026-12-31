@@ -69,7 +69,8 @@ curl -sL https://raw.githubusercontent.com/bitcoin-core/secp256k1/1a53f4961f337b
 2. Copy the same files from the new tag, and cut the two tables down again for the settings in `Package.swift`.
 3. Update the tag, the commit and the line ranges in this note.
 4. Compare the narrowing diagnostics from the old and new pins using the check below.
-5. Run `swift test --package-path localPackages/BitSecp256k1` and the app tests.
+5. Run the constant-time check below.
+6. Run `swift test -c release --package-path localPackages/BitSecp256k1` and the app tests. Only Release uses the compile level that ships.
 
 ### Check narrowing diagnostics
 
@@ -80,3 +81,21 @@ swift build -Xcc -Wshorten-64-to-32
 ```
 
 Compare the reported warning sites and inspect any new ones before adopting the new pin. If the candidate build reports zero warnings in this category from the vendored entry point on the affected configuration, reassess whether the wrapper is still needed.
+
+### Check constant time
+
+The run time of secret-key code must not depend on the secret. A compiler can break this rule, and the compile level in `Package.swift` changes which optimizations it runs. Upstream [advises against `-Os`](https://github.com/bitcoin-core/secp256k1/discussions/1436#discussioncomment-7432406) for this reason. So run upstream's test when the pin or the level changes. It needs Linux with clang and valgrind. Run it in a temporary copy of `localPackages/BitSecp256k1/Sources/CLibSecp256k1`, with the level and the defines from `Package.swift`:
+
+```sh
+curl -fsSLo src/ctime_tests.c https://raw.githubusercontent.com/bitcoin-core/secp256k1/1a53f4961f337b4d166c25fce72ef0dc88806618/src/ctime_tests.c
+
+clang -Oz -std=c89 -w -g -Iinclude -DVALGRIND \
+  -DECMULT_WINDOW_SIZE=8 -DCOMB_BLOCKS=2 -DCOMB_TEETH=5 \
+  -DENABLE_MODULE_EXTRAKEYS -DENABLE_MODULE_SCHNORRSIG -DENABLE_MODULE_ECDH \
+  secp256k1_wrapper.c src/precomputed_ecmult.c src/precomputed_ecmult_gen.c src/ctime_tests.c \
+  -o ctime_tests
+
+valgrind --error-exitcode=1 ./ctime_tests
+```
+
+Valgrind must report 0 errors. At `v0.7.1`, `-Oz`, `-Os`, `-O2` and `-O3` pass with clang 19 on arm64 and clang 21 on x86_64. This check does not cover Apple's clang, which runs only on macOS.

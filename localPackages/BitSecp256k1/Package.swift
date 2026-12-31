@@ -33,6 +33,11 @@ let package = Package(
                 .define("ENABLE_MODULE_EXTRAKEYS"),
                 .define("ENABLE_MODULE_SCHNORRSIG"),
                 .define("ENABLE_MODULE_ECDH"),
+                // Size decides this level: 39 KB of iOS code at -Oz, 100 KB at -Os, 130 KB at -O3.
+                // The app and the notification extension each link one copy. A Schnorr verify
+                // takes about 5 µs longer than at -O3 (27 µs against 22 µs on an M3 Pro).
+                // A compile level can also add a timing leak to secret-key code. Before you
+                // change it, run "Check constant time" in docs/SECP256K1-PROVENANCE.md.
                 .unsafeFlags(["-Oz"], .when(configuration: .release))
             ]
         ),
