@@ -1319,7 +1319,7 @@ extension ChatViewModel {
         nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
         syncDirectNostrRoutes()
         unifiedPeerService.refreshPeers()
-        handleTriBandPeerBlocked(peerID)
+        handleTriBandPeerBlocked(peerID, fingerprint: fingerprint)
         return fingerprint
     }
 
