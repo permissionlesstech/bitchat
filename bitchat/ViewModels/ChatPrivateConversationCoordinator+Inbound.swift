@@ -47,8 +47,15 @@ extension ChatPrivateConversationCoordinator {
         }
 
         if isSelfCopy {
-            let peerNickname = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: conversationPeerID)
-            let message = BitchatMessage(
+            let peerPubkey = context.nostrKeyMapping[conversationPeerID]
+                ?? context.nostrKeyMapping[convKey]
+                ?? senderPubkey
+            let peerNickname = resolvedNostrSender(
+                senderPubkey: peerPubkey,
+                convKey: conversationPeerID,
+                isGeohashDM: false
+            ).name
+            let rawMessage = BitchatMessage(
                 id: messageID,
                 sender: context.nickname,
                 content: content,
@@ -59,24 +66,29 @@ extension ChatPrivateConversationCoordinator {
                 senderPeerID: context.myPeerID,
                 deliveryStatus: .sent
             )
+            let message = processSelfCopyActionMessage(rawMessage, peerNickname: peerNickname)
             context.appendPrivateMessage(message, to: conversationPeerID)
             return
         }
 
-        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
-        let message = processActionMessage(
-            BitchatMessage(
-                id: messageID,
-                sender: senderName,
-                content: content,
-                timestamp: messageTimestamp,
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: context.nickname,
-                senderPeerID: conversationPeerID,
-                deliveryStatus: .delivered(to: context.nickname, at: Date())
-            )
+        let resolvedSender = resolvedNostrSender(
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            isGeohashDM: false
         )
+        let senderName = resolvedSender.name
+        let rawMessage = BitchatMessage(
+            id: messageID,
+            sender: senderName,
+            content: content,
+            timestamp: messageTimestamp,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: conversationPeerID,
+            deliveryStatus: .delivered(to: context.nickname, at: Date())
+        )
+        let message = resolvedSender.hasKnownNickname ? processActionMessage(rawMessage) : rawMessage
 
         let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
         if context.absorbFinalizedPrivateVoiceNote(message) {
@@ -140,7 +152,12 @@ extension ChatPrivateConversationCoordinator {
         // known noise key; the Nostr display name is a geohash-scoped
         // fallback (e.g. "anon#678e") that would mislabel favorite-transport
         // DMs. Geohash conversations (nostr_ keys) keep the geo name.
-        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+        let resolvedSender = resolvedNostrSender(
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            isGeohashDM: isGeohashDM
+        )
+        let senderName = resolvedSender.name
 
         // Favorite notifications ride the PM channel over account Nostr DMs;
         // never let geohash DMs mutate favorite or identity state, and never
@@ -241,19 +258,18 @@ extension ChatPrivateConversationCoordinator {
             isGeohashDM: isGeohashDM
         )
 
-        let message = processActionMessage(
-            BitchatMessage(
-                id: messageId,
-                sender: senderName,
-                content: pm.content,
-                timestamp: messageTimestamp,
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: context.nickname,
-                senderPeerID: conversationPeerID,
-                deliveryStatus: .delivered(to: context.nickname, at: Date())
-            )
+        let rawMessage = BitchatMessage(
+            id: messageId,
+            sender: senderName,
+            content: pm.content,
+            timestamp: messageTimestamp,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: conversationPeerID,
+            deliveryStatus: .delivered(to: context.nickname, at: Date())
         )
+        let message = resolvedSender.hasKnownNickname ? processActionMessage(rawMessage) : rawMessage
 
         let pushCandidateIDs = [pm.messageID, giftWrapID].compactMap { $0 }
         if context.absorbFinalizedPrivateVoiceNote(message) {
@@ -344,20 +360,24 @@ extension ChatPrivateConversationCoordinator {
             return (conversationPeerID, false)
         }
 
-        let senderName = resolvedNostrSenderName(senderPubkey: normalizedSender, convKey: conversationPeerID)
-        let message = processActionMessage(
-            BitchatMessage(
-                id: messageID,
-                sender: senderName,
-                content: content,
-                timestamp: messageTimestamp,
-                isRelay: false,
-                isPrivate: true,
-                recipientNickname: context.nickname,
-                senderPeerID: conversationPeerID,
-                deliveryStatus: .delivered(to: context.nickname, at: Date())
-            )
+        let resolvedSender = resolvedNostrSender(
+            senderPubkey: normalizedSender,
+            convKey: conversationPeerID,
+            isGeohashDM: false
         )
+        let senderName = resolvedSender.name
+        let rawMessage = BitchatMessage(
+            id: messageID,
+            sender: senderName,
+            content: content,
+            timestamp: messageTimestamp,
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: conversationPeerID,
+            deliveryStatus: .delivered(to: context.nickname, at: Date())
+        )
+        let message = resolvedSender.hasKnownNickname ? processActionMessage(rawMessage) : rawMessage
 
         if context.absorbFinalizedPrivateVoiceNote(message) {
             PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
@@ -373,18 +393,36 @@ extension ChatPrivateConversationCoordinator {
     }
 
     func resolvedNostrSenderName(senderPubkey: String, convKey: PeerID) -> String {
-        guard let context else { return "anon#\(senderPubkey.suffix(4))" }
+        resolvedNostrSender(senderPubkey: senderPubkey, convKey: convKey, isGeohashDM: false).name
+    }
+
+    private func resolvedNostrSender(
+        senderPubkey: String,
+        convKey: PeerID,
+        isGeohashDM: Bool
+    ) -> (name: String, hasKnownNickname: Bool) {
+        guard let context else { return ("anon#\(senderPubkey.suffix(4))", false) }
         if let noiseKey = convKey.noiseKey,
-           let favoriteNickname = context.favoriteRelationship(forNoiseKey: noiseKey)?.peerNickname,
-           !favoriteNickname.isEmpty {
-            return favoriteNickname
+           let favoriteNickname = context.favoriteRelationship(forNoiseKey: noiseKey)?.peerNickname.trimmedOrNilIfEmpty {
+            return (favoriteNickname, true)
         }
         if !convKey.isGeoDM,
-           let hybridNick = context.hybridSenderNickname(for: convKey, noiseKey: convKey.noiseKey),
-           !hybridNick.isEmpty {
-            return hybridNick
+           let hybridNick = context.hybridSenderNickname(for: convKey, noiseKey: convKey.noiseKey)?.trimmedOrNilIfEmpty {
+            return (hybridNick, true)
         }
-        return context.displayNameForNostrPubkey(senderPubkey)
+        if !isGeohashDM,
+           context.geohashForGeoDM(convKey) == nil,
+           let profileName = context.cachedNostrProfileName(for: senderPubkey)?.trimmedOrNilIfEmpty {
+            if convKey.noiseKey != nil {
+                return (profileName, true)
+            }
+            let suffix = String(senderPubkey.lowercased().suffix(4))
+            return ("\(profileName)#\(suffix)", true)
+        }
+        return (
+            context.displayNameForNostrPubkey(senderPubkey),
+            context.hasKnownGeohashNickname(for: senderPubkey)
+        )
     }
 
 
@@ -436,8 +474,9 @@ extension ChatPrivateConversationCoordinator {
             return
         }
 
-        let originalSender = message.sender
-        let processedMessage = processActionMessage(message)
+        let processedMessage = context.hasKnownBLEPeerNickname(for: peerID)
+            ? processActionMessage(message)
+            : message
 
         addMessageToPrivateChatsIfNeeded(processedMessage, targetPeerID: peerID)
         PushNotificationExtensionBridge.recordSeenEventIDs([processedMessage.id])
@@ -468,7 +507,7 @@ extension ChatPrivateConversationCoordinator {
             if !isReactionOff {
                 let isCatchUp = Date().timeIntervalSince(processedMessage.timestamp) > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyPrivateMessage(
-                    from: originalSender,
+                    from: message.sender,
                     message: processedMessage.content,
                     peerID: peerID,
                     isCatchUp: isCatchUp
@@ -530,6 +569,29 @@ extension ChatPrivateConversationCoordinator {
 
     private func processActionMessage(_ message: BitchatMessage) -> BitchatMessage {
         guard let content = message.privateActionContent else { return message }
+        return BitchatMessage(
+            id: message.id,
+            sender: "system",
+            content: content,
+            timestamp: message.timestamp,
+            isRelay: message.isRelay,
+            originalSender: message.originalSender,
+            isPrivate: message.isPrivate,
+            recipientNickname: message.recipientNickname,
+            senderPeerID: message.senderPeerID,
+            mentions: message.mentions,
+            deliveryStatus: message.deliveryStatus,
+            isBridged: message.isBridged
+        )
+    }
+
+    private func processSelfCopyActionMessage(
+        _ message: BitchatMessage,
+        peerNickname: String
+    ) -> BitchatMessage {
+        guard let content = message.privateSelfActionContent(peerNickname: peerNickname) else {
+            return message
+        }
         return BitchatMessage(
             id: message.id,
             sender: "system",

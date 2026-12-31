@@ -188,6 +188,63 @@ struct PublicActionBodyTests {
         #expect(message.privateActionContent == nil)
     }
 
+    @Test
+    func privateActionRequiresPeerMetadataAndSelfCopyUsesSecondPersonPerspective() {
+        let peerID = PeerID(str: "0123456789abcdef")
+        let noPeerID = BitchatMessage(
+            sender: "bob",
+            content: "* bob took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: nil
+        )
+        #expect(noPeerID.privateActionContent == nil)
+
+        let systemSender = BitchatMessage(
+            sender: "system",
+            content: "* system took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peerID
+        )
+        #expect(systemSender.privateActionContent == nil)
+
+        let selfHug = BitchatMessage(
+            sender: "alice",
+            content: "* 🫂 alice hugs you *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peerID
+        )
+        #expect(selfHug.privateSelfActionContent(peerNickname: "bob") == "🫂 you hugged bob")
+
+        let selfSlap = BitchatMessage(
+            sender: "alice",
+            content: "* 🐟 alice slaps you around a bit with a large trout *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peerID
+        )
+        #expect(
+            selfSlap.privateSelfActionContent(peerNickname: "bob")
+                == "🐟 you slapped bob around a bit with a large trout"
+        )
+
+        let selfScreenshot = BitchatMessage(
+            sender: "alice",
+            content: "* alice took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peerID
+        )
+        #expect(selfScreenshot.privateSelfActionContent(peerNickname: "bob") == "you took a screenshot")
+    }
+
     private func actionBody(_ content: String, sender: String = "bob") -> String? {
         BitchatMessage(
             sender: sender,
