@@ -946,10 +946,10 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         transport.peerFingerprints[peerShortID] = peerFingerprint
         transport.peerNoiseStates[peerShortID] = .established
 
-        let locSuite = "locked-recovery-loc-\(UUID().uuidString)"
+        let locSuite = TestEnvironment.scratchSuiteName("locked-recovery-loc")
         let locDefaults = try XCTUnwrap(UserDefaults(suiteName: locSuite))
         defer { locDefaults.removePersistentDomain(forName: locSuite) }
-        let vmSuite = "locked-recovery-vm-\(UUID().uuidString)"
+        let vmSuite = TestEnvironment.scratchSuiteName("locked-recovery-vm")
         let vmDefaults = try XCTUnwrap(UserDefaults(suiteName: vmSuite))
         defer { vmDefaults.removePersistentDomain(forName: vmSuite) }
 
@@ -1059,10 +1059,10 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         transport.peerFingerprints[voucherShortID] = voucherFingerprint
         transport.peerNoiseStates[voucherShortID] = .established
 
-        let locSuite = "locked-vouch-replay-loc-\(UUID().uuidString)"
+        let locSuite = TestEnvironment.scratchSuiteName("locked-vouch-replay-loc")
         let locDefaults = try XCTUnwrap(UserDefaults(suiteName: locSuite))
         defer { locDefaults.removePersistentDomain(forName: locSuite) }
-        let vmSuite = "locked-vouch-replay-vm-\(UUID().uuidString)"
+        let vmSuite = TestEnvironment.scratchSuiteName("locked-vouch-replay-vm")
         let vmDefaults = try XCTUnwrap(UserDefaults(suiteName: vmSuite))
         defer { vmDefaults.removePersistentDomain(forName: vmSuite) }
 

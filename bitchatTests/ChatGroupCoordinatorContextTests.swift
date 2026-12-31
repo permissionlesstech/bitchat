@@ -647,7 +647,7 @@ struct ChatGroupCoordinatorContextTests {
         let outboxKeychain = MockKeychain()
         let outboxURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("group-outbox-\(UUID().uuidString).sealed")
-        let suiteName = "group-outbox-coordinator-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("group-outbox-coordinator")
         let outboxDefaults = try #require(UserDefaults(suiteName: suiteName))
         outboxDefaults.removePersistentDomain(forName: suiteName)
         let outboxCenter = NotificationCenter()
@@ -1645,7 +1645,7 @@ struct ChatGroupCoordinatorContextTests {
 
     @Test
     func leaveGroup_syncsCrewCoordinateCaptureAcrossMultiAndLastGroupTeardown() throws {
-        let suiteName = "ChatGroupCoordinatorLeaveCapture-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatGroupCoordinatorLeaveCapture")
         let storage = try #require(UserDefaults(suiteName: suiteName))
         storage.removePersistentDomain(forName: suiteName)
         defer { storage.removePersistentDomain(forName: suiteName) }
@@ -1681,7 +1681,7 @@ struct ChatGroupCoordinatorContextTests {
 
     @Test
     func creatorRemoval_disablesCrewCoordinateCaptureWhenLastSharingGroupRemoved() throws {
-        let suiteName = "ChatGroupCoordinatorRemovalCapture-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatGroupCoordinatorRemovalCapture")
         let storage = try #require(UserDefaults(suiteName: suiteName))
         storage.removePersistentDomain(forName: suiteName)
         defer { storage.removePersistentDomain(forName: suiteName) }

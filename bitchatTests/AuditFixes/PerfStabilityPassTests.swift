@@ -312,7 +312,7 @@ struct PerfStabilityPassTests {
     @Test("PublicChatModel clears in-memory lastViewedMeshTimestamp on mesh removal/clear and throttles UserDefaults writes")
     @MainActor
     func publicChatModelClearsWatermarkOnPanicAndThrottlesWrites() {
-        let suite = "PublicChatModelPerfTest-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("PublicChatModelPerfTest")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }

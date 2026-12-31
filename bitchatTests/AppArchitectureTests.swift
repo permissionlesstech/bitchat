@@ -19,7 +19,7 @@ private func makeArchitectureViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let locationManager = locationManager ?? makeArchitectureLocationManager()
-    let defaults = UserDefaults(suiteName: "AppArchitectureTests.ud.\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("AppArchitectureTests.ud"))!
 
     return ChatViewModel(
         keychain: keychain,
@@ -34,7 +34,7 @@ private func makeArchitectureViewModel(
 
 @MainActor
 private func makeArchitectureLocationManager() -> LocationChannelManager {
-    let suiteName = "AppArchitectureTests.\(UUID().uuidString)"
+    let suiteName = TestEnvironment.scratchSuiteName("AppArchitectureTests")
     let storage = UserDefaults(suiteName: suiteName) ?? .standard
     storage.removePersistentDomain(forName: suiteName)
     return LocationChannelManager(storage: storage)
@@ -2427,7 +2427,7 @@ struct AppArchitectureTests {
         // and toggling mute clears legacy raw-ID mute entries so existing users can always unmute.
         let fingerprint = noiseKey.sha256Fingerprint()
         #expect(runtime.chatViewModel.canonicalMuteKey(for: stablePeer) == fingerprint)
-        let isolatedMuteDefaults = UserDefaults(suiteName: "bitchat.tests.mute.\(UUID().uuidString)")!
+        let isolatedMuteDefaults = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("bitchat.tests.mute"))!
         InboxMutedChats.toggle(stablePeer.id, in: isolatedMuteDefaults)
         #expect(runtime.chatViewModel.isConversationMuted(for: stablePeer, in: isolatedMuteDefaults))
         let nowMutedAfterToggle = runtime.chatViewModel.toggleConversationMute(for: stablePeer, in: isolatedMuteDefaults)
@@ -2551,7 +2551,7 @@ struct AppArchitectureTests {
     @Test("NotificationDelegate completes didReceive and willPresent handlers on the main thread and awaits cold-launch handoff stores")
     @MainActor
     func notificationDelegateCompletesHandlersOnMainThread() async throws {
-        let suiteName = "AppArchitectureTests.notifDelegate.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("AppArchitectureTests.notifDelegate")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

@@ -675,7 +675,7 @@ final class NetworkActivationServiceTests: XCTestCase {
         torIsReady: Bool,
         customRelaysProvider: @escaping () -> [String] = { [] }
     ) -> RealRelayActivationTestContext {
-        let suiteName = "NetworkActivationServiceRealRelayTests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("NetworkActivationServiceRealRelayTests")
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
         storage.set(true, forKey: torPreferenceKey)
@@ -754,7 +754,7 @@ final class NetworkActivationServiceTests: XCTestCase {
         hasFeedActivityProvider: @escaping () -> Bool = { false },
         torEnabled: Bool? = nil
     ) -> NetworkActivationTestContext {
-        let suiteName = "NetworkActivationServiceTests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("NetworkActivationServiceTests")
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
         if let torEnabled {

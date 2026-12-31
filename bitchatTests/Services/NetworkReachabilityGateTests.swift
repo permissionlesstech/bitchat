@@ -437,7 +437,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
         reachable: Bool,
         seedTorPreference: Bool? = true
     ) -> Context {
-        let suiteName = "NetworkReachabilityGateTests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("NetworkReachabilityGateTests")
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
         if let seedTorPreference {

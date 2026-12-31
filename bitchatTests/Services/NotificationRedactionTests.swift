@@ -33,7 +33,7 @@ struct NotificationRedactionTests {
     }
 
     private func isolatedDefaults() -> UserDefaults {
-        UserDefaults(suiteName: "bitchat.tests.notifications.\(UUID().uuidString)")!
+        UserDefaults(suiteName: TestEnvironment.scratchSuiteName("bitchat.tests.notifications"))!
     }
 
     @Test func previewsAreHiddenByDefault() {
@@ -147,7 +147,7 @@ struct NotificationRedactionTests {
     }
 
     @Test func disabledPrivateHistoryEnforcesHiddenPreviews() {
-        let suiteName = "bitchat.tests.notifications.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("bitchat.tests.notifications")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         NotificationPrivacySettings.setHideMessagePreviews(false, in: defaults)

@@ -907,7 +907,7 @@ private final class PerfPipelineFixture {
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
         let conversations = ConversationStore()
-        let locationSuite = "PerformanceBaselineTests.\(UUID().uuidString)"
+        let locationSuite = TestEnvironment.scratchSuiteName("PerformanceBaselineTests")
         let locationStorage = UserDefaults(suiteName: locationSuite) ?? .standard
         locationStorage.removePersistentDomain(forName: locationSuite)
         let locationManager = LocationChannelManager(storage: locationStorage)

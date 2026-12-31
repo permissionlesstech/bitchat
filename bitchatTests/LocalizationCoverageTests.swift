@@ -1344,7 +1344,7 @@ struct LocalizationCoverageTests {
         #expect(main.allLocales.contains("pt-BR"))
         #expect(!main.allLocales.contains("pt"))
 
-        let suiteName = "chat.bitchat.tests.language-migration.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.language-migration")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

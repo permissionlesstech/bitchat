@@ -42,7 +42,7 @@ struct GatewayServiceTests {
         let defaults: UserDefaults
         let service: GatewayService
 
-        init(enabled: Bool = true, suite: String = "GatewayServiceTests-\(UUID().uuidString)") {
+        init(enabled: Bool = true, suite: String = TestEnvironment.scratchSuiteName("GatewayServiceTests")) {
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             let clock = clock
@@ -684,7 +684,7 @@ struct GatewayServiceTests {
 
     @Test("persists the toggle and reports changes")
     func togglePersistsAndNotifies() throws {
-        let suite = "GatewayServiceTests-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("GatewayServiceTests")
         let fixture = Fixture(enabled: false, suite: suite)
         #expect(!fixture.service.isEnabled)
 

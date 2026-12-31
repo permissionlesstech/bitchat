@@ -916,7 +916,7 @@ final class LocationStateManagerTests: XCTestCase {
     }
 
     private func makeStorage() -> UserDefaults {
-        let suiteName = "LocationStateManagerTests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("LocationStateManagerTests")
         let storage = UserDefaults(suiteName: suiteName)!
         storage.removePersistentDomain(forName: suiteName)
         addTeardownBlock {

@@ -30,12 +30,12 @@ private func makeTestableViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
-    let resolvedDefaults = userDefaults ?? UserDefaults(suiteName: "ChatViewModelTests.ud.\(UUID().uuidString)")!
+    let resolvedDefaults = userDefaults ?? UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ChatViewModelTests.ud"))!
     let resolvedLocationManager: LocationChannelManager
     if let locationManager {
         resolvedLocationManager = locationManager
     } else {
-        let locDefaults = UserDefaults(suiteName: "ChatViewModelTests.loc.\(UUID().uuidString)")!
+        let locDefaults = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ChatViewModelTests.loc"))!
         resolvedLocationManager = LocationChannelManager(storage: locDefaults)
     }
 
@@ -62,7 +62,7 @@ struct ChatViewModelInitializationTests {
 
     @Test @MainActor
     func initialization_deletesRetiredUserDefaults() throws {
-        let suiteName = "chat.bitchat.tests.retiredDefaults.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.retiredDefaults")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let retiredKeys = [
@@ -232,7 +232,7 @@ struct ChatViewModelIdentityTests {
         let idBridge = NostrIdentityBridge(keychain: keychainHelper)
         let identityManager = MockIdentityManager(keychain)
         let transport = MockTransport()
-        let suiteName = "ChatViewModelTests.petname.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelTests.petname")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
         defer { storage.removePersistentDomain(forName: suiteName) }
@@ -1171,7 +1171,7 @@ struct ChatViewModelPrivateChatTests {
         // 2. A namesake's delivered incoming message still gets a READ receipt; own messages do not.
         // 3. Sent read receipts are sealed in EncryptedHistoryStore, never written in plaintext
         //    to UserDefaults, and reopening a restored chat sends ZERO duplicate receipts.
-        let suiteName = "read-receipt-integration-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("read-receipt-integration")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1284,7 +1284,7 @@ struct ChatViewModelPrivateChatTests {
 
     @Test @MainActor
     func stealthMode_disablesReadReceiptsAndNeverPersistsToDisk() async throws {
-        let suiteName = "read-receipt-stealth-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("read-receipt-stealth")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1339,7 +1339,7 @@ struct ChatViewModelPrivateChatTests {
 
     @Test @MainActor
     func leavingStealthMode_doesNotSendReadForMessagesReadInStealth() async throws {
-        let suiteName = "read-receipt-leave-stealth-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("read-receipt-leave-stealth")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1388,7 +1388,7 @@ struct ChatViewModelPrivateChatTests {
 
     @Test @MainActor
     func bleDisconnect_keepsWithheldReadSoReceiptsOnNeverSendsIt() async throws {
-        let suiteName = "read-receipt-withheld-disconnect-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("read-receipt-withheld-disconnect")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1440,7 +1440,7 @@ struct ChatViewModelPrivateChatTests {
 
     @Test @MainActor
     func withheldRead_staysWithheldAfterRestartAndDisconnect() async throws {
-        let suiteName = "read-receipt-withheld-restart-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("read-receipt-withheld-restart")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -3161,7 +3161,7 @@ struct ChatViewModelPanicTests {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             // Where the device has been, persisted the way the location manager
             // writes it: a teleport and a bookmark.
-            let suiteName = "ChatViewModelPanicTests.\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelPanicTests")
             let storage = try #require(UserDefaults(suiteName: suiteName))
             defer { storage.removePersistentDomain(forName: suiteName) }
             storage.set(try JSONEncoder().encode(["u4pruy"]), forKey: "locationChannel.teleportedSet")
@@ -3316,7 +3316,7 @@ struct ChatViewModelOwnNicknameNormalizationTests {
 
     @Test @MainActor
     func nicknameMirrors_receiveCanonicalNFCBytesFromChatViewModel() async throws {
-        let locSuite = "ChatViewModelOwnNicknameNormalizationTests.loc.\(UUID().uuidString)"
+        let locSuite = TestEnvironment.scratchSuiteName("ChatViewModelOwnNicknameNormalizationTests.loc")
         let locDefaults = try #require(UserDefaults(suiteName: locSuite))
         defer { locDefaults.removePersistentDomain(forName: locSuite) }
         let locationManager = LocationChannelManager(storage: locDefaults)

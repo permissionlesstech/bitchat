@@ -63,7 +63,7 @@ struct NotificationServiceProcessorTests {
     }
 
     @Test func overwritesUntrustedGatewayAlertBannerOnMissingOrUndecryptablePayload() {
-        let suiteName = "nse-phishing-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-phishing")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
@@ -139,7 +139,7 @@ struct NotificationServiceProcessorTests {
             senderIdentity: sender
         )
 
-        let suiteName = "nse-nip17-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-nip17")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -818,7 +818,7 @@ struct NotificationServiceProcessorTests {
         }
 
         // Oversized (>16 KiB) DM with a Cashu token straddling byte 512 must still redact the preview
-        let suiteName = "NotificationServiceProcessorTests.cashuBoundary.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("NotificationServiceProcessorTests.cashuBoundary")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -855,7 +855,7 @@ struct NotificationServiceProcessorTests {
     }
 
     @Test func processNeutralizesForgedThreadIDWhenPreviewsEnabledAndSilencesOversizedBlockedDM() throws {
-        let suiteName = "NotificationServiceProcessorTests.hardening.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("NotificationServiceProcessorTests.hardening")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1136,7 +1136,7 @@ struct NotificationServiceProcessorTests {
         let muted = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-sealed-metadata-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-sealed-metadata")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1227,7 +1227,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-panic-fence-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-panic-fence")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1303,7 +1303,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-pre-process-fence-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-pre-process-fence")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1364,7 +1364,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-live-pref-recheck-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-live-pref-recheck")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1452,7 +1452,7 @@ struct NotificationServiceProcessorTests {
             init(_ value: T) { self.value = value }
         }
 
-        let suiteName = "nse-flock-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-flock")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1503,7 +1503,7 @@ struct NotificationServiceProcessorTests {
     }
 
     @Test func clearAllStopsWaitingForAStalledLockHolderAndStillWipes() throws {
-        let suiteName = "nse-flock-bound-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-flock-bound")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1555,7 +1555,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-lock-tighten-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-lock-tighten")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1646,7 +1646,7 @@ struct NotificationServiceProcessorTests {
             let sender = try NostrIdentity.generate()
             recipient = try NostrIdentity.generate()
             now = Date()
-            suiteName = "nse-stalled-commit-\(UUID().uuidString)"
+            suiteName = TestEnvironment.scratchSuiteName("nse-stalled-commit")
             defaults = try #require(UserDefaults(suiteName: suiteName))
             defaults.removePersistentDomain(forName: suiteName)
             tempDir = FileManager.default.temporaryDirectory
@@ -1760,7 +1760,7 @@ struct NotificationServiceProcessorTests {
         let recipientKey = recipient.privateKey
         let now = Date()
 
-        let suiteName = "nse-stress-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-stress")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1859,7 +1859,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-lock-fail-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-lock-fail")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2130,7 +2130,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-bitchat-handoff-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-bitchat-handoff")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2363,7 +2363,7 @@ struct NotificationServiceProcessorTests {
             let nowUnix = Int(now.timeIntervalSince1970)
             let tags = [["p", recipient.publicKeyHex]]
 
-            let suiteName = "nse-rumor-id-dedup-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("nse-rumor-id-dedup")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defaults.removePersistentDomain(forName: suiteName)
             defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2757,7 +2757,7 @@ struct NotificationServiceProcessorTests {
         }
 
         // Late push carrying a different outer gift-wrap ID is suppressed once main app records canonical rumorID.
-        let suiteName = "nse-canonical-seen-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-canonical-seen")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -2803,7 +2803,7 @@ struct NotificationServiceProcessorTests {
         let recipient = try NostrIdentity.generate()
         let now = Date()
 
-        let suiteName = "nse-fav-compressed-controls-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("nse-fav-compressed-controls")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }

@@ -503,7 +503,7 @@ struct IdentityPrekeyBLERoutingFixTests {
     @MainActor
     func reloadIdentityAfterRestoreRefreshesCachedGeohashIdentityAndGeoDMSubscription() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "audit.geohash.reload.\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("audit.geohash.reload")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -607,7 +607,7 @@ struct IdentityPrekeyBLERoutingFixTests {
         #expect(onionConfig["NSExceptionAllowsInsecureHTTPLoads"] as? Bool == true)
 
         // 2. Validate NostrRelaySettings bare vs explicit .onion normalization & removal.
-        let suiteName = "audit.onion.relays.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.onion.relays")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let builtIn: Set<String> = ["wss://relay.damus.io"]

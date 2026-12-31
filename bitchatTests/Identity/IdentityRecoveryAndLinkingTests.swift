@@ -869,10 +869,10 @@ private struct GroupsOnDisk {
     private let suiteName: String
 
     init() throws {
-        suiteName = "identity-restore-groups-\(UUID().uuidString)"
+        suiteName = TestEnvironment.scratchSuiteName("identity-restore-groups")
         defaults = try #require(UserDefaults(suiteName: suiteName))
         fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(suiteName, isDirectory: true)
+            .appendingPathComponent("identity-restore-groups-\(UUID().uuidString)", isDirectory: true)
             .appendingPathComponent("groups.json")
     }
 

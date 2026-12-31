@@ -1275,7 +1275,7 @@ struct CashuAuditFixTests {
             let fileStore = makeFileStore(in: tempDir)
             let walletURL = try #require(fileStore.fileURL)
 
-            let suiteName = "chat.bitchat.tests.cashu-stealth.\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.cashu-stealth")
             let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
             defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
             PrivacyModeSettings.setMode(.everyday, in: isolatedDefaults)

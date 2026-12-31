@@ -175,7 +175,7 @@ final class PanicWipeCoverageTests: XCTestCase {
     }
 
     func test_bridgeService_resetForPanic_clearsPersistedToggleCellAndQueues() {
-        let suite = "PanicWipeBridge-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("PanicWipeBridge")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
 
@@ -205,7 +205,7 @@ final class PanicWipeCoverageTests: XCTestCase {
     }
 
     func test_gatewayService_resetForPanic_clearsPersistedToggleAndQueues() {
-        let suite = "PanicWipeGateway-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("PanicWipeGateway")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
 
@@ -413,7 +413,7 @@ final class PanicWipeCoverageTests: XCTestCase {
     }
 
     func test_privacyModeSettings_resetForPanic_clearsSendReadReceiptsPreference() {
-        let suite = "PanicWipeReadReceipts-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("PanicWipeReadReceipts")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1038,7 +1038,7 @@ final class PanicWipeCoverageTests: XCTestCase {
             XCTAssertNotNil(TransferProgressManager.shared.snapshot(id: transferID))
             XCTAssertEqual(NostrPeerInteropStore.shared.mode(forPubkeyHex: interopPubkey), .standardNIP17Plaintext)
 
-            let suiteName = "PanicRegistryVM-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("PanicRegistryVM")
             let defaults = UserDefaults(suiteName: suiteName)!
             defer { defaults.removePersistentDomain(forName: suiteName) }
 

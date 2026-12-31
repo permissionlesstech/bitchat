@@ -63,7 +63,7 @@ struct GroupNoiseBlossomFixTests {
         let keychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(keychain)
         let transport = MockTransport()
-        let suiteName = "audit-group-sec-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit-group-sec")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         let vm = ChatViewModel(
@@ -404,7 +404,7 @@ struct GroupNoiseBlossomFixTests {
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
             try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
-                let suiteName = "audit-blossom-stealth-\(UUID().uuidString)"
+                let suiteName = TestEnvironment.scratchSuiteName("audit-blossom-stealth")
                 let defaults = UserDefaults(suiteName: suiteName)!
                 defer { defaults.removePersistentDomain(forName: suiteName) }
                 defaults.set("https://blossom.example.com", forKey: BlossomMediaService.serverURLKey)
@@ -480,7 +480,7 @@ struct GroupNoiseBlossomFixTests {
             .appendingPathComponent("audit-groupstore-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let suiteName = "audit-groupstore-defaults-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit-groupstore-defaults")
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let notificationCenter = NotificationCenter()
@@ -586,7 +586,7 @@ struct GroupNoiseBlossomFixTests {
     @Test("Codex P1: Legacy plaintext group migration preserves legacy file when encryption key creation fails (sync and async)")
     @MainActor
     func legacyPlaintextGroupMigrationPreservesLegacyFileOnKeyCreationFailure() async throws {
-        let suiteName = "group-store-migration-recovery-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("group-store-migration-recovery")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)

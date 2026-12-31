@@ -30,7 +30,7 @@ struct ChatViewModelEncryptedHistoryTests {
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { true },
         notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
-        let suiteName = "cvm-hist-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("cvm-hist")
         let defaults = readReceiptsDefaults ?? UserDefaults(suiteName: suiteName)!
         let url = historyURL ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("cvm-hist-\(UUID().uuidString)", isDirectory: true)
@@ -1123,7 +1123,7 @@ struct ChatViewModelEncryptedHistoryTests {
             }
 
             let (orphanDesc, orphanPlain) = try makeRemoteDescriptor(filename: "empty-orphan.jpg")
-            let cacheSuite = "cvm-empty-orphan-defaults-\(UUID().uuidString)"
+            let cacheSuite = TestEnvironment.scratchSuiteName("cvm-empty-orphan-defaults")
             let cacheDefaults = try #require(UserDefaults(suiteName: cacheSuite))
             defer { cacheDefaults.removePersistentDomain(forName: cacheSuite) }
             try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
@@ -1274,7 +1274,7 @@ struct ChatViewModelEncryptedHistoryTests {
                         return sealedEphTimerBytes
                     }
                 )
-                let lockedSuite = "cvm-locked-eph-defaults-\(UUID().uuidString)"
+                let lockedSuite = TestEnvironment.scratchSuiteName("cvm-locked-eph-defaults")
                 let lockedDefaults = try #require(UserDefaults(suiteName: lockedSuite))
                 PrivacyModeSettings.setMode(.everyday, in: lockedDefaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: lockedDefaults)
@@ -1371,7 +1371,7 @@ struct ChatViewModelEncryptedHistoryTests {
                 try? FileManager.default.removeItem(at: isolatedCache)
             }
 
-            let cacheSuite = "cvm-eacces-defaults-\(UUID().uuidString)"
+            let cacheSuite = TestEnvironment.scratchSuiteName("cvm-eacces-defaults")
             let cacheDefaults = try #require(UserDefaults(suiteName: cacheSuite))
             defer { cacheDefaults.removePersistentDomain(forName: cacheSuite) }
 

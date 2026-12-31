@@ -25,7 +25,7 @@ struct BridgeCourierServiceTests {
         suiteName: String,
         notificationCenter: NotificationCenter
     ) {
-        let suiteName = "bridge-courier-tests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("bridge-courier-tests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         return (defaults, suiteName, NotificationCenter())
@@ -74,7 +74,7 @@ struct BridgeCourierServiceTests {
                 resolvedDefaults = defaults
                 ownedSuite = nil
             } else {
-                let suite = "bridge-courier-fixture-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("bridge-courier-fixture")
                 let isolated = UserDefaults(suiteName: suite)!
                 isolated.removePersistentDomain(forName: suite)
                 resolvedDefaults = isolated

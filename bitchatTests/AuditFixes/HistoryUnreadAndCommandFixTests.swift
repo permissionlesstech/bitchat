@@ -34,7 +34,7 @@ struct HistoryUnreadAndCommandFixTests {
         defaults: UserDefaults,
         suiteName: String
     ) {
-        let suiteName = "audit.history.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.history")
         let defaults = UserDefaults(suiteName: suiteName)!
         let historyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("audit-history-\(UUID().uuidString)", isDirectory: true)
@@ -82,7 +82,7 @@ struct HistoryUnreadAndCommandFixTests {
             s: plaintext.count
         )
         let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
-        let suite = "audit-history-media-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("audit-history-media")
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let cachedURL = try #require(
@@ -157,7 +157,7 @@ struct HistoryUnreadAndCommandFixTests {
             return try Data(contentsOf: url)
         }
 
-        let suiteName = "audit.eperm.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.eperm")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -430,7 +430,7 @@ struct HistoryUnreadAndCommandFixTests {
                 return try Data(contentsOf: url)
             }
         )
-        let suiteName = "audit.withheld.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.withheld")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let viewModel = ChatViewModel(

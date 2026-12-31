@@ -220,7 +220,7 @@ struct VerificationAuditHardeningTests {
     @Test("H-APP-3: WiFiBulkTransferService rejects unauthorized strangers, oversized offers, and invalid service tokens")
     @MainActor
     func wifiBulkTransferEnforcesAuthorizationAndLimits() throws {
-        let suite = "wifi-bulk-h3-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("wifi-bulk-h3")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -308,7 +308,7 @@ struct VerificationAuditHardeningTests {
     @Test("H-APP-4: UWBRangingService blocks unauthorized crewRadar and unsolicited proximityVerify handshakes")
     @MainActor
     func uwbRangingBlocksUnauthorizedHandshakes() throws {
-        let suite = "uwb-h4-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("uwb-h4")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -353,7 +353,7 @@ struct VerificationAuditHardeningTests {
 
     @Test("H-APP-5: MessageOutboxStore stays off disk in Stealth/RAM-only mode and scrubs when persistence turns off")
     func messageOutboxStoreRespectsPrivacyModes() throws {
-        let suite = "outbox-h5-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("outbox-h5")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let fileURL = FileManager.default.temporaryDirectory
@@ -691,7 +691,7 @@ struct VerificationAuditHardeningTests {
     func groupEpochCeilingAndUnsolicitedInviteQuotas() throws {
         let founder = makeGroupMember("Founder")
         let key = Data(repeating: 0x44, count: 32)
-        let suite = "groups-mcry-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("groups-mcry")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -762,7 +762,7 @@ struct VerificationAuditHardeningTests {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let now = Date()
-        let suite = "nse-msec-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("nse-msec")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -997,7 +997,7 @@ struct VerificationAuditHardeningTests {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("groups-bfu-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: fileURL) }
-        let suite = "groups-bfu-\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("groups-bfu")
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         PrivacyModeSettings.setMode(.everyday, in: defaults)

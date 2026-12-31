@@ -516,7 +516,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     /// `.standard`.
     private static func makeDefaultReadReceiptsDefaults() -> (defaults: UserDefaults, suiteName: String?) {
         guard TestEnvironment.isRunningTests else { return (.standard, nil) }
-        let suiteName = "chat.bitchat.tests.readReceipts.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("chat.bitchat.tests.readReceipts")
         guard let scratch = UserDefaults(suiteName: suiteName) else { return (.standard, nil) }
         scratch.removePersistentDomain(forName: suiteName)
         return (scratch, suiteName)

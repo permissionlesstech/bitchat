@@ -1438,9 +1438,9 @@ struct CommandProcessorTests {
         identityManager: MockIdentityManager,
         cleanup: () -> Void
     ) {
-        let suiteName = "CommandProcessorTests.vm.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("CommandProcessorTests.vm")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
-        let locSuiteName = "CommandProcessorTests.loc.\(UUID().uuidString)"
+        let locSuiteName = TestEnvironment.scratchSuiteName("CommandProcessorTests.loc")
         let locDefaults = try #require(UserDefaults(suiteName: locSuiteName))
         let keychain = MockKeychain()
         let identityManager = MockIdentityManager(keychain)
@@ -1479,9 +1479,9 @@ struct CommandProcessorTests {
         identityManager: SecureIdentityStateManager,
         cleanup: () -> Void
     ) {
-        let suiteName = "CommandProcessorTests.persist.vm.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("CommandProcessorTests.persist.vm")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
-        let locSuiteName = "CommandProcessorTests.persist.loc.\(UUID().uuidString)"
+        let locSuiteName = TestEnvironment.scratchSuiteName("CommandProcessorTests.persist.loc")
         let locDefaults = try #require(UserDefaults(suiteName: locSuiteName))
         let identityManager = SecureIdentityStateManager(keychain)
         let historyStore = EncryptedHistoryStore(

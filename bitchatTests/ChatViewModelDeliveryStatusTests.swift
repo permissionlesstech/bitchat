@@ -23,7 +23,7 @@ private func makeTestableViewModel(
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
-    let suiteName = "ChatViewModelDeliveryStatusTests.\(UUID().uuidString)"
+    let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelDeliveryStatusTests")
     let storage = UserDefaults(suiteName: suiteName) ?? .standard
     storage.removePersistentDomain(forName: suiteName)
 
@@ -831,7 +831,7 @@ struct ChatViewModelDeliveryStatusTests {
 
         let peerKey = Data(repeating: 0x6E, count: 32)
         let peerID = PeerID(hexData: peerKey)
-        let suiteName = "ChatViewModelDeliveryStatusTests.purge.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ChatViewModelDeliveryStatusTests.purge")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }

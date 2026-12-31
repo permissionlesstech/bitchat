@@ -206,7 +206,7 @@ struct GroupKeyRotationAndLinkingTests {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("group-rotation-ble-\(UUID().uuidString)", isDirectory: true)
         let adminDiskURL = tempDir.appendingPathComponent("admin-groups.json")
-        let suiteName = "audit.group.rotation.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.group.rotation")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         let notificationCenter = NotificationCenter()
         defer {
@@ -552,7 +552,7 @@ struct GroupKeyRotationAndLinkingTests {
 
     @Test("ChatViewModel+Delegates triggers lazy handshake on BLE connect and replays pending group key update once authenticated")
     func chatViewModelDelegatesTriggersHandshakeAndReplaysGroupKeyOnBLEReconnect() throws {
-        let suiteName = "audit.group.vm.delegates.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.group.vm.delegates")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -636,7 +636,7 @@ struct GroupKeyRotationAndLinkingTests {
 
     @Test("Explicit IdentitySyncSheetView offer confirmation enables hasLinkedDevices and shouldPublishMultiDeviceSelfCopies")
     func explicitIdentitySyncConfirmationEnablesMultiDeviceSelfCopySync() throws {
-        let suiteName = "audit.linking.explicit.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.linking.explicit")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         let notificationCenter = NotificationCenter()
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -706,7 +706,7 @@ struct GroupKeyRotationAndLinkingTests {
 
     @Test("Inbound sibling NIP-17 self-copy in NostrInboundPipeline automatically confirms pending link offer and enables self-copies")
     func siblingSelfCopyInNostrInboundPipelineAutoConfirmsPendingOffer() async throws {
-        let suiteName = "audit.linking.selfcopy.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("audit.linking.selfcopy")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         let notificationCenter = NotificationCenter()
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -862,7 +862,7 @@ struct GroupKeyRotationAndLinkingTests {
     @Test("Stealth Mode and global RAM-only persistence suppress NIP-17 self-copies even with linked devices or inbound sibling copies")
     func stealthAndRamOnlySuppressMultiDeviceSelfCopies() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "linking.stealth.\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("linking.stealth")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             let notificationCenter = NotificationCenter()
             defer {
@@ -993,7 +993,7 @@ struct GroupKeyRotationAndLinkingTests {
     @Test("Per-chat RAM-only and disappearing timers suppress self-copies across aliases and locked history load")
     func perChatTimersAndAliasesSuppressMultiDeviceSelfCopies() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suiteName = "linking.timers.\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("linking.timers")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             let notificationCenter = NotificationCenter()
             defer {

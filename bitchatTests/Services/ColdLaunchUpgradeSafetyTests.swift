@@ -383,7 +383,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        let suiteName = "cold-launch-outbox-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("cold-launch-outbox")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         let notificationCenter = NotificationCenter()
@@ -464,7 +464,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
     func test_groupOutboxStore_asyncLoadInvokesRestorationCallbackForDeliveryRecovery() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        let suiteName = "cold-launch-outbox-recovery-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("cold-launch-outbox-recovery")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         let notificationCenter = NotificationCenter()
@@ -620,7 +620,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
 
     func test_chatViewModel_offMainFavoriteAndPeerStatusNotificationsDoNotCrash() async {
         let keychain = MockKeychain()
-        let suiteName = "off-main-notif-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("off-main-notif")
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }

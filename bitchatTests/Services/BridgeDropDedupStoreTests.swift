@@ -78,7 +78,7 @@ struct BridgeDropDedupStoreTests {
         suiteName: String,
         notificationCenter: NotificationCenter
     ) {
-        let suiteName = "bridge-dedup-store-tests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("bridge-dedup-store-tests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         return (defaults, suiteName, NotificationCenter())

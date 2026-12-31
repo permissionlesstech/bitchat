@@ -244,7 +244,7 @@ struct ChatViewModelBootstrapperTests {
     @Test func bridgeRendezvousRetryRespectsActivationStealthAndPanicWipe() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let center = NotificationCenter()
-            let suite = "ChatViewModelBootstrapperTests.gates.\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("ChatViewModelBootstrapperTests.gates")
             let defaults = try #require(UserDefaults(suiteName: suite))
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -339,7 +339,7 @@ struct ChatViewModelBootstrapperTests {
             let directoryRelays = ["wss://geo-live-dir.example"]
             let mockEntry = GeoRelayDirectory.Entry(host: "geo-live-dir.example", lat: 55.6761, lon: 12.5683)
             let center = NotificationCenter()
-            let dirSuite = "ChatViewModelBootstrapperTests.dir.\(UUID().uuidString)"
+            let dirSuite = TestEnvironment.scratchSuiteName("ChatViewModelBootstrapperTests.dir")
             let dirDefaults = try #require(UserDefaults(suiteName: dirSuite))
             dirDefaults.removePersistentDomain(forName: dirSuite)
             defer { dirDefaults.removePersistentDomain(forName: dirSuite) }
@@ -665,7 +665,7 @@ struct ChatViewModelBootstrapperTests {
         activationAllowedPublisher: AnyPublisher<Bool, Never> = Empty<Bool, Never>().eraseToAnyPublisher(),
         closestRelays customClosestRelays: (@MainActor (String, Int) -> [String])? = nil
     ) throws -> BridgeWiringHarness {
-        let suite = "ChatViewModelBootstrapperTests.bridge.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("ChatViewModelBootstrapperTests.bridge")
         let defaults = try existingDefaults ?? #require(UserDefaults(suiteName: suite))
         if existingDefaults == nil {
             defaults.removePersistentDomain(forName: suite)
@@ -750,7 +750,7 @@ struct ChatViewModelBootstrapperTests {
     /// teleport markers.
     private func makeViewModel() -> ChatViewModel {
         let keychain = MockKeychain()
-        let locationSuite = "ChatViewModelBootstrapperTests.\(UUID().uuidString)"
+        let locationSuite = TestEnvironment.scratchSuiteName("ChatViewModelBootstrapperTests")
         let locationStorage = UserDefaults(suiteName: locationSuite) ?? .standard
         locationStorage.removePersistentDomain(forName: locationSuite)
         return ChatViewModel(

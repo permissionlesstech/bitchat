@@ -1368,7 +1368,7 @@ final class GeoRelayDirectoryTests: XCTestCase {
             minimumRetainedFraction: 0
         )
     ) -> GeoRelayHarness {
-        let userDefaultsSuite = "GeoRelayDirectoryTests.\(UUID().uuidString)"
+        let userDefaultsSuite = TestEnvironment.scratchSuiteName("GeoRelayDirectoryTests")
         let userDefaults = UserDefaults(suiteName: userDefaultsSuite)!
         userDefaults.removePersistentDomain(forName: userDefaultsSuite)
 

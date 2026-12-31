@@ -204,7 +204,7 @@ struct PrekeyBundleStoreTests {
             let id = UUID().uuidString
             dir = FileManager.default.temporaryDirectory.appendingPathComponent("prekey-bundle-store-tests-\(id)", isDirectory: true)
             fileURL = dir.appendingPathComponent("bundles.json")
-            suiteName = "prekey-bundle-store-tests-\(id)"
+            suiteName = TestEnvironment.scratchSuiteName("prekey-bundle-store-tests")
             defaults = UserDefaults(suiteName: suiteName)!
             defaults.removePersistentDomain(forName: suiteName)
         }

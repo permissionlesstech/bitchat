@@ -2063,7 +2063,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
-            let suiteName = "blossom-coordinator-di-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-coordinator-di")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2221,7 +2221,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
-            let suiteName = "blossom-coordinator-dealloc-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-coordinator-dealloc")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2284,7 +2284,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
-            let suiteName = "blossom-coordinator-lifecycle-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-coordinator-lifecycle")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2391,7 +2391,7 @@ struct ChatMediaTransferCoordinatorContextTests {
             try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let senderIdentity = try NostrIdentity.generate()
                 let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
-                let suiteName = "blossom-ephemeral-send-\(UUID().uuidString)"
+                let suiteName = TestEnvironment.scratchSuiteName("blossom-ephemeral-send")
                 let defaults = try #require(UserDefaults(suiteName: suiteName))
                 PrivacyModeSettings.setMode(.everyday, in: defaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
@@ -2517,7 +2517,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let leftGroupPeer = PeerID(groupID: Data(repeating: 0x5E, count: BitchatGroup.groupIDLength))
-            let suiteName = "blossom-left-group-voice-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-left-group-voice")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2589,7 +2589,7 @@ struct ChatMediaTransferCoordinatorContextTests {
     func sendImage_staleLeftGroupSelectionDoesNotResurrectOrUpload() async throws {
         let senderIdentity = try NostrIdentity.generate()
         let leftGroupPeer = PeerID(groupID: Data(repeating: 0x6F, count: BitchatGroup.groupIDLength))
-        let suiteName = "blossom-left-group-image-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("blossom-left-group-image")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2648,7 +2648,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let activeGroupPeer = PeerID(groupID: Data(repeating: 0x7A, count: BitchatGroup.groupIDLength))
-            let suiteName = "blossom-active-group-voice-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-active-group-voice")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2709,7 +2709,7 @@ struct ChatMediaTransferCoordinatorContextTests {
     func sendVoiceNote_groupRemovedDuringDetachedPreparationAbortsWithoutSending() async throws {
         let senderIdentity = try NostrIdentity.generate()
         let groupPeer = PeerID(groupID: Data(repeating: 0x8B, count: BitchatGroup.groupIDLength))
-        let suiteName = "blossom-midprep-removed-group-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("blossom-midprep-removed-group")
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2767,7 +2767,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let groupPeer = PeerID(groupID: Data(repeating: 0x9C, count: BitchatGroup.groupIDLength))
-            let suiteName = "blossom-midupload-removed-group-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-midupload-removed-group")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2855,7 +2855,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let groupPeer = PeerID(groupID: Data(repeating: 0x9D, count: BitchatGroup.groupIDLength))
-            let suiteName = "blossom-midupload-direct-abort-\(UUID().uuidString)"
+            let suiteName = TestEnvironment.scratchSuiteName("blossom-midupload-direct-abort")
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 

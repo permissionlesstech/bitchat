@@ -27,7 +27,7 @@ struct GroupOutboxStoreTests {
     }
 
     private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String, notificationCenter: NotificationCenter) {
-        let suiteName = "group-outbox-tests-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("group-outbox-tests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         return (defaults, suiteName, NotificationCenter())

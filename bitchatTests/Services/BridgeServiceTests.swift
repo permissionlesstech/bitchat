@@ -62,7 +62,7 @@ struct BridgeServiceTests {
             enabled: Bool = true,
             verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() }
         ) {
-            let suite = "BridgeServiceTests-\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("BridgeServiceTests")
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             guard let generatedIdentity = try? NostrIdentity.generate() else {

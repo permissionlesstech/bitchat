@@ -1805,7 +1805,7 @@ struct ChatLiveVoiceCoordinatorTests {
                 }
 
                 let alice = PeerID(str: "aaaabbbbcccc0001")
-                let suite = "live-voice-upgrade-gate-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("live-voice-upgrade-gate")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 PrivacyModeSettings.setMode(.everyday, in: defaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
@@ -1958,7 +1958,7 @@ struct ChatLiveVoiceCoordinatorTests {
                 defer { cleanup() }
 
                 let alice = PeerID(str: "aaaabbbbcccc0001")
-                let suite = "live-voice-upgrade-trust-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("live-voice-upgrade-trust")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 PrivacyModeSettings.setMode(.everyday, in: defaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
@@ -2075,7 +2075,7 @@ struct ChatLiveVoiceCoordinatorTests {
                 defer { cleanup() }
 
                 let alice = PeerID(str: "aaaabbbbcccc0001")
-                let suite = "live-voice-upgrade-dealloc-\(UUID().uuidString)"
+                let suite = TestEnvironment.scratchSuiteName("live-voice-upgrade-dealloc")
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 PrivacyModeSettings.setMode(.everyday, in: defaults)
                 PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)

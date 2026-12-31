@@ -167,7 +167,7 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
 
     #if os(iOS)
     func test_keychainManager_clearSharedContentForReinstallDiscardsEnvelopeAndKey() throws {
-        let suiteName = "reinstall-shared-content-\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("reinstall-shared-content")
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }

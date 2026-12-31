@@ -1513,7 +1513,7 @@ struct PeerListModelTests {
     }
 
     private func makeIsolatedStorageAndLocationManager() -> (UserDefaults, LocationChannelManager) {
-        let suiteName = "PeerListModelTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("PeerListModelTests")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         storage.removePersistentDomain(forName: suiteName)
         return (storage, LocationChannelManager(storage: storage))

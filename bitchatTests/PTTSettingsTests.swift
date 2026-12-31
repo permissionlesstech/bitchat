@@ -17,7 +17,7 @@ import Testing
 struct PTTSettingsTests {
 
     private func isolatedDefaults() -> UserDefaults {
-        UserDefaults(suiteName: "bitchat.tests.ptt.\(UUID().uuidString)")!
+        UserDefaults(suiteName: TestEnvironment.scratchSuiteName("bitchat.tests.ptt"))!
     }
 
     @Test func liveVoiceIsOffByDefault() {

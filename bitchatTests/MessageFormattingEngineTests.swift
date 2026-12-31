@@ -573,7 +573,7 @@ struct MessageFormattingEngineTests {
         let bareWithLetters = "hi @\u{FF9E}alice and @\u{0301}bob"
 
         let keychain = MockKeychain()
-        let suiteName = "MessageFormattingEngineTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("MessageFormattingEngineTests")
         let storage = UserDefaults(suiteName: suiteName) ?? .standard
         defer { storage.removePersistentDomain(forName: suiteName) }
         let viewModel = ChatViewModel(

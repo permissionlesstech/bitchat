@@ -30,7 +30,7 @@ struct ObservableStoresAndViewDITests {
     // MARK: - Helpers
 
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suite = "ObservableStoresAndViewDITests.\(UUID().uuidString)"
+        let suite = TestEnvironment.scratchSuiteName("ObservableStoresAndViewDITests")
         let defaults = UserDefaults(suiteName: suite) ?? .standard
         defaults.removePersistentDomain(forName: suite)
         return defaults

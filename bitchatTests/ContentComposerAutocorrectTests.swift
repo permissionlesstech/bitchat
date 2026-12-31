@@ -11,7 +11,7 @@ import Testing
 @MainActor
 struct ContentComposerAutocorrectTests {
     private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String) {
-        let suiteName = "ContentComposerAutocorrectTests.\(UUID().uuidString)"
+        let suiteName = TestEnvironment.scratchSuiteName("ContentComposerAutocorrectTests")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         return (defaults, suiteName)

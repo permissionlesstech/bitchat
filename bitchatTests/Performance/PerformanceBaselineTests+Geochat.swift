@@ -139,7 +139,7 @@ private final class GeochatPerfFixture {
 
     init(participants: Int) async {
         let keychain = MockKeychain()
-        let locationSuite = "PerformanceBaselineTests.geochat.\(UUID().uuidString)"
+        let locationSuite = TestEnvironment.scratchSuiteName("PerformanceBaselineTests.geochat")
         let locationStorage = UserDefaults(suiteName: locationSuite) ?? .standard
         locationStorage.removePersistentDomain(forName: locationSuite)
         viewModel = ChatViewModel(

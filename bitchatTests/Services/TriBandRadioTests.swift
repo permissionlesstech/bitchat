@@ -440,7 +440,7 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
 }
 
 private func makeIsolatedDefaults() -> UserDefaults {
-    let suite = "chat.bitchat.triband.tests.\(UUID().uuidString)"
+    let suite = TestEnvironment.scratchSuiteName("chat.bitchat.triband.tests")
     let defaults = UserDefaults(suiteName: suite)!
     defaults.removePersistentDomain(forName: suite)
     return defaults
@@ -3112,7 +3112,7 @@ struct TriBandRadioCoordinatorTests {
 
     @Test func chatViewModelMeshBlockAndCommandBlockTriggerTriBandTeardown() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let suite = "chat.triband.block.\(UUID().uuidString)"
+            let suite = TestEnvironment.scratchSuiteName("chat.triband.block")
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer {

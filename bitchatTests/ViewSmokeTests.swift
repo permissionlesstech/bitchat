@@ -19,7 +19,7 @@ private func makeSmokeViewModel() -> (viewModel: ChatViewModel, transport: MockT
     let idBridge = NostrIdentityBridge(keychain: keychainHelper)
     let identityManager = MockIdentityManager(keychain)
     let transport = MockTransport()
-    let defaults = UserDefaults(suiteName: "ViewSmokeTests.ud.\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: TestEnvironment.scratchSuiteName("ViewSmokeTests.ud"))!
 
     let viewModel = ChatViewModel(
         keychain: keychain,
@@ -67,7 +67,7 @@ private struct SmokeFeatureModels {
 
 @MainActor
 private func makeSmokeLocationManager() -> LocationChannelManager {
-    let suiteName = "ViewSmokeTests.\(UUID().uuidString)"
+    let suiteName = TestEnvironment.scratchSuiteName("ViewSmokeTests")
     let storage = UserDefaults(suiteName: suiteName) ?? .standard
     storage.removePersistentDomain(forName: suiteName)
     return LocationChannelManager(storage: storage)
@@ -741,7 +741,7 @@ struct ViewSmokeTests {
         )
 
         let (viewModel, _, _) = makeSmokeViewModel()
-        let defaultsSuite = "ViewSmokeTests.shareImport.\(UUID().uuidString)"
+        let defaultsSuite = TestEnvironment.scratchSuiteName("ViewSmokeTests.shareImport")
         let defaults = try #require(UserDefaults(suiteName: defaultsSuite))
         defer { defaults.removePersistentDomain(forName: defaultsSuite) }
         let store = SharedContentStore(
