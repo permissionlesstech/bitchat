@@ -542,6 +542,7 @@ extension ChatMediaTransferCoordinator {
         guard reconnectRetryRecords.removeValue(forKey: messageID) != nil else {
             return
         }
+        clearInitialCapabilityReprobeState(for: messageID)
         context?.updateMessageDeliveryStatus(
             messageID,
             status: .failed(reason: reason)

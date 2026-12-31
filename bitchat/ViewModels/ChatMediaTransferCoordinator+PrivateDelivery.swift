@@ -219,6 +219,7 @@ extension ChatMediaTransferCoordinator {
                     // Swap out the temporary local placeholder with the real
                     // encrypted marker message so it travels through NIP-17 /
                     // GroupCrypto, durable outbox, encrypted history, and linked devices.
+                    self.clearInitialCapabilityReprobeState(for: placeholderMessageID)
                     self.clearTransferMapping(for: placeholderMessageID)
                     context.removeOutgoingMediaMessage(withID: placeholderMessageID)
                     context.sendRemoteEncryptedMediaMarker(marker, to: peerID)
@@ -428,8 +429,7 @@ extension ChatMediaTransferCoordinator {
         guard PrivateMediaMessageIdentity.isStableID(messageID) else {
             return
         }
-        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-        reprobedInitialCapabilityMessageIDs.remove(messageID)
+        clearInitialCapabilityReprobeState(for: messageID)
         discardReconnectRetry(
             messageID: messageID,
             cancelActiveTransfer: true

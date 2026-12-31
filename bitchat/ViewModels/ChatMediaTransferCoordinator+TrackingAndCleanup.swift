@@ -75,9 +75,14 @@ extension ChatMediaTransferCoordinator {
         return messageID
     }
 
-    func handleMediaSendFailure(messageID: String, reason: String) {
+    /// Drops the one-time capability re-probe state of a send that has ended.
+    func clearInitialCapabilityReprobeState(for messageID: String) {
         pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
         reprobedInitialCapabilityMessageIDs.remove(messageID)
+    }
+
+    func handleMediaSendFailure(messageID: String, reason: String) {
+        clearInitialCapabilityReprobeState(for: messageID)
         discardReconnectRetry(
             messageID: messageID,
             cancelActiveTransfer: false
@@ -110,8 +115,7 @@ extension ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
-            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-            reprobedInitialCapabilityMessageIDs.remove(messageID)
+            clearInitialCapabilityReprobeState(for: messageID)
             let ownsRetainedRecord =
                 reconnectRetryRecords[messageID]?.activeTransferID == id
             let retryAfterCompletion = ownsRetainedRecord
@@ -144,8 +148,7 @@ extension ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
-            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-            reprobedInitialCapabilityMessageIDs.remove(messageID)
+            clearInitialCapabilityReprobeState(for: messageID)
             if isRetainedPrivateMediaTransfer(id, messageID: messageID) {
                 finishRetainedTransfer(
                     id,
@@ -343,8 +346,7 @@ extension ChatMediaTransferCoordinator {
     }
 
     func cancelAllMediaSendOwners(messageID: String) {
-        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-        reprobedInitialCapabilityMessageIDs.remove(messageID)
+        clearInitialCapabilityReprobeState(for: messageID)
         // This releases the retained packet and expiry/retry owner. When its
         // exact active transfer still owns the mapping, it cancels that owner
         // before any deletion persistence or UI mutation can proceed.

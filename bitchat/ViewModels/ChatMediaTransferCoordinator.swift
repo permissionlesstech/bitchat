@@ -116,6 +116,12 @@ final class ChatMediaTransferCoordinator {
     var pendingInitialCapabilityReprobes: [String: (packet: BitchatFilePacket, peerID: PeerID)] = [:]
     var reprobedInitialCapabilityMessageIDs: Set<String> = []
 
+    /// Messages that still hold capability re-probe state. A send that has
+    /// ended must not be counted here.
+    var initialCapabilityReprobeStateCount: Int {
+        pendingInitialCapabilityReprobes.count + reprobedInitialCapabilityMessageIDs.count
+    }
+
     deinit {
         for task in reconnectRetryExpiryTasks.values {
             task.cancel()
