@@ -590,6 +590,9 @@ struct ViewSmokeTests {
             #expect(!status.bitchatDescription.isEmpty)
         }
         _ = mount(appInfo)
+        for mode in PanicGestureMode.allCases {
+            _ = mount(PanicGesturePicker(mode: .constant(mode)).frame(width: 280).dynamicTypeSize(.accessibility3))
+        }
         _ = mount(header)
         _ = mount(featureRow)
         _ = mount(paymentCashu)

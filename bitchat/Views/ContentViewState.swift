@@ -22,6 +22,7 @@ struct ContentRootModalPresentationState {
     var isSenderProfilePresented = false
     var isNoticesSheetPresented = false
     var isImagePreviewPresented = false
+    var isPanicAlertPresented = false
     var isVoiceAlertPresented = false
     var isScreenshotPrivacyAlertPresented = false
     var isMediaPickerPresented = false
@@ -38,6 +39,7 @@ struct ContentRootModalPresentationState {
             || isSenderProfilePresented
             || isNoticesSheetPresented
             || isImagePreviewPresented
+            || isPanicAlertPresented
             || isVoiceAlertPresented
             || isScreenshotPrivacyAlertPresented
             || isMediaPickerPresented
@@ -73,6 +75,7 @@ extension ContentRootModalPresentationState {
             isNoticesSheetPresented:
                 appChromeModel.isNoticesSheetPresented,
             isImagePreviewPresented: isImagePreviewPresented,
+            isPanicAlertPresented: appChromeModel.panicAlert != nil,
             isVoiceAlertPresented: isVoiceAlertPresented,
             isScreenshotPrivacyAlertPresented:
                 appChromeModel.showScreenshotPrivacyWarning,

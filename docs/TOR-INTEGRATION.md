@@ -35,7 +35,7 @@ Non-`URLSession` OS-level network surfaces:
 There is a **Tor Routing** toggle in Settings, persisted under `networkActivationService.userTorEnabled`, coordinated with Privacy Mode (`Everyday` vs `Stealth`):
 
 - Fresh installs default to **Everyday Mode** with **Tor ON** (`userTorEnabled` unset → defaults `true`, fail-closed). No outbound network calls run until the user grants location permission, adds a mutual friend, or opens a location channel.
-- **Stealth Mode** enforces Tor ON (`userTorEnabled = true`, fail-closed), disables disk history persistence, disables read receipts and push wakeups, suppresses clearnet `CLGeocoder`, and arms triple-tap panic wipe.
+- **Stealth Mode** enforces Tor ON (`userTorEnabled = true`, fail-closed), disables disk history persistence, disables read receipts and push wakeups, suppresses clearnet `CLGeocoder`, and makes the triple-tap panic wipe setting available.
 - Upgrades from 1.x run `PrivacyModeSettings.migrateLegacyInstallIfNeeded()` before startup networking, pinning `.stealth` + RAM-only history for 1.x users who relied on 1.x's defaults (or preserving explicit `userTorEnabled = false`).
 
 Turning Tor off is a real change in exposure, not a performance tweak. Every fail-closed guard is conditioned on the preference, so with it off:

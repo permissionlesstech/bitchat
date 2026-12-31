@@ -516,28 +516,53 @@ struct AppArchitectureTests {
         }
     }
 
-    @Test("Triple-tap panic entry point only raises the confirmation dialog")
+    @Test("Only Stealth handles triple-taps and unknown choices still ask first")
     @MainActor
     func requestPanicWipeAsksBeforeDestroying() {
         let viewModel = makeArchitectureViewModel()
-        let privateInboxModel = PrivateInboxModel(conversations: ConversationStore())
-        let chromeModel = AppChromeModel(chatViewModel: viewModel, privateInboxModel: privateInboxModel)
-        viewModel.seedPublicMessages([
-            BitchatMessage(
-                id: "keep-1",
-                sender: "Tester",
-                content: "still here",
-                timestamp: Date(),
-                isRelay: false
+        let defaults = viewModel.userDefaults
+        let chrome = AppChromeModel(
+            chatViewModel: viewModel,
+            privateInboxModel: PrivateInboxModel(conversations: ConversationStore())
+        )
+        viewModel.seedPublicMessages([makeArchitectureMessage(id: "keep-1", timestamp: 1)])
+        defaults.set(PanicGestureMode.instant.rawValue, forKey: PanicGestureMode.storageKey)
+        chrome.requestPanicWipe()
+        #expect(chrome.panicAlert == nil)
+        #expect(chrome.panicResetToken == 0)
+
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        for choice in [nil, "invalid", "confirm", "off"] {
+            defaults.set(choice, forKey: PanicGestureMode.storageKey)
+            chrome.requestPanicWipe()
+            #expect(chrome.panicAlert == (choice == "off" ? .disabled : .confirm))
+            #expect(ContentRootModalPresentationState(appChromeModel: chrome).hasPresentation)
+            #expect(chrome.panicResetToken == 0)
+            #expect(viewModel.messages.map(\.id) == ["keep-1"])
+            chrome.panicAlert = nil
+            #expect(!ContentRootModalPresentationState(appChromeModel: chrome).hasPresentation)
+        }
+    }
+
+    @Test("Instant in Stealth runs the normal wipe without a prompt")
+    @MainActor
+    func instantPanicGestureRunsWipe() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeArchitectureViewModel()
+            let defaults = viewModel.userDefaults
+            defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            defaults.set(PanicGestureMode.instant.rawValue, forKey: PanicGestureMode.storageKey)
+            let chrome = AppChromeModel(
+                chatViewModel: viewModel,
+                privateInboxModel: PrivateInboxModel(conversations: ConversationStore())
             )
-        ])
-
-        chromeModel.requestPanicWipe()
-
-        // The gesture must never wipe directly — a fumbled tap on the logo
-        // (single-tap opens App Info) cannot be allowed to destroy identity.
-        #expect(chromeModel.showPanicConfirmation)
-        #expect(viewModel.messages.map(\.id) == ["keep-1"])
+            viewModel.seedPublicMessages([makeArchitectureMessage(id: "erase", timestamp: 1)])
+            chrome.requestPanicWipe()
+            #expect(chrome.panicAlert == nil)
+            #expect(chrome.panicResetToken == 1)
+            #expect(!viewModel.messages.contains { $0.id == "erase" })
+            #expect(viewModel.messages.contains { $0.content.contains(PanicGestureMode.resetNote) })
+        }
     }
 
     @Test("Panic wipe dismisses chrome sheets so its outcome is visible")
