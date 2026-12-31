@@ -1002,8 +1002,16 @@ struct MediaRetentionTests {
         // Passing a `/private/...`-prefixed root reproduces the exact asymmetry where
         // `URL.standardizedFileURL` strips `/private` on existing directories while keeping
         // `/private` on not-yet-created files.
-        let resolvedTmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-        let root = resolvedTmp.appendingPathComponent("media-private-prefix-\(UUID().uuidString)", isDirectory: true)
+        // `resolvingSymlinksInPath()` strips `/private` too, so ask the file system.
+        let temporaryPath = try #require(
+            FileManager.default.temporaryDirectory.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+        )
+        #if os(macOS)
+        // Without the prefix, this test passes for any path comparison.
+        try #require(temporaryPath.hasPrefix("/private/"))
+        #endif
+        let root = URL(fileURLWithPath: temporaryPath, isDirectory: true)
+            .appendingPathComponent("media-private-prefix-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let store = BLEIncomingFileStore(baseDirectory: root, persistenceEnabledProvider: { true })
