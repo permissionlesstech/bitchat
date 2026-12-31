@@ -637,6 +637,9 @@ extension BLEMeshEngine {
             trackPacketSeen: { [weak self] packet in
                 self?.gossipSyncManager?.onPublicPacketSeen(packet)
             },
+            trackRejectedFile: { [weak self] packet in
+                self?.gossipSyncManager?.onPublicFileRejected(packet)
+            },
             enforceStorageQuota: { [weak self] reservingBytes, isPrivate in
                 self?.incomingFileStore.enforceQuota(reservingBytes: reservingBytes, isPrivate: isPrivate)
             },

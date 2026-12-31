@@ -19,6 +19,7 @@ struct BLEFileTransferHandlerTests {
         var signedNameQueries: [PeerID] = []
         var blockedPeers: Set<PeerID> = []
         var trackedPackets: [BitchatPacket] = []
+        var rejectedFiles: [BitchatPacket] = []
         var quotaReservations: [Int] = []
         var saveCalls: [(data: Data, preferredName: String?, subdirectory: String, fallbackExtension: String?, defaultPrefix: String)] = []
         var receiptStates: [String: BLEPrivateMediaReceiptState] = [:]
@@ -68,6 +69,9 @@ struct BLEFileTransferHandlerTests {
             },
             trackPacketSeen: { packet in
                 recorder.trackedPackets.append(packet)
+            },
+            trackRejectedFile: { packet in
+                recorder.rejectedFiles.append(packet)
             },
             enforceStorageQuota: { reservingBytes, _ in
                 recorder.quotaReservations.append(reservingBytes)
@@ -1114,6 +1118,42 @@ struct BLEFileTransferHandlerTests {
         #expect(recorder.deliveredMessages.isEmpty)
     }
 
+    /// `text/html` fails the MIME allowlist, `image/jpeg` the magic-byte check.
+    @Test(arguments: ["text/html", "image/jpeg"])
+    func rejectedBroadcastFileIsRecordedForTheSyncFilter(mimeType: String) throws {
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        recorder.signatureVerifies = true
+        let handler = makeHandler(recorder: recorder)
+        let packet = try makeFileTransferPacket(sender: remotePeerID, mimeType: mimeType, content: Data("<html></html>".utf8))
+
+        #expect(handler.handle(packet, from: remotePeerID))
+
+        #expect(recorder.rejectedFiles.map(\.payload) == [packet.payload])
+        #expect(recorder.trackedPackets.isEmpty)
+    }
+
+    @Test
+    func directedUnsignedAndAcceptedFilesAreNotRecordedAsRejected() throws {
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        recorder.signatureVerifies = true
+        let handler = makeHandler(recorder: recorder)
+        let html = Data("<html></html>".utf8)
+
+        let directed = try makeFileTransferPacket(sender: remotePeerID, mimeType: "text/html", content: html, recipientID: Data(hexString: localPeerID.id))
+        #expect(handler.handle(directed, from: remotePeerID))
+
+        let unsigned = try makeFileTransferPacket(sender: remotePeerID, mimeType: "text/html", content: html, hasSignature: false)
+        #expect(!handler.handle(unsigned, from: remotePeerID))
+
+        let accepted = try makeFileTransferPacket(sender: remotePeerID, mimeType: "application/pdf", content: Data("%PDF-1.7".utf8))
+        #expect(handler.handle(accepted, from: remotePeerID))
+
+        #expect(recorder.rejectedFiles.isEmpty)
+        #expect(recorder.trackedPackets.map(\.payload) == [accepted.payload])
+    }
+
     @Test
     func saveFailureSkipsDelivery() throws {
         let recorder = Recorder()
@@ -1542,6 +1582,7 @@ struct BLEFileTransferHandlerTests {
             localSigningPublicKey: { Data(repeating: 0xEE, count: 32) },
             signedSenderDisplayName: { _, _ in nil },
             trackPacketSeen: { _ in },
+            trackRejectedFile: { _ in },
             enforceStorageQuota: { bytes, isPrivate in
                 fileStore.enforceQuota(reservingBytes: bytes, isPrivate: isPrivate)
             },
@@ -1628,6 +1669,7 @@ struct BLEFileTransferHandlerTests {
             localSigningPublicKey: { Data(repeating: 0xEE, count: 32) },
             signedSenderDisplayName: { _, _ in nil },
             trackPacketSeen: { _ in },
+            trackRejectedFile: { _ in },
             enforceStorageQuota: { bytes, isPrivate in
                 fileStore.enforceQuota(reservingBytes: bytes, isPrivate: isPrivate)
             },
