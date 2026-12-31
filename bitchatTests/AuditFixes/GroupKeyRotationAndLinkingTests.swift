@@ -550,6 +550,135 @@ struct GroupKeyRotationAndLinkingTests {
         #expect(joined.members.allSatisfy { $0.nostrPubkeyHex == nil })
     }
 
+    /// Group state in the shape v2.1.0 sends for a group with two admins: the v2
+    /// signature, the signer's Nostr key in TLV 0x08, no TLV 0x0C.
+    private func v210CoAdminState(
+        of group: BitchatGroup,
+        key: Data,
+        signer: SimulatedBLEIdentity
+    ) throws -> Data {
+        let signerNostrHex = try NostrIdentity.generate().publicKeyHex
+        let members = group.members.map { member in
+            var copy = member
+            if member.fingerprint == signer.fingerprint { copy.nostrPubkeyHex = signerNostrHex }
+            return copy
+        }
+        let rosterBlob = try #require(GroupRosterCoding.encode(members))
+        let v2Signature = try #require(signer.sign(GroupStatePayload.signingContentV2(
+            groupID: group.groupID,
+            epoch: group.epoch,
+            key: key,
+            rosterBlob: rosterBlob,
+            name: group.name,
+            adminFingerprints: group.adminFingerprints,
+            signerFingerprint: signer.fingerprint,
+            crewModeEnabled: group.crewModeEnabled
+        )))
+        let state = try #require(GroupStatePayload(
+            groupID: group.groupID,
+            name: group.name,
+            key: key,
+            epoch: group.epoch,
+            members: members,
+            creatorFingerprint: group.creatorFingerprint,
+            adminFingerprints: group.adminFingerprints,
+            signerFingerprint: signer.fingerprint,
+            crewModeEnabled: group.crewModeEnabled,
+            signature: v2Signature,
+            signatureV3: nil
+        ).encode())
+        let fields = try #require(GroupTLV.parse(state))
+        #expect(fields.contains { $0.type == 0x08 })
+        #expect(!fields.contains { $0.type == 0x0C })
+        return state
+    }
+
+    @Test("A co-admin group invite from a v2.1.0 admin applies", arguments: [false, true])
+    func olderCoAdminGroupInviteApplies(coAdminSigns: Bool) throws {
+        let founder = SimulatedBLEIdentity(seed: 0xE4, nickname: "founder")
+        let coAdmin = SimulatedBLEIdentity(seed: 0xE5, nickname: "co-admin")
+        let memberIdentity = SimulatedBLEIdentity(seed: 0xE6, nickname: "member")
+        let signer = coAdminSigns ? coAdmin : founder
+
+        let memberStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let memberCtx = SimulatedBLENodeContext(identity: memberIdentity, groupStore: memberStore)
+        memberCtx.registerKnownPeer(signer)
+        memberCtx.setBLELinkState(with: signer, connected: true, authenticated: true)
+        let memberCoord = ChatGroupCoordinator(context: memberCtx)
+
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x5B, count: BitchatGroup.groupIDLength),
+            name: "field",
+            epoch: 1,
+            members: [founder.member, coAdmin.member, memberIdentity.member],
+            creatorFingerprint: founder.fingerprint,
+            adminFingerprints: [founder.fingerprint, coAdmin.fingerprint]
+        )
+        let key = Data(repeating: 0x34, count: BitchatGroup.keyLength)
+
+        memberCoord.handleGroupInvitePayload(
+            from: signer.peerID,
+            payload: try v210CoAdminState(of: group, key: key, signer: signer)
+        )
+
+        let joined = try #require(memberStore.group(withID: group.groupID))
+        #expect(joined.creatorFingerprint == founder.fingerprint)
+        #expect(joined.adminFingerprints == group.adminFingerprints)
+        #expect(memberStore.key(forGroupID: group.groupID) == key)
+        // The unsigned routing is never used.
+        #expect(joined.members.allSatisfy { $0.nostrPubkeyHex == nil })
+    }
+
+    @Test("State without v3 from a co-admin cannot change the creator of a stored group")
+    func coAdminStateWithoutV3KeepsStoredCreator() throws {
+        let founder = SimulatedBLEIdentity(seed: 0xE7, nickname: "founder")
+        let coAdmin = SimulatedBLEIdentity(seed: 0xE8, nickname: "co-admin")
+        let memberIdentity = SimulatedBLEIdentity(seed: 0xE9, nickname: "member")
+
+        let memberStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let memberCtx = SimulatedBLENodeContext(identity: memberIdentity, groupStore: memberStore)
+        for admin in [founder, coAdmin] {
+            memberCtx.registerKnownPeer(admin)
+            memberCtx.setBLELinkState(with: admin, connected: true, authenticated: true)
+        }
+        let memberCoord = ChatGroupCoordinator(context: memberCtx)
+
+        func group(epoch: UInt32, creator: SimulatedBLEIdentity) -> BitchatGroup {
+            BitchatGroup(
+                groupID: Data(repeating: 0x5C, count: BitchatGroup.groupIDLength),
+                name: "field",
+                epoch: epoch,
+                members: [founder.member, coAdmin.member, memberIdentity.member],
+                creatorFingerprint: creator.fingerprint,
+                adminFingerprints: [founder.fingerprint, coAdmin.fingerprint]
+            )
+        }
+        let firstKey = Data(repeating: 0x35, count: BitchatGroup.keyLength)
+        let nextKey = Data(repeating: 0x36, count: BitchatGroup.keyLength)
+        let invited = group(epoch: 1, creator: founder)
+        memberCoord.handleGroupInvitePayload(
+            from: founder.peerID,
+            payload: try v210CoAdminState(of: invited, key: firstKey, signer: founder)
+        )
+        let joined = try #require(memberStore.group(withID: invited.groupID))
+
+        // The v2 signature does not cover the creator, so it is valid here too.
+        memberCoord.handleGroupKeyUpdatePayload(
+            from: coAdmin.peerID,
+            payload: try v210CoAdminState(of: group(epoch: 2, creator: coAdmin), key: nextKey, signer: coAdmin)
+        )
+        #expect(memberStore.group(withID: invited.groupID) == joined)
+        #expect(memberStore.key(forGroupID: invited.groupID) == firstKey)
+
+        // The same update with the real creator applies.
+        memberCoord.handleGroupKeyUpdatePayload(
+            from: coAdmin.peerID,
+            payload: try v210CoAdminState(of: group(epoch: 2, creator: founder), key: nextKey, signer: coAdmin)
+        )
+        #expect(memberStore.group(withID: invited.groupID)?.epoch == 2)
+        #expect(memberStore.key(forGroupID: invited.groupID) == nextKey)
+    }
+
     @Test("ChatViewModel+Delegates triggers lazy handshake on BLE connect and replays pending group key update once authenticated")
     func chatViewModelDelegatesTriggersHandshakeAndReplaysGroupKeyOnBLEReconnect() throws {
         let suiteName = "audit.group.vm.delegates.\(UUID().uuidString)"

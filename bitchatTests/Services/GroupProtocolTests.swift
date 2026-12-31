@@ -502,7 +502,7 @@ struct GroupProtocolTests {
         #expect(coAdminSigned.signatureV3 != nil)
         #expect(coAdminSigned.verifyAuthorizedSignature())
 
-        // Attack 1: Tampering creatorFingerprint (founder -> co-admin) while keeping signatureV3 MUST fail.
+        // Tampering creatorFingerprint (founder -> co-admin) while keeping signatureV3 MUST fail.
         let swappedWithV3 = GroupStatePayload(
             groupID: coAdminSigned.groupID,
             name: coAdminSigned.name,
@@ -518,23 +518,6 @@ struct GroupProtocolTests {
         )
         #expect(!swappedWithV3.verifyAuthorizedSignature())
         #expect(!swappedWithV3.verifyAuthorizedSignature(authorizedAdmins: [creator.fingerprint, member.fingerprint]))
-
-        // Attack 2: Stripping signatureV3 on an unpinned multi-admin invite (authorizedAdmins == nil)
-        // to rewrite creatorFingerprint from founder to co-admin MUST fail!
-        let strippedCreatorRewrite = GroupStatePayload(
-            groupID: coAdminSigned.groupID,
-            name: coAdminSigned.name,
-            key: coAdminSigned.key,
-            epoch: coAdminSigned.epoch,
-            members: coAdminSigned.members,
-            creatorFingerprint: member.fingerprint,
-            adminFingerprints: coAdminSigned.adminFingerprints,
-            signerFingerprint: coAdminSigned.signerFingerprint,
-            crewModeEnabled: coAdminSigned.crewModeEnabled,
-            signature: coAdminSigned.signature,
-            signatureV3: nil
-        )
-        #expect(!strippedCreatorRewrite.verifyAuthorizedSignature())
     }
 
     @Test func groupStateDecodeRejectsDuplicateOrMalformedKnownTLVsAndDuplicateMembers() throws {
@@ -542,10 +525,30 @@ struct GroupProtocolTests {
         let signed = try #require(GroupStatePayload.makeSigned(group: group, key: key, sign: creator.sign))
         let encoded = try #require(signed.encode())
 
-        // Duplicate creatorFingerprint TLV (0x06) must be rejected.
-        var duplicateCreator = encoded
-        try GroupTLV.put(0x06, Data(repeating: 0xAA, count: 32), into: &duplicateCreator)
-        #expect(GroupStatePayload.decode(duplicateCreator) == nil)
+        // Repeating any known TLV must be rejected. Each one repeats its own valid value,
+        // so only the repeated-field check can refuse it.
+        var routedCreator = creator.member
+        routedCreator.nostrPubkeyHex = try NostrIdentity.generate().publicKeyHex
+        let groupWithAllFields = BitchatGroup(
+            groupID: groupID,
+            name: "co-admin crew",
+            epoch: 1,
+            members: [routedCreator, member.member],
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: [creator.fingerprint, member.fingerprint],
+            crewModeEnabled: true
+        )
+        let allFields = try #require(
+            GroupStatePayload.makeSigned(group: groupWithAllFields, key: key, sign: creator.sign)?.encode()
+        )
+        #expect(GroupStatePayload.decode(allFields) != nil)
+        let knownFields = try #require(GroupTLV.parse(allFields))
+        #expect(Set(knownFields.map(\.type)) == Set(0x01...0x0C))
+        for (type, value) in knownFields {
+            var repeated = allFields
+            try GroupTLV.put(type, value, into: &repeated)
+            #expect(GroupStatePayload.decode(repeated) == nil, "repeated TLV \(type)")
+        }
 
         // Malformed crewModeEnabled TLV (0x0B with invalid flag byte 0x02) must be rejected.
         var badCrewFlag = encoded
