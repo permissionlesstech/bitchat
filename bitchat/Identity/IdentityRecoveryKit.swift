@@ -42,6 +42,13 @@ import Security
 struct BackedUpGroup: Codable, Equatable, Sendable {
     let group: BitchatGroup
     let symmetricKey: Data
+    /// `GroupStore.isLocallyParticipated` at backup time. Nil in backups made
+    /// before this field existed; such a group restores as not participated.
+    var locallyParticipated: Bool? = nil
+    /// The authenticated sender of the invite, as `GroupStore` recorded it for
+    /// the invite quota. Nil when none was recorded; the quota then counts the
+    /// group for the creator it names.
+    var inviterFingerprint: String? = nil
 }
 
 struct IdentityBackupPayload: Codable, Sendable {
@@ -394,7 +401,12 @@ enum IdentityRecoveryKit {
                   symKey.count == BitchatGroup.keyLength else {
                 return nil
             }
-            return BackedUpGroup(group: group, symmetricKey: symKey)
+            return BackedUpGroup(
+                group: group,
+                symmetricKey: symKey,
+                locallyParticipated: groupStore?.isLocallyParticipated(groupID: group.groupID),
+                inviterFingerprint: groupStore?.inviterFingerprint(forGroupID: group.groupID)
+            )
         }
 
         let prekeysV1 = LocalPrekeyStore(keychain: keychain).exportSerialized(mintIfNeeded: true)
@@ -512,7 +524,16 @@ enum IdentityRecoveryKit {
         favorites.importBackupRelationships(payload.favorites)
 
         if let groupStore {
-            groupStore.restoreFromBackupBatch(payload.groups.map { ($0.group, $0.symmetricKey) })
+            groupStore.restoreFromBackupBatch(
+                payload.groups.map { ($0.group, $0.symmetricKey) },
+                participatedGroupIDs: Set(payload.groups.filter { $0.locallyParticipated == true }.map(\.group.groupID)),
+                inviterFingerprintsByGroupID: Dictionary(
+                    payload.groups.compactMap { backedUp in
+                        backedUp.inviterFingerprint.map { (backedUp.group.groupID, $0) }
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
+            )
         }
 
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

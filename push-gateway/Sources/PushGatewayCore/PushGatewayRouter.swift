@@ -56,22 +56,29 @@ public final class PushGatewayRouter: @unchecked Sendable {
     internal let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))?
     private let onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)?
     private let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)?
+    /// Runs for each unregister that is let past the limits, right after that is decided.
+    /// Only tests set it, before the first request, to hold such a request while others arrive.
+    internal var unmeteredUnregisterForTesting: (@Sendable () -> Void)?
 
     internal let guardLock = NSLock()
     internal var seenNIP98EventIDs: [String: Date] = [:]
     internal var lastNIP98PruneAt: Date?
     internal var rateBuckets: [String: RateBucket] = [:]
     internal var preAuthIPBuckets: [String: TokenBucket] = [:]
-    internal var preAuthGlobalBucket: TokenBucket?
+    internal var signedGlobalBucket: TokenBucket?
     internal var newPubkeyIPBuckets: [String: TokenBucket] = [:]
     internal var newPubkeyGlobalBucket: TokenBucket?
+    internal var unmatchedUnregisterIPBuckets: [String: TokenBucket] = [:]
+    internal var unmatchedUnregisterGlobalBucket: TokenBucket?
     internal var healthIPBuckets: [String: TokenBucket] = [:]
     internal var healthGlobalBucket: TokenBucket?
     internal var cachedHealthCounts: (storeGen: UInt64, cachedAt: Date, registered: Int, owned: Int)?
     private let maxRequestsPerMinutePerPubkey: Int
     private let maxTestPushesPerMinutePerPubkey: Int
     internal let preAuthPerIPCapacity: Double
-    internal let preAuthGlobalCapacity: Double
+    /// Set by `preAuthGlobalRatePerMinute`, which keeps its name from when this budget
+    /// was charged before the signature check. See `refusalOfSignedRequest`.
+    internal let signedGlobalCapacity: Double
     internal let newPubkeyPerIPPerHourCapacity: Double
     internal let newPubkeyGlobalPerHourCapacity: Double
     private let minRegisterPoWBits: Int
@@ -82,7 +89,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private static let maxLegacySyncResponseBytes = 3_500_000
     internal static let nip98ReplayTTLSeconds: TimeInterval = TimeInterval(NIP98Verifier.maxClockSkewSeconds * 2 + 60)
     internal static let nip98PruneMinIntervalSeconds: TimeInterval = 30.0
-    internal static let maxSeenNIP98Events = 16_384
+    /// The replay cache looks for expired IDs only above this size. It has no upper limit.
+    internal static let nip98PruneThreshold = 8_192
     public static let defaultMaxRateBuckets = 8_192
     internal static let maxPreAuthIPBuckets = 16_384
 
@@ -149,7 +157,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.maxRequestsPerMinutePerPubkey = max(1, maxRequestsPerMinutePerPubkey)
         self.maxTestPushesPerMinutePerPubkey = max(1, maxTestPushesPerMinutePerPubkey)
         self.preAuthPerIPCapacity = Double(max(1, preAuthPerIPRatePerMinute))
-        self.preAuthGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
+        self.signedGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
         self.newPubkeyPerIPPerHourCapacity = Double(max(1, newPubkeyPerIPRatePerHour))
         self.newPubkeyGlobalPerHourCapacity = Double(max(1, newPubkeyGlobalRatePerHour))
         self.minRegisterPoWBits = max(0, min(32, minRegisterPoWBits))
@@ -502,12 +510,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
         } catch {
             return HTTPResponse(statusCode: 401, json: ["error": error.localizedDescription])
         }
-        guard recordNIP98EventIfFresh(verified.eventID, now: now) else {
-            return HTTPResponse(statusCode: 401, json: ["error": "Replayed NIP-98 authorization event."])
-        }
         let authPubkey = verified.pubkey
-        guard allowRateLimited(bucketKey: "reg:\(authPubkey)", limitPerMinute: maxRequestsPerMinutePerPubkey, now: now) else {
-            return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+        if let refusal = refusalOfSignedRequest(
+            eventID: verified.eventID,
+            keyLimit: ("reg:\(authPubkey)", maxRequestsPerMinutePerPubkey),
+            now: now
+        ) {
+            return refusal
         }
 
         struct RegisterBody: Decodable {
@@ -593,28 +602,50 @@ public final class PushGatewayRouter: @unchecked Sendable {
         } catch {
             return HTTPResponse(statusCode: 401, json: ["error": error.localizedDescription])
         }
-        guard recordNIP98EventIfFresh(verified.eventID, now: now) else {
-            return HTTPResponse(statusCode: 401, json: ["error": "Replayed NIP-98 authorization event."])
-        }
         let authPubkey = verified.pubkey
-        guard allowRateLimited(bucketKey: "unreg:\(authPubkey)", limitPerMinute: maxRequestsPerMinutePerPubkey, now: now) else {
-            return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
-        }
 
         struct UnregisterBody: Decodable {
             let token: String
             let pubkey: String
         }
-        guard let payload = try? JSONDecoder().decode(UnregisterBody.self, from: request.body),
-              payload.pubkey.lowercased() == authPubkey else {
+        let payload = (try? JSONDecoder().decode(UnregisterBody.self, from: request.body))
+            .flatMap { $0.pubkey.lowercased() == authPubkey ? $0 : nil }
+        let cleanToken = payload?.token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Removing a registration this machine holds never waits on the limits:
+        // turning push off and the panic wipe depend on it, and every such removal needs
+        // a registration that was charged when it was made. Only the request that removes
+        // it passes this way. Any other request for the pair, at the same time or later,
+        // is an unregister for a pair this machine does not hold: it only records a
+        // tombstone and tells the other machines, so it is charged first.
+        // A request with a bad body counts too, so the limits come before the body errors.
+        var removed = false
+        let clientIP = resolvedClientIP(for: request)
+        if let refusal = refusalOfSignedRequest(
+            eventID: verified.eventID,
+            keyLimit: ("unreg:\(authPubkey)", maxRequestsPerMinutePerPubkey),
+            now: now,
+            unmatchedQuotaClientIP: clientIP,
+            unmeteredIf: {
+                guard let cleanToken, Self.isValidDeviceToken(cleanToken) else { return false }
+                removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, onlyIfHeld: true, now: now)
+                return removed
+            }
+        ) {
+            return refusal
+        }
+        if removed {
+            unmeteredUnregisterForTesting?()
+        }
+        guard let cleanToken else {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid unregister body."])
         }
-        let cleanToken = payload.token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard Self.isValidDeviceToken(cleanToken) else {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid APNs device token format."])
         }
 
-        let removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, now: now)
+        if !removed {
+            removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, now: now)
+        }
         // Always replicate the tombstone even if this region did not yet hold the registration.
         onUnregisterReplicated?(authPubkey, cleanToken, now)
         if removed {
@@ -642,12 +673,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
         } catch {
             return HTTPResponse(statusCode: 401, json: ["error": error.localizedDescription])
         }
-        guard recordNIP98EventIfFresh(verified.eventID, now: now) else {
-            return HTTPResponse(statusCode: 401, json: ["error": "Replayed NIP-98 authorization event."])
-        }
         let authPubkey = verified.pubkey
-        guard allowRateLimited(bucketKey: "test:\(authPubkey)", limitPerMinute: maxTestPushesPerMinutePerPubkey, now: now) else {
-            return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+        if let refusal = refusalOfSignedRequest(
+            eventID: verified.eventID,
+            keyLimit: ("test:\(authPubkey)", maxTestPushesPerMinutePerPubkey),
+            now: now
+        ) {
+            return refusal
         }
 
         let devices = store.devices(forPubkeyHex: authPubkey, now: now)

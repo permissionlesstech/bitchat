@@ -294,10 +294,18 @@ final class InboundFrameRouter: @unchecked Sendable {
     private var subscriptionGenerations: [String: UInt64] = [:]
     private var subscriptionGenerationOrder: [String] = []
     private var subscriptionGenerationHead = 0
-    /// Off-main mirror of active subscriptions' isolation context and target
-    /// relay URLs so cross-pool or unsubscribed `EVENT` frames are rejected
-    /// BEFORE Schnorr verification and BEFORE entering `recentInboundEventKeys`.
-    private var activeSubscriptionScopes: [String: (contextKey: String, relayURLs: Set<String>)] = [:]
+    private struct SubscriptionScope {
+        let contextKey: String
+        let relayURLs: Set<String>
+        let allowedAuthors: Set<String>?
+        let allowedKinds: Set<Int>?
+    }
+
+    /// Off-main mirror of active subscriptions' isolation context, target relay
+    /// URLs, and filter author/kind constraints so cross-pool, unsubscribed, or
+    /// off-filter `EVENT` frames are rejected BEFORE Schnorr verification and
+    /// BEFORE entering `recentInboundEventKeys`.
+    private var activeSubscriptionScopes: [String: SubscriptionScope] = [:]
     /// Monotonic epoch bumped on every full reset (e.g. panic wipe) so
     /// in-flight verifications for active subscriptions that were never
     /// unsubscribed (and therefore absent from `subscriptionGenerations`)
@@ -493,11 +501,18 @@ final class InboundFrameRouter: @unchecked Sendable {
     func registerSubscriptionScope(
         subscriptionID: String,
         contextKey: String,
-        relayURLs: Set<String>
+        relayURLs: Set<String>,
+        allowedAuthors: Set<String>? = nil,
+        allowedKinds: Set<Int>? = nil
     ) {
         lock.lock()
         defer { lock.unlock() }
-        activeSubscriptionScopes[subscriptionID] = (contextKey: contextKey, relayURLs: relayURLs)
+        activeSubscriptionScopes[subscriptionID] = SubscriptionScope(
+            contextKey: contextKey,
+            relayURLs: relayURLs,
+            allowedAuthors: allowedAuthors,
+            allowedKinds: allowedKinds
+        )
     }
 
     func unregisterSubscriptionScope(subscriptionID: String) {
@@ -518,7 +533,9 @@ final class InboundFrameRouter: @unchecked Sendable {
         eventID: String,
         relayUrl: String,
         isolationContextKey: String? = nil,
-        expectedRelayURL: String? = nil
+        expectedRelayURL: String? = nil,
+        eventPubkey: String? = nil,
+        eventKind: Int? = nil
     ) -> PrecheckOutcome {
         lock.lock()
         defer { lock.unlock() }
@@ -528,6 +545,18 @@ final class InboundFrameRouter: @unchecked Sendable {
                   scope.contextKey == isolationContextKey,
                   expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
                 return .rejectedScopeMismatch
+            }
+            if let allowedAuthors = scope.allowedAuthors {
+                guard let pubkey = eventPubkey?.lowercased(),
+                      allowedAuthors.contains(pubkey) else {
+                    return .rejectedScopeMismatch
+                }
+            }
+            if let allowedKinds = scope.allowedKinds {
+                guard let kind = eventKind,
+                      allowedKinds.contains(kind) else {
+                    return .rejectedScopeMismatch
+                }
             }
         }
         let epoch = resetEpoch
@@ -554,7 +583,9 @@ final class InboundFrameRouter: @unchecked Sendable {
         expectedResetEpoch: UInt64,
         expectedGeneration: UInt64,
         isolationContextKey: String? = nil,
-        expectedRelayURL: String? = nil
+        expectedRelayURL: String? = nil,
+        eventPubkey: String? = nil,
+        eventKind: Int? = nil
     ) -> RecordOutcome {
         lock.lock()
         defer { lock.unlock() }
@@ -567,6 +598,18 @@ final class InboundFrameRouter: @unchecked Sendable {
                   scope.contextKey == isolationContextKey,
                   expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
                 return .staleSubscription
+            }
+            if let allowedAuthors = scope.allowedAuthors {
+                guard let pubkey = eventPubkey?.lowercased(),
+                      allowedAuthors.contains(pubkey) else {
+                    return .staleSubscription
+                }
+            }
+            if let allowedKinds = scope.allowedKinds {
+                guard let kind = eventKind,
+                      allowedKinds.contains(kind) else {
+                    return .staleSubscription
+                }
             }
         }
         guard !eventID.isEmpty else {

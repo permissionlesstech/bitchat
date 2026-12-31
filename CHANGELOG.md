@@ -2,6 +2,25 @@
 
 All notable changes to **bitchat** are documented in this file.
 
+## [2.2.6] - 2026-12-29
+
+### Native iPad Support
+- **Full iPadOS compatibility (`#3129`, `#3131`):**
+  - Enabled universal iPhone & iPad (`TARGETED_DEVICE_FAMILY = "1,2"`) across `bitchat_iOS`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`, and `bitchatUITests`, with all four iPad orientations (`UISupportedInterfaceOrientations~ipad`) for Split View, Slide Over, and Stage Manager.
+  - Updated `ContentSplitLayout` and top-bar chrome so wide iPad canvases (`>= 900pt` — 13" iPad Pro portrait and all iPad landscapes) render balanced two-column layouts (`12pt` gap, `410–460pt` leading pane) with adaptive non-truncating navigation (`ViewThatFits`), while portrait smaller/medium iPads (`744–834pt`), Slide Over, and narrow Split View stay in a spacious single-column layout without affecting iPhone Duo hinge layouts.
+  - Enabled hardware keyboard tab shortcuts (`⌘1`–`⌘4`, `⌘,`) on iOS/iPadOS, upgraded photo library selection to `PHPickerViewController` in a native sheet, added iPad trackpad scroll-wheel and indirect-pinch zoom on the 3D globe, added dismissal safeguards on `ShareActivityView`, and made device-linking defaults/icons iPad-aware.
+
+### Security, Privacy & Protocol Hardening
+- **Noise, BLE mesh & cryptographic binding:** Counted inbound Noise handshakes per arrival link (`#3022`), kept handshakes waiting on unreadable bytes (`#3021`), required a fresh message before a repeated handshake proves a link (`#2967`), prevented forged packet copies from deduplicating authentic packets (`#3030`), bound prekey bundles (`#3025`) and directed raw files (`#3029`) to Noise-authenticated signing keys, trusted group invite senders over claimed creators (`#2979`), sent group keys only to verified member Nostr keys (`#3016`), and committed to UWB Point-to-Verify nonces before peer replies (`#3033`).
+- **Stealth Mode, RAM-only & panic wipe:** Stopped automatic regional geohash subscriptions (`#3122`) and location-channel presence broadcasts (`#3097`) in Stealth Mode; kept RAM-only queued messages out of outbox files (`#3013`); preserved disabled history and read-receipt preferences across panic wipes (`#3024`); cleared BLE sync, media admission, log limiter, and discovery retries on panic wipe (`#3077`); kept panic wipes pending if plain file stores fail to delete (`#2854`); stopped caching every overheard mesh peer in the identity store (`#3017`); cleared local drafts, share handoffs, and push extension state on identity restore (`#2597`); and isolated received media file deletion while rejecting sender-chosen media message IDs (`#3019`).
+- **Nostr relay isolation & blocking:** Published gift wraps (`#3046`) and courier tag requests/drops (`#3047`) on isolated relay connections, verified ownership of learned Nostr peer routes (`#2621`), identified location-channel senders by full public key (`#3036`), dropped pre-1970 geohash timestamps safely (`#3020`), and prevented queued DMs or read receipts from being sent to blocked contacts (`#2756`).
+
+### Reliability, Cashu & Release Integrity
+- **History, Cashu & bridge resilience:** Rewrote sealed history files when loads drop expired messages (`#3014`), pruned expired messages across aliases before read-receipt scans and cleared active state on macOS sleep (`#2599`), recovered private history saving after key loss (`#2888`), stopped reusing stale DM outbox keys after failed RAM-only scrubs (`#2701`), dropped waiting bridge events when the bridge disables (`#3107`), accepted `2^63` Cashu keyset IDs (`#2714`), and let active `/pay` swaps finish during identity restore (`#2747`).
+- **Push gateway & supply chain:** Prevented unsigned requests from exhausting the push gateway's shared rate limit (`#3026`), built the push gateway with the SwiftNIO WebSocket fix (`#2881`), and added Arti Rust-input digest checks on release tags (`#3007`).
+
+---
+
 ## [2.2.5] - 2026-12-24
 
 ### Reliability & Swift 6 Concurrency Fixes

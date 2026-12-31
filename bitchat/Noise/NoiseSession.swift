@@ -152,6 +152,50 @@ class NoiseSession: @unchecked Sendable {
         SecureLogger.info(.handshakeCompleted(peerID: peerID.id))
     }
 
+    /// A handshake in flight as it stood before a message was processed.
+    /// It holds a copy of the handshake's secrets, so it is kept only for
+    /// that one message, by the owner that serializes access to the session.
+    struct HandshakeCheckpoint: @unchecked Sendable {
+        fileprivate let handshakeState: NoiseHandshakeState
+        fileprivate let remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
+    }
+
+    /// Records the handshake in flight, so that a message which then turns
+    /// out not to authenticate can be undone with `restoreHandshake(from:)`.
+    /// Handshake messages are unauthenticated until one completes the
+    /// handshake and proves the expected static key: any other only says
+    /// that it was not the awaited message. Nil outside a handshake.
+    func handshakeCheckpoint() -> HandshakeCheckpoint? {
+        sessionState.withLock { session -> HandshakeCheckpoint? in
+            guard case .handshaking = session.state,
+                  let handshake = session.handshakeState else {
+                return nil
+            }
+            return HandshakeCheckpoint(
+                handshakeState: handshake.copy(),
+                remoteStaticPublicKey: session.remoteStaticPublicKey
+            )
+        }
+    }
+
+    /// Puts the handshake back exactly as `checkpoint` recorded it. Whatever
+    /// the message in between derived is dropped, transport keys included,
+    /// and the session waits for the same message as before.
+    func restoreHandshake(from checkpoint: HandshakeCheckpoint) {
+        sessionState.withLock { session in
+            session.sendCipher?.clearSensitiveData()
+            session.receiveCipher?.clearSensitiveData()
+            session.sendCipher = nil
+            session.receiveCipher = nil
+            // The copy was made under this lock and is handed back to the
+            // same session; nothing else holds it.
+            nonisolated(unsafe) let handshake = checkpoint.handshakeState
+            session.handshakeState = handshake
+            session.remoteStaticPublicKey = checkpoint.remoteStaticPublicKey
+            session.state = .handshaking
+        }
+    }
+
     // MARK: - Transport
 
     func encrypt(_ plaintext: Data) throws -> Data {
@@ -250,6 +294,17 @@ class NoiseSession: @unchecked Sendable {
 
     func getRemoteStaticPublicKey() -> Curve25519.KeyAgreement.PublicKey? {
         sessionState.withLock { $0.remoteStaticPublicKey }
+    }
+
+    /// Handshake messages read or written so far, or nil outside a handshake.
+    /// A message that fails to read is not counted and changes nothing, so a
+    /// session whose progress is unchanged after a failure can still take the
+    /// message it is waiting for.
+    func handshakeProgress() -> Int? {
+        sessionState.withLock { session in
+            guard case .handshaking = session.state else { return nil }
+            return session.handshakeState?.processedMessageCount
+        }
     }
 
     enum ResetReason {

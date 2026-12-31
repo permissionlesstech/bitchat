@@ -92,7 +92,7 @@ final class ChatGroupCoordinator {
             fingerprint: myFingerprint,
             signingKey: mySigningKey,
             nickname: context.nickname,
-            nostrPubkeyHex: context.myNostrPubkeyHex()
+            nostrPubkeyHex: context.isStealthMode ? nil : context.myNostrPubkeyHex()
         )
         guard let group = context.groupStore.createGroup(named: name, creator: creator) else {
             return .error(message: String(localized: "system.group.create_failed", comment: "Error when group creation fails"))
@@ -405,13 +405,18 @@ final class ChatGroupCoordinator {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
+        let verifiedRemovedNostrPubkeyHex = context.keyDeliveryNostrPubkeyHex(for: member, inGroup: group.groupID)
         let remaining = enrichedRoutingMembers(
             group.members.filter { $0.fingerprint != member.fingerprint },
             preserving: group.members,
             forGroupID: group.groupID
         )
         guard let (rotated, newKey) = context.groupStore.rotateKey(groupID: group.groupID, members: remaining),
-              keyDelivery.distributeRotation(for: rotated, key: newKey, change: .remove(member)) else {
+              keyDelivery.distributeRotation(
+                  for: rotated,
+                  key: newKey,
+                  change: .remove(member, verifiedNostrPubkeyHex: verifiedRemovedNostrPubkeyHex)
+              ) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
         }
         return .success(message: String(
@@ -559,7 +564,9 @@ private extension ChatGroupCoordinator {
         return members.map { member in
             var copy = member
             if member.fingerprint == myFingerprint {
-                copy.nostrPubkeyHex = context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint]
+                copy.nostrPubkeyHex = context.isStealthMode
+                    ? nil
+                    : (context.myNostrPubkeyHex() ?? copy.nostrPubkeyHex ?? existingPubkeys[member.fingerprint])
             } else if let known = context.nostrPubkeyHex(forFingerprint: member.fingerprint) {
                 copy.nostrPubkeyHex = known
             } else if let groupID,
@@ -657,6 +664,16 @@ private extension ChatGroupCoordinator {
                 )
                 return
             }
+            // Pin every existing member's Ed25519 signing key across updates so a
+            // rogue co-admin cannot replace another member's or co-admin's signing
+            // key to forge messages/SOS pins or retain admin control after removal.
+            guard existing.preservesExistingMemberSigningKeys(in: state.asGroup) else {
+                SecureLogger.warning(
+                    "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
+                    category: .security
+                )
+                return
+            }
             // Never regress the epoch: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
@@ -667,11 +684,19 @@ private extension ChatGroupCoordinator {
                 SecureLogger.warning("Dropping out-of-range group state (epoch \(state.epoch), current \(existing.epoch))", category: .security)
                 return
             }
-            // Concurrent co-admin rotations at the same epoch generate distinct
-            // keys. Break equal-epoch ties deterministically by lexicographically
-            // smaller key so every admin and member converges to the exact same
-            // key and roster regardless of message arrival order.
-            if state.epoch == existing.epoch,
+            // A removal-notice payload (`removalNoticeKey`) is only valid for a
+            // member removed from `state.members`; never let it participate in
+            // equal-epoch tie-breaking or overwrite a live group key.
+            let includesMe = state.members.contains(where: { $0.fingerprint == myFingerprint })
+            if state.key == GroupStatePayload.removalNoticeKey {
+                if includesMe {
+                    SecureLogger.warning(
+                        "Dropping removal-notice group state for \(state.groupID.hexEncodedString().prefix(8))…: local member is still in roster",
+                        category: .security
+                    )
+                    return
+                }
+            } else if state.epoch == existing.epoch,
                let existingKey = context.groupStore.key(forGroupID: existing.groupID),
                state.key != existingKey,
                !state.key.lexicographicallyPrecedes(existingKey) {
@@ -681,10 +706,16 @@ private extension ChatGroupCoordinator {
                 )
                 return
             }
+        } else if state.key == GroupStatePayload.removalNoticeKey {
+            SecureLogger.warning(
+                "Dropping removal-notice group state for unknown group \(state.groupID.hexEncodedString().prefix(8))…",
+                category: .security
+            )
+            return
         }
 
         // A creator-signed roster that no longer includes us is a removal.
-        guard state.members.contains(where: { $0.fingerprint == myFingerprint }) else {
+        guard let myMemberEntry = state.members.first(where: { $0.fingerprint == myFingerprint }) else {
             if let existing {
                 teardownLocalGroupState(existing, throughRemovalEpoch: state.epoch)
                 context.addSystemMessage(String(
@@ -693,6 +724,13 @@ private extension ChatGroupCoordinator {
                     existing.name
                 ))
             }
+            return
+        }
+        guard myMemberEntry.signingKey == context.mySigningPublicKey() else {
+            SecureLogger.warning(
+                "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: local member signing key mismatch",
+                category: .security
+            )
             return
         }
 
@@ -710,7 +748,8 @@ private extension ChatGroupCoordinator {
         guard context.groupStore.upsert(
             sanitizedGroup,
             key: state.key,
-            isUnsolicitedInvite: isUnsolicitedInvite
+            isUnsolicitedInvite: isUnsolicitedInvite,
+            inviterFingerprint: senderFingerprint
         ) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return

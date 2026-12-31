@@ -185,6 +185,7 @@ struct ContentView: View {
                 appChromeModel.setLocalMediaWipePreparation({ [weak voiceRecordingVM] in
                     Self.prepareForLocalMediaWipe(voiceRecordingVM: voiceRecordingVM)
                 }, id: draftModel.id)
+                privateConversationModel.bindComposerDraft(draftModel)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -210,9 +211,9 @@ struct ContentView: View {
             }
             .background(ThemedRootBackground())
             .foregroundColor(palette.primary)
+            .focusedSceneValue(\.selectBitchatTab, selectRootTab)
             #if os(macOS)
             .frame(minWidth: 600, minHeight: 400)
-            .focusedSceneValue(\.selectBitchatTab, selectRootTab)
             #endif
             .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
                 if newValue == nil && !sheets.showSidebar {
@@ -332,6 +333,7 @@ struct ContentView: View {
             ))
             .onDisappear {
                 draftModel.cancelAutocompleteDebounce()
+                draftModel.bindIdentityChangeReset(source: nil)
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
                 appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id)
@@ -488,6 +490,7 @@ struct ContentView: View {
             ZStack {
                 GeometryReader { proxy in
                     let isRTL = layoutDirection == .rightToLeft
+                    let isPad = UIDevice.current.userInterfaceIdiom == .pad
                     let splitLayout = ContentSplitLayout.resolve(
                         isRegularWidth: horizontalSizeClass == .regular,
                         width: proxy.size.width,
@@ -495,6 +498,7 @@ struct ContentView: View {
                         leadingInset: proxy.safeAreaInsets.leading,
                         trailingInset: proxy.safeAreaInsets.trailing,
                         isRightToLeft: isRTL,
+                        isPad: isPad,
                         division: ContentSplitLayout.division(in: proxy)
                     )
                     let flexLayout: ContentFlexLayout? = splitLayout == nil
@@ -520,7 +524,7 @@ struct ContentView: View {
                         cornerClearance: cornerClearance
                     )
                     .environment(\.isSplitLayout, splitLayout != nil)
-                    .environment(\.usesWideNavStrip, splitLayout != nil && railLayout == nil)
+                    .environment(\.usesWideNavStrip, (splitLayout != nil || (isPad && proxy.size.width >= 560)) && railLayout == nil)
                     .environment(\.usesVerticalChromeRail, railLayout != nil)
                     .environment(\.contentFlexLayout, flexLayout)
                     .environment(\.topCornerClearance, cornerClearance)

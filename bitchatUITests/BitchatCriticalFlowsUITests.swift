@@ -14,6 +14,7 @@ import XCTest
 
 final class BitchatCriticalFlowsUITests: XCTestCase {
     private enum AccessibilityID {
+        static let onboardingScroll = "bitchat.onboarding.scroll"
         static let onboardingNickname = "bitchat.onboarding.nickname"
         static let onboardingGetStarted = "bitchat.onboarding.get_started"
         static let composerInput = "bitchat.composer.input"
@@ -47,9 +48,10 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
         nicknameField.tap()
         nicknameField.typeText("MeshTester\n")
 
+        let onboardingScroll = app.scrollViews[AccessibilityID.onboardingScroll]
         let getStartedButton = app.buttons[AccessibilityID.onboardingGetStarted]
         XCTAssertTrue(
-            scrollUntilHittable(getStartedButton, in: app.scrollViews.firstMatch, app: app),
+            scrollUntilHittable(getStartedButton, in: onboardingScroll.exists ? onboardingScroll : app.scrollViews.firstMatch, app: app),
             "Onboarding Get Started button should be reachable"
         )
         getStartedButton.tap()
@@ -201,11 +203,11 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
     func testMainNavigationTabsSwitchCleanly() {
         let app = launchApp(arguments: ["--ui-testing", "--ui-testing-skip-onboarding"])
 
-        // Initial landing tab is Chats.
-        let navMenu = app.buttons[AccessibilityID.navMenu]
+        // Initial landing tab is Chats (rendered as either the wide 1-tap strip
+        // on iPad/split layouts or the compact dropdown menu on iPhone).
         XCTAssertTrue(
-            navMenu.waitForExistence(timeout: 10),
-            "Root navigation menu should appear on the Chats tab"
+            waitForNavigationSelection(identifier: AccessibilityID.navChats, title: "Chats", in: app),
+            "Root navigation should launch on the Chats tab"
         )
 
         // Chats -> Nearby
@@ -247,49 +249,86 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
         return app
     }
 
+    private enum RootNavigationControl {
+        case direct(XCUIElement)
+        case menu(XCUIElement)
+    }
+
+    @MainActor
+    private func waitForRootNavigationControl(
+        directIdentifier: String,
+        in app: XCUIApplication,
+        timeout: TimeInterval = 10
+    ) -> RootNavigationControl? {
+        let directButton = app.buttons[directIdentifier]
+        let navMenu = app.buttons[AccessibilityID.navMenu]
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if directButton.exists && directButton.isHittable {
+                return .direct(directButton)
+            }
+            if navMenu.exists && navMenu.isHittable {
+                return .menu(navMenu)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        if directButton.exists {
+            return .direct(directButton)
+        }
+        if navMenu.exists {
+            return .menu(navMenu)
+        }
+        return nil
+    }
+
     @MainActor
     private func selectRootTab(identifier: String, title: String, in app: XCUIApplication) {
-        let directButton = app.buttons[identifier]
-        if directButton.exists && directButton.isHittable {
+        guard let control = waitForRootNavigationControl(directIdentifier: identifier, in: app) else {
+            XCTFail("Root navigation control should exist before switching to \(title)")
+            return
+        }
+        switch control {
+        case .direct(let directButton):
             directButton.tap()
-            return
+        case .menu(let navMenu):
+            navMenu.tap()
+
+            let identifiedMenuItem = app.buttons[identifier]
+            if identifiedMenuItem.waitForExistence(timeout: 3) {
+                identifiedMenuItem.tap()
+                return
+            }
+
+            let titledMenuItem = app.buttons[title]
+            XCTAssertTrue(
+                titledMenuItem.waitForExistence(timeout: 5),
+                "Navigation menu should contain \(title) option"
+            )
+            titledMenuItem.tap()
         }
-
-        let navMenu = app.buttons[AccessibilityID.navMenu]
-        XCTAssertTrue(
-            navMenu.waitForExistence(timeout: 10),
-            "Navigation menu should exist before switching to \(title)"
-        )
-        navMenu.tap()
-
-        let identifiedMenuItem = app.buttons[identifier]
-        if identifiedMenuItem.waitForExistence(timeout: 3) {
-            identifiedMenuItem.tap()
-            return
-        }
-
-        let titledMenuItem = app.buttons[title]
-        XCTAssertTrue(
-            titledMenuItem.waitForExistence(timeout: 5),
-            "Navigation menu should contain \(title) option"
-        )
-        titledMenuItem.tap()
     }
 
     @MainActor
     private func waitForNavigationSelection(
         identifier: String,
         title: String,
-        in app: XCUIApplication
+        in app: XCUIApplication,
+        timeout: TimeInterval = 10
     ) -> Bool {
         let directButton = app.buttons[identifier]
-        if directButton.exists && directButton.isSelected {
-            return true
-        }
         let navMenu = app.buttons[AccessibilityID.navMenu]
-        let predicate = NSPredicate(format: "label == %@", title)
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: navMenu)
-        return XCTWaiter.wait(for: [expectation], timeout: 10) == .completed
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if directButton.exists && directButton.isSelected {
+                return true
+            }
+            if navMenu.exists && navMenu.label == title {
+                return true
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        return (directButton.exists && directButton.isSelected)
+            || (navMenu.exists && navMenu.label == title)
     }
 
     @MainActor

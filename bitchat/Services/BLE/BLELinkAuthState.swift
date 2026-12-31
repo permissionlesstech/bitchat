@@ -16,6 +16,9 @@ import Foundation
 /// access off the engine queue.
 struct BLELinkAuthState {
     private var authenticatedOwners: [BLEIngressLinkID: PeerID] = [:]
+    // Links that repeated the packet that completed their peer's handshake.
+    // Anyone can repeat a packet, so this is not a proof.
+    private var handshakeCopyOwners: [BLEIngressLinkID: PeerID] = [:]
     private var reconnectPolicy = BLENoiseReconnectPolicy()
     // Entries older than the cooldown are pruned on each check.
     private var lastRebindAt: [String: Date] = [:]
@@ -36,6 +39,24 @@ struct BLELinkAuthState {
 
     mutating func markAuthenticated(_ link: BLEIngressLinkID, owner peerID: PeerID) {
         authenticatedOwners[link] = peerID
+        handshakeCopyOwners.removeValue(forKey: link)
+    }
+
+    /// Records that `link` repeated the packet that completed `peerID`'s
+    /// handshake on another link. The peer is probably on this link and the
+    /// relayed copy was faster, so do not refresh the new session yet. Only a
+    /// fresh message can then prove the link (`noteFreshMessage`).
+    mutating func noteHandshakeCopy(on link: BLEIngressLinkID, from peerID: PeerID, now: Date) {
+        handshakeCopyOwners[link] = peerID
+        reconnectPolicy.holdRevalidation(on: link, now: now)
+    }
+
+    /// Proves a link that repeated the handshake, once it is also the first to
+    /// deliver a message that decrypts in `peerID`'s session. A repeated
+    /// message never gets here: deduplication and the Noise nonce refuse it.
+    mutating func noteFreshMessage(on link: BLEIngressLinkID, from peerID: PeerID) {
+        guard handshakeCopyOwners[link] == peerID else { return }
+        markAuthenticated(link, owner: peerID)
     }
 
     /// Retires a link's proof and closes its revalidation epoch — the pair
@@ -43,6 +64,7 @@ struct BLELinkAuthState {
     /// redundant retirement) must apply together.
     mutating func retireLink(_ link: BLEIngressLinkID) {
         authenticatedOwners.removeValue(forKey: link)
+        handshakeCopyOwners.removeValue(forKey: link)
         reconnectPolicy.endLinkEpoch(link)
     }
 
@@ -64,6 +86,7 @@ struct BLELinkAuthState {
     /// maps stay time-pruned on each permit check.
     mutating func removeAll() {
         authenticatedOwners.removeAll()
+        handshakeCopyOwners.removeAll()
         reconnectPolicy.removeAll()
     }
 
@@ -143,6 +166,11 @@ struct BLENoiseReconnectPolicy {
         }
         lastAttemptAt[link] = now
         return true
+    }
+
+    /// Counts a handshake that just completed as this link's attempt.
+    mutating func holdRevalidation(on link: BLEIngressLinkID, now: Date) {
+        lastAttemptAt[link] = now
     }
 
     /// Link identifiers can be stable across CoreBluetooth reconnects, so a

@@ -1,5 +1,6 @@
 import XCTest
 import BitFoundation
+import Observation
 @testable import bitchat
 
 @MainActor
@@ -198,6 +199,27 @@ final class FavoritesPersistenceServiceTests: XCTestCase {
 
         let reloadedAfterRecovery = FavoritesPersistenceService(keychain: keychain)
         XCTAssertEqual(reloadedAfterRecovery.favorites.count, 2)
+    }
+
+    /// Without saved favorites, only `hasLoadedFavorites` changes after the unlock.
+    /// The identity store waits for it before it removes strangers.
+    func test_lockedBoot_withoutSavedFavorites_signalsThatTheyHaveLoaded() {
+        let keychain = MockKeychain()
+        keychain.simulatedGenericReadError = .deviceLocked
+        let service = FavoritesPersistenceService(keychain: keychain)
+        XCTAssertFalse(service.hasLoadedFavorites)
+        let signal = expectation(description: "hasLoadedFavorites changes")
+        withObservationTracking {
+            _ = service.hasLoadedFavorites
+        } onChange: {
+            signal.fulfill()
+        }
+
+        keychain.simulatedGenericReadError = nil
+        service.retryDeferredLoad()
+
+        wait(for: [signal], timeout: TestConstants.settleTimeout)
+        XCTAssertTrue(service.hasLoadedFavorites)
     }
 
     /// Replaying deferred mutations during locked boot must preserve durable
