@@ -34,7 +34,7 @@ This three-message pattern provides:
 #### Store-and-Forward Envelopes: Noise X with Domain Separation
 Offline courier mail uses the one-way `Noise_X_25519_ChaChaPoly_SHA256` pattern (`-> e, es, s, ss`), which authenticates the sender's static key inside the ciphertext in a single message. Explicit Noise prologues enforce domain separation so one-way envelopes can never collide with interactive `XX` transcripts or with each other:
 
-- **One-Time Prekey Envelopes (`sealPrekeyPayload` / `openPrekeyPayload`)**: Prologue `"bitchat-prekey-v1" || prekeyID_BE` (4-byte big-endian prekey ID). Seals to a recipient's gossiped ephemeral Curve25519 one-time prekey (`LocalPrekeyStore` / `PrekeyBundleStore`), providing **forward secrecy** once the recipient consumes and retires the prekey after a 48-hour spray-and-wait redelivery grace window.
+- **One-Time Prekey Envelopes (`sealPrekeyPayload` / `openPrekeyPayload`)**: Prologue `"bitchat-prekey-v2" || prekeyID_BE || recipientStaticKey` (4-byte big-endian prekey ID, then the recipient's 32-byte Noise static public key, which binds the envelope to its intended recipient). Seals to a recipient's gossiped ephemeral Curve25519 one-time prekey (`LocalPrekeyStore` / `PrekeyBundleStore`), providing **forward secrecy** once the recipient consumes and retires the prekey after a 48-hour spray-and-wait redelivery grace window.
 - **Static-Key Courier Fallback (`sealCourierPayload` / `openCourierPayload`)**: Prologue `"bitchat-courier-v1"`. Used only when no prekey bundle is cached for the recipient; provides sender authentication and confidentiality, but **no forward secrecy** against later compromise of the recipient's static key.
 
 ## Implementation Architecture
