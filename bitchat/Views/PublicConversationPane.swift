@@ -33,6 +33,7 @@ struct PublicConversationPane: View {
     let header: ContentHeaderView
     let composer: ContentComposerView
     let placeChannel: GeohashChannel?
+    let placeFeedDraft: PlaceFeedDraft
     let isShowingPlaceFeed: Bool
     @Bindable var search: PublicChatSearch
     @Binding var viewport: PublicTimelineViewport
@@ -130,6 +131,7 @@ struct PublicConversationPane: View {
                 channel: placeChannel,
                 senderNickname: appChromeModel.nickname,
                 board: appChromeModel.boardManager,
+                draft: placeFeedDraft,
                 isTeleported: locationChannelsModel.teleported,
                 searchQuery: search.isPresented ? search.query : "",
                 topContentInset: glassTopContentInset,

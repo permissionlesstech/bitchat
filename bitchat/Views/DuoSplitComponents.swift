@@ -382,6 +382,7 @@ struct PlaceFeedTrailingPane: View {
     @ThemedPalette private var palette
 
     let channel: GeohashChannel
+    let draft: PlaceFeedDraft
     let onOpenPeople: () -> Void
 
     @State private var isSearchPresented = false
@@ -467,6 +468,7 @@ struct PlaceFeedTrailingPane: View {
                     channel: channel,
                     senderNickname: appChromeModel.nickname,
                     board: appChromeModel.boardManager,
+                    draft: draft,
                     isTeleported: locationChannelsModel.teleported,
                     searchQuery: isSearchPresented ? searchQuery : "",
                     topContentInset: topChromeHeight,
@@ -487,6 +489,7 @@ struct PlaceFeedTrailingPane: View {
                         channel: channel,
                         senderNickname: appChromeModel.nickname,
                         board: appChromeModel.boardManager,
+                        draft: draft,
                         isTeleported: locationChannelsModel.teleported,
                         searchQuery: isSearchPresented ? searchQuery : "",
                         topContentInset: 0,

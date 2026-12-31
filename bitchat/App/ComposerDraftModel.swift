@@ -29,6 +29,9 @@ final class ComposerDraftModel {
     }
 
     let id: UUID
+    /// The window's Place Feed post. It has its own fields, but it lives and
+    /// is wiped together with the chat draft.
+    let placeFeed = PlaceFeedDraft()
     @ObservationIgnored private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
     @ObservationIgnored private var autocompleteDebounceTask: Task<Void, Never>?
     @ObservationIgnored private let autocompleteDebounceDuration: Duration
@@ -72,6 +75,7 @@ final class ComposerDraftModel {
                 self.clearReplyTarget()
                 ComposerDraftStore.clear(scope: self.id)
                 self.replaceText("")
+                self.placeFeed.reset()
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(resetAction)
@@ -174,6 +178,7 @@ final class ComposerDraftModel {
         ComposerDraftStore.clear(scope: id)
         replaceText("")
         activeDraftKey = .mesh
+        placeFeed.resetForPanic()
     }
 
     func scheduleAutocompleteUpdate(

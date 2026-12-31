@@ -69,6 +69,8 @@ struct PlaceFeedView: View {
     let searchQuery: String
     let topContentInset: CGFloat
     let usesOverlayChrome: Bool
+    /// Owned by the window: this view is rebuilt when the layout changes.
+    @Bindable var draft: PlaceFeedDraft
     /// Optional injected manager for tests and previews; live use pools via `LocationNotesPool`.
     let injectedNotesManager: LocationNotesManager?
 
@@ -80,23 +82,17 @@ struct PlaceFeedView: View {
     @State private var liveManager: LocationNotesManager?
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    /// Lifetime until the post fades; starts at permanent `∞` (see `PostExpiry.lastUsed`).
-    @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: true)
-    /// Owned here, not in the bar: the bar leaves the view when notes turn
-    /// off or the feed disappears, and its own state would lose the text.
-    @State private var draft = ComposerTextDraft()
-    @State private var identityMode: PostingIdentityMode = .placePersona
     @State private var showPublicProfileSheet = false
     @State private var selectedThreadRoot: LocationNotesManager.Note?
     @State private var bottomComposerHeight: CGFloat = 0
     @State private var showPhotoPicker = false
-    @State private var pendingAttachments: [NostrProtocol.MediaAttachment] = []
     @State private var mediaUpload = PlaceFeedMediaUploadState()
 
     init(
         channel: GeohashChannel,
         senderNickname: String,
         board: BoardManager,
+        draft: PlaceFeedDraft,
         isTeleported: Bool = false,
         searchQuery: String = "",
         topContentInset: CGFloat = 0,
@@ -106,6 +102,7 @@ struct PlaceFeedView: View {
         self.channel = channel
         self.senderNickname = senderNickname
         self.board = board
+        self.draft = draft
         self.isTeleported = isTeleported
         self.searchQuery = searchQuery
         self.topContentInset = topContentInset
@@ -140,16 +137,16 @@ struct PlaceFeedView: View {
                     usesOverlayChrome: usesOverlayChrome,
                     sort: $sort,
                     filter: $filter,
-                    expiry: $expiry,
-                    identityMode: $identityMode,
+                    expiry: $draft.expiry,
+                    identityMode: $draft.identityMode,
                     showPublicProfileSheet: $showPublicProfileSheet,
                     selectedThreadRoot: $selectedThreadRoot,
                     bottomComposerHeight: $bottomComposerHeight,
                     showPhotoPicker: $showPhotoPicker,
-                    pendingAttachments: $pendingAttachments,
+                    pendingAttachments: $draft.attachments,
                     isUploadingMedia: $mediaUpload.isUploading,
                     mediaUploadError: $mediaUpload.error,
-                    draft: draft,
+                    draft: draft.text,
                     maxDraftLines: maxDraftLines
                 )
             } else {
@@ -161,22 +158,27 @@ struct PlaceFeedView: View {
         .onAppear {
             board.pruneExpired()
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [geohash])
+            openDraft()
             reconcileManager()
         }
         .onChange(of: geohash) { _, newGeohash in
-            resetPendingMediaUploads()
+            mediaUpload.cancelActive(clearError: true)
+            openDraft()
             selectedThreadRoot = nil
             appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [newGeohash])
             reconcileManager()
         }
-        .onChange(of: identityMode) { _, _ in
-            // Blossom BUD-02 upload auth binds the uploaded blob's SHA-256 to
-            // the signing identity; discard attachments uploaded under the
-            // previous identity mode so switching personas never links them.
-            resetPendingMediaUploads()
+        .onChange(of: draft.identityMode) { _, _ in
+            // The running upload is signed by the previous identity. The
+            // draft drops the photos that are already uploaded.
+            mediaUpload.cancelActive(clearError: true)
+        }
+        .onChange(of: viewServices.nostrProfileStore.isPublicHandleEnabled) { _, _ in
+            openDraft()
         }
         .onDisappear {
             mediaUpload.cancelActive()
+            draft.resetIfEmpty()
             releaseLiveManager()
         }
         .sheet(item: $selectedThreadRoot) { rootNote in
@@ -243,13 +245,12 @@ struct PlaceFeedView: View {
     }
     #endif
 
-    private func resetPendingMediaUploads() {
-        mediaUpload.cancelActive(clearError: true)
-        pendingAttachments.removeAll()
+    private func openDraft() {
+        draft.open(geohash, isPublicHandleEnabled: viewServices.nostrProfileStore.isPublicHandleEnabled)
     }
 
     private func startMediaUpload(prepareData: @escaping @Sendable () async -> Data?) {
-        let targetIdentityMode = identityMode
+        let targetIdentityMode = draft.identityMode
         let usePublicHandle = targetIdentityMode == .publicHandle && viewServices.nostrProfileStore.isPublicHandleEnabled
         let targetGeohash = geohash
         let uploadGeneration = mediaUpload.begin()
@@ -288,14 +289,14 @@ struct PlaceFeedView: View {
                     return
                 }
                 await MainActor.run {
-                    guard self.geohash == targetGeohash,
-                          self.identityMode == targetIdentityMode else {
+                    guard draft.place == targetGeohash,
+                          draft.identityMode == targetIdentityMode else {
                         _ = mediaUpload.finish(generation: uploadGeneration)
                         return
                     }
                     if mediaUpload.finish(generation: uploadGeneration),
-                       pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
-                        pendingAttachments.append(attachment)
+                       draft.attachments.count < NostrProtocol.maxAttachmentsPerNote {
+                        draft.attachments.append(attachment)
                     }
                 }
             } catch is CancellationError {

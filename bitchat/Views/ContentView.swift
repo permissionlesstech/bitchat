@@ -709,6 +709,7 @@ struct ContentView: View {
                     } else {
                         PlaceFeedTrailingPane(
                             channel: channel,
+                            draft: draftModel.placeFeed,
                             onOpenPeople: { sheets.showPlacePeople = true }
                         )
                     }
@@ -785,6 +786,7 @@ struct ContentView: View {
                 mediaPickerMode: $sheets.mediaPickerMode
             ),
             placeChannel: placeChannel,
+            placeFeedDraft: draftModel.placeFeed,
             isShowingPlaceFeed: mode?.wrappedValue == .feed,
             search: publicSearch,
             viewport: $publicViewport,
