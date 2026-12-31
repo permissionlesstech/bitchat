@@ -106,7 +106,7 @@ final class GeohashParticipantTracker {
         cancelPendingRefresh()
         activeGeohash = geohash?.lowercased()
         if activeGeohash == nil {
-            publishVisiblePeople([])
+            publishEmptyVisiblePeople()
         } else if !refresh(), hadPendingChanges {
             // A switch can leave the roster unchanged while sampled counts
             // still need the notification from the cancelled batch.
@@ -161,19 +161,41 @@ final class GeohashParticipantTracker {
     }
 
     private func enforceParticipantCap(for geohash: String, cutoff: Date, preserving newestKey: String) {
-        guard var map = participants[geohash], map.count > Self.maxParticipantsPerGeohash else { return }
-        map = map.filter { $0.value >= cutoff || $0.key == newestKey }
+        guard let existingCount = participants[geohash]?.count,
+              existingCount > Self.maxParticipantsPerGeohash,
+              var map = participants.removeValue(forKey: geohash) else {
+            return
+        }
+        _ = Self.removeExpiredEntries(from: &map, cutoff: cutoff, preserving: newestKey)
         if map.count > Self.maxParticipantsPerGeohash {
             let excess = map.count - Self.maxParticipantsPerGeohash
-            let victims = map
-                .filter { $0.key != newestKey }
-                .sorted { $0.value < $1.value }
-                .prefix(excess)
-            for (victimKey, _) in victims {
-                map.removeValue(forKey: victimKey)
+            var candidates: [(key: String, seen: Date)] = []
+            candidates.reserveCapacity(map.count)
+            for (key, seen) in map where key != newestKey {
+                candidates.append((key, seen))
+            }
+            candidates.sort { $0.seen < $1.seen }
+            for victim in candidates.prefix(excess) {
+                map.removeValue(forKey: victim.key)
             }
         }
         participants[geohash] = map
+    }
+
+    private static func removeExpiredEntries(
+        from map: inout [String: Date],
+        cutoff: Date,
+        preserving preservedKey: String? = nil
+    ) -> Bool {
+        var expiredKeys: [String] = []
+        for (key, seen) in map where seen < cutoff && key != preservedKey {
+            expiredKeys.append(key)
+        }
+        guard !expiredKeys.isEmpty else { return false }
+        for key in expiredKeys {
+            map.removeValue(forKey: key)
+        }
+        return true
     }
 
     private func scheduleCoalescedRefresh(includesActive: Bool) {
@@ -228,7 +250,9 @@ final class GeohashParticipantTracker {
     func participantCount(for geohash: String, now: Date = Date()) -> Int {
         _ = participantCountsRevision
         let cutoff = now.addingTimeInterval(activityCutoff)
-        let map = participants[geohash.lowercased()] ?? [:]
+        guard let map = participants[geohash.lowercased()], !map.isEmpty else {
+            return 0
+        }
         return map.reduce(0) { count, entry in
             guard entry.value >= cutoff else { return count }
             if context?.isBlocked(entry.key) == true { return count }
@@ -243,14 +267,18 @@ final class GeohashParticipantTracker {
     func pruneExpired(now: Date = Date()) -> Bool {
         let cutoff = now.addingTimeInterval(activityCutoff)
         var prunedAny = false
-        for (geohash, map) in participants {
-            let active = map.filter { $0.value >= cutoff }
-            if active.isEmpty {
-                participants.removeValue(forKey: geohash)
+        for geohash in Array(participants.keys) {
+            // Fast pre-scan avoids taking mutable ownership / CoW copying
+            // clean geohashes on the 30s maintenance timer.
+            guard participants[geohash]?.values.contains(where: { $0 < cutoff }) == true,
+                  var map = participants.removeValue(forKey: geohash) else {
+                continue
+            }
+            if Self.removeExpiredEntries(from: &map, cutoff: cutoff) {
                 prunedAny = true
-            } else if active.count != map.count {
-                participants[geohash] = active
-                prunedAny = true
+            }
+            if !map.isEmpty {
+                participants[geohash] = map
             }
         }
         return prunedAny
@@ -258,17 +286,12 @@ final class GeohashParticipantTracker {
 
     /// Get the visible people list for the active geohash (read-only query)
     func getVisiblePeople() -> [GeoPerson] {
-        guard let gh = activeGeohash, let context = context else { return [] }
-        let cutoff = Date().addingTimeInterval(activityCutoff)
-        let map = (participants[gh] ?? [:])
-            .filter { $0.value >= cutoff }
-            .filter { !context.isBlocked($0.key) }
-
-        return map
-            .map { (pub, seen) in
-                GeoPerson(id: pub, displayName: context.displayNameForPubkey(pub), lastSeen: seen)
-            }
-            .sorted { $0.lastSeen > $1.lastSeen }
+        var people: [GeoPerson] = []
+        forEachActiveVisibleParticipant { pub, displayName, seen in
+            people.append(GeoPerson(id: pub, displayName: displayName, lastSeen: seen))
+        }
+        people.sort { $0.lastSeen > $1.lastSeen }
+        return people
     }
 
     /// Refresh the visible people list. Publishes only when what the roster
@@ -278,25 +301,47 @@ final class GeohashParticipantTracker {
     /// was published.
     @discardableResult
     func refresh() -> Bool {
-        let people = getVisiblePeople()
-        guard Self.rosterKey(people) != visibleDisplayNameByID else { return false }
-        publishVisiblePeople(people)
+        var namesByID: [String: String] = [:]
+        var people: [GeoPerson] = []
+        forEachActiveVisibleParticipant(reserveCapacity: { count in
+            namesByID.reserveCapacity(count)
+            people.reserveCapacity(count)
+        }) { pub, displayName, seen in
+            namesByID[pub] = displayName
+            people.append(GeoPerson(id: pub, displayName: displayName, lastSeen: seen))
+        }
+        guard namesByID != visibleDisplayNameByID else { return false }
+        people.sort { $0.lastSeen > $1.lastSeen }
+        publishVisiblePeople(people, ids: Set(namesByID.keys), namesByID: namesByID)
         return true
     }
 
-    private static func rosterKey(_ people: [GeoPerson]) -> [String: String] {
-        Dictionary(people.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+    private func forEachActiveVisibleParticipant(
+        reserveCapacity: ((Int) -> Void)? = nil,
+        _ body: (_ pubkeyHex: String, _ displayName: String, _ lastSeen: Date) -> Void
+    ) {
+        guard let gh = activeGeohash,
+              let context,
+              let map = participants[gh],
+              !map.isEmpty else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(activityCutoff)
+        reserveCapacity?(map.count)
+        for (pub, seen) in map where seen >= cutoff && !context.isBlocked(pub) {
+            body(pub, context.displayNameForPubkey(pub), seen)
+        }
     }
 
-    private func publishVisiblePeople(_ people: [GeoPerson]) {
-        var ids = Set<String>()
-        ids.reserveCapacity(people.count)
-        var namesByID: [String: String] = [:]
-        namesByID.reserveCapacity(people.count)
-        for person in people {
-            ids.insert(person.id)
-            namesByID[person.id] = person.displayName
-        }
+    private func publishEmptyVisiblePeople() {
+        publishVisiblePeople([], ids: [], namesByID: [:])
+    }
+
+    private func publishVisiblePeople(
+        _ people: [GeoPerson],
+        ids: Set<String>,
+        namesByID: [String: String]
+    ) {
         if ids != visibleMemberIDs {
             visibleMemberIDs = ids
             visibleMembershipRevision &+= 1
@@ -359,7 +404,7 @@ final class GeohashParticipantTracker {
         cancelPendingRefresh()
         participants.removeAll()
         invalidateTimerOnly()
-        publishVisiblePeople([])
+        publishEmptyVisiblePeople()
     }
 
     /// Clear participant data for a specific geohash
@@ -369,7 +414,7 @@ final class GeohashParticipantTracker {
         if participants.isEmpty { invalidateTimerOnly() }
         if activeGeohash == gh {
             cancelPendingRefresh()
-            publishVisiblePeople([])
+            publishEmptyVisiblePeople()
         } else if removed {
             scheduleCoalescedRefresh(includesActive: false)
         }
