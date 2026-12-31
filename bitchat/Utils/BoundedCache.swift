@@ -67,8 +67,8 @@ struct BoundedCache<Key: Hashable, Value> {
         value(for: key, nowSeconds: now?.timeIntervalSinceReferenceDate) != nil
     }
 
-    /// Same as `contains(_:now:)` for callers that already hold a
-    /// `CFAbsoluteTime`, which is what `MessageDeduplicator` stores.
+    /// Same as `contains(_:now:)` for callers tracking elapsed `TimeInterval` seconds directly.
+    @inline(__always)
     func contains(_ key: Key, nowSeconds: TimeInterval) -> Bool {
         value(for: key, nowSeconds: nowSeconds) != nil
     }
