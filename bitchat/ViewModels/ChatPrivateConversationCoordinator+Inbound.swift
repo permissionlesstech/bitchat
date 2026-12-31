@@ -12,6 +12,9 @@ extension ChatPrivateConversationCoordinator {
     /// client (Damus, Amethyst, Primal, etc.) or a multi-device NIP-17 self-copy
     /// sent by another linked device sharing the same Nostr identity.
     /// `recipientPubkeyHex` is the local identity that received it.
+    /// Returns whether the message was added, and the thread that holds it:
+    /// a new message can land in another thread of the same contact.
+    @discardableResult
     func handleStandardNIP17Message(
         messageID: String,
         content: String,
@@ -21,21 +24,21 @@ extension ChatPrivateConversationCoordinator {
         messageTimestamp: Date,
         isSelfCopy: Bool,
         giftWrapID: String? = nil
-    ) {
-        guard let context else { return }
+    ) -> (conversationPeerID: PeerID, didInsert: Bool) {
+        guard let context else { return (convKey, false) }
         if !isSelfCopy {
             if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
                 || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
-                return
+                return (convKey, false)
             }
         }
 
-        guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else { return }
+        guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else { return (convKey, false) }
 
         let accountPubkey = isSelfCopy ? context.nostrKeyMapping[convKey] : senderPubkey
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: accountPubkey)
         if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: accountPubkey) {
-            return
+            return (conversationPeerID, false)
         }
         if context.isDeletedPrivateMessage(
             messageID: messageID,
@@ -43,7 +46,7 @@ extension ChatPrivateConversationCoordinator {
             senderPubkey: senderPubkey,
             timestamp: messageTimestamp
         ) {
-            return
+            return (conversationPeerID, false)
         }
 
         if isSelfCopy {
@@ -59,8 +62,7 @@ extension ChatPrivateConversationCoordinator {
                 senderPeerID: context.myPeerID,
                 deliveryStatus: .sent
             )
-            context.appendPrivateMessage(message, to: conversationPeerID)
-            return
+            return (conversationPeerID, context.appendPrivateMessage(message, to: conversationPeerID))
         }
 
         let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
@@ -81,10 +83,10 @@ extension ChatPrivateConversationCoordinator {
         let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
         if context.absorbFinalizedPrivateVoiceNote(message) {
             PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
-            return
+            return (conversationPeerID, false)
         }
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
+        let didInsert = context.appendPrivateMessage(message, to: conversationPeerID)
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
@@ -105,6 +107,7 @@ extension ChatPrivateConversationCoordinator {
                 )
             }
         }
+        return (conversationPeerID, didInsert)
     }
 
     func handlePrivateMessage(

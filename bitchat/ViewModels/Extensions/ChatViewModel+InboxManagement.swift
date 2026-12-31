@@ -288,6 +288,7 @@ extension ChatViewModel {
     /// and message without waiting for Nostr relays to reconnect and replay.
     /// `recipientPubkeyHex` is the account identity the extension decrypted it for,
     /// so the relay replay of the same wrap is deduplicated under the same identity.
+    @discardableResult
     func ingestPushDecryptedStandardNIP17Message(
         messageID: String,
         content: String,
@@ -296,12 +297,11 @@ extension ChatViewModel {
         recipientPubkeyHex: String,
         timestamp: Date,
         markAsRead: Bool = true
-    ) {
+    ) -> PeerID {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
         registerNostrKeyMapping(normalizedPubkey, for: peerID)
-        let wasAlreadyPresent = conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) ?? false
-        privateConversationCoordinator.handleStandardNIP17Message(
+        let result = privateConversationCoordinator.handleStandardNIP17Message(
             messageID: messageID,
             content: content,
             senderPubkey: normalizedPubkey,
@@ -310,14 +310,16 @@ extension ChatViewModel {
             messageTimestamp: timestamp,
             isSelfCopy: false
         )
+        let conversationPeerID = result.conversationPeerID
         if markAsRead {
-            if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
-                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+            if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(conversationPeerID))
             }
-            markPrivateChatRead(peerID)
-        } else if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
-            markPrivateChatUnread(peerID, firstUnreadMessageID: messageID)
+            markPrivateChatRead(conversationPeerID)
+        } else if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+            markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: messageID)
         }
+        return conversationPeerID
     }
 
     /// Immediately inserts a BitChat (`bitchat1:`) DM already authenticated and
