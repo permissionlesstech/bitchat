@@ -70,7 +70,6 @@ let package = Package(
                 "Performance/perf-floors.json"
             ],
             resources: [
-                .process("Localization"),
                 // Only the vector fixture: declaring the whole "Noise"
                 // directory would claim its .swift test files as resources
                 // and silently drop them from compilation.
