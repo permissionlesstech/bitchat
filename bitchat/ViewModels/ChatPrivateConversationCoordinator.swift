@@ -633,14 +633,17 @@ final class ChatPrivateConversationCoordinator {
             ) { [weak self] accepted in
                 guard let self, let context = self.context, self.wipeGeneration == generation else { return }
                 self.inFlightGeoDMIDs.remove(item.messageID)
+                if accepted {
+                    // The relay published the message, so it counts as sent even
+                    // when a block, clear or eviction already removed the entry.
+                    self.discardPendingGeohashDM(messageID: item.messageID)
+                    context.setPrivateDeliveryStatus(.sent, forMessageID: item.messageID, peerID: item.peerID)
+                    return
+                }
                 guard let idx = self.pendingGeohashDMs.firstIndex(where: { $0.messageID == item.messageID }) else {
                     return
                 }
-                if accepted {
-                    self.pendingGeohashDMs.remove(at: idx)
-                    self.cancelGeoDMRetryIfEmpty()
-                    context.setPrivateDeliveryStatus(.sent, forMessageID: item.messageID, peerID: item.peerID)
-                } else if context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) {
+                if context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) {
                     let blocked = self.pendingGeohashDMs.remove(at: idx)
                     self.cancelGeoDMRetryIfEmpty()
                     context.setPrivateDeliveryStatus(
