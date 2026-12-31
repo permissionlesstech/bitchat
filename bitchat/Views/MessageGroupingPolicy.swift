@@ -33,8 +33,9 @@ struct MessageMetadataVisibility: Equatable, Sendable {
 }
 
 enum MessageGroupingPolicy {
-    /// Maximum time gap between consecutive messages from the same sender to
-    /// remain in one visual burst.
+    /// Maximum time from the first message of a visual burst to any later
+    /// message in it (so also between consecutive messages). A burst shows
+    /// one time, so this keeps that time close to every message it covers.
     static let groupIntervalSeconds: TimeInterval = 120
 
     /// Returns whether `current` continues the same visual group as `previous`.
@@ -64,27 +65,109 @@ enum MessageGroupingPolicy {
     }
 
     /// Computes group positions for a visible, ordered slice of messages.
+    ///
+    /// A burst also ends at the first message more than `maxInterval` after
+    /// the burst's first message. Without this limit a chain of short gaps
+    /// formed one burst of any length, and its one shown time (the first
+    /// row's header, or the last row's footer) could be many minutes off.
     static func positions(
         for messages: [BitchatMessage],
         isSelf: (BitchatMessage) -> Bool,
-        maxInterval: TimeInterval = groupIntervalSeconds
+        maxInterval: TimeInterval = groupIntervalSeconds,
+        firstBurstStart: Date? = nil
     ) -> [MessageGroupPosition] {
         guard !messages.isEmpty else { return [] }
         let selfFlags = messages.map(isSelf)
         var linkedToPrevious = Array(repeating: false, count: messages.count)
+        var burstStart = firstBurstStart ?? messages[0].timestamp
         for index in 1..<messages.count {
-            linkedToPrevious[index] = continuesGroup(
+            let linked = continuesGroup(
                 previous: messages[index - 1],
                 previousIsSelf: selfFlags[index - 1],
                 current: messages[index],
                 currentIsSelf: selfFlags[index],
                 maxInterval: maxInterval
-            )
+            ) && messages[index].timestamp.timeIntervalSince(burstStart) <= maxInterval
+            linkedToPrevious[index] = linked
+            if !linked {
+                burstStart = messages[index].timestamp
+            }
         }
         return (0..<messages.count).map { index in
             let isFirst = !linkedToPrevious[index]
             let isLast = (index + 1 == messages.count) || !linkedToPrevious[index + 1]
             return MessageGroupPosition(isFirstInGroup: isFirst, isLastInGroup: isLast)
+        }
+    }
+
+    /// Compute from the full visible timeline once per revision, not once
+    /// per render. Window changes must not re-anchor interior bursts.
+    final class TimelineCache {
+        private struct Key: Equatable {
+            let context: String
+            let revision: UInt64
+            let meshPeerID: PeerID
+            let geoPeerID: PeerID?
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.context == rhs.context && lhs.revision == rhs.revision
+                    && lhs.meshPeerID == rhs.meshPeerID && lhs.geoPeerID == rhs.geoPeerID
+            }
+        }
+
+        private var key: Key?
+        private var rowsByID: [String: (position: MessageGroupPosition, burstStart: Date)] = [:]
+
+        func update(
+            context: String,
+            revision: UInt64,
+            messages: [BitchatMessage],
+            consumedMessageIDs: Set<String>,
+            meshPeerID: PeerID,
+            geoPeerID: PeerID?
+        ) {
+            let nextKey = Key(context: context, revision: revision, meshPeerID: meshPeerID, geoPeerID: geoPeerID)
+            guard nextKey != key else { return }
+            let visible = messages.filter {
+                $0.content.hasNonWhitespaceContent && !consumedMessageIDs.contains($0.id)
+            }
+            guard let first = visible.first else {
+                rowsByID.removeAll(keepingCapacity: true)
+                key = nextKey
+                return
+            }
+            // The retained timeline itself can roll over at its capacity.
+            // Preserve a clipped head burst's original time as well, so cap
+            // evictions do not move every later boundary.
+            let canReuseAnchor = key?.context == context && key?.meshPeerID == meshPeerID && key?.geoPeerID == geoPeerID
+            let oldStart = canReuseAnchor ? rowsByID[first.id]?.burstStart : nil
+            let firstStart = oldStart.flatMap { start in
+                let elapsed = first.timestamp.timeIntervalSince(start)
+                return (0...MessageGroupingPolicy.groupIntervalSeconds).contains(elapsed) ? start : nil
+            } ?? first.timestamp
+            let positions = MessageGroupingPolicy.positions(
+                for: visible,
+                isSelf: { $0.isOwn(myPeerID: meshPeerID, myGeoChatPeerID: geoPeerID) },
+                firstBurstStart: firstStart
+            )
+            rowsByID.removeAll(keepingCapacity: true)
+            var start = firstStart
+            for (index, row) in zip(visible, positions).enumerated() {
+                let (message, position) = row
+                if index > 0 && position.isFirstInGroup { start = message.timestamp }
+                rowsByID[message.id] = (position, start)
+            }
+            key = nextKey
+        }
+
+        func position(for id: String, isFirstVisible: Bool) -> MessageGroupPosition {
+            let position = rowsByID[id]?.position ?? .standalone
+            // Give the visible remainder of a clipped burst a sender header,
+            // without re-anchoring any later groups in the window.
+            return MessageGroupPosition(
+                isFirstInGroup: isFirstVisible || position.isFirstInGroup,
+                isLastInGroup: position.isLastInGroup
+            )
         }
     }
 
