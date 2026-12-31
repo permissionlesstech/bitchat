@@ -214,6 +214,39 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         XCTAssertEqual(dirValues.isExcludedFromBackup, true)
     }
 
+    func test_excludeFromBackup_leavesSharedApplicationSupportRootUnflagged() throws {
+        let sharedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shared-app-support-\(UUID().uuidString)", isDirectory: true)
+        let child = sharedRoot.appendingPathComponent("files", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sharedRoot) }
+
+        AppSupportFileStore.excludeFromBackup(sharedRoot, sharedRoot: sharedRoot)
+        AppSupportFileStore.excludeFromBackup(child.deletingLastPathComponent(), sharedRoot: sharedRoot)
+        AppSupportFileStore.excludeFromBackup(child, sharedRoot: sharedRoot)
+
+        let rootValues = try sharedRoot.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        let childValues = try child.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertNotEqual(rootValues.isExcludedFromBackup, true)
+        XCTAssertEqual(childValues.isExcludedFromBackup, true)
+    }
+
+    func test_sharedApplicationSupportRoot_isNilInsideAnAppContainer() {
+        let container = URL(
+            fileURLWithPath: "/Users/me/Library/Containers/chat.bitchat/Data/Library/Application Support",
+            isDirectory: true
+        )
+        let shared = URL(fileURLWithPath: "/Users/me/Library/Application Support", isDirectory: true)
+
+        XCTAssertNil(AppSupportFileStore.sharedRoot(forApplicationSupport: container))
+        XCTAssertNil(AppSupportFileStore.sharedRoot(forApplicationSupport: nil))
+        #if os(macOS)
+        XCTAssertEqual(AppSupportFileStore.sharedRoot(forApplicationSupport: shared), shared)
+        #else
+        XCTAssertNil(AppSupportFileStore.sharedRoot(forApplicationSupport: shared))
+        #endif
+    }
+
     func test_keychainManager_deleteApplicationOwnedAccessGroups_clearsShareAccessGroupFallback() {
         var deletedGroups: [String] = []
         let succeeded = KeychainManager.deleteApplicationOwnedAccessGroups(

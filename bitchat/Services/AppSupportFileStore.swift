@@ -129,8 +129,27 @@ struct AppSupportFileStore {
         }
     }
 
+    /// The Application Support folder when other apps share it: macOS outside
+    /// the App Sandbox (`swift test`, unsigned builds). `nil` inside an app container.
+    static let sharedApplicationSupportRoot: URL? = sharedRoot(
+        forApplicationSupport: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    )
+
+    static func sharedRoot(forApplicationSupport url: URL?) -> URL? {
+        #if os(macOS)
+        guard let url, !url.standardizedFileURL.path.contains("/Library/Containers/") else { return nil }
+        return url
+        #else
+        return nil
+        #endif
+    }
+
     /// Marks a file or directory as excluded from iCloud and local device backups.
-    static func excludeFromBackup(_ url: URL) {
+    /// Skips `sharedRoot`: there the flag would make Time Machine skip every app's data.
+    static func excludeFromBackup(_ url: URL, sharedRoot: URL? = sharedApplicationSupportRoot) {
+        if let sharedRoot, url.standardizedFileURL.path == sharedRoot.standardizedFileURL.path {
+            return
+        }
         var target = url
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
