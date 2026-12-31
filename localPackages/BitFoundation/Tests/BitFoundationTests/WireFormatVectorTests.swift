@@ -19,25 +19,29 @@ import Testing
 /// so any wire-format regression fails unit tests immediately.
 struct WireFormatVectorTests {
 
-    static let vectorFileURL = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent() // BitFoundationTests
-        .deletingLastPathComponent() // Tests
-        .deletingLastPathComponent() // BitFoundation
-        .deletingLastPathComponent() // localPackages
-        .deletingLastPathComponent() // repo root
-        .appendingPathComponent("docs/wire-format-test-vectors.json")
-
-    private struct MissingVectorFile: Error, CustomStringConvertible {
-        let path: String
-        var description: String {
-            "docs/wire-format-test-vectors.json not found at \(path)."
+    private static let vectorFileURL: URL = {
+        if let override = ProcessInfo.processInfo.environment["BITCHAT_WIRE_VECTORS_PATH"],
+           !override.isEmpty {
+            return URL(fileURLWithPath: override)
         }
-    }
+        return URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // BitFoundationTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // BitFoundation
+            .deletingLastPathComponent() // localPackages
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("docs/wire-format-test-vectors.json")
+    }()
 
     private struct Vectors: Decodable {
         struct Inputs: Decodable {
-            let signingSeed: String
+            let noisePublicKey: String
+            let recipientID: String
+            let routeHops: [String]
+            let senderID: String
             let signingPublicKey: String
+            let signingSeed: String
+            let timestampMillis: UInt64
         }
         struct BinaryProtocolSection: Decodable {
             struct FrameCase: Decodable {
@@ -52,23 +56,33 @@ struct WireFormatVectorTests {
                 let isRSR: Bool
                 let payloadHex: String
                 let signatureHex: String?
+                let signingPreimageHex: String?
+                let strideSigningPreimageHex: String?
+                let strideSignatureHex: String?
                 let unpaddedHex: String
                 let paddedHex: String
             }
             let frames: [FrameCase]
+            let signingDeterministic: Bool
         }
         struct PaddingSection: Decodable {
-            struct SizeEntry: Decodable {
+            struct WireSizeEntry: Decodable {
                 let inputLength: Int
                 let targetLength: Int
+            }
+            struct SigningSizeEntry: Decodable {
+                let inputLength: Int
+                let targetLength: Int
+                let preimageLength: Int
             }
             struct PKCS7Sample: Decodable {
                 let inputHex: String
                 let targetLength: Int
                 let paddedHex: String
             }
-            let wireBlockSizes: [SizeEntry]
-            let signingBlockSizes: [SizeEntry]
+            let pkcs7MaxPaddingBytes: Int
+            let wireBlockSizes: [WireSizeEntry]
+            let signingBlockSizes: [SigningSizeEntry]
             let pkcs7Samples: [PKCS7Sample]
         }
         struct WirePayloadInteropSection: Decodable {
@@ -116,34 +130,70 @@ struct WireFormatVectorTests {
         let peerCapabilities: PeerCapabilitiesSection
     }
 
-    private static func loadVectors() throws -> Vectors {
-        guard FileManager.default.fileExists(atPath: vectorFileURL.path) else {
-            throw MissingVectorFile(path: vectorFileURL.path)
-        }
-        return try JSONDecoder().decode(Vectors.self, from: try Data(contentsOf: vectorFileURL))
+    private let vectors: Vectors
+
+    init() throws {
+        self.vectors = try JSONDecoder().decode(
+            Vectors.self,
+            from: try Data(contentsOf: Self.vectorFileURL)
+        )
     }
 
-    @Test func vectorFileLoadsAndSigningKeyMatchesSeed() throws {
-        let vectors = try Self.loadVectors()
+    private static func hex(_ value: String, label: Comment? = nil) throws -> Data {
+        if let label {
+            return try #require(Data(hexString: value), label)
+        }
+        return try #require(Data(hexString: value))
+    }
+
+    @Test func vectorFileInputsAndSigningKeyMatchContract() throws {
         #expect(vectors.schemaVersion == 1)
-        let seed = try #require(Data(hexString: vectors.inputs.signingSeed))
-        let expectedPub = try #require(Data(hexString: vectors.inputs.signingPublicKey))
+        let inputs = vectors.inputs
+        #expect(inputs.noisePublicKey == vectors.peerID.publicKeyHex)
+        #expect(try Self.hex(inputs.senderID).count == 8)
+        #expect(try Self.hex(inputs.recipientID).count == 8)
+        #expect(inputs.routeHops.count == 2)
+        for hop in inputs.routeHops {
+            #expect(try Self.hex(hop).count == 8)
+        }
+        #expect(inputs.timestampMillis > 0)
+
+        let seed = try Self.hex(inputs.signingSeed)
+        let expectedPub = try Self.hex(inputs.signingPublicKey)
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
         #expect(key.publicKey.rawRepresentation == expectedPub)
+
+        // CryptoKit Ed25519 signing uses randomized nonces rather than
+        // deterministic RFC 8032; external clients must verify signatureHex
+        // against signingPublicKey rather than comparing re-signed bytes.
+        #expect(vectors.binaryProtocol.signingDeterministic == false)
+        let probe = Data("bitchat-ed25519-nondeterminism".utf8)
+        #expect(try key.signature(for: probe) != (try key.signature(for: probe)))
     }
 
-    @Test func binaryProtocolFramesEncodeAndDecodeByteExactly() throws {
-        let vectors = try Self.loadVectors()
+    @Test func binaryProtocolFramesEncodeDecodeAndVerifySignatures() throws {
+        let publicKeyData = try Self.hex(vectors.inputs.signingPublicKey)
+        let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: publicKeyData)
+
         for entry in vectors.binaryProtocol.frames {
-            let senderID = try #require(Data(hexString: entry.senderID), "senderID for \(entry.name)")
-            let recipientID = try entry.recipientID.map { try #require(Data(hexString: $0)) }
+            let senderID = try Self.hex(entry.senderID, label: "senderID for \(entry.name)")
+            let recipientID = try entry.recipientID.map { try Self.hex($0) }
             let route: [Data]? = try entry.route.map { hops in
-                try hops.map { try #require(Data(hexString: $0)) }
+                try hops.map { try Self.hex($0) }
             }
-            let payload = try #require(Data(hexString: entry.payloadHex), "payload for \(entry.name)")
-            let signature = try entry.signatureHex.map { try #require(Data(hexString: $0)) }
-            let expectedUnpadded = try #require(Data(hexString: entry.unpaddedHex))
-            let expectedPadded = try #require(Data(hexString: entry.paddedHex))
+            let payload = try Self.hex(entry.payloadHex, label: "payload for \(entry.name)")
+            let signature = try entry.signatureHex.map { try Self.hex($0) }
+            let expectedUnpadded = try Self.hex(entry.unpaddedHex)
+            let expectedPadded = try Self.hex(entry.paddedHex)
+
+            #expect(senderID == (try Self.hex(vectors.inputs.senderID)))
+            #expect(entry.timestampMillis == vectors.inputs.timestampMillis)
+            if let recipientID {
+                #expect(recipientID == (try Self.hex(vectors.inputs.recipientID)))
+            }
+            if let entryRoute = entry.route {
+                #expect(entryRoute == vectors.inputs.routeHops)
+            }
 
             let packet = BitchatPacket(
                 type: entry.type,
@@ -173,27 +223,58 @@ struct WireFormatVectorTests {
                 #expect(decoded.isRSR == entry.isRSR)
                 #expect(decoded.payload == payload)
                 #expect(decoded.signature == signature)
+
+                if let signature {
+                    let expectedPreimageHex = try #require(entry.signingPreimageHex, "missing preimage \(entry.name)")
+                    let expectedPreimage = try Self.hex(expectedPreimageHex)
+                    #expect(decoded.toBinaryDataForSigning() == expectedPreimage, "signing preimage \(entry.name)")
+                    #expect(publicKey.isValidSignature(signature, for: expectedPreimage), "verify signature \(entry.name)")
+
+                    let verificationPreimages = decoded.signingPreimagesForVerification()
+                    if let stridePreimageHex = entry.strideSigningPreimageHex,
+                       let strideSignatureHex = entry.strideSignatureHex {
+                        let expectedStridePreimage = try Self.hex(stridePreimageHex)
+                        let strideSignature = try Self.hex(strideSignatureHex)
+                        #expect(verificationPreimages == [expectedPreimage, expectedStridePreimage])
+                        #expect(!publicKey.isValidSignature(strideSignature, for: expectedPreimage))
+                        #expect(verificationPreimages.contains { publicKey.isValidSignature(strideSignature, for: $0) })
+                    } else {
+                        #expect(verificationPreimages == [expectedPreimage])
+                    }
+                }
             }
         }
     }
 
     @Test func paddingBlockRulesAndPKCS7MatchVectors() throws {
-        let vectors = try Self.loadVectors()
+        #expect(vectors.padding.pkcs7MaxPaddingBytes == 255)
         for entry in vectors.padding.wireBlockSizes {
             #expect(
                 MessagePadding.optimalBlockSize(for: entry.inputLength) == entry.targetLength,
                 "wireBlockSize(\(entry.inputLength))"
             )
+            let sample = Data(repeating: 0xAA, count: entry.inputLength)
+            #expect(MessagePadding.pad(sample, toSize: entry.targetLength).count == entry.targetLength)
         }
         for entry in vectors.padding.signingBlockSizes {
             #expect(
                 MessagePadding.signingBlockSize(for: entry.inputLength) == entry.targetLength,
                 "signingBlockSize(\(entry.inputLength))"
             )
+            // Single-byte PKCS#7 caps padding at 255 bytes; shortfalls > 255 leave the preimage unpadded.
+            let expectedPreimageLength = (entry.targetLength - entry.inputLength) <= vectors.padding.pkcs7MaxPaddingBytes
+                ? entry.targetLength
+                : entry.inputLength
+            #expect(entry.preimageLength == expectedPreimageLength, "preimageLength(\(entry.inputLength))")
+            let sample = Data(repeating: 0xBB, count: entry.inputLength)
+            #expect(
+                MessagePadding.pad(sample, toSize: entry.targetLength).count == entry.preimageLength,
+                "postPadSigningLength(\(entry.inputLength))"
+            )
         }
         for sample in vectors.padding.pkcs7Samples {
-            let input = try #require(Data(hexString: sample.inputHex))
-            let expected = try #require(Data(hexString: sample.paddedHex))
+            let input = try Self.hex(sample.inputHex)
+            let expected = try Self.hex(sample.paddedHex)
             let padded = MessagePadding.pad(input, toSize: sample.targetLength)
             #expect(padded == expected)
             #expect(MessagePadding.unpad(padded) == input)
@@ -201,20 +282,19 @@ struct WireFormatVectorTests {
     }
 
     @Test func wirePayloadInteropPreservesForeignEncodingAcrossVerifyAndRelay() throws {
-        let vectors = try Self.loadVectors()
-        let publicKeyData = try #require(Data(hexString: vectors.inputs.signingPublicKey))
+        let publicKeyData = try Self.hex(vectors.inputs.signingPublicKey)
         let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: publicKeyData)
 
         for entry in vectors.wirePayloadInterop.cases {
-            let wireFrame = try #require(Data(hexString: entry.wireFrameHex), "wireFrame \(entry.name)")
-            let expectedPreimage = try #require(Data(hexString: entry.signingPreimageHex), "preimage \(entry.name)")
-            let expectedSignature = try #require(Data(hexString: entry.signatureHex), "signature \(entry.name)")
-            let expectedRelayed = try #require(Data(hexString: entry.relayedWireFrameHex), "relayed \(entry.name)")
+            let wireFrame = try Self.hex(entry.wireFrameHex, label: "wireFrame \(entry.name)")
+            let expectedPreimage = try Self.hex(entry.signingPreimageHex, label: "preimage \(entry.name)")
+            let expectedSignature = try Self.hex(entry.signatureHex, label: "signature \(entry.name)")
+            let expectedRelayed = try Self.hex(entry.relayedWireFrameHex, label: "relayed \(entry.name)")
             let expectedPayload = Data(entry.payloadUTF8.utf8)
-            let expectedSenderID = try #require(Data(hexString: entry.senderID))
-            let expectedRecipientID = try entry.recipientID.map { try #require(Data(hexString: $0)) }
+            let expectedSenderID = try Self.hex(entry.senderID)
+            let expectedRecipientID = try entry.recipientID.map { try Self.hex($0) }
             let expectedRoute: [Data]? = try entry.route.map { hops in
-                try hops.map { try #require(Data(hexString: $0)) }
+                try hops.map { try Self.hex($0) }
             }
 
             let decoded = try #require(BinaryProtocol.decode(wireFrame), "decode \(entry.name)")
@@ -255,16 +335,15 @@ struct WireFormatVectorTests {
     }
 
     @Test func peerIDAndCapabilitiesMatchVectors() throws {
-        let vectors = try Self.loadVectors()
-
-        let pubKey = try #require(Data(hexString: vectors.peerID.publicKeyHex))
+        let pubKey = try Self.hex(vectors.peerID.publicKeyHex)
+        let expectedRouting = try Self.hex(vectors.peerID.routingDataHex)
         let peerID = PeerID(publicKey: pubKey)
         #expect(peerID.id == vectors.peerID.shortPeerID)
-        #expect(peerID.routingData == Data(hexString: vectors.peerID.routingDataHex))
-        #expect(Data(SHA256.hash(data: pubKey)).hexEncodedString() == vectors.peerID.fingerprintHex)
+        #expect(peerID.routingData == expectedRouting)
+        #expect(pubKey.sha256Fingerprint() == vectors.peerID.fingerprintHex)
 
         for entry in vectors.peerCapabilities.cases {
-            let expected = try #require(Data(hexString: entry.encodedHex), "caps \(entry.name)")
+            let expected = try Self.hex(entry.encodedHex, label: "caps \(entry.name)")
             let caps = PeerCapabilities(rawValue: entry.rawValue)
             #expect(caps.encoded() == expected, "encode caps \(entry.name)")
             #expect(PeerCapabilities(encoded: expected) == caps, "decode caps \(entry.name)")
