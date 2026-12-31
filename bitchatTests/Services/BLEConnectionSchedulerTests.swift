@@ -124,7 +124,10 @@ struct BLEConnectionSchedulerTests {
             peripheralState: .disconnected,
             now: now.addingTimeInterval(1)
         )
-        #expect(during == .ignore)
+        guard case .scheduleRetry = during else {
+            Issue.record("Expected scheduleRetry during settle window, got \(during)")
+            return
+        }
 
         let afterWindow = now.addingTimeInterval(TransportConfig.bleDisconnectDiscoveryIgnoreSeconds + 1)
         let after = scheduler.handleDiscovery(
@@ -311,26 +314,39 @@ struct BLEConnectionSchedulerTests {
         #expect(decision == .connectNow)
     }
 
-    @Test
-    func backgroundDiscoverySchedulesShortRetryDuringDisconnectSettleWindow() {
+    @Test(arguments: [false, true])
+    func singleSightingDuringDisconnectSettleWindowStillReconnects(isBackground: Bool) {
+        // With another link up, the scan reports the dropped peer only once.
         let scheduler = BLEConnectionScheduler<String>()
         let now = Date()
-        scheduler.recordDisconnectError(peripheralID: "p-bg", at: now)
+        let seenAt = now.addingTimeInterval(0.5)
+        scheduler.recordDisconnectError(peripheralID: "p1", at: now)
 
         let decision = scheduler.handleDiscovery(
-            makeCandidate(id: "p-bg", rssi: -88, now: now.addingTimeInterval(0.5)),
-            connectedOrConnectingCount: 0,
+            makeCandidate(id: "p1", rssi: -80, now: seenAt),
+            connectedOrConnectingCount: 1,
             existingState: nil,
             peripheralState: .disconnected,
-            now: now.addingTimeInterval(0.5),
-            isBackground: true
+            now: seenAt,
+            isBackground: isBackground
         )
         guard case .scheduleRetry(let delay) = decision else {
-            Issue.record("Expected scheduleRetry during background settle window, got \(decision)")
+            Issue.record("Expected scheduleRetry during settle window, got \(decision)")
             return
         }
-        #expect(delay > 0)
         #expect(scheduler.candidateCount == 1)
+
+        let retry = scheduler.nextCandidate(
+            connectedOrConnectingCount: 1,
+            isAlreadyConnectingOrConnected: { _ in false },
+            now: seenAt.addingTimeInterval(delay),
+            isBackground: isBackground
+        )
+        guard case .connect(let candidate) = retry else {
+            Issue.record("Expected connect at the scheduled retry, got \(retry)")
+            return
+        }
+        #expect(candidate.peripheralID == "p1")
     }
 
     @Test
