@@ -1102,6 +1102,55 @@ struct HistoryUnreadAndCommandFixTests {
         }
     }
 
+    // MARK: - Remote media to a contact with only a learned Nostr route
+
+    @Test("A remote media marker to a contact with only a learned Nostr route is sent, not refused as too long")
+    func remoteMediaMarkerToLearnedRouteContactIsNotRefused() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (vm, _, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+            defer {
+                try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            var noiseKey = Data(count: 32)
+            for idx in 0..<32 { noiseKey[idx] = UInt8.random(in: 1...254) }
+            let peerID = PeerID(hexData: noiseKey)
+            vm.storeNostrPeerRoute(
+                noiseKey: noiseKey,
+                nostrPubkey: try NostrIdentity.generate().npub,
+                nickname: "learned",
+                authenticatedOverNoise: true
+            )
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(vm.messageRouter.nostrTransport?.isPeerReachable(peerID) == true)
+
+            let media = try makeEncryptedMediaMessage(
+                id: "learned-route-media",
+                senderPeerID: vm.meshService.myPeerID,
+                timestamp: Date(),
+                seed: "learned-route"
+            )
+            defer { try? FileManager.default.removeItem(at: media.cachedURL) }
+            let marker = media.message.content
+            #expect(marker.utf8.count > PrivateMessagePacket.maxContentUTF8Bytes)
+
+            vm.sendPrivateMessage(marker, to: peerID)
+            let sentMarker = try #require(vm.privateChats[peerID]?.last)
+            #expect(sentMarker.content == marker)
+            #expect(sentMarker.deliveryStatus == .sending)
+
+            // The longer limit is only for media markers. Long text still fails.
+            let longText = String(repeating: "x", count: PrivateMessagePacket.maxContentUTF8Bytes + 1)
+            vm.sendPrivateMessage(longText, to: peerID)
+            let sentText = try #require(vm.privateChats[peerID]?.last)
+            #expect(sentText.content == longText)
+            #expect(sentText.deliveryStatus == .failed(
+                reason: String(localized: "content.delivery.reason.too_long", defaultValue: "message too long")
+            ))
+        }
+    }
+
     // MARK: - [M14 / #11-M5] `/hug` & `/slap` Across All Private Chat Types
 
     @Test("M14: /hug and /slap work in offline 64-hex DMs, GeoDMs, and Groups, and never misroute to a third peer")
@@ -1253,6 +1302,7 @@ struct HistoryUnreadAndCommandFixTests {
             func favoriteRelationship(forNoiseKey _: Data) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
             func favoriteRelationship(forPeerID _: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
             func favoriteNoiseKey(forNostrPubkey _: String) -> Data? { nil }
+            func hasDirectNostrRoute(for _: PeerID) -> Bool { false }
             func storedNostrPubkeyDiffers(forNoiseKey _: Data, from _: String) -> Bool { false }
             var nostrBindingStoresLoaded: Bool { true }
             func waitForNostrBindingStores() async -> Bool { true }
