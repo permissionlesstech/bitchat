@@ -2879,6 +2879,33 @@ struct ChatViewModelPanicTests {
         }
     }
 
+    /// The mesh stop has no time limit, so the keys must be gone before it
+    /// starts. The mesh can save a key until it stops, so a second delete must
+    /// follow. Of the two deletes, only the second one counts for the result.
+    @Test(arguments: [(false, true), (true, false), (true, true)]) @MainActor
+    func panicClearAllData_deletesKeysBeforeAndAfterTheMeshStop(
+        firstDeleteWorks: Bool,
+        secondDeleteWorks: Bool
+    ) async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let (viewModel, transport) = makeTestableViewModel(keychain: keychain)
+            #expect(keychain.saveIdentityKey(Data([1]), forKey: "old"))
+            keychain.simulatedDeleteAllResult = firstDeleteWorks
+            transport.onEmergencyDisconnect = {
+                #expect((keychain.getIdentityKey(forKey: "old") == nil) == firstDeleteWorks)
+                #expect(keychain.saveIdentityKey(Data([2]), forKey: "late"))
+                keychain.simulatedDeleteAllResult = secondDeleteWorks
+            }
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(transport.emergencyDisconnectCallCount == 1)
+            #expect(completed == secondDeleteWorks)
+            #expect((keychain.getIdentityKey(forKey: "late") == nil) == secondDeleteWorks)
+        }
+    }
+
     @Test @MainActor
     func panicKeychainFailureKeepsRecoveryPendingAndServicesStopped() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
@@ -2889,6 +2916,9 @@ struct ChatViewModelPanicTests {
                 isPending: { false },
                 begin: {
                     events.append("begin")
+                    // The next start finishes an interrupted wipe only if it
+                    // finds this marker, so nothing may be deleted before it.
+                    #expect(keychain.deleteAllCallCount == 0)
                     return PanicRecoveryIntent(
                         fileMarkerEstablished: true,
                         externalMarkerEstablished: false
@@ -2912,7 +2942,7 @@ struct ChatViewModelPanicTests {
 
             #expect(!completed)
             #expect(events == ["stop", "begin", "wipe"])
-            #expect(keychain.deleteAllCallCount == 1)
+            #expect(keychain.deleteAllCallCount == 2)
             #expect(transport.startServicesCallCount == startsBeforePanic)
             #expect(!viewModel.networkActivationAllowed)
         }
@@ -2997,7 +3027,7 @@ struct ChatViewModelPanicTests {
         )
 
         #expect(events == ["begin", "wipe"])
-        #expect(keychain.deleteAllCallCount == 1)
+        #expect(keychain.deleteAllCallCount == 2)
         #expect(transport.emergencyDisconnectCallCount == 1)
         #expect(transport.startServicesCallCount == 0)
         #expect(!viewModel.networkActivationAllowed)
