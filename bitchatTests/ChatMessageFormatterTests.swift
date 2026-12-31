@@ -203,7 +203,7 @@ struct ChatMessageFormatterTests {
         let message = BitchatMessage(
             id: "fmt-link-scheme-1",
             sender: "alice",
-            content: "see www.example.com and http://example.org",
+            content: "see www.example.com, example.net, example.edu:8443/path and http://example.org",
             timestamp: Date(),
             isRelay: false,
             senderPeerID: PeerID(str: "0123456789abcdef")
@@ -216,9 +216,31 @@ struct ChatMessageFormatterTests {
             let links = formatted.runs
                 .compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
                 .filter { $0.scheme != "bitchat" }
-            #expect(links.map(\.absoluteString) == ["https://www.example.com", "http://example.org"])
+            #expect(links.map(\.absoluteString) == [
+                "https://www.example.com", "https://example.net",
+                "https://example.edu:8443/path", "http://example.org"
+            ])
             #expect(links.allSatisfy(MessageListExternalURLPolicy.isAllowed))
         }
+    }
+
+    @Test func hashtagDoesNotDuplicateAnOverlappingBareDomain() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-hash-domain-1",
+            sender: "bob",
+            content: "#example.com",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+        let body = formatter.formatMessageBody(message, colorScheme: .dark, theme: .liquidGlass)
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark, theme: .liquidGlass)
+        #expect(String(body.characters) == "#example.com")
+        #expect(String(text.characters).contains("#example.com"))
+        #expect(!String(body.characters).contains("#exampleexample.com"))
+        #expect(!String(text.characters).contains("#exampleexample.com"))
     }
 
     @Test func formatMessageBodyLinkifiesCapitalizedWwwURLs() throws {
@@ -266,7 +288,7 @@ struct ChatMessageFormatterTests {
         let plainHTTP = BitchatMessage(
             id: "fmt-www-plain",
             sender: "bob",
-            content: "HTTP 404 on example.com",
+            content: "HTTP 404, try again",
             timestamp: Date(),
             isRelay: false,
             senderPeerID: senderPeerID
