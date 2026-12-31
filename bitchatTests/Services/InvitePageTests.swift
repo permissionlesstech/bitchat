@@ -2,9 +2,8 @@
 // InvitePageTests.swift
 // bitchatTests
 //
-// Runs the script of `docs/universal-links/invite.html` on real invite links.
-// The page has its own list of link keys, so a key that only the app knows
-// gets lost when a link opens through the page.
+// Runs the script of `docs/universal-links/invite.html` on invite links. The
+// page must forward every key, because the app decides which keys it needs.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -68,6 +67,16 @@ struct InvitePageTests {
 
         #expect(appLink.scheme == "bitchat")
         #expect(CrewInvite.parse(url: appLink) == invite)
+    }
+
+    /// A newer app can write a key that the live page has never seen.
+    @Test(arguments: ["invite", "crew"])
+    func pageForwardsUnknownKeys(route: String) throws {
+        let link = try #require(URL(string: "https://bitchat.free/\(route)#b=signature&future=a%26b"))
+
+        let appLink = try Self.openInAppLink(for: link)
+
+        #expect(appLink.absoluteString == "bitchat://\(route)?b=signature&future=a%26b")
     }
 
     /// The link that the page puts behind "Open in bitchat" for `link`.

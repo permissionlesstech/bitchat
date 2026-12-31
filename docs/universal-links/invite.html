@@ -43,13 +43,10 @@
       const path = location.pathname.replace(/\/+$/, '').toLowerCase();
       const isCrew = path === '/crew';
       const scheme = isCrew ? 'bitchat://crew' : 'bitchat://invite';
-      // Every key that `buildURL` writes in CrewInvite.swift and
-      // FriendInvite.swift. InvitePageTests checks this.
-      const allowedKeys = isCrew
-        ? new Set(['v', 'g', 'gn', 'c', 'n', 'k', 's', 'p', 't', 'b', 'e'])
-        : new Set(['v', 'n', 'k', 's', 'p', 'b', 'e']);
 
-      function extractAllowedParams(raw) {
+      // Forward every key. The app validates the keys that it knows and ignores
+      // the rest, and a newer app can write keys that this page does not know.
+      function extractParams(raw) {
         if (!raw) return [];
         const seen = new Set();
         const pairs = [];
@@ -64,7 +61,7 @@
           } catch (_) {
             continue;
           }
-          if (!allowedKeys.has(key) || seen.has(key)) continue;
+          if (seen.has(key)) continue;
           seen.add(key);
           pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));
         }
@@ -75,8 +72,8 @@
       const searchRaw = location.search.length > 1 ? location.search.slice(1) : '';
       // Only an invite (it has the signature `b`) in `#` wins over `?`, so a
       // stray anchor does not hide the query.
-      const fromHash = extractAllowedParams(hashRaw);
-      const fromSearch = extractAllowedParams(searchRaw);
+      const fromHash = extractParams(hashRaw);
+      const fromSearch = extractParams(searchRaw);
       const hashIsInvite = fromHash.some((pair) => pair.startsWith('b='));
       const pairs = hashIsInvite || fromSearch.length === 0 ? fromHash : fromSearch;
 

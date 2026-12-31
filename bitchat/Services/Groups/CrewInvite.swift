@@ -7,8 +7,8 @@
 // Mode onboarding at trailheads, festivals, trips, and emergencies.
 //
 // Carries the group ID, group name, Crew Mode flag, and the inviter's
-// Schnorr-bound multi-key identity so a scanning peer can add the inviter and
-// request immediate membership over BLE mesh or Nostr.
+// Schnorr-bound multi-key identity so a scanning peer can add the inviter. The
+// link does not make the peer a member: a group admin still has to add them.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
