@@ -107,6 +107,26 @@ struct PTTAudioTests {
         #expect(totalDecodedSamples >= 8 * Int(PTTAudioFormat.samplesPerFrame))
     }
 
+    @Test func resamplerConsumesEachMicrophoneChunkOnce() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let resampler = try #require(PTTInputResampler(inputFormat: format))
+        let input = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        input.frameLength = input.frameCapacity
+        let channel = try #require(input.floatChannelData?[0])
+        var totalFrames = 0
+        for amplitude: Float in [0.5, -0.5] {
+            channel.update(repeating: amplitude, count: Int(input.frameLength))
+            let output = try #require(resampler.resample(input))
+            totalFrames += Int(output.frameLength)
+            let samples = try #require(output.floatChannelData?[0])
+            #expect(abs(samples[Int(output.frameLength) / 2] - amplitude) < 0.01)
+        }
+        // Priming can shift samples between calls. Two 100 ms chunks at 16 kHz
+        // yield at most 3,200 frames, even with extra output buffer capacity.
+        #expect(totalFrames > 1_600)
+        #expect(totalFrames <= 3_200)
+    }
+
     // MARK: - Capture PCM copy
 
     @Test func copyPCMBufferProducesIndependentCopy() throws {

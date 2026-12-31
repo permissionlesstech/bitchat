@@ -9,6 +9,53 @@
 import AVFoundation
 import BitLogger
 import Foundation
+import Synchronization
+
+/// AVAudioConverter may ask for input more than once per conversion. Keep its
+/// Sendable callback independent of the queue-confined codec and scratch buffers.
+private final class ConverterInput: Sendable {
+    // AVAudioBuffer is mutable. The codec owner leaves each submitted buffer
+    // untouched until the converter has consumed it and returned.
+    private struct SubmittedBuffer: @unchecked Sendable {
+        let value: AVAudioBuffer
+    }
+
+    private struct State {
+        var buffers: [SubmittedBuffer] = []
+        var index = 0
+    }
+
+    private let state = Mutex(State())
+
+    func append(_ buffer: AVAudioBuffer) {
+        let submitted = SubmittedBuffer(value: buffer)
+        state.withLock { $0.buffers.append(submitted) }
+    }
+
+    func provide(
+        _ requestedPackets: AVAudioPacketCount,
+        _ status: UnsafeMutablePointer<AVAudioConverterInputStatus>
+    ) -> AVAudioBuffer? {
+        let next: SubmittedBuffer? = state.withLock { state in
+            guard state.index < state.buffers.count else { return nil }
+            let buffer = state.buffers[state.index]
+            state.index += 1
+            if state.index == state.buffers.count {
+                state.buffers.removeAll(keepingCapacity: true)
+                state.index = 0
+            }
+            return buffer
+        }
+        status.pointee = next == nil ? .noDataNow : .haveData
+        return next?.value
+    }
+
+    static func once(_ buffer: AVAudioBuffer) -> AVAudioConverterInputBlock {
+        let input = ConverterInput()
+        input.append(buffer)
+        return input.provide
+    }
+}
 
 /// Streaming PCM -> AAC-LC encoder for live voice. Stateful (the AAC encoder
 /// carries a bit reservoir across frames); one instance per burst.
@@ -16,8 +63,7 @@ import Foundation
 final class PTTFrameEncoder {
     private let converter: AVAudioConverter
     private let outputBuffer: AVAudioCompressedBuffer
-    private var pendingInput: [AVAudioPCMBuffer] = []
-    private var pendingIndex = 0
+    private let pendingInput = ConverterInput()
 
     init?() {
         guard let pcm = PTTAudioFormat.pcmFormat,
@@ -46,20 +92,7 @@ final class PTTFrameEncoder {
             outputBuffer.packetCount = 0
             outputBuffer.byteLength = 0
             var error: NSError?
-            let status = converter.convert(to: outputBuffer, error: &error) { [weak self] _, outStatus in
-                guard let self, self.pendingIndex < self.pendingInput.count else {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                let next = self.pendingInput[self.pendingIndex]
-                self.pendingIndex += 1
-                if self.pendingIndex == self.pendingInput.count {
-                    self.pendingInput.removeAll(keepingCapacity: true)
-                    self.pendingIndex = 0
-                }
-                outStatus.pointee = .haveData
-                return next
-            }
+            let status = converter.convert(to: outputBuffer, error: &error, withInputFrom: pendingInput.provide)
             if status == .error {
                 SecureLogger.error("PTT encode failed: \(error?.localizedDescription ?? "unknown")", category: .voice)
                 return frames
@@ -128,17 +161,8 @@ final class PTTFrameDecoder {
             frameCapacity: PTTAudioFormat.samplesPerFrame * 2
         ) else { return nil }
 
-        var consumed = false
         var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            outStatus.pointee = .haveData
-            return self.inputBuffer
-        }
+        let status = converter.convert(to: output, error: &error, withInputFrom: ConverterInput.once(inputBuffer))
         guard status != .error else {
             SecureLogger.debug("PTT decode failed: \(error?.localizedDescription ?? "unknown")", category: .voice)
             return nil
@@ -167,17 +191,8 @@ final class PTTInputResampler {
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return nil }
 
-        var consumed = false
         var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
+        let status = converter.convert(to: output, error: &error, withInputFrom: ConverterInput.once(buffer))
         guard status != .error else {
             SecureLogger.debug("PTT resample failed: \(error?.localizedDescription ?? "unknown")", category: .voice)
             return nil
