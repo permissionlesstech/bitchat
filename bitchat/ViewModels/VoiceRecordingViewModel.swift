@@ -107,18 +107,18 @@ final class VoiceRecordingViewModel {
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
     @ObservationIgnored private(set) var holdGeneration: UInt64 = 0
-    /// Monotonic panic-wipe epoch, separate from `holdGeneration` so starting
-    /// a second press during finalize padding does not discard the just-released
-    /// voice note, while a panic wipe blocks every in-flight delivery.
-    @ObservationIgnored private var panicEpoch: UInt64 = 0
     /// Control token owning the active hold, so a departing view's `onDisappear`
     /// (e.g. sheet dismissing during unfold) never cancels a newer hold started
     /// by another presenter.
     private(set) var holdOwner: AnyHashable? = nil
     /// Sessions handed off to an asynchronous `cancel()` or `finish()` task
-    /// that have not settled yet, so `panicWipe()` still aborts capture
-    /// synchronously before media deletion proceeds.
-    @ObservationIgnored private var pendingShutdownSessions: [UUID: VoiceCaptureSession] = [:]
+    /// that have not settled yet, so `panicWipe()` and `abortCaptures(for:)`
+    /// still abort capture synchronously. Removing an entry early discards
+    /// its recording. A newer press keeps the entry, so a just-released note
+    /// is still delivered.
+    @ObservationIgnored private var pendingShutdownSessions: [
+        UUID: (session: VoiceCaptureSession, target: VoiceNoteTarget?)
+    ] = [:]
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
 
     func formattedDuration(for date: Date) -> String {
@@ -282,7 +282,6 @@ final class VoiceRecordingViewModel {
         let session = activeSession
         let target = capturedTarget
         let generation = holdGeneration
-        let epoch = panicEpoch
         activeSession = nil
         capturedTarget = nil
 
@@ -300,7 +299,7 @@ final class VoiceRecordingViewModel {
                 WalkieFeedback.canceled()
             }
             if let session {
-                scheduleSessionShutdown(session) {
+                scheduleSessionShutdown(session, target: target) { _ in
                     await session.cancel()
                 }
             }
@@ -309,31 +308,18 @@ final class VoiceRecordingViewModel {
 
         WalkieFeedback.micReleased(isLive: wasLive)
 
-        scheduleSessionShutdown(session) {
+        scheduleSessionShutdown(session, target: target) { shutdownID in
             let finalDuration = self.now().timeIntervalSince(startDate)
-            if let url = await session.finish() {
-                // Only panic wipes discard a released note; a newer press
-                // started during finalize padding lets the finished note deliver.
-                guard epoch == self.panicEpoch else {
-                    try? FileManager.default.removeItem(at: url)
-                    return
-                }
-                guard self.isValidRecording(at: url, duration: finalDuration) else {
-                    self.presentInvalidRecordingError(
-                        duration: finalDuration,
-                        generation: generation,
-                        epoch: epoch
-                    )
-                    return
-                }
-                completion(url, target)
-            } else {
-                self.presentInvalidRecordingError(
-                    duration: finalDuration,
-                    generation: generation,
-                    epoch: epoch
-                )
+            let url = await session.finish()
+            guard self.pendingShutdownSessions[shutdownID] != nil else {
+                if let url { try? FileManager.default.removeItem(at: url) }
+                return
             }
+            guard let url, self.isValidRecording(at: url, duration: finalDuration) else {
+                self.presentInvalidRecordingError(duration: finalDuration, generation: generation)
+                return
+            }
+            completion(url, target)
         }
     }
 
@@ -354,13 +340,35 @@ final class VoiceRecordingViewModel {
     /// Invalidates in-flight permission/start/finalize callbacks and tears
     /// down active or finalizing capture before the panic transaction continues.
     func panicWipe() {
-        panicEpoch &+= 1
-        holdGeneration &+= 1
         clearBriefHint()
-        let session = activeSession
         let pendingSessions = Array(pendingShutdownSessions.values)
-        activeSession = nil
         pendingShutdownSessions.removeAll()
+        abortActiveHold()
+        for pending in pendingSessions {
+            pending.session.panicCancelSynchronously()
+        }
+    }
+
+    /// Stops the active and finalizing captures for one conversation and
+    /// discards their audio, for example when the user leaves its group or is
+    /// removed from it. Captures for other conversations continue.
+    func abortCaptures(for target: VoiceNoteTarget) {
+        let pending = pendingShutdownSessions.filter { $0.value.target == target }
+        for shutdownID in pending.keys {
+            pendingShutdownSessions.removeValue(forKey: shutdownID)
+        }
+        if activeSession != nil, capturedTarget == target {
+            abortActiveHold()
+        }
+        for entry in pending.values {
+            entry.session.panicCancelSynchronously()
+        }
+    }
+
+    private func abortActiveHold() {
+        holdGeneration &+= 1
+        let session = activeSession
+        activeSession = nil
         capturedTarget = nil
         holdOwner = nil
         state = .idle
@@ -368,29 +376,23 @@ final class VoiceRecordingViewModel {
         isLockedRecording = false
         audioLevel = 0
         session?.panicCancelSynchronously()
-        for pending in pendingSessions {
-            pending.panicCancelSynchronously()
-        }
     }
 
     private func scheduleSessionShutdown(
         _ session: VoiceCaptureSession,
-        operation: @escaping @MainActor () async -> Void
+        target: VoiceNoteTarget?,
+        operation: @escaping @MainActor (_ shutdownID: UUID) async -> Void
     ) {
         let shutdownID = UUID()
-        pendingShutdownSessions[shutdownID] = session
+        pendingShutdownSessions[shutdownID] = (session, target)
         Task {
             defer { pendingShutdownSessions.removeValue(forKey: shutdownID) }
-            await operation()
+            await operation(shutdownID)
         }
     }
 
-    private func presentInvalidRecordingError(
-        duration: TimeInterval,
-        generation: UInt64,
-        epoch: UInt64
-    ) {
-        guard epoch == panicEpoch, generation == holdGeneration, state == .idle else { return }
+    private func presentInvalidRecordingError(duration: TimeInterval, generation: UInt64) {
+        guard generation == holdGeneration, state == .idle else { return }
         state = .error(
             message: duration < VoiceRecorder.minRecordingDuration
             ? String(localized: "voice.error.too_short", defaultValue: "recording is too short.", comment: "Alert message when a voice note is released too quickly to save")

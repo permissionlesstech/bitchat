@@ -29,7 +29,10 @@ private final class StubPTTCapture: PTTCapturing {
         (url: outputURL, encodedFrames: 1)
     }
 
-    func cancel() {}
+    func cancel() {
+        // The real engine sends no frames after a cancel.
+        onFrames = nil
+    }
 }
 
 @MainActor
@@ -206,6 +209,69 @@ struct SystemPTTOutboundTargetTests {
         #expect(transport.sentVoiceFrames.allSatisfy { $0.1 == bobShort })
         let decodedStart = try #require(VoiceBurstPacket.decode(transport.sentVoiceFrames[0].0))
         #expect(decodedStart.groupID == groupID)
+    }
+
+    @Test("Leaving a group stops a locked live hold for that group")
+    func leaveGroupStopsLockedLiveHold() async throws {
+        let (viewModel, transport, cleanup) = makeOutboundTargetTestViewModel()
+        defer { cleanup() }
+        viewModel.liveVoiceCoordinator.liveVoiceEnabled = { true }
+
+        let bobFingerprint = String(repeating: "b", count: 64)
+        let bobShort = PeerID(str: String(bobFingerprint.prefix(16)))
+        transport.connectedPeers.insert(bobShort)
+        transport.peerNoiseStates[bobShort] = .established
+        let me = GroupMember(
+            fingerprint: viewModel.myNoiseFingerprint(),
+            signingKey: viewModel.mySigningPublicKey(),
+            nickname: viewModel.nickname
+        )
+        let bob = GroupMember(
+            fingerprint: bobFingerprint,
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: "bob"
+        )
+        let group = try #require(viewModel.groupStore.createGroup(named: "Medics", creator: me))
+        #expect(viewModel.groupStore.updateRoster(groupID: group.groupID, members: [me, bob]) != nil)
+        let target = VoiceNoteTarget.privateChat(group.peerID)
+
+        let capture = StubPTTCapture()
+        let tempNote = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ptt-leave-\(UUID().uuidString).m4a")
+        let recordingVM = VoiceRecordingViewModel()
+        recordingVM.targetSessionProvider = { target in
+            ImmediateVoiceCaptureSession(
+                wrapping: viewModel.makeVoiceCaptureSession(for: target, capture: capture),
+                fileURL: tempNote
+            )
+        }
+        let uiModel = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: PrivateConversationModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: viewModel.locationManager)
+            ),
+            conversations: viewModel.conversations
+        )
+        uiModel.setVoiceCaptureRecorder(recordingVM, id: UUID())
+
+        recordingVM.start(shouldShow: true, target: target, owner: "pad")
+        #expect(await TestHelpers.waitUntil(
+            { if case .recording = recordingVM.state { return true }; return false },
+            timeout: TestConstants.settleTimeout
+        ))
+        recordingVM.lockRecording(owner: "pad")
+        capture.emitSampleFrame()
+        let framesBeforeLeave = transport.sentVoiceFrames.count
+        #expect(framesBeforeLeave > 0)
+
+        _ = viewModel.groupCoordinator.leaveGroup(peerID: group.peerID)
+
+        #expect(recordingVM.state == .idle)
+        #expect(!recordingVM.isLockedRecording)
+        capture.emitSampleFrame()
+        #expect(transport.sentVoiceFrames.count == framesBeforeLeave)
     }
 
     @Test("VoiceRecordingViewModel passes pinned target to targetSessionProvider, fails closed on nil target, and isolates SystemPTTOwner.channel")

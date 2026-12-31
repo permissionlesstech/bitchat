@@ -72,8 +72,20 @@ final class ConversationUIModel {
         chatViewModel.currentTheme = theme
     }
 
-    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
-        chatViewModel.setVoiceCapturePanicHandler(handler, id: id)
+    /// Registers `recorder` so an identity restore or the end of a group
+    /// membership can stop its captures. Pass nil to remove it.
+    func setVoiceCaptureRecorder(_ recorder: VoiceRecordingViewModel?, id: UUID) {
+        guard let recorder else {
+            chatViewModel.setVoiceCaptureAbortHandler(nil, id: id)
+            return
+        }
+        chatViewModel.setVoiceCaptureAbortHandler({ [weak recorder] target in
+            if let target {
+                recorder?.abortCaptures(for: target)
+            } else {
+                recorder?.panicWipe()
+            }
+        }, id: id)
     }
 
     @discardableResult
