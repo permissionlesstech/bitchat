@@ -177,7 +177,7 @@ struct ContentHeaderView: View {
                     }
 
                     if let placeMode {
-                        placeModeToggle(selection: placeMode)
+                        PlaceRoomModeToggle(selection: placeMode)
                     }
 
                     // In vertical-rail mode, folded Place rooms place search in the
@@ -353,23 +353,46 @@ struct ContentHeaderView: View {
             appChromeModel.requestPanicWipe()
         }
     }
+}
 
-    private func placeModeToggle(selection: Binding<PlaceRoomMode>) -> some View {
+struct PlaceRoomModeToggle: View {
+    @Binding var selection: PlaceRoomMode
+    var chatTitle = String(localized: "place_feed.mode.chat", defaultValue: "Chat", comment: "Segment label for real-time chat inside a Place room")
+    var feedTitle = String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for the persistent Place Feed inside a Place room")
+
+    @ThemedPalette private var palette
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            buttons(iconsOnly: false)
+            buttons(iconsOnly: true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(String(localized: "place_feed.accessibility.mode_picker", defaultValue: "Place view mode", comment: "Accessibility label for the Chat / Feed mode switcher in a Place room"))
+    }
+
+    private func buttons(iconsOnly: Bool) -> some View {
         HStack(spacing: 2) {
             ForEach(PlaceRoomMode.allCases) { mode in
-                let isSelected = selection.wrappedValue == mode
+                let isSelected = selection == mode
+                let title = mode == .chat ? chatTitle : feedTitle
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        selection.wrappedValue = mode
+                        selection = mode
                     }
                 } label: {
-                    Text(
-                        mode == .chat
-                            ? String(localized: "place_feed.mode.chat", defaultValue: "Chat", comment: "Segment label for real-time chat inside a Place room")
-                            : String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for the persistent Place Feed inside a Place room")
-                    )
-                    .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
-                    .lineLimit(1)
+                    Group {
+                        if iconsOnly {
+                            Image(systemName: mode == .chat ? "bubble.left" : "rectangle.stack")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 16, height: 14)
+                        } else {
+                            Text(title)
+                                .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
+                                .lineLimit(1)
+                        }
+                    }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(isSelected ? palette.accent : Color.clear)
@@ -378,6 +401,7 @@ struct ContentHeaderView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(title)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .accessibilityIdentifier("bitchat.header.place_mode.\(mode == .chat ? "chat" : "feed")")
             }
@@ -389,11 +413,11 @@ struct ContentHeaderView: View {
         )
         .clipShape(Capsule())
         .fixedSize(horizontal: true, vertical: false)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(String(localized: "place_feed.accessibility.mode_picker", defaultValue: "Place view mode", comment: "Accessibility label for the Chat / Feed mode switcher in a Place room"))
     }
+}
 
-    private func requestHeaderShare(forGeohash geohash: String) {
+private extension ContentHeaderView {
+    func requestHeaderShare(forGeohash geohash: String) {
         if ChannelShare.shouldWarn(forGeohash: geohash) {
             pendingShareGeohash = geohash
             showSharePrecisionWarning = true
@@ -401,9 +425,7 @@ struct ContentHeaderView: View {
             activeSharePayload = ChannelSharePayload(text: ChannelShare.payload(forGeohash: geohash))
         }
     }
-}
 
-private extension ContentHeaderView {
     var meshHasNotices: Bool {
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
         return viewServices.boardStore.postsSnapshot.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
