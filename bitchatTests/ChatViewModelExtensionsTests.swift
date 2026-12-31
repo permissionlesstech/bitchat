@@ -1729,6 +1729,60 @@ struct ChatViewModelMediaTransferTests {
     }
 
     @Test @MainActor
+    func sendVoiceNote_toStoredGroupWithoutOwnRosterEntryIsBlocked() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = makeTestableViewModel()
+            let myFingerprint = viewModel.myNoiseFingerprint()
+            let creatorFingerprint = String(repeating: "e5", count: 32)
+            let group = BitchatGroup(
+                groupID: Data((0..<16).map { UInt8($0 + 96) }),
+                name: "CoAdminCrew",
+                epoch: 1,
+                members: [
+                    GroupMember(
+                        fingerprint: creatorFingerprint,
+                        signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                        nickname: "creator"
+                    ),
+                    GroupMember(
+                        fingerprint: myFingerprint,
+                        signingKey: viewModel.mySigningPublicKey(),
+                        nickname: viewModel.nickname
+                    )
+                ],
+                creatorFingerprint: creatorFingerprint,
+                adminFingerprints: [creatorFingerprint, myFingerprint]
+            )
+            #expect(viewModel.groupStore.upsert(group, key: Data(repeating: 0x51, count: BitchatGroup.keyLength)))
+            viewModel.selectedPrivateChatPeer = group.peerID
+            #expect(viewModel.isActiveGroup(group.peerID))
+
+            // Older versions let a co-admin remove their own entry. The group
+            // and its new key stayed in the store, without the local member.
+            _ = try #require(viewModel.groupStore.rotateKey(
+                groupID: group.groupID,
+                members: group.members.filter { $0.fingerprint != myFingerprint }
+            ))
+            #expect(viewModel.groupStore.key(forGroupID: group.groupID) != nil)
+
+            #expect(!viewModel.isActiveGroup(group.peerID))
+            #expect(!viewModel.canSendMediaInCurrentContext)
+
+            let voiceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-self-removed-\(UUID().uuidString).m4a")
+            try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A self".utf8)).write(to: voiceURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: voiceURL) }
+            viewModel.sendVoiceNote(at: voiceURL, target: .privateChat(group.peerID))
+
+            // The entry check runs before any preparation or upload starts.
+            #expect(!FileManager.default.fileExists(atPath: voiceURL.path))
+            #expect((viewModel.privateChats[group.peerID] ?? []).allSatisfy { $0.sender == "system" })
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+        }
+    }
+
+    @Test @MainActor
     func sendImage_afterLeaveGroupWithStaleSelectionDoesNotResurrectGhostThread() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let (viewModel, _) = makeTestableViewModel()
