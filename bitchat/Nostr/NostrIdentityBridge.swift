@@ -35,8 +35,8 @@ final class NostrIdentityBridge: @unchecked Sendable {
         self.keychain = keychain
     }
     
-    /// Get or create the current Nostr identity
-    func getCurrentNostrIdentity() throws -> NostrIdentity? {
+    /// Cleanup callers must not create an identity just to revoke old state.
+    func getCurrentNostrIdentity(createIfMissing: Bool = true) throws -> NostrIdentity? {
         if let cached = cacheState.withLock({ $0.currentIdentity }) {
             return cached
         }
@@ -68,6 +68,8 @@ final class NostrIdentityBridge: @unchecked Sendable {
                 )
                 return nil
             }
+
+            guard createIfMissing else { return nil }
 
             // Generate new Nostr identity
             let nostrIdentity = try NostrIdentity.generate()
