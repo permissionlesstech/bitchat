@@ -113,6 +113,7 @@ enum MessageInteractionCodec {
             )
         }
 
+        // Timeline media rows require a byte-0 prefix, so a leading space stays plain text.
         let body = parseReply(from: content)?.body ?? content
         let formattedBody: String
         if let remoteMedia = EncryptedRemoteMedia.parseMarker(from: body) {
@@ -132,15 +133,15 @@ enum MessageInteractionCodec {
         } else if NotificationServiceProcessor.containsCashuBearerToken(body) {
             formattedBody = "Cashu ecash"
         } else {
-            let needsCollapse = body.utf8.contains { $0 == 0x0A || $0 == 0x0D }
+            let plain = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let needsCollapse = plain.utf8.contains { $0 == 0x0A || $0 == 0x0D }
             if needsCollapse {
-                formattedBody = body
+                formattedBody = plain
                     .replacingOccurrences(of: "\r\n", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
                     .replacingOccurrences(of: "\r", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                formattedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                formattedBody = plain
             }
         }
 
@@ -235,9 +236,8 @@ enum MessageInteractionCodec {
     /// on older iOS/Android clients (`> @sender: snippet\nbody`).
     static func encodeReply(to target: MessageReplyTarget, body: String) -> String {
         var cleanSender = target.sender
-            .replacingOccurrences(of: "\r\n", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
+            .components(separatedBy: .newlines)
+            .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         while cleanSender.contains(": ") {
             cleanSender = cleanSender.replacingOccurrences(of: ": ", with: " ")
@@ -257,7 +257,7 @@ enum MessageInteractionCodec {
     /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
     static func parseReply(from content: String) -> ParsedReplyContent? {
         guard content.hasPrefix("> @"),
-              let newlineIndex = content.firstIndex(of: "\n") else {
+              let newlineIndex = content.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) else {
             return nil
         }
         let header = content[content.index(content.startIndex, offsetBy: 3)..<newlineIndex]
@@ -266,7 +266,11 @@ enum MessageInteractionCodec {
         }
         let sender = String(header[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         let snippet = String(header[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-        let body = String(content[content.index(after: newlineIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var bodyStart = content.index(after: newlineIndex)
+        if content[newlineIndex] == "\r", bodyStart < content.endIndex, content[bodyStart] == "\n" {
+            bodyStart = content.index(after: bodyStart)
+        }
+        let body = String(content[bodyStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sender.isEmpty, !snippet.isEmpty, !body.isEmpty else {
             return nil
         }
@@ -564,9 +568,10 @@ enum MessageInteractionCodec {
     ) -> Bool {
         // Plain single-line message fast path (no reply header, no media marker, no newlines,
         // and no Cashu bearer token that `formattedPreview` redacts to "Cashu ecash").
-        let firstByte = content.utf8.first
-        let isPlainSingleLine = firstByte != 0x3E /* '>' */
-            && firstByte != 0x5B /* '[' */
+        // Skips the same leading whitespace that `formattedPreview` trims.
+        let first = content.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        let isPlainSingleLine = first != ">"
+            && first != "["
             && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
             && !NotificationServiceProcessor.mightContainCashuBearerToken(content)
         if isPlainSingleLine {

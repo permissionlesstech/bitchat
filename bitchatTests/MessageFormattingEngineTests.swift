@@ -158,6 +158,34 @@ struct MessageFormattingEngineTests {
         }
     }
 
+    // MARK: - Interaction Codec
+
+    @Test func parseReply_acceptsCRLFAfterTheHeader() throws {
+        let parsed = try #require(MessageInteractionCodec.parseReply(from: "> @alice: see you there\r\non my way"))
+        #expect(parsed.quotedSender == "alice")
+        #expect(parsed.quotedSnippet == "see you there")
+        #expect(parsed.body == "on my way")
+        let crOnly = try #require(MessageInteractionCodec.parseReply(from: "> @alice: see you there\ron my way"))
+        #expect(crOnly.body == "on my way")
+        let unicode = try #require(
+            MessageInteractionCodec.parseReply(from: "> @alice: left\u{2028}right\nactual reply")
+        )
+        #expect(unicode.quotedSnippet == "left\u{2028}right")
+        #expect(unicode.body == "actual reply")
+    }
+
+    @Test func search_doesNotMatchARawMediaMarkerAfterLeadingWhitespace() {
+        #expect(!MessageInteractionCodec.matchesFormattedPreview(content: "[image] 3f2a-photo.jpg", trimmedQuery: "3f2a"))
+        #expect(MessageInteractionCodec.formattedPreview(for: "[image] 3f2a-photo.jpg") == MessageInteractionCodec.formattedPreview(for: "[image] x"))
+        for prefix in [" ", "\t", "\u{0B}", "\u{0C}", "\u{00A0}"] {
+            let content = "\(prefix)[image] 3f2a-photo.jpg"
+            #expect(MessageInteractionCodec.matchesFormattedPreview(content: content, trimmedQuery: "3f2a"))
+            #expect(MessageInteractionCodec.formattedPreview(for: content) != MessageInteractionCodec.formattedPreview(for: "[image] x"))
+        }
+        #expect(MessageInteractionCodec.matchesFormattedPreview(content: "  plain text", trimmedQuery: "plain"))
+        #expect(MessageInteractionCodec.matchesFormattedPreview(content: " [file] report.pdf", trimmedQuery: "report"))
+    }
+
     // MARK: - String Extension Tests
 
     @Test func splitSuffix_withSuffix() {
