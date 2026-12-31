@@ -13,6 +13,7 @@ final class AppChromeModel {
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
     var isNoticesSheetPresented = false
+    var isNearbyInviteSheetPresented = false
     var showBluetoothAlert = false
     var bluetoothAlertMessage = ""
     var bluetoothState: CBManagerState = .unknown
@@ -234,6 +235,10 @@ final class AppChromeModel {
 
     func buildMyFriendInvite() -> FriendInvite? {
         chatViewModel.buildMyFriendInvite()
+    }
+
+    func buildNearbyMeshInvite() -> NearbyMeshInvite {
+        NearbyMeshInvite(inviterPeerID: chatViewModel.meshService.myPeerID)
     }
 
     func acceptFriendInvite(from rawText: String) -> Result<PeerID, FriendInviteError> {

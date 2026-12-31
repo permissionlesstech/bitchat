@@ -162,7 +162,8 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
     /// accessibility (such as `WhenUnlockedThisDeviceOnly`). Included in
     /// panic/reinstall cleanup only and excluded from accessibility migration.
     private static let cleanupOnlyAdditionalServices = [
-        "chat.bitchat.sharedContent"
+        "chat.bitchat.sharedContent",
+        "chat.bitchat.appClipHandoff"
     ]
     // AfterFirstUnlock, not WhenUnlocked: the mesh keeps running with the
     // device locked (identity-cache saves failed with -25308 throughout
@@ -223,7 +224,7 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
         var seen = Set<String>()
         return (
             accessibilityMigrationKeychainServices(primaryService: primaryService)
-                + ["\(primaryService).sharedContent"]
+                + ["\(primaryService).sharedContent", "\(primaryService).appClipHandoff"]
                 + cleanupOnlyAdditionalServices
         ).filter {
             seen.insert($0).inserted
@@ -320,6 +321,38 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
             appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
             developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
             shareKeychainGroup: bundle.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String
+        )
+    }
+
+    static func clipKeychainAccessGroup(
+        primaryService: String,
+        appIdentifierPrefix: String?,
+        developmentTeamID: String? = nil,
+        clipKeychainGroup: String? = nil
+    ) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: developmentTeamID
+        ) else {
+            return nil
+        }
+        if let rawGroup = clipKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return "\(prefix)\(rawGroup)"
+        }
+        return "\(prefix)\(primaryService).Clip"
+    }
+
+    static func clipKeychainAccessGroup(
+        primaryService: String,
+        bundle: Bundle = .main
+    ) -> String? {
+        clipKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
+            clipKeychainGroup: bundle.object(forInfoDictionaryKey: "ClipKeychainGroup") as? String
         )
     }
 
@@ -423,10 +456,11 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
         appGroup: String,
         pushAccessGroup: String?,
         shareAccessGroup: String?,
+        clipAccessGroup: String? = nil,
         deleteAccessGroup: (String) -> OSStatus
     ) -> Bool {
         var seen = Set<String>()
-        let accessGroups = ([appGroup] + [pushAccessGroup, shareAccessGroup].compactMap { $0 })
+        let accessGroups = ([appGroup] + [pushAccessGroup, shareAccessGroup, clipAccessGroup].compactMap { $0 })
             .filter { !$0.isEmpty && seen.insert($0).inserted }
         var completed = true
         for accessGroup in accessGroups {
@@ -447,6 +481,9 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
 
     /// Clears any staged Share Extension envelope and its sealing key during
     /// iOS reinstall cleanup so stale handoff state cannot survive reinstall.
+    /// Intentionally preserves any pending `AppClipHandoffStore` envelope so an
+    /// App Clip session staged after a previous uninstall can still hand off
+    /// cleanly to the reinstalled full app (explicit panic wipe clears both).
     static func clearSharedContentForReinstall(
         in defaults: UserDefaults? = nil,
         keyStore: SharedContentKeyStore? = nil
@@ -509,7 +546,7 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
                 return false
             }
 
-            guard deleteAllKeychainData() else {
+            guard deleteAllKeychainData(preservingAppClipHandoff: true) else {
                 SecureLogger.error(
                     "Reinstall keychain cleanup incomplete; retry remains pending",
                     category: .security
@@ -915,15 +952,27 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
 
     // Delete ALL keychain data for panic mode
     func deleteAllKeychainData() -> Bool {
+        deleteAllKeychainData(preservingAppClipHandoff: false)
+    }
+
+    private func deleteAllKeychainData(preservingAppClipHandoff: Bool) -> Bool {
         SecureLogger.warning("Panic mode - deleting all keychain data", category: .security)
 
-        let ownedServices = Set(
+        let appClipHandoffServices: Set<String> = [
+            "\(service).appClipHandoff",
+            "chat.bitchat.appClipHandoff"
+        ]
+        var ownedServices = Set(
             Self.applicationOwnedKeychainServices(
                 primaryService: service
             )
         )
+        if preservingAppClipHandoff {
+            ownedServices.subtract(appClipHandoffServices)
+        }
         let pushAccessGroup = Self.pushKeychainAccessGroup(primaryService: service)
         let shareAccessGroup = Self.shareKeychainAccessGroup(primaryService: service)
+        let clipAccessGroup = preservingAppClipHandoff ? nil : Self.clipKeychainAccessGroup(primaryService: service)
         var enumerationCompleted = true
         let searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -958,6 +1007,7 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
                 guard accessGroup == appGroup
                         || (pushAccessGroup != nil && accessGroup == pushAccessGroup)
                         || (shareAccessGroup != nil && accessGroup == shareAccessGroup)
+                        || (clipAccessGroup != nil && accessGroup == clipAccessGroup)
                         || ownedServices.contains(itemService)
                 else {
                     continue
@@ -1008,6 +1058,9 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
             Self.deleteApplicationOwnedKeychainServices(
                 primaryService: service
             ) { serviceName in
+                if preservingAppClipHandoff && appClipHandoffServices.contains(serviceName) {
+                    return errSecSuccess
+                }
                 let query: [String: Any] = [
                     kSecClass as String: kSecClassGenericPassword,
                     kSecAttrService as String: serviceName
@@ -1031,7 +1084,8 @@ final class KeychainManager: KeychainManagerProtocol, Sendable {
         let groupCompleted = Self.deleteApplicationOwnedAccessGroups(
             appGroup: appGroup,
             pushAccessGroup: pushAccessGroup,
-            shareAccessGroup: shareAccessGroup
+            shareAccessGroup: shareAccessGroup,
+            clipAccessGroup: clipAccessGroup
         ) { accessGroup in
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
