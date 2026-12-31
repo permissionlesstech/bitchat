@@ -472,38 +472,17 @@ struct ChatPeerListCoordinatorContextTests {
 
     @Test @MainActor
     func offMainDeallocation_invalidatesNetworkTimersSafelyOnMainThread() async {
-        final class ReleaseBox<Value>: @unchecked Sendable {
-            var value: Value?
-            init(_ value: Value) { self.value = value }
-        }
-
         let context = MockChatPeerListContext()
         let peerA = PeerID(str: "0011223344556677")
         context.connectedMeshPeers = [peerA]
 
-        let (box, isDeallocated): (ReleaseBox<ChatPeerListCoordinator>, () -> Bool) = {
+        await TestHelpers.expectTimersStopOnMain(count: 2) {
             let coordinator = ChatPeerListCoordinator(context: context)
             // Arm `networkResetTimer` and `networkEmptyTimer`.
             coordinator.didUpdatePeerListSynchronously([peerA])
             context.connectedMeshPeers = []
             coordinator.didUpdatePeerListSynchronously([])
-            return (ReleaseBox(coordinator), { [weak coordinator] in coordinator == nil })
-        }()
-
-        let releasedOffMain = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let offMain = !Thread.isMainThread
-                box.value = nil
-                continuation.resume(returning: offMain)
-            }
-        }
-        #expect(releasedOffMain)
-        #expect(isDeallocated())
-
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                continuation.resume()
-            }
+            return coordinator
         }
     }
 }

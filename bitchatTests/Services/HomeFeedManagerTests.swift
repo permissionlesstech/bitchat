@@ -473,17 +473,12 @@ struct HomeFeedManagerTests {
 
     @Test("Off-main deallocation with an active expiry prune timer invalidates safely on main thread")
     func offMainDeallocationWithActiveExpiryTimerIsSafe() async throws {
-        final class ReleaseBox<Value>: @unchecked Sendable {
-            var value: Value?
-            init(_ value: Value) { self.value = value }
-        }
-
         let alice = try NostrIdentity.generate()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var followingHandler: ((NostrEvent) -> Void)?
         var unsubscribedIDs: [String] = []
 
-        let (box, isDeallocated): (ReleaseBox<HomeFeedManager>, () -> Bool) = try {
+        try await TestHelpers.expectTimersStopOnMain(count: 1) {
             let manager = HomeFeedManager(
                 dependencies: HomeFeedDependencies(
                     acquirePlaceManager: { LocationNotesManager(geohash: $0) },
@@ -512,23 +507,7 @@ struct HomeFeedManagerTests {
             followingHandler?(expiringPost)
             #expect(manager.items.count == 1)
 
-            return (ReleaseBox(manager), { [weak manager] in manager == nil })
-        }()
-
-        let releasedOffMain = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let offMain = !Thread.isMainThread
-                box.value = nil
-                continuation.resume(returning: offMain)
-            }
-        }
-        #expect(releasedOffMain)
-        #expect(isDeallocated())
-
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                continuation.resume()
-            }
+            return manager
         }
         let unsubscribed = await TestHelpers.waitUntil { !unsubscribedIDs.isEmpty }
         #expect(unsubscribed)
