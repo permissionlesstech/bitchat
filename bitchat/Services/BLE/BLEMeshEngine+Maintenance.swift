@@ -100,7 +100,7 @@ extension BLEMeshEngine {
                 self.ingressLinks.prune(before: ingressCutoff)
             }
             self.pendingDirectedRelays.pruneExpired(
-                now: now,
+                now: ContinuousClock.now,
                 window: TransportConfig.bleDirectedSpoolWindowSeconds
             )
 
