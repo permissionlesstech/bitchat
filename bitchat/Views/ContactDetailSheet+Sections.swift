@@ -192,13 +192,15 @@ extension ContactDetailSheet {
         }
     }
 
-    func securityCard(fpState: FingerprintPresentationState) -> some View {
-        ThemedCard {
+    func securityCard(fpState: FingerprintPresentationState, isBlocked: Bool) -> some View {
+        let showsVerified = fpState.isVerified && !isBlocked
+        let showsVouched = fpState.isVouched && !fpState.isVerified && !isBlocked
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Image(systemName: fpState.isVerified ? "checkmark.shield.fill" : "lock.shield.fill")
+                    Image(systemName: showsVerified ? "checkmark.shield.fill" : "lock.shield.fill")
                         .font(.bitchatSystem(size: 16, weight: .semibold))
-                        .foregroundColor(fpState.isVerified ? .green : palette.accent)
+                        .foregroundColor(showsVerified ? .green : palette.accent)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(localized: "fingerprint.title", defaultValue: "Security Verification", comment: "Title for security verification section"))
@@ -231,7 +233,7 @@ extension ContactDetailSheet {
                     )
                 }
 
-                if fpState.isVouched && !fpState.isVerified {
+                if showsVouched {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.seal")
@@ -295,7 +297,7 @@ extension ContactDetailSheet {
                 }
 
                 HStack(spacing: 8) {
-                    if fpState.canToggleVerification {
+                    if fpState.canToggleVerification && !isBlocked {
                         Button {
                             if fpState.isVerified {
                                 verificationModel.unverifyFingerprint(for: peerID)
