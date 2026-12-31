@@ -121,13 +121,15 @@ protocol MeshCourierTransporting: AnyObject {
     /// Forwards a carry-only sealed courier envelope across an attached
     /// external off-grid bridge (e.g. LoRa) even when no direct BLE courier
     /// neighbor is present on the local island. Returns true only when the
-    /// external radio bridge actually accepts the packet into its queue.
+    /// external radio bridge actually accepts the packet into its queue. The
+    /// queue drops the packet when `isWithdrawn` returns `true`.
     @MainActor
     @discardableResult
     func bridgeCourierMessageOverExternalRadio(
         _ content: String,
         messageID: String,
         recipientNoiseKey: Data,
+        isWithdrawn: @escaping @MainActor @Sendable () -> Bool,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     ) -> Bool
     /// Retries any unbridged carried envelopes in the local courier store over
@@ -143,6 +145,7 @@ extension MeshCourierTransporting {
         _ content: String,
         messageID: String,
         recipientNoiseKey: Data,
+        isWithdrawn: @escaping @MainActor @Sendable () -> Bool,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     ) -> Bool {
         false
@@ -278,12 +281,14 @@ protocol MeshTriBandTransporting: AnyObject {
     /// the mesh so an attached LoRa bridge can forward it long-range. Pass
     /// `allowEviction: false` when refilling from durable carried stores so
     /// backlog retries only fill free queue slots without displacing in-flight
-    /// packets. Invokes `onCompletion` with `true` on full air transmission or
-    /// `false` if evicted/cleared before leaving the radio.
+    /// packets. Drops the packet from the queue when `isWithdrawn` returns
+    /// `true`. Invokes `onCompletion` with `true` on full air transmission or
+    /// `false` if evicted/cleared/withdrawn before leaving the radio.
     var onOutboundMeshPacketForBridge: (
         @MainActor @Sendable (
             _ packet: BitchatPacket,
             _ allowEviction: Bool,
+            _ isWithdrawn: (@MainActor @Sendable () -> Bool)?,
             _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?
         ) -> LoRaBridgeEnqueueResult
     )? { get set }

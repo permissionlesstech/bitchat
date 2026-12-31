@@ -313,7 +313,9 @@ final class MessageRouter {
     /// wins if the peer reappears first (receivers dedup by message ID).
     @discardableResult
     private func attemptCourierDeposit(messageID: String, for peerID: PeerID, persist: Bool = true) -> Bool {
-        guard let recipientKey = courierDirectory.noiseKey(peerID),
+        // Only a DM with an open relay answer can still be here after a block.
+        guard isRecipientBlocked?(peerID) != true,
+              let recipientKey = courierDirectory.noiseKey(peerID),
               let entry = outbox.message(messageID, for: peerID),
               PrivateMessagePacket.contentFitsOnWire(entry.content) else { return false }
         // The bridge drop needs no connected courier — only the recipient
@@ -350,6 +352,10 @@ final class MessageRouter {
                     entry.content,
                     messageID: messageID,
                     recipientNoiseKey: recipientKey,
+                    // A delivery, a clear or a block ends the attempt.
+                    isWithdrawn: { [weak self] in
+                        self?.attempts[attemptKey]?.isWaitingForExternalRadio(token) != true
+                    },
                     onCompletion: { [weak self] transmitted in
                         guard let self,
                               self.attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: transmitted) == true else {
@@ -646,6 +652,7 @@ final class MessageRouter {
         for (peerID, queue) in outbox.snapshot where isRecipientBlocked(peerID) {
             let dropped = queue.filter { message in
                 let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                attempts[key]?.cancelExternalRadioBridge()
                 return cancelQueuedBridgeCopy(key) && attempts[key]?.isPublishing != true
             }
             markDelivered(dropped.map(\.messageID), for: [peerID])

@@ -188,10 +188,11 @@ final class TriBandRadioCoordinator {
         // actually enabled and connected, avoiding unnecessary BLE encode +
         // MainActor hop overhead on 100% of mesh packets when LoRa is idle.
         if loraActive {
-            transport?.onOutboundMeshPacketForBridge = { [weak self] packet, allowEviction, onCompletion in
+            transport?.onOutboundMeshPacketForBridge = { [weak self] packet, allowEviction, isWithdrawn, onCompletion in
                 self?.loraBridgeService.enqueuePacketForLoRaBridge(
                     packet,
                     allowEviction: allowEviction,
+                    isWithdrawn: isWithdrawn,
                     onCompletion: onCompletion
                 ) ?? .queueFullOrUnavailable
             }

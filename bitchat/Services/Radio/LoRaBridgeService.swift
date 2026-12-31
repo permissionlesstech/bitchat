@@ -712,6 +712,8 @@ final class LoRaBridgeService {
         let enqueuedAt: Date
         let totalChunks: Int
         var remainingChunks: [LoRaChunkFrame]
+        /// Asked before every chunk, because an entry can wait here for minutes.
+        let isWithdrawn: (@MainActor @Sendable () -> Bool)?
         let onCompletion: (@MainActor @Sendable (Bool) -> Void)?
 
         var hasTransmittedChunks: Bool {
@@ -889,11 +891,14 @@ final class LoRaBridgeService {
     /// Evaluates `packet` for LoRa transmission and returns a structured
     /// admission outcome. Setting `allowEviction: false` restricts admission to
     /// free queue slots so carried-store refills never displace already-queued
-    /// or partially transmitted packets.
+    /// or partially transmitted packets. A packet whose `isWithdrawn` returns
+    /// `true` is dropped before its next chunk; without its last chunk the
+    /// receiver cannot rebuild it.
     @discardableResult
     func enqueuePacketForLoRaBridge(
         _ packet: BitchatPacket,
         allowEviction: Bool = true,
+        isWithdrawn: (@MainActor @Sendable () -> Bool)? = nil,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) -> LoRaBridgeEnqueueResult {
         guard isEnabled, connectionState.isConnected else {
@@ -936,6 +941,7 @@ final class LoRaBridgeService {
             enqueuedAt: currentNow,
             totalChunks: frames.count,
             remainingChunks: frames,
+            isWithdrawn: isWithdrawn,
             onCompletion: onCompletion
         )
 
@@ -994,7 +1000,8 @@ final class LoRaBridgeService {
 
         while !outboundQueue.isEmpty && sentFrameTimestamps.count < limit {
             var head = outboundQueue[0]
-            guard let chunk = head.remainingChunks.first,
+            guard head.isWithdrawn?() != true,
+                  let chunk = head.remainingChunks.first,
                   let encodedChunk = chunk.encode() else {
                 let dropped = outboundQueue.removeFirst()
                 freedQueueSlot = true

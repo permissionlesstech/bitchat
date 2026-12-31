@@ -141,6 +141,7 @@ final class BLEMeshEngine: @unchecked Sendable {
         @MainActor @Sendable (
             _ packet: BitchatPacket,
             _ allowEviction: Bool,
+            _ isWithdrawn: (@MainActor @Sendable () -> Bool)?,
             _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?
         ) -> LoRaBridgeEnqueueResult
     )?

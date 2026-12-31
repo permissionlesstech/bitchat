@@ -328,12 +328,14 @@ extension BLEService {
         _ content: String,
         messageID: String,
         recipientNoiseKey: Data,
+        isWithdrawn: @escaping @MainActor @Sendable () -> Bool,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     ) -> Bool {
         engine.bridgeCourierMessageOverExternalRadio(
             content,
             messageID: messageID,
             recipientNoiseKey: recipientNoiseKey,
+            isWithdrawn: isWithdrawn,
             onCompletion: onCompletion
         )
     }
@@ -527,6 +529,7 @@ extension BLEService {
         @MainActor @Sendable (
             _ packet: BitchatPacket,
             _ allowEviction: Bool,
+            _ isWithdrawn: (@MainActor @Sendable () -> Bool)?,
             _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?
         ) -> LoRaBridgeEnqueueResult
     )? {

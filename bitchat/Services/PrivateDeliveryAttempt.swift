@@ -75,10 +75,19 @@ struct PrivateDeliveryAttempt {
         return token
     }
 
+    func isWaitingForExternalRadio(_ token: UUID) -> Bool {
+        externalRadio == .queued(token)
+    }
+
     mutating func finishExternalRadioBridge(_ token: UUID, transmitted: Bool) -> Bool {
-        guard externalRadio == .queued(token) else { return false }
+        guard isWaitingForExternalRadio(token) else { return false }
         externalRadio = transmitted ? .transmitted : .idle
         return true
+    }
+
+    mutating func cancelExternalRadioBridge() {
+        guard case .queued = externalRadio else { return }
+        externalRadio = .idle
     }
 
     mutating func cancelFailover() {

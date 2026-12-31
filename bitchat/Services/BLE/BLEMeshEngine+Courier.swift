@@ -87,6 +87,7 @@ extension BLEMeshEngine {
         _ content: String,
         messageID: String,
         recipientNoiseKey: Data,
+        isWithdrawn: @escaping @MainActor @Sendable () -> Bool,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     ) -> Bool {
         guard !isPanicSuspended,
@@ -101,7 +102,7 @@ extension BLEMeshEngine {
               LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return false
         }
-        return sink(packet, true, onCompletion).isEnqueued
+        return sink(packet, true, isWithdrawn, onCompletion).isEnqueued
     }
 
     @MainActor
@@ -121,7 +122,7 @@ extension BLEMeshEngine {
                 store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: true)
                 continue
             }
-            let result = sink(packet, false) { transmitted in
+            let result = sink(packet, false, nil) { transmitted in
                 store.completeExternalRadioBridge(
                     ciphertext: ciphertext,
                     token: token,

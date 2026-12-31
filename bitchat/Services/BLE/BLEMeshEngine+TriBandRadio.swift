@@ -123,7 +123,7 @@ extension BLEMeshEngine {
         guard let sink = onOutboundMeshPacketForBridge else { return }
         guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else { return }
         notifyUI {
-            _ = sink(packet, true, nil)
+            _ = sink(packet, true, nil, nil)
         }
     }
 }

@@ -402,6 +402,7 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
         @MainActor @Sendable (
             BitchatPacket,
             Bool,
+            (@MainActor @Sendable () -> Bool)?,
             (@MainActor @Sendable (Bool) -> Void)?
         ) -> LoRaBridgeEnqueueResult
     )?
@@ -2787,7 +2788,7 @@ struct LoRaBridgeServiceTests {
         bridgeB.onAvailabilityChanged = { enabled in
             bobBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, allowEviction, onCompletion in
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, allowEviction, _, onCompletion in
             bridgeA?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
         bridgeB.onInboundMeshPacket = { [weak bobBLE] packet in
@@ -2898,7 +2899,7 @@ struct LoRaBridgeServiceTests {
         bridgeA.onAvailabilityChanged = { enabled in
             aliceBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, allowEviction, onCompletion in
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, allowEviction, _, onCompletion in
             bridgeA?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
         bridgeA.setEnabled(true)
@@ -3077,7 +3078,7 @@ struct LoRaBridgeServiceTests {
         bridgeEvict.onAvailabilityChanged = { enabled in
             senderEvict.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        senderEvict.onOutboundMeshPacketForBridge = { [weak bridgeEvict] packet, allowEviction, onCompletion in
+        senderEvict.onOutboundMeshPacketForBridge = { [weak bridgeEvict] packet, allowEviction, _, onCompletion in
             bridgeEvict?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
         bridgeEvict.setEnabled(true)
@@ -3166,6 +3167,140 @@ struct LoRaBridgeServiceTests {
             ttl: 3
         )
         #expect(gatewayBLE.engine.handleCourierEnvelope(prekeyBroadcast, from: PeerID(str: "5555555555555555")))
+    }
+
+    enum DMWithdrawal: CaseIterable {
+        case block
+        case blockWithOpenRelayAnswer
+        case clearChat
+    }
+
+    @Test("A withdrawn DM that waits for the radio is not sent", arguments: DMWithdrawal.allCases)
+    func withdrawnDMNeverLeavesTheRadioQueue(_ withdrawal: DMWithdrawal) {
+        func makeIsolatedBLEService() -> BLEService {
+            let keychain = MockKeychain()
+            return BLEService(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: MockIdentityManager(keychain),
+                initializeBluetoothManagers: false
+            )
+        }
+
+        let sender = makeIsolatedBLEService()
+        sender.courierStore = CourierStore(persistsToDisk: false)
+        let backend = MockLoRaBackend()
+        backend.transmitSucceeds = false
+        let bridge = LoRaBridgeService(backend: backend, userDefaults: makeIsolatedDefaults())
+        bridge.scheduleDrain = { _, _ in }
+        bridge.onAvailabilityChanged = { enabled in
+            sender.setLocalCapability(.loraBridge, enabled: enabled)
+        }
+        sender.onOutboundMeshPacketForBridge = { [weak bridge] packet, allowEviction, isWithdrawn, onCompletion in
+            bridge?.enqueuePacketForLoRaBridge(
+                packet,
+                allowEviction: allowEviction,
+                isWithdrawn: isWithdrawn,
+                onCompletion: onCompletion
+            ) ?? .queueFullOrUnavailable
+        }
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "lora-withdraw")
+
+        let malloryKey = makeIsolatedBLEService().noiseStaticPublicKeyData()
+        let bobKey = makeIsolatedBLEService().noiseStaticPublicKeyData()
+        let mallory = PeerID(publicKey: malloryKey)
+        let bob = PeerID(publicKey: bobKey)
+        let router = MessageRouter(
+            transports: [sender],
+            courierDirectory: CourierDirectory(
+                noiseKey: { [mallory: malloryKey, bob: bobKey][$0] },
+                isTrustedCourier: { _ in false }
+            )
+        )
+        var isBlocked = false
+        router.isRecipientBlocked = { isBlocked && $0 == mallory }
+        if withdrawal == .blockWithOpenRelayAnswer {
+            // The relay never answers, so the DM stays in the outbox after the block.
+            router.bridgeCourierDeposit = { _, _, _, _ in }
+        }
+        var carried: [String] = []
+        router.onMessageCarried = { id, _ in carried.append(id) }
+
+        router.sendPrivate("withdrawn", to: mallory, recipientNickname: "mallory", messageID: "pm-withdrawn")
+        router.sendPrivate("kept", to: bob, recipientNickname: "bob", messageID: "pm-kept")
+        #expect(bridge.pendingOutboundCount == 2)
+
+        switch withdrawal {
+        case .block, .blockWithOpenRelayAnswer:
+            isBlocked = true
+            router.dropMessagesToBlockedPeers()
+        case .clearChat:
+            router.markDelivered(["pm-withdrawn"], for: [mallory])
+        }
+
+        backend.transmitSucceeds = true
+        bridge.drainOutboundQueue()
+        router.retryBridgeCourierDeposits()
+        #expect(bridge.packetsBridgedOutbound == 1)
+        #expect(bridge.pendingOutboundCount == 0)
+        #expect(carried == ["pm-kept"])
+    }
+
+    @Test("A packet withdrawn between two airtime windows sends no more chunks", arguments: [true, false])
+    func withdrawalStopsAPartlySentPacket(withdraws: Bool) throws {
+        var clock = Date(timeIntervalSince1970: 1_765_000_000)
+        let backend = MockLoRaBackend()
+        let receiverBackend = MockLoRaBackend()
+        backend.airPeer = receiverBackend
+        let bridge = LoRaBridgeService(backend: backend, now: { clock }, userDefaults: makeIsolatedDefaults())
+        let receiver = LoRaBridgeService(backend: receiverBackend, now: { clock }, userDefaults: makeIsolatedDefaults())
+        for service in [bridge, receiver] {
+            service.scheduleDrain = { _, _ in }
+            service.setEnabled(true)
+            service.setRegionPreset(.longFast)
+            service.connectToRadio(deviceID: "lora-chunks")
+        }
+        // One chunk more than an airtime window can send.
+        let ciphertext = Data((0..<1250).map { (pos: Int) -> UInt8 in
+            UInt8(truncatingIfNeeded: (pos * 151) ^ (pos >> 3))
+        })
+        let envelope = CourierEnvelope(
+            recipientTag: CourierEnvelope.recipientTag(
+                noiseStaticKey: Data(repeating: 0x42, count: 32),
+                epochDay: CourierEnvelope.epochDay(for: clock)
+            ),
+            expiry: UInt64(clock.addingTimeInterval(3600).timeIntervalSince1970 * 1000),
+            ciphertext: ciphertext,
+            copies: 1
+        )
+        let packet = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: UInt64(clock.timeIntervalSince1970 * 1000),
+            payload: try #require(envelope.encode()),
+            signature: nil,
+            ttl: LoRaRelayPolicy.maxBridgedInboundTTL
+        )
+        var isWithdrawn = false
+        var results: [Bool] = []
+        #expect(bridge.enqueuePacketForLoRaBridge(
+            packet,
+            isWithdrawn: { isWithdrawn },
+            onCompletion: { results.append($0) }
+        ) == .enqueued)
+        let sentBefore = backend.transmittedFrames.count
+        #expect(sentBefore == LoRaRegionPreset.longFast.maxFramesPerMinute)
+        #expect(bridge.pendingOutboundCount == 1)
+
+        isWithdrawn = withdraws
+        clock = clock.addingTimeInterval(61)
+        bridge.drainOutboundQueue()
+        #expect(backend.transmittedFrames.count == sentBefore + (withdraws ? 0 : 1))
+        #expect(bridge.pendingOutboundCount == 0)
+        #expect(results == [!withdraws])
+        #expect(receiver.packetsBridgedInbound == (withdraws ? 0 : 1))
     }
 
     @Test func carriedCourierEnvelopesKeepFreshBLETimestampAndRetryLoRaForwardAfterQueueSaturation() async throws {
@@ -3270,7 +3405,7 @@ struct LoRaBridgeServiceTests {
         bridgeGateway.onOutboundCapacityAvailable = { [weak gatewayBLE] in
             gatewayBLE?.flushCarriedCourierEnvelopesToExternalRadio()
         }
-        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, allowEviction, onCompletion in
+        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, allowEviction, _, onCompletion in
             bridgeGateway?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
 
@@ -3648,7 +3783,7 @@ struct LoRaBridgeServiceTests {
         bridgeGateway.onOutboundCapacityAvailable = { [weak gatewayBLE] in
             gatewayBLE?.flushCarriedCourierEnvelopesToExternalRadio()
         }
-        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, allowEviction, onCompletion in
+        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, allowEviction, _, onCompletion in
             bridgeGateway?.enqueuePacketForLoRaBridge(
                 packet,
                 allowEviction: allowEviction,
