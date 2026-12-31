@@ -434,6 +434,18 @@ extension BLEMeshEngine {
         noiseService.getPeerPublicKeyData(peerID.toShort())
     }
 
+    func noisePublicKeyData(for peerID: PeerID) -> Data? {
+        if let sessionKey = noiseService.getPeerPublicKeyData(peerID),
+           sessionKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return sessionKey
+        }
+        if let registryKey = peerRegistry.info(for: peerID)?.noisePublicKey,
+           registryKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return registryKey
+        }
+        return nil
+    }
+
     func noiseIdentityFingerprint() -> String {
         noiseService.getIdentityFingerprint()
     }

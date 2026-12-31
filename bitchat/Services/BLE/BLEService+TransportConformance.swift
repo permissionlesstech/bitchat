@@ -100,6 +100,10 @@ extension BLEService: Transport {
         engine.noiseSessionPublicKeyData(for: peerID)
     }
 
+    func noisePublicKeyData(for peerID: PeerID) -> Data? {
+        engine.noisePublicKeyData(for: peerID)
+    }
+
     func noiseIdentityFingerprint() -> String {
         engine.noiseIdentityFingerprint()
     }
