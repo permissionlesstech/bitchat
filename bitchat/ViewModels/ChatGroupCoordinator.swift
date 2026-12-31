@@ -186,16 +186,21 @@ final class ChatGroupCoordinator {
         messages.sendGroupMessage(content, to: groupPeerID)
     }
 
-    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
-        messages.sendCrewLocationBeacon(beacon, to: groupPeerID)
+    func sendCrewLocationBeacon(
+        _ beacon: CrewLocationBeacon,
+        to groupPeerID: PeerID,
+        onStatus: @escaping GroupMessageDelivery.StatusHandler = { _ in }
+    ) {
+        messages.sendCrewLocationBeacon(beacon, to: groupPeerID, onStatus: onStatus)
     }
 
     func sendCrewCheckIn(
         _ status: CrewCheckInStatus,
         location: CrewLocationBeacon? = nil,
-        to groupPeerID: PeerID
+        to groupPeerID: PeerID,
+        onStatus: @escaping GroupMessageDelivery.StatusHandler = { _ in }
     ) {
-        messages.sendCrewCheckIn(status, location: location, to: groupPeerID)
+        messages.sendCrewCheckIn(status, location: location, to: groupPeerID, onStatus: onStatus)
     }
 
     func flushPendingMeshDeliveries(now: Date = Date()) {
