@@ -470,6 +470,19 @@ struct PlaceFeedManagerTests {
     }
 
     @Test
+    func uploadSignerReturnsTheGeohashOnlyForCellIdentities() throws {
+        let bridge = NostrIdentityBridge(keychain: MockKeychain())
+
+        let persona = try PlaceFeedView.uploadSigner(usePublicHandle: false, geohash: "9q8yy", idBridge: bridge)
+        #expect(persona.geohash == "9q8yy")
+        #expect(try persona.identity.publicKeyHex == bridge.deriveIdentity(forGeohash: "9q8yy").publicKeyHex)
+
+        let handle = try PlaceFeedView.uploadSigner(usePublicHandle: true, geohash: "9q8yy", idBridge: bridge)
+        #expect(handle.geohash == nil)
+        #expect(try handle.identity.publicKeyHex == bridge.getCurrentNostrIdentity()?.publicKeyHex)
+    }
+
+    @Test
     func placeFeedAndThreadViewsRenderWithoutCrashing() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let deps = LocationNotesDependencies(

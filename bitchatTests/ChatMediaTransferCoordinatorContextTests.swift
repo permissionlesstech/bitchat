@@ -2031,7 +2031,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         let blossom = BlossomMediaService(dependencies: BlossomMediaDependencies(
             awaitTorReady: { true },
             isNetworkActivationAllowed: { true },
-            performRequest: { _, _ in
+            performRequest: { _, _, _ in
                 await MainActor.run {
                     context.bleMediaReachableOverride = true
                     context.privateMediaPolicy = .encrypted
@@ -2074,7 +2074,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         uploadCount.set(uploadCount.get() + 1)
                         let status = statusBox.get()
                         guard (200...299).contains(status) else {
@@ -2209,7 +2209,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in try await self.performRequest() },
+                    performRequest: { _, _, _ in try await self.performRequest() },
                     now: { Date() }
                 )
             )
@@ -2405,7 +2405,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { request, _ in
+                        performRequest: { request, _, _ in
                             let body = try #require(request.httpBody)
                             let hash = body.sha256Fingerprint()
                             let json = "{\"url\":\"https://nostr.download/\(hash).bin\",\"sha256\":\"\(hash)\"}"
@@ -2527,7 +2527,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         uploadCount.set(uploadCount.get() + 1)
                         let json = "{\"url\":\"https://blossom.primal.net/left-group-voice.bin\"}"
                         return (Data(json.utf8), 200)
@@ -2599,7 +2599,7 @@ struct ChatMediaTransferCoordinatorContextTests {
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
+                performRequest: { _, _, _ in
                     uploadCount.set(uploadCount.get() + 1)
                     let json = "{\"url\":\"https://blossom.primal.net/left-group-image.bin\"}"
                     return (Data(json.utf8), 200)
@@ -2658,7 +2658,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         uploadCount.set(uploadCount.get() + 1)
                         let json = "{\"url\":\"https://blossom.primal.net/active-group-voice.bin\"}"
                         return (Data(json.utf8), 200)
@@ -2719,7 +2719,7 @@ struct ChatMediaTransferCoordinatorContextTests {
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
+                performRequest: { _, _, _ in
                     uploadCount.set(uploadCount.get() + 1)
                     let json = "{\"url\":\"https://blossom.primal.net/midprep-removed.bin\"}"
                     return (Data(json.utf8), 200)
@@ -2778,7 +2778,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         uploadCount.set(uploadCount.get() + 1)
                         await uploadGate.waitUntilReleased()
                         let json = "{\"url\":\"https://blossom.primal.net/midupload-removed.bin\"}"
@@ -2866,7 +2866,7 @@ struct ChatMediaTransferCoordinatorContextTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         uploadCount.set(uploadCount.get() + 1)
                         await uploadGate.waitUntilReleased()
                         let json = "{\"url\":\"https://blossom.primal.net/midupload-direct-abort.bin\"}"

@@ -74,7 +74,7 @@ extension BlossomMediaService {
             sha256Hex: sealed.cipherSha256Hex,
             contentType: "application/octet-stream",
             timeoutInterval: 45,
-            isolationContext: .blossomDMUpload,
+            isolationContext: .blossomEncryptedUpload,
             makeSenderIdentity: {
                 target.isCustomServer ? senderIdentity : try NostrIdentity.generate()
             },
@@ -171,10 +171,10 @@ extension BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 45
 
-        let (ciphertext, statusCode) = try await dependencies.executeRequest(
+        let (ciphertext, statusCode) = try await dependencies.performRequest(
             request,
-            maxBytes: Self.maxDownloadBytes,
-            isolationContext: .blossomDMDownload
+            Self.maxDownloadBytes,
+            .blossomEncryptedDownload
         )
         guard isDownloadValid(panicGen: generation, token: downloadToken) else {
             throw CancellationError()
