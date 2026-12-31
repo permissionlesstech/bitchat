@@ -52,21 +52,11 @@ struct ContentSplitLayout: Equatable {
         height: CGFloat
     ) -> ContentSplitLayout? {
         guard width >= minimumPadSplitWidth, height > 0 else { return nil }
-        let usableWidth = width - desktopGapWidth
-        let preferredLeading = floor(width * 0.40)
-        let leadingWidth = min(
-            max(preferredLeading, minimumPadLeadingWidth),
-            min(maximumPadLeadingWidth, usableWidth - minimumPadTrailingWidth)
-        )
-        let trailingWidth = usableWidth - leadingWidth
-        guard leadingWidth >= minimumPadLeadingWidth,
-              trailingWidth >= minimumPadTrailingWidth else {
-            return nil
-        }
-        return ContentSplitLayout(
-            leadingWidth: leadingWidth,
-            gapWidth: desktopGapWidth,
-            trailingWidth: trailingWidth
+        return resolveColumns(
+            width: width,
+            minimumLeading: minimumPadLeadingWidth,
+            minimumTrailing: minimumPadTrailingWidth,
+            maximumLeading: maximumPadLeadingWidth
         )
     }
 
@@ -78,18 +68,29 @@ struct ContentSplitLayout: Equatable {
         height: CGFloat
     ) -> ContentSplitLayout? {
         guard width > 0, height > 0 else { return nil }
+        return resolveColumns(
+            width: width,
+            minimumLeading: minimumColumnWidth,
+            minimumTrailing: minimumColumnWidth,
+            maximumLeading: maximumDesktopLeadingWidth
+        )
+    }
+
+    private static func resolveColumns(
+        width: CGFloat,
+        minimumLeading: CGFloat,
+        minimumTrailing: CGFloat,
+        maximumLeading: CGFloat
+    ) -> ContentSplitLayout? {
         let usableWidth = width - desktopGapWidth
-        guard usableWidth >= minimumColumnWidth * 2 else { return nil }
+        guard usableWidth >= minimumLeading + minimumTrailing else { return nil }
         let preferredLeading = floor(width * 0.40)
         let leadingWidth = min(
-            max(preferredLeading, minimumColumnWidth),
-            min(maximumDesktopLeadingWidth, usableWidth - minimumColumnWidth)
+            max(preferredLeading, minimumLeading),
+            min(maximumLeading, usableWidth - minimumTrailing)
         )
         let trailingWidth = usableWidth - leadingWidth
-        guard leadingWidth >= minimumColumnWidth,
-              trailingWidth >= minimumColumnWidth else {
-            return nil
-        }
+        guard leadingWidth >= minimumLeading, trailingWidth >= minimumTrailing else { return nil }
         return ContentSplitLayout(
             leadingWidth: leadingWidth,
             gapWidth: desktopGapWidth,
