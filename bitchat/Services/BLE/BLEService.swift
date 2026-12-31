@@ -256,7 +256,15 @@ final class BLEService: NSObject, @unchecked Sendable {
         engine.hasEphemeralSigningKey
     }
 
+    func hasPendingKeychainIdentityChange() -> Bool {
+        engine.hasPendingKeychainIdentityChange()
+    }
+
     func reloadIdentityFromKeychain() {
         engine.reloadIdentityFromKeychain()
+    }
+
+    func wipePrekeyBundles(unlessStoredIn store: PrekeyBundleStore) {
+        engine.wipePrekeyBundles(unlessStoredIn: store)
     }
 }

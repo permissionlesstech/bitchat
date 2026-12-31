@@ -197,6 +197,8 @@ final class BLEMeshEngine: @unchecked Sendable {
     let panicLifecycleLock = NSLock()
     var _isPanicSuspended: Bool
     var panicLifecycleGeneration: UInt64 = 0
+    /// Advances when a reload replaces the saved identity keys.
+    private var identityGeneration: UInt64 = 0
 
     // MARK: - Identity & Crypto
 
@@ -424,6 +426,32 @@ final class BLEMeshEngine: @unchecked Sendable {
         return !_isPanicSuspended && panicLifecycleGeneration == generation
     }
 
+    /// The panic lifecycle and the identity that an app event belongs to.
+    struct DeliveryGeneration {
+        let panic: UInt64
+        let identity: UInt64
+    }
+
+    func captureDeliveryGeneration() -> DeliveryGeneration? {
+        panicLifecycleLock.withLock {
+            _isPanicSuspended
+                ? nil
+                : DeliveryGeneration(panic: panicLifecycleGeneration, identity: identityGeneration)
+        }
+    }
+
+    func isCurrentDeliveryGeneration(_ generation: DeliveryGeneration) -> Bool {
+        panicLifecycleLock.withLock {
+            !_isPanicSuspended
+                && panicLifecycleGeneration == generation.panic
+                && identityGeneration == generation.identity
+        }
+    }
+
+    private func advanceIdentityGeneration() {
+        panicLifecycleLock.withLock { identityGeneration &+= 1 }
+    }
+
     // MARK: - Gossip Sync Lifecycle
 
     func restartGossipManager() {
@@ -486,45 +514,137 @@ final class BLEMeshEngine: @unchecked Sendable {
         onEngine { noiseService.usesEphemeralSigningKey }
     }
 
+    /// Whether Keychain holds a different persisted identity than the active
+    /// durable BLE identity. A locked-boot ephemeral key is not a persona
+    /// change, and an unreadable Keychain fails closed to `false`.
+    func hasPendingKeychainIdentityChange() -> Bool {
+        onEngine { noiseService.hasPendingPersistedIdentityKeyChange() }
+    }
+
+    func wipePrekeyBundles(unlessStoredIn store: PrekeyBundleStore) {
+        let ownStore = prekeyBundleStore
+        if ownStore !== store {
+            ownStore.wipe()
+        }
+    }
+
+    /// Atomically reloads `NoiseEncryptionService` from Keychain after an
+    /// identity restore or Mac ↔ iPhone device link (preserving the newly
+    /// imported Curve25519 static key and Ed25519 signing key).
+    ///
+    /// Short-circuits as a no-op when persisted Keychain keys match the active
+    /// non-ephemeral BLE identity (preserving established Noise sessions),
+    /// defers while Keychain is transiently locked, and flushes active BLE
+    /// link/queue state when the cryptographic persona actually changes.
     func reloadIdentityFromKeychain(onlyIfPending: Bool = false) {
-        let didReload: Bool = onEngine {
-            guard !isPanicSuspended else { return false }
+        let reloadResult: (
+            didReloadIdentity: Bool,
+            didReloadPrekeys: Bool,
+            transfers: [(id: String, workItems: [DispatchWorkItem])],
+            pingTimeouts: [DispatchWorkItem]
+        ) = onEngine {
+            guard !isPanicSuspended else { return (false, false, [], []) }
             if onlyIfPending {
-                guard hasPendingIdentityReload else { return false }
+                guard hasPendingIdentityReload else { return (false, false, [], []) }
             }
-            for account in ["noiseStaticKey", "ed25519SigningKey"] {
-                switch keychain.getIdentityKeyWithResult(forKey: account) {
-                case .success, .itemNotFound:
-                    continue
-                case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                    setPendingIdentityReload(true)
-                    SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
-                    return false
+            switch noiseService.evaluateKeychainIdentityReloadDisposition() {
+            case .unreadable:
+                setPendingIdentityReload(true)
+                SecureLogger.warning(
+                    "Keychain unavailable; deferring BLE identity reload and preserving active BLE identity",
+                    category: .keychain
+                )
+                return (false, false, [], [])
+            case .unchanged:
+                setPendingIdentityReload(false)
+                let prekeysChanged = noiseService.reloadPrekeysFromKeychain()
+                if prekeysChanged {
+                    lastPrekeyBundleSentAt = nil
                 }
+                return (false, prekeysChanged, [], [])
+            case .changed, .missingInKeychain:
+                break
             }
+
+            gossipSyncManager?.stop()
+            gossipSyncManager = nil
+
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            let transfers = outboundFragmentTransfers.removeAll()
+            let pingTimeouts = meshPings.reset()
+            peerRegistry.mutate { $0.removeAll() }
+            fragmentAssemblyBuffer.removeAll()
+            sourceRouteFailures = BLESourceRouteFailureCache()
+            pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
+            pendingPrekeyBundles.removeAll()
+            recentTrafficTracker.removeAll()
+            scheduledRelays.cancelAll()
+            linkBindings.removeAll()
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
+            openedCourierMessageIDs = BoundedIDSet(capacity: TransportConfig.courierOpenedMessageIDCap)
             lastPrekeyBundleSentAt = nil
+            reconnectLogDebouncer.removeAll()
             noiseService.clearEphemeralStateForPanic()
             let reloaded = NoiseEncryptionService(
                 keychain: keychain,
                 ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
+            if Self.replacesSavedIdentity(old: noiseService, new: reloaded) {
+                // The app cleared its stores before this reload. Events that
+                // still wait for the main actor would fill them again.
+                advanceIdentityGeneration()
+            }
             noiseService = reloaded
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
             setPendingIdentityReload(reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey)
-            return true
+            return (true, false, transfers, pingTimeouts)
         }
-        guard didReload, !isPanicSuspended else { return }
+        guard reloadResult.didReloadIdentity else {
+            if reloadResult.didReloadPrekeys {
+                if !isPanicSuspended {
+                    sendPrekeyBundle(force: true)
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        BridgeCourierService.shared.refresh()
+                    }
+                } else {
+                    Task { @MainActor in
+                        BridgeCourierService.shared.refresh()
+                    }
+                }
+            }
+            return
+        }
+
+        for entry in reloadResult.transfers {
+            entry.workItems.forEach { $0.cancel() }
+            TransferProgressManager.shared.cancel(id: entry.id)
+        }
+        reloadResult.pingTimeouts.forEach { $0.cancel() }
+
+        linkLayer.resetForIdentityRotation()
+        messageDeduplicator.reset()
+        meshTopology.reset()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                disconnectNotifyDebouncer.removeAll()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.disconnectNotifyDebouncer.removeAll()
+            }
+        }
+        guard !isPanicSuspended else { return }
         restartGossipManager()
         requestPeerDataPublish()
         sendAnnounce(forceSend: true)
@@ -537,6 +657,21 @@ final class BLEMeshEngine: @unchecked Sendable {
                 BridgeCourierService.shared.refresh()
             }
         }
+    }
+
+    /// A key held only in memory (locked Keychain at launch) gives way to the
+    /// saved key of the same person. That is not a new identity.
+    private static func replacesSavedIdentity(
+        old: NoiseEncryptionService,
+        new: NoiseEncryptionService
+    ) -> Bool {
+        let staticKeyReplaced = !old.usesEphemeralStaticIdentityKey
+            && !new.usesEphemeralStaticIdentityKey
+            && old.getStaticPublicKeyData() != new.getStaticPublicKeyData()
+        let signingKeyReplaced = !old.usesEphemeralSigningKey
+            && !new.usesEphemeralSigningKey
+            && old.getSigningPublicKeyData() != new.getSigningPublicKeyData()
+        return staticKeyReplaced || signingKeyReplaced
     }
 
     func retryPendingIdentityReloadIfNeeded() {

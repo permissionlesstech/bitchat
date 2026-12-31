@@ -289,6 +289,96 @@ final class NoiseEncryptionService: @unchecked Sendable {
 
     // MARK: - BCH-01-009: Key Generation Helpers with Save Verification
 
+    enum KeychainIdentityReloadDisposition: Equatable {
+        case unreadable
+        case unchanged
+        case changed
+        case missingInKeychain
+    }
+
+    func evaluateKeychainIdentityReloadDisposition() -> KeychainIdentityReloadDisposition {
+        let staticRead = keychain.getIdentityKeyWithResult(forKey: "noiseStaticKey")
+        let signingRead = keychain.getIdentityKeyWithResult(forKey: "ed25519SigningKey")
+
+        func singleKeyDisposition(
+            _ read: KeychainReadResult,
+            currentPublicKey: Data,
+            isEphemeral: Bool,
+            derivePublicKey: (Data) throws -> Data
+        ) -> KeychainIdentityReloadDisposition {
+            switch read {
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                return .unreadable
+            case .itemNotFound:
+                return .missingInKeychain
+            case .success(let rawPrivateKey):
+                guard let storedPublicKey = try? derivePublicKey(rawPrivateKey) else {
+                    return .missingInKeychain
+                }
+                if storedPublicKey != currentPublicKey {
+                    return .changed
+                }
+                return isEphemeral ? .missingInKeychain : .unchanged
+            }
+        }
+
+        let staticDisp = singleKeyDisposition(
+            staticRead,
+            currentPublicKey: staticIdentityPublicKey.rawRepresentation,
+            isEphemeral: usesEphemeralStaticIdentityKey,
+            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        )
+        let signingDisp = singleKeyDisposition(
+            signingRead,
+            currentPublicKey: signingPublicKey.rawRepresentation,
+            isEphemeral: usesEphemeralSigningKey,
+            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        )
+
+        if staticDisp == .unreadable || signingDisp == .unreadable {
+            return .unreadable
+        }
+        if staticDisp == .changed || signingDisp == .changed {
+            return .changed
+        }
+        if staticDisp == .missingInKeychain || signingDisp == .missingInKeychain {
+            return .missingInKeychain
+        }
+        return .unchanged
+    }
+
+    /// Whether Keychain holds a different persisted key than an active durable
+    /// (non-ephemeral) identity key. Locked-boot ephemeral fallback keys do not
+    /// count as a persona change, and an unreadable Keychain fails closed to `false`.
+    func hasPendingPersistedIdentityKeyChange() -> Bool {
+        func publicKeyChanged(
+            currentPublicKey: Data,
+            isEphemeralCurrentKey: Bool,
+            keychainAccount: String,
+            derivePublicKey: (Data) throws -> Data
+        ) -> Bool {
+            guard !isEphemeralCurrentKey,
+                  !currentPublicKey.isEmpty,
+                  case .success(let rawPrivateKey) = keychain.getIdentityKeyWithResult(forKey: keychainAccount),
+                  let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
+                return false
+            }
+            return restoredPublicKey != currentPublicKey
+        }
+
+        return publicKeyChanged(
+            currentPublicKey: staticIdentityPublicKey.rawRepresentation,
+            isEphemeralCurrentKey: usesEphemeralStaticIdentityKey,
+            keychainAccount: "noiseStaticKey",
+            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        ) || publicKeyChanged(
+            currentPublicKey: signingPublicKey.rawRepresentation,
+            isEphemeralCurrentKey: usesEphemeralSigningKey,
+            keychainAccount: "ed25519SigningKey",
+            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        )
+    }
+
     private static func loadOrCreateIdentityKey<Key>(
         keychain: KeychainManagerProtocol,
         keyName: String,
@@ -308,6 +398,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
                 keychain: keychain,
                 keyName: keyName,
                 label: label,
+                decode: decode,
                 generate: generate,
                 rawBytes: rawBytes
             )
@@ -317,6 +408,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
                 keychain: keychain,
                 keyName: keyName,
                 label: label,
+                decode: decode,
                 generate: generate,
                 rawBytes: rawBytes
             )
@@ -350,6 +442,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
         keychain: KeychainManagerProtocol,
         keyName: String,
         label: String,
+        decode: (Data) throws -> Key,
         generate: () -> Key,
         rawBytes: (Key) -> Data
     ) -> (key: Key, isEphemeral: Bool) {
@@ -360,6 +453,10 @@ final class NoiseEncryptionService: @unchecked Sendable {
             return (newKey, false)
         case .duplicateItem:
             SecureLogger.warning("\(keyName) already exists (race condition?)", category: .keychain)
+            if case .success(let existingData) = keychain.getIdentityKeyWithResult(forKey: keyName),
+               let existingKey = try? decode(existingData) {
+                return (existingKey, false)
+            }
             return (newKey, true)
         default:
             SecureLogger.error(
@@ -550,6 +647,13 @@ final class NoiseEncryptionService: @unchecked Sendable {
     @discardableResult
     func replenishPrekeysIfNeeded() -> Bool {
         localPrekeys.replenishIfNeeded()
+    }
+
+    /// Refreshes the in-memory `LocalPrekeyStore` cache from Keychain after a
+    /// same-identity restore or re-link without disturbing established Noise sessions.
+    @discardableResult
+    func reloadPrekeysFromKeychain() -> Bool {
+        localPrekeys.reloadFromKeychain()
     }
 
     /// Clear persistent identity (for panic mode)

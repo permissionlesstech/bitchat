@@ -19,20 +19,29 @@ extension BLEMeshEngine {
     
     /// Notify UI on the MainActor to satisfy Swift concurrency isolation
     func notifyUI(_ block: @escaping @MainActor @Sendable () -> Void) {
-        // Capture the panic lifecycle before queueing the MainActor hop. A
-        // receive callback can enqueue UI delivery immediately before panic
-        // clears application state; rechecking here prevents that stale work
-        // from repopulating the wiped conversation store afterward.
-        guard let generation = capturePanicLifecycleGeneration() else {
+        // Capture the panic lifecycle and the identity before queueing the
+        // MainActor hop. A receive callback can enqueue UI delivery immediately
+        // before a panic or an identity restore clears application state;
+        // rechecking here prevents that stale work from repopulating the wiped
+        // conversation store afterward.
+        guard let generation = captureDeliveryGeneration() else {
             return
         }
         Task { @MainActor [weak self] in
             guard let self,
-                  self.isCurrentPanicLifecycleGeneration(generation) else {
+                  self.isCurrentDeliveryGeneration(generation) else {
                 return
             }
             block()
         }
+    }
+
+    private func isCurrent(_ generation: DeliveryGeneration, for event: TransportEvent) -> Bool {
+        if case .bluetoothStateUpdated = event {
+            // The radio state does not belong to an identity.
+            return isCurrentPanicLifecycleGeneration(generation.panic)
+        }
+        return isCurrentDeliveryGeneration(generation)
     }
 
     func emitTransportEvent(
@@ -41,7 +50,7 @@ extension BLEMeshEngine {
         completion: (@Sendable () -> Void)? = nil,
         finalization: (@Sendable (TransportEventDeliveryOutcome) -> Void)? = nil
     ) {
-        guard let generation = capturePanicLifecycleGeneration() else {
+        guard let generation = captureDeliveryGeneration() else {
             Task { @MainActor in
                 finalization?(.rejected)
             }
@@ -51,7 +60,7 @@ extension BLEMeshEngine {
             var outcome = TransportEventDeliveryOutcome.rejected
             defer { finalization?(outcome) }
             guard let self,
-                  self.isCurrentPanicLifecycleGeneration(generation),
+                  self.isCurrent(generation, for: event),
                   shouldDeliver?() ?? true else {
                 return
             }
@@ -64,7 +73,7 @@ extension BLEMeshEngine {
             case .accepted:
                 break
             }
-            guard self.isCurrentPanicLifecycleGeneration(generation),
+            guard self.isCurrent(generation, for: event),
                   shouldDeliver?() ?? true else {
                 return
             }
