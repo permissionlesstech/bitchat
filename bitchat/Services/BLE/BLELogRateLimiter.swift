@@ -25,4 +25,10 @@ final class BLELogRateLimiter: Sendable {
             return true
         }
     }
+
+    func removeAll() {
+        lastLogTimeByKey.withLock { cache in
+            cache.removeAll()
+        }
+    }
 }

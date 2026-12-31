@@ -516,7 +516,11 @@ private extension GroupMessageDelivery {
     }
 
     func currentSignedNostrBinding() -> GroupCrypto.SignedNostrBinding? {
-        guard let context, let identity = context.currentNostrIdentity() else { return nil }
+        guard let context, !context.isStealthMode,
+              let identity = context.currentNostrIdentity() else {
+            cachedSignedNostrBinding = nil
+            return nil
+        }
         let signingKey = context.mySigningPublicKey()
         let normalizedHex = identity.publicKeyHex.lowercased()
         if let cached = cachedSignedNostrBinding,

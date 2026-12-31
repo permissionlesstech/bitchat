@@ -25,6 +25,7 @@ extension EncryptedHistoryStore {
         scopedReadReceipts: Set<ScopedReadReceipt>,
         scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
         pendingPushHandoffAckIDs: Set<String>,
+        effectiveTimer: ((PeerID) -> DisappearingTimer)?,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -43,7 +44,7 @@ extension EncryptedHistoryStore {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
             let rawPeerID = peerID.id
-            let chatTimer = timer(for: peerID)
+            let chatTimer = effectiveTimer?(peerID) ?? timer(for: peerID)
             guard chatTimer != .ephemeral else { continue }
 
             let retained = Self.filterMessages(conversation.messages, timer: chatTimer, now: now)
@@ -150,7 +151,7 @@ extension EncryptedHistoryStore {
     // MARK: - Expiration Filtering
 
     nonisolated static func prunedSnapshot(_ snapshot: Snapshot, now: Date) -> Snapshot {
-        let (pruned, orphanedMedia) = pruneSnapshotCollectingOrphanedMedia(snapshot, now: now)
+        let (pruned, orphanedMedia, _) = pruneSnapshotCollectingOrphanedMedia(snapshot, now: now)
         if !orphanedMedia.isEmpty {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -172,7 +173,11 @@ extension EncryptedHistoryStore {
     nonisolated static func pruneSnapshotCollectingOrphanedMedia(
         _ snapshot: Snapshot,
         now: Date
-    ) -> (snapshot: Snapshot, orphanedDescriptors: [EncryptedRemoteMediaDescriptor]) {
+    ) -> (
+        snapshot: Snapshot,
+        orphanedDescriptors: [EncryptedRemoteMediaDescriptor],
+        droppedMessages: [BitchatMessage]
+    ) {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
         var validFirstUnread: [String: String] = [:]
@@ -279,7 +284,7 @@ extension EncryptedHistoryStore {
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
         )
-        return (pruned, orphanedDescriptors)
+        return (pruned, orphanedDescriptors, droppedMessages)
     }
 
     static func mergeSnapshots(
@@ -484,21 +489,20 @@ extension EncryptedHistoryStore {
         }
     }
 
-    func resolveExistingKey() -> SymmetricKey? {
+    func resolveExistingKey() -> SealedKeyLookupResult {
         if let cachedKey {
-            return cachedKey
+            return .available(cachedKey)
         }
-        switch SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeyName) {
+        let result = SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeyName)
+        switch result {
         case .available(let key):
             cachedKey = key
-            return key
         case .missing:
-            return nil
+            break
         case .unavailable:
-            loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
-            return nil
         }
+        return result
     }
 
     func resolveOrCreateKey() -> SymmetricKey? {

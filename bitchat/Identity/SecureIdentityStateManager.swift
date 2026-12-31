@@ -58,7 +58,13 @@ protocol SecureIdentityStateManagerProtocol {
     // MARK: Noise-authenticated announcement identity
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String)
     func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String)
+    /// The signing key held for this peer: the one a Noise session bound, or
+    /// else the one a verified contact vouched for. Where the key authorises
+    /// something, use `sessionBoundSigningPublicKey(forFingerprint:)`.
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data?
+    /// Only the signing key that this device's own Noise session with the
+    /// peer bound. Never a vouched key.
+    func sessionBoundSigningPublicKey(forFingerprint fingerprint: String) -> Data?
 
     // MARK: Private-media downgrade protection
     func markPrivateMediaCapable(fingerprint: String)
@@ -81,6 +87,22 @@ protocol SecureIdentityStateManagerProtocol {
     ) -> Int
     /// Reads blocked and verified fingerprint sets under a single queue read.
     func blockAndTrustSnapshot() -> (blockedFingerprints: Set<String>, verifiedFingerprints: Set<String>)
+
+    // MARK: Peers that other stores hold a relationship with
+    /// Names the peers that favorites, groups and private chats refer to.
+    /// This store keeps what it knows about those peers; every other peer it
+    /// only hears is held in memory, within a bound.
+    /// - Parameters:
+    ///   - remembered: peers whose relationship survives a relaunch. Their
+    ///     identities are written to the Keychain.
+    ///   - sessionOnly: peers whose relationship lives in memory only. Their
+    ///     identities stay in memory, outside the bound.
+    ///   - isComplete: `false` while a store has not loaded. Nothing already
+    ///     in the Keychain is removed until every store has loaded.
+    ///
+    /// `clearAllIdentityData()` forgets these peers too, so they are named
+    /// again after a wipe.
+    func setPeerRelationships(remembered: Set<PeerID>, sessionOnly: Set<PeerID>, isComplete: Bool)
 }
 
 extension SecureIdentityStateManagerProtocol {
@@ -120,7 +142,7 @@ extension SecureIdentityStateManagerProtocol {
                 timestamp: entry.timestamp
             ) {
                 if authenticatedSigningPublicKey(forFingerprint: entry.voucheeFingerprint) == nil {
-                    bindAuthenticatedSigningPublicKey(entry.signingKey, fingerprint: entry.voucheeFingerprint)
+                    bindVouchedSigningPublicKey(entry.signingKey, fingerprint: entry.voucheeFingerprint)
                 }
                 accepted += 1
             }
@@ -133,6 +155,8 @@ extension SecureIdentityStateManagerProtocol {
         let verified = getVerifiedFingerprints()
         return (blocked, verified)
     }
+
+    func setPeerRelationships(remembered: Set<PeerID>, sessionOnly: Set<PeerID>, isComplete: Bool) {}
 }
 
 /// Singleton manager for secure identity state persistence and retrieval.
@@ -168,7 +192,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     // neither failure mode is possible. `pendingSave` is now effectively always
     // false after any mutation (saveIdentityCache persists inline and clears
     // it); it remains only as a belt-and-suspenders flag read by `forceSave`
-    // and `deinit`.
+    // and `deinit`. A load also sets it when the saved copy must be written
+    // again.
     private var pendingSave = false
 
     // Encryption key
@@ -225,9 +250,29 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     /// O(1) secondary index mapping 16-hex short peer ID prefixes to full
     /// 64-hex fingerprints in `cache.cryptographicIdentities` (guarded by `queue`).
     private var fingerprintsByShortPrefix: [String: Set<String>] = [:]
-    
-    init(_ keychain: KeychainManagerProtocol) {
+
+    /// Most peers without a relationship whose keys and nickname are held at
+    /// once: as many as the gossip store keeps an announce for.
+    static let maxStrangerIdentities = TransportConfig.syncSeenCapacity
+    /// Age at which a peer without a relationship is dropped, counted from
+    /// when it was first heard or its relationship ended.
+    static let strangerIdentityLifetime: TimeInterval = 24 * 60 * 60
+
+    /// Peers whose entries are in the Keychain copy of `cache`. Guarded by `queue`.
+    private var persistedFingerprints: Set<String> = []
+    /// Peers the user has no relationship with, and since when. Their
+    /// entries in `cache` are never written to the Keychain. Guarded by
+    /// `queue`.
+    private var strangerSince: [String: Date] = [:]
+    /// Short peer IDs from `setPeerRelationships`. Guarded by `queue`.
+    private var rememberedPeerIDs: Set<String> = []
+    private var sessionOnlyPeerIDs: Set<String> = []
+    private var peerRelationshipsAreComplete = false
+    private let now: @Sendable () -> Date
+
+    init(_ keychain: KeychainManagerProtocol, now: @escaping @Sendable () -> Date = { Date() }) {
         self.keychain = keychain
+        self.now = now
 
         // Retrieve (or, only on genuine first run, generate) the cache
         // encryption key. We MUST distinguish "key doesn't exist yet" from a
@@ -348,7 +393,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         switch readPersistedCache(using: encryptionKey) {
         case .loaded(let loaded):
             cache = loaded
+            persistedFingerprints = Self.peerEntryFingerprints(in: loaded)
             rebuildShortPrefixIndexLocked()
+            // An earlier build saved when each peer was first heard. The next
+            // save, at the latest in `setPeerRelationships`, removes those times.
+            pendingSave = loaded.cryptographicIdentities.values.contains {
+                $0.firstSeen != CryptographicIdentity.unrecordedFirstSeen
+            }
 
         case .unreadable(let error):
             cache = IdentityCache()
@@ -422,6 +473,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             self.cacheReadUnavailable = false
             self.discardPersistedCacheOnRecovery = false
             self.cache = baseline
+            self.persistedFingerprints = Self.peerEntryFingerprints(in: baseline)
             self.rebuildShortPrefixIndexLocked()
 
             let mutations = self.deferredMutations
@@ -538,10 +590,20 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         if let mutation, isPersistenceDegraded {
             deferredMutations.append(mutation)
         }
+        // A peer that is only heard changes nothing in the Keychain copy, so
+        // a flood of new keys costs no Keychain write.
+        if let mutation, !pendingSave, !isPersistenceDegraded,
+           let stranger = strangerChangedLocked(by: mutation) {
+            holdStrangerLocked(stranger)
+            return
+        }
         pendingSave = true
         // On the barrier context already: snapshot is trivially consistent.
         if persist(snapshot: cache) {
             pendingSave = false
+        }
+        if !isPersistenceDegraded {
+            boundStrangersLocked()
         }
     }
 
@@ -577,10 +639,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         }
 
         do {
-            let data = try jsonEncoder.encode(snapshot)
+            // Only peers the user has a relationship with reach the Keychain.
+            let fingerprints = fingerprintsToPersist(in: snapshot)
+            let data = try jsonEncoder.encode(Self.keychainCopy(of: snapshot, keeping: fingerprints))
             let sealedBox = try AES.GCM.seal(data, using: encryptionKey)
             let saved = keychain.saveIdentityKey(sealedBox.combined!, forKey: cacheKey)
             if saved {
+                persistedFingerprints = fingerprints
                 SecureLogger.debug("Identity cache saved to keychain", category: .security)
             }
             return saved
@@ -606,6 +671,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     // (the only path that can run *on* `queue`).
     func forceSave() {
         queue.sync(flags: .barrier) {
+            if !isPersistenceDegraded {
+                // A flush also drops strangers that have aged out.
+                boundStrangersLocked()
+            }
             guard pendingSave else { return }
             if persist(snapshot: cache) {
                 pendingSave = false
@@ -763,6 +832,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                     self.cache.authenticatedSigningKeysByFingerprint = bindings
                     changed = true
                 }
+                // The session's key takes the place of a vouched one.
+                if self.cache.vouchedSigningKeysByFingerprint.removeValue(forKey: fingerprint) != nil {
+                    changed = true
+                }
             }
             let now = Date()
             if var existing = self.cache.cryptographicIdentities[fingerprint] {
@@ -852,9 +925,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
               !fingerprint.isEmpty else { return }
         let bindAndPersist = {
             var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
-            let bindingChanged = bindings[fingerprint] != signingPublicKey
+            var bindingChanged = bindings[fingerprint] != signingPublicKey
             bindings[fingerprint] = signingPublicKey
             self.cache.authenticatedSigningKeysByFingerprint = bindings
+            // The session's key takes the place of a vouched one.
+            if self.cache.vouchedSigningKeysByFingerprint.removeValue(forKey: fingerprint) != nil {
+                bindingChanged = true
+            }
             if var cryptoIdentity = self.cache.cryptographicIdentities[fingerprint] {
                 cryptoIdentity.signingPublicKey = signingPublicKey
                 self.cache.cryptographicIdentities[fingerprint] = cryptoIdentity
@@ -869,10 +946,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         }
     }
 
-    /// Binds the signing key that a verified voucher attested for
-    /// `fingerprint`. Unlike a Noise-authenticated binding, a vouch only
-    /// fills a gap: it never replaces a bound key and never binds a key for
-    /// a peer I verified. These are the live vouch path's own conditions.
+    /// Stores the signing key that a verified voucher attested for
+    /// `fingerprint`, apart from the keys that Noise sessions bound. Unlike
+    /// a Noise-authenticated binding, a vouch only fills a gap: it never
+    /// replaces a stored key and never binds a key for a peer I verified.
+    /// These are the live vouch path's own conditions.
     /// A replay after a locked launch checks them again against the
     /// persisted cache, which the locked session could not read.
     func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
@@ -880,15 +958,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
               !fingerprint.isEmpty else { return }
         withExclusiveAccess {
             guard self.cache.authenticatedSigningKeysByFingerprint?[fingerprint] == nil,
+                  self.cache.vouchedSigningKeysByFingerprint[fingerprint] == nil,
                   !self.cache.verifiedFingerprints.contains(fingerprint) else {
                 if self.pendingSave {
                     self.saveIdentityCache()
                 }
                 return
             }
-            var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
-            bindings[fingerprint] = signingPublicKey
-            self.cache.authenticatedSigningKeysByFingerprint = bindings
+            self.cache.vouchedSigningKeysByFingerprint[fingerprint] = signingPublicKey
             if var cryptoIdentity = self.cache.cryptographicIdentities[fingerprint] {
                 cryptoIdentity.signingPublicKey = signingPublicKey
                 self.cache.cryptographicIdentities[fingerprint] = cryptoIdentity
@@ -898,6 +975,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     }
 
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
+        guard !fingerprint.isEmpty else { return nil }
+        return queue.sync {
+            cache.authenticatedSigningKeysByFingerprint?[fingerprint]
+                ?? cache.vouchedSigningKeysByFingerprint[fingerprint]
+        }
+    }
+
+    func sessionBoundSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
         guard !fingerprint.isEmpty else { return nil }
         return queue.sync {
             cache.authenticatedSigningKeysByFingerprint?[fingerprint]
@@ -1108,6 +1193,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         queue.sync(flags: .barrier) {
             self.cache = IdentityCache()
             self.fingerprintsByShortPrefix.removeAll()
+            self.persistedFingerprints.removeAll()
+            self.strangerSince.removeAll()
+            // Which peers the other stores referred to is from before the
+            // wipe as well. A peer heard from here on is a stranger until
+            // `setPeerRelationships` names it again.
+            self.rememberedPeerIDs.removeAll()
+            self.sessionOnlyPeerIDs.removeAll()
+            self.peerRelationshipsAreComplete = false
             self.cacheReadUnavailable = false
             self.pendingSave = false
             // Nothing from before the wipe may come back through a replay.
@@ -1211,10 +1304,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         )
     }
 
+    private static func isBlocked(fingerprint: String, in cache: IdentityCache) -> Bool {
+        cache.socialIdentities[fingerprint]?.isBlocked == true
+    }
+
     @discardableResult
     func recordVouch(voucheeFingerprint: String, voucherFingerprint: String, timestamp: Date, now: Date) -> Bool {
         withExclusiveAccess {
             guard voucheeFingerprint != voucherFingerprint,
+                  !Self.isBlocked(fingerprint: voucherFingerprint, in: self.cache),
+                  !Self.isBlocked(fingerprint: voucheeFingerprint, in: self.cache),
                   self.cache.verifiedFingerprints.contains(voucherFingerprint),
                   !self.cache.verifiedFingerprints.contains(voucheeFingerprint) else {
                 return false
@@ -1264,18 +1363,21 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     ) -> Int {
         guard !entries.isEmpty else { return 0 }
         return withExclusiveAccess {
-            guard self.cache.verifiedFingerprints.contains(voucherFingerprint) else { return 0 }
+            guard !Self.isBlocked(fingerprint: voucherFingerprint, in: self.cache),
+                  self.cache.verifiedFingerprints.contains(voucherFingerprint) else { return 0 }
             var accepted = 0
             var acceptedEntries: [(voucheeFingerprint: String, signingKey: Data, timestamp: Date)] = []
             var dirty = false
             var vouches = self.cache.vouchesByVouchee ?? [:]
-            var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+            let sessionBoundKeys = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+            var vouchedKeys = self.cache.vouchedSigningKeysByFingerprint
             var vouchesMutated = false
-            var bindingsMutated = false
+            var vouchedKeysMutated = false
 
             for entry in entries {
                 let voucheeFingerprint = entry.voucheeFingerprint
                 guard voucheeFingerprint != voucherFingerprint,
+                      !Self.isBlocked(fingerprint: voucheeFingerprint, in: self.cache),
                       !self.cache.verifiedFingerprints.contains(voucheeFingerprint) else {
                     continue
                 }
@@ -1283,7 +1385,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 guard age <= VouchAttestation.maxAge, age >= -VouchAttestation.maxClockSkew else {
                     continue
                 }
-                if let existingAuthKey = bindings[voucheeFingerprint],
+                if let existingAuthKey = sessionBoundKeys[voucheeFingerprint] ?? vouchedKeys[voucheeFingerprint],
                    existingAuthKey != entry.signingKey {
                     SecureLogger.warning(
                         "🪪 Rejecting vouch for \(voucheeFingerprint.prefix(8))… from \(voucherFingerprint.prefix(8))…: attested signing key conflicts with authenticated key",
@@ -1313,9 +1415,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 }
                 if entry.signingKey.count == AuthenticatedPeerStatePacket.signingPublicKeyLength,
                    !voucheeFingerprint.isEmpty,
-                   bindings[voucheeFingerprint] == nil {
-                    bindings[voucheeFingerprint] = entry.signingKey
-                    bindingsMutated = true
+                   sessionBoundKeys[voucheeFingerprint] == nil,
+                   vouchedKeys[voucheeFingerprint] == nil {
+                    vouchedKeys[voucheeFingerprint] = entry.signingKey
+                    vouchedKeysMutated = true
                     if var cryptoIdentity = self.cache.cryptographicIdentities[voucheeFingerprint] {
                         cryptoIdentity.signingPublicKey = entry.signingKey
                         self.cache.cryptographicIdentities[voucheeFingerprint] = cryptoIdentity
@@ -1329,8 +1432,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             if vouchesMutated {
                 self.cache.vouchesByVouchee = vouches
             }
-            if bindingsMutated {
-                self.cache.authenticatedSigningKeysByFingerprint = bindings
+            if vouchedKeysMutated {
+                self.cache.vouchedSigningKeysByFingerprint = vouchedKeys
             }
             if dirty || (accepted > 0 && (self.pendingSave || self.isPersistenceDegraded)) {
                 self.saveIdentityCache(recording: .recordVouchesAndBindSigningKeys(
@@ -1359,9 +1462,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
 
     /// Requires `queue`.
     private func validVouchersLocked(for fingerprint: String, now: Date) -> [VouchRecord] {
+        Self.validVouchers(for: fingerprint, in: cache, now: now)
+    }
+
+    private static func validVouchers(for fingerprint: String, in cache: IdentityCache, now: Date) -> [VouchRecord] {
         guard let records = cache.vouchesByVouchee?[fingerprint] else { return [] }
         return records.filter { record in
             record.voucherFingerprint != fingerprint
+                && !isBlocked(fingerprint: record.voucherFingerprint, in: cache)
                 && cache.verifiedFingerprints.contains(record.voucherFingerprint)
                 && now.timeIntervalSince(record.timestamp) <= VouchAttestation.maxAge
         }
@@ -1406,11 +1514,213 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         queue.sync {
             let verifiedAt = cache.verifiedAt ?? [:]
             let ordered = cache.verifiedFingerprints
-                .filter { $0 != fingerprint }
+                .filter { $0 != fingerprint && !Self.isBlocked(fingerprint: $0, in: cache) }
                 .sorted {
                     (verifiedAt[$0] ?? .distantPast, $0) > (verifiedAt[$1] ?? .distantPast, $1)
                 }
             return Array(ordered.prefix(limit))
         }
     }
+
+    // MARK: - Peers the user has no relationship with
+
+    // Any device can announce itself under a fresh key, from several hops
+    // away, so the entries a stranger causes must not accumulate. A peer is
+    // written to the Keychain only while the user has a relationship with
+    // it: verified, blocked, vouched for, named, a favorite, a group member
+    // or a private-chat partner. Every other peer is a stranger. Strangers
+    // are held in memory, at most `maxStrangerIdentities` of them. One older
+    // than `strangerIdentityLifetime` is dropped the next time the cache
+    // changes, and all are gone after a relaunch. Their signing-key pins
+    // therefore last only while they are held.
+
+    func setPeerRelationships(remembered: Set<PeerID>, sessionOnly: Set<PeerID>, isComplete: Bool) {
+        let remembered = Self.shortPeerIDs(remembered)
+        let sessionOnly = Self.shortPeerIDs(sessionOnly)
+        withExclusiveAccess {
+            if isComplete {
+                self.rememberedPeerIDs = remembered
+                self.sessionOnlyPeerIDs = sessionOnly
+            } else {
+                // A store that has not loaded cannot say which peers it no
+                // longer refers to.
+                self.rememberedPeerIDs.formUnion(remembered)
+                self.sessionOnlyPeerIDs.formUnion(sessionOnly)
+            }
+            self.peerRelationshipsAreComplete = isComplete
+            // Before the persisted cache is readable there is nothing to sort.
+            guard !self.isPersistenceDegraded else { return }
+            if self.pendingSave || self.fingerprintsToPersist(in: self.cache) != self.persistedFingerprints {
+                self.saveIdentityCache()
+            } else {
+                self.boundStrangersLocked()
+            }
+        }
+    }
+
+    /// The 16-hex mesh IDs among `peerIDs`, which are fingerprint prefixes.
+    private static func shortPeerIDs(_ peerIDs: Set<PeerID>) -> Set<String> {
+        var shortIDs = Set<String>()
+        for peerID in peerIDs {
+            let short = peerID.toShort()
+            guard short.isShort, short.prefix == .empty || short.prefix == .mesh else { continue }
+            shortIDs.insert(short.bare)
+        }
+        return shortIDs
+    }
+
+    /// The fingerprints that have an entry a stranger can cause: keys,
+    /// nickname, session-bound signing key or media capability.
+    private static func peerEntryFingerprints(in cache: IdentityCache) -> Set<String> {
+        var fingerprints = Set(cache.cryptographicIdentities.keys)
+        fingerprints.formUnion(cache.socialIdentities.keys)
+        if let signingKeys = cache.authenticatedSigningKeysByFingerprint {
+            fingerprints.formUnion(signingKeys.keys)
+        }
+        if let mediaCapable = cache.privateMediaCapableFingerprints {
+            fingerprints.formUnion(mediaCapable)
+        }
+        return fingerprints
+    }
+
+    /// Whether `cache` itself records a relationship with the peer at `now`.
+    /// A vouch is one only while it is valid: the record of a vouch that has
+    /// expired, or whose voucher is no longer verified, is kept.
+    private static func recordsRelationship(with fingerprint: String, in cache: IdentityCache, now: Date) -> Bool {
+        if cache.verifiedFingerprints.contains(fingerprint)
+            || !validVouchers(for: fingerprint, in: cache, now: now).isEmpty
+            || cache.blockedNostrPubkeysByFingerprint?[fingerprint] != nil
+            || cache.additionalBlockedNostrPubkeysByFingerprint?[fingerprint] != nil {
+            return true
+        }
+        guard let social = cache.socialIdentities[fingerprint] else { return false }
+        return social.isBlocked
+            || social.isFavorite
+            || social.localPetname != nil
+            || social.notes != nil
+            || social.trustLevel == .trusted
+            || social.trustLevel == .verified
+    }
+
+    /// Requires `queue`.
+    private func isRemembered(_ fingerprint: String, in cache: IdentityCache) -> Bool {
+        Self.recordsRelationship(with: fingerprint, in: cache, now: now())
+            || rememberedPeerIDs.contains(String(fingerprint.prefix(16)))
+    }
+
+    /// Requires `queue`.
+    private func isRelatedLocked(_ fingerprint: String) -> Bool {
+        isRemembered(fingerprint, in: cache)
+            || sessionOnlyPeerIDs.contains(String(fingerprint.prefix(16)))
+    }
+
+    /// The peers whose entries belong in the Keychain copy of `cache`. Until
+    /// every other store has loaded, a peer that is already there stays.
+    /// Requires `queue`.
+    private func fingerprintsToPersist(in cache: IdentityCache) -> Set<String> {
+        Self.peerEntryFingerprints(in: cache).filter { fingerprint in
+            isRemembered(fingerprint, in: cache)
+                || (!peerRelationshipsAreComplete && persistedFingerprints.contains(fingerprint))
+        }
+    }
+
+    /// `cache` without the entries of any other peer, and without the time
+    /// at which a peer was first heard.
+    private static func keychainCopy(of cache: IdentityCache, keeping fingerprints: Set<String>) -> IdentityCache {
+        var copy = cache
+        copy.cryptographicIdentities = cache.cryptographicIdentities
+            .filter { fingerprints.contains($0.key) }
+            .mapValues { identity in
+                var identity = identity
+                identity.firstSeen = CryptographicIdentity.unrecordedFirstSeen
+                return identity
+            }
+        copy.socialIdentities = cache.socialIdentities.filter { fingerprints.contains($0.key) }
+        if let signingKeys = cache.authenticatedSigningKeysByFingerprint {
+            copy.authenticatedSigningKeysByFingerprint = signingKeys.filter { fingerprints.contains($0.key) }
+        }
+        if let mediaCapable = cache.privateMediaCapableFingerprints {
+            copy.privateMediaCapableFingerprints = mediaCapable.intersection(fingerprints)
+        }
+        return copy
+    }
+
+    /// The peer that the change is about, when the Keychain copy holds
+    /// nothing about that peer and should not. Requires `queue`.
+    private func strangerChangedLocked(by mutation: DeferredMutation) -> String? {
+        let fingerprint: String
+        switch mutation {
+        case let .upsertCryptographicIdentity(subject, _, _, _),
+             let .applyAuthenticatedPeerState(subject, _, _, _),
+             let .markPrivateMediaCapable(subject),
+             let .bindAuthenticatedSigningPublicKey(_, subject):
+            fingerprint = subject
+        default:
+            return nil
+        }
+        guard !persistedFingerprints.contains(fingerprint), !isRemembered(fingerprint, in: cache) else {
+            return nil
+        }
+        return fingerprint
+    }
+
+    /// Counts one stranger against the bound. Requires `queue`.
+    private func holdStrangerLocked(_ fingerprint: String) {
+        // A relationship that lives in memory only is still a relationship.
+        guard !isRelatedLocked(fingerprint) else { return }
+        if strangerSince[fingerprint] == nil {
+            strangerSince[fingerprint] = now()
+        }
+        dropStrangersOverTheBoundLocked()
+    }
+
+    /// Finds every stranger in `cache`, including a peer whose relationship
+    /// has ended, and applies the bound. Requires `queue`.
+    private func boundStrangersLocked() {
+        let now = self.now()
+        var since: [String: Date] = [:]
+        for fingerprint in Self.peerEntryFingerprints(in: cache)
+        where !persistedFingerprints.contains(fingerprint) && !isRelatedLocked(fingerprint) {
+            since[fingerprint] = strangerSince[fingerprint] ?? now
+        }
+        strangerSince = since
+        dropStrangersOverTheBoundLocked()
+    }
+
+    /// Drops the strangers that have aged out and the oldest ones over the
+    /// limit. Requires `queue`.
+    private func dropStrangersOverTheBoundLocked() {
+        let now = self.now()
+        for (fingerprint, date) in strangerSince
+        where now.timeIntervalSince(date) > Self.strangerIdentityLifetime {
+            removePeerEntriesLocked(for: fingerprint)
+        }
+        let excess = strangerSince.count - Self.maxStrangerIdentities
+        guard excess > 0 else { return }
+        let oldestFirst = strangerSince.sorted { ($0.value, $0.key) < ($1.value, $1.key) }
+        for (fingerprint, _) in oldestFirst.prefix(excess) {
+            removePeerEntriesLocked(for: fingerprint)
+        }
+    }
+
+    /// Requires `queue`.
+    private func removePeerEntriesLocked(for fingerprint: String) {
+        cache.cryptographicIdentities.removeValue(forKey: fingerprint)
+        cache.socialIdentities.removeValue(forKey: fingerprint)
+        cache.authenticatedSigningKeysByFingerprint?.removeValue(forKey: fingerprint)
+        cache.privateMediaCapableFingerprints?.remove(fingerprint)
+        strangerSince.removeValue(forKey: fingerprint)
+        let prefix = String(fingerprint.prefix(16))
+        if var fingerprints = fingerprintsByShortPrefix[prefix] {
+            fingerprints.remove(fingerprint)
+            fingerprintsByShortPrefix[prefix] = fingerprints.isEmpty ? nil : fingerprints
+        }
+    }
+}
+
+extension CryptographicIdentity {
+    /// Written to the Keychain in place of the time a peer was first heard.
+    /// Builds that read the cache require the field, so it stays, but it no
+    /// longer says when the user met a contact.
+    static let unrecordedFirstSeen = Date(timeIntervalSinceReferenceDate: 0)
 }

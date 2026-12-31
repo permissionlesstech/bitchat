@@ -13,8 +13,6 @@ public struct PeerID: Equatable, Hashable, Sendable {
     enum Constants {
         /// 16
         static let nostrConvKeyPrefixLength = 16
-        /// 8
-        static let nostrShortKeyDisplayLength = 8
         /// 64
         fileprivate static let maxIDLength = 64
         /// 16
@@ -32,7 +30,8 @@ public struct PeerID: Equatable, Hashable, Sendable {
         case noise = "noise:"
         /// `"nostr_"` (+ 16 characters hex)
         case geoDM = "nostr_"
-        /// `"nostr:"` (+ 8 characters hex)
+        /// `"nostr:"` (+ 64 characters hex) — a location-channel sender,
+        /// identified by their whole Nostr public key. Never a mesh peer.
         case geoChat = "nostr:"
         /// `"group_"` (+ 32 characters hex) — virtual conversation ID for a
         /// private group (16-byte group ID). Never routed to a single peer.
@@ -89,9 +88,13 @@ public extension PeerID {
         self.init(prefix: .geoDM, bare: pubKey.prefix(Constants.nostrConvKeyPrefixLength))
     }
 
-    /// Convenience init to create GeoChat PeerID by appending `"nostr:"` to the first 8 characters of `pubKey`
+    /// Convenience init to create GeoChat PeerID by appending the whole `pubKey` to `"nostr:"`.
+    ///
+    /// The whole key and not a prefix of it: two different keys can begin
+    /// with the same characters, and what is done to a sender (a direct
+    /// message, a block) has to reach the key that signed their message.
     init(nostr pubKey: String) {
-        self.init(prefix: .geoChat, bare: pubKey.prefix(Constants.nostrShortKeyDisplayLength))
+        self.init(prefix: .geoChat, bare: pubKey)
     }
 
     /// Convenience init to create a bridged-sender PeerID by appending
@@ -244,6 +247,8 @@ public extension PeerID {
 
 public extension PeerID {
     var routingData: Data? {
+        // A location-channel sender is a Nostr key, with no route on the mesh.
+        guard prefix != .geoChat else { return nil }
         let len = bare.utf8.count
         if len == Constants.hexIDLength {
             return Data(hexString: bare)
@@ -338,14 +343,15 @@ public extension PeerID {
         bare.utf8.count == Constants.hexIDLength && isHex
     }
 
-    /// Full Noise key hex (exact 64-hex)
+    /// Full Noise key hex (exact 64-hex). A location-channel sender ID is as
+    /// long, but holds a Nostr key.
     var isNoiseKeyHex: Bool {
-        bare.utf8.count == Constants.maxIDLength && isHex
+        prefix != .geoChat && bare.utf8.count == Constants.maxIDLength && isHex
     }
 
     /// Full Noise key (exact 64-hex) as Data
     var noiseKey: Data? {
-        guard bare.utf8.count == Constants.maxIDLength else { return nil }
+        guard prefix != .geoChat, bare.utf8.count == Constants.maxIDLength else { return nil }
         return Data(hexString: bare)
     }
 }

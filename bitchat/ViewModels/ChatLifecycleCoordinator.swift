@@ -14,6 +14,7 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     var unreadPrivateMessages: Set<PeerID> { get }
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
+    var networkActivationAllowed: Bool { get }
     var sendReadReceiptsEnabled: Bool { get }
     var nostrKeyMapping: [PeerID: String] { get }
     /// Originating geohash bound to a GeoDM conversation, if recorded.
@@ -32,14 +33,19 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool
     /// Records the read of `messageID` in `peerID`'s thread as handled without
-    /// a READ (receipts off). Returns `false` when the read was already recorded.
+    /// a READ (receipts off, or the peer is blocked). Returns `false` when the
+    /// read was already recorded.
     @discardableResult
     func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Whether the user blocked the person on the other side of this thread.
+    func isDMRecipientBlocked(_ peerID: PeerID) -> Bool
     /// The owner-level read pass (chat manager + receipts); used for the
     /// delayed re-run after the app becomes active.
     func markPrivateMessagesAsRead(from peerID: PeerID)
     /// Clears the chat's unread state in the private chat manager. Sends no READ.
     func markChatAsRead(from peerID: PeerID)
+    /// Prunes expired disappearing private messages before scanning for read receipts.
+    func pruneExpiredPrivateMessagesForReadScan()
     /// Schedules main-actor work after a UI-timing delay. Injected so tests
     /// can run the work synchronously instead of polling wall-clock queues.
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void)
@@ -82,6 +88,11 @@ extension ChatLifecycleContext {
     }
 }
 
+extension ChatLifecycleContext {
+    var networkActivationAllowed: Bool { true }
+    func pruneExpiredPrivateMessagesForReadScan() {}
+}
+
 extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `selectedPrivateChatPeer`, `nickname`, `myPeerID`, `activeChannel`,
@@ -97,6 +108,10 @@ extension ChatViewModel: ChatLifecycleContext {
 
     func markChatAsRead(from peerID: PeerID) {
         privateChatManager.markAsRead(from: peerID)
+    }
+
+    func pruneExpiredPrivateMessagesForReadScan() {
+        pruneAllExpiredPrivateMessages()
     }
 
     func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
@@ -175,7 +190,8 @@ final class ChatLifecycleCoordinator {
         activeReadPassGeneration &+= 1
         pendingActiveReadPeer = nil
 
-        guard let peerID = context.selectedPrivateChatPeer else { return }
+        guard context.networkActivationAllowed,
+              let peerID = context.selectedPrivateChatPeer else { return }
 
         markPrivateMessagesAsRead(from: peerID)
 
@@ -190,6 +206,7 @@ final class ChatLifecycleCoordinator {
                   let scheduledPeerID = self.pendingActiveReadPeer else { return }
             self.pendingActiveReadPeer = nil
             guard let context = self.context,
+                  context.networkActivationAllowed,
                   context.isAppActive,
                   context.selectedPrivateChatPeer == scheduledPeerID else { return }
             context.markPrivateMessagesAsRead(from: scheduledPeerID)
@@ -213,7 +230,8 @@ final class ChatLifecycleCoordinator {
         // here right now. Documenting something (or someone) is a core use
         // of a protest app; it must not out the person doing it. Screenshot
         // notices remain a DM-only courtesy between the two people involved.
-        guard let peerID = context.selectedPrivateChatPeer else { return }
+        guard context.networkActivationAllowed,
+              let peerID = context.selectedPrivateChatPeer else { return }
 
         if let lastSent = lastScreenshotNotificationAtByPeer[peerID] {
             let elapsed = currentTime.timeIntervalSince(lastSent)
@@ -263,7 +281,8 @@ final class ChatLifecycleCoordinator {
     }
 
     func markPrivateMessagesAsRead(from peerID: PeerID) {
-        guard let context else { return }
+        guard let context, context.networkActivationAllowed else { return }
+        context.pruneExpiredPrivateMessagesForReadScan()
         context.markChatAsRead(from: peerID)
 
         // Group chats are keyed under a virtual group_ peerID; no member IS the
@@ -283,15 +302,18 @@ final class ChatLifecycleCoordinator {
             for: peerID, mappedPubkey: context.nostrKeyMapping[peerID], geohash: context.geohashForGeoDM(peerID)
         )
         if accountMode?.expectsPlaintextRumor == true { return }
+        // A READ tells the sender that the user is active now, so a blocked
+        // person gets none on any transport.
+        let sendsReadReceipts = context.sendReadReceiptsEnabled && !context.isDMRecipientBlocked(peerID)
         if peerID.isGeoDM && accountMode == nil {
             // GeoDMs are always handled exclusively on the Nostr path — never
             // fall through into BLE/favorite routing even when the active
             // channel is `.mesh` or read receipts are disabled.
             guard context.isAppActive else { return }
-            guard context.sendReadReceiptsEnabled else {
-                // Receipts are off: record each read as handled, so turning
-                // receipts on later (or leaving Stealth Mode) never sends a
-                // READ for it after the fact.
+            guard sendsReadReceipts else {
+                // Record each read as handled, so turning receipts on later,
+                // leaving Stealth Mode or an unblock never sends a READ for
+                // it after the fact.
                 for message in context.privateMessages(for: peerID)
                 where message.senderPeerID == peerID && !message.isRelay {
                     context.markReadReceiptWithheld(message.id, in: peerID)
@@ -334,11 +356,11 @@ final class ChatLifecycleCoordinator {
 
         // Unread state is already cleared above; only emit wire read receipts
         // when the app is active in the foreground and the user's privacy
-        // posture permits read receipts. With receipts off, each read is
-        // recorded as handled instead, so turning receipts on later (or
-        // leaving Stealth Mode) never sends a READ for it after the fact.
+        // posture permits read receipts. With receipts off or a blocked peer,
+        // each read is recorded as handled instead, so turning receipts on
+        // later, leaving Stealth Mode or an unblock never sends a READ for it
+        // after the fact.
         guard context.isAppActive else { return }
-        let sendsReadReceipts = context.sendReadReceiptsEnabled
 
         // No Nostr-key gate here: the router picks whatever transport can
         // reach the peer (mesh included), so read receipts must flow for

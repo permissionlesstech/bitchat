@@ -11,7 +11,7 @@ final class GroupKeyDelivery {
     enum Change {
         case roles
         case invite(GroupMember, meshPeerID: PeerID?)
-        case remove(GroupMember)
+        case remove(GroupMember, verifiedNostrPubkeyHex: String? = nil)
     }
 
     private struct GroupRecipient: Hashable {
@@ -124,8 +124,8 @@ final class GroupKeyDelivery {
             }
             context.groupStore.clearPendingKeyDeliveries(groupID: group.groupID, memberFingerprints: confirmedMeshFingerprints)
         }
-        if case .remove(let removed) = change {
-            notifyRemovedMember(removed, rotated: group)
+        if case let .remove(removed, verifiedNostrPubkeyHex) = change {
+            notifyRemovedMember(removed, rotated: group, verifiedNostrPubkeyHex: verifiedNostrPubkeyHex)
         }
         return true
     }
@@ -175,7 +175,7 @@ final class GroupKeyDelivery {
                     continue
                 }
                 let recipient = GroupRecipient(groupID: group.groupID, fingerprint: memberFP)
-                guard let destination = stateDestination(for: member) else { continue }
+                guard let destination = stateDestination(for: member, in: group) else { continue }
                 let version = GroupKeyVersion(epoch: group.epoch, key: key, kind: delivery.kind, destination: destination)
                 guard canSendState(to: recipient, version: version) else { continue }
                 if signedPayload == nil {
@@ -296,7 +296,7 @@ private extension GroupKeyDelivery {
             }
         }
         if context.isNostrDMRelayConnected(), let key = store.key(forGroupID: group.groupID),
-           let destination = stateDestination(for: member) {
+           let destination = stateDestination(for: member, in: group) {
             let recipient = GroupRecipient(groupID: group.groupID, fingerprint: member.fingerprint)
             let version = GroupKeyVersion(epoch: group.epoch, key: key, kind: pending.kind, destination: destination)
             if canSendState(to: recipient, version: version) {
@@ -306,9 +306,10 @@ private extension GroupKeyDelivery {
         return deliveredOverAuthenticatedMesh
     }
 
-    func stateDestination(for member: GroupMember) -> String? {
+    func stateDestination(for member: GroupMember, in group: BitchatGroup) -> String? {
         guard let context else { return nil }
-        return context.resolvedNostrPubkeyHex(for: member) ?? context.nostrReachablePeerID(forFingerprint: member.fingerprint)?.id
+        return context.keyDeliveryNostrPubkeyHex(for: member, inGroup: group.groupID)
+            ?? context.nostrReachablePeerID(forFingerprint: member.fingerprint)?.id
     }
 
     private func canSendState(to recipient: GroupRecipient, version: GroupKeyVersion) -> Bool {
@@ -343,7 +344,11 @@ private extension GroupKeyDelivery {
         guard let context else { return }
         inFlightKeyVersions[recipient] = version
         let generation = relayGeneration
-        context.sendGroupStateViaNostrConfirmed(payload, kind: version.kind, to: member) { [weak self] accepted in
+        // The state carries the group key, so the roster's Nostr key for the
+        // member is replaced with the one that is known to be theirs.
+        var provenMember = member
+        provenMember.nostrPubkeyHex = context.keyDeliveryNostrPubkeyHex(for: member, inGroup: recipient.groupID)
+        context.sendGroupStateViaNostrConfirmed(payload, kind: version.kind, to: provenMember) { [weak self] accepted in
             guard let self, let context = self.context, self.relayGeneration == generation, self.inFlightKeyVersions[recipient] == version else { return }
             self.inFlightKeyVersions.removeValue(forKey: recipient)
             let store = context.groupStore
@@ -351,7 +356,7 @@ private extension GroupKeyDelivery {
                   pending.kind == version.kind, pending.epoch <= version.epoch,
                   let current = store.group(withID: recipient.groupID), current.epoch == version.epoch,
                   let currentMember = current.members.first(where: { $0.fingerprint == recipient.fingerprint }),
-                  self.stateDestination(for: currentMember) == version.destination,
+                  self.stateDestination(for: currentMember, in: current) == version.destination,
                   store.key(forGroupID: recipient.groupID) == version.key else {
                 self.keyRetries.removeValue(forKey: recipient)
                 return
@@ -373,21 +378,20 @@ private extension GroupKeyDelivery {
         }
     }
 
-    func notifyRemovedMember(_ removed: GroupMember, rotated: BitchatGroup) {
+    func notifyRemovedMember(
+        _ removed: GroupMember,
+        rotated: BitchatGroup,
+        verifiedNostrPubkeyHex: String? = nil
+    ) {
         guard let context else { return }
-        var throwawayKey = Data(count: BitchatGroup.keyLength)
-        let randomStatus = throwawayKey.withUnsafeMutableBytes { buf -> OSStatus in
-            guard let base = buf.baseAddress else { return errSecParam }
-            return SecRandomCopyBytes(kSecRandomDefault, BitchatGroup.keyLength, base)
-        }
-        guard randomStatus == errSecSuccess else { return }
-        guard let payload = signedStatePayload(for: rotated, key: throwawayKey) else { return }
+        guard let payload = signedStatePayload(for: rotated, key: GroupStatePayload.removalNoticeKey) else { return }
         if let peerID = context.connectedPeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdatePayload(payload, to: peerID)
         }
         if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
-        } else if let pubkeyHex = context.resolvedNostrPubkeyHex(for: removed) {
+        } else if let pubkeyHex = verifiedNostrPubkeyHex
+                    ?? context.keyDeliveryNostrPubkeyHex(for: removed, inGroup: rotated.groupID) {
             context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
         }
     }

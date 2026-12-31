@@ -529,15 +529,18 @@ final class CourierStore: @unchecked Sendable {
 
     // MARK: - Maintenance
 
-    /// Panic wipe: drop all carried mail from memory and disk.
-    func wipe() {
+    /// Panic wipe: drop all carried mail from memory and disk, returning `true`
+    /// only when the persisted file is confirmed absent.
+    @discardableResult
+    func wipe() -> Bool {
         queue.sync {
             envelopes.removeAll()
             bridgedExternalRadioCiphertexts.removeAll()
             inFlightExternalRadioTokens.removeAll()
             diskLoadDeferred = false
-            fileStore.removeIgnoringErrors()
+            let removed = fileStore.removeVerifyingAbsence()
             publishCountLocked()
+            return removed
         }
     }
 

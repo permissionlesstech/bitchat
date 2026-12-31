@@ -196,6 +196,59 @@ final class GeohashPresenceServiceTests: XCTestCase {
         XCTAssertFalse(sent)
     }
 
+    func test_launchInStealthMode_sendsNothingAndResumesInEverydayMode() async {
+        let scheduler = MockGeohashPresenceScheduler()
+        var isStealth = true
+        var delaysStarted = 0
+        var sendCount = 0
+        let service = makeService(
+            scheduler: scheduler,
+            isStealthMode: { isStealth },
+            relaySender: { _, _ in sendCount += 1 },
+            sleeper: { _ in delaysStarted += 1 }
+        )
+
+        service.start()
+        service.performHeartbeat()
+        let scheduledInStealth = await TestHelpers.waitUntil(
+            { delaysStarted > 0 || sendCount > 0 },
+            timeout: TestConstants.negativeWaitWindow
+        )
+        XCTAssertFalse(scheduledInStealth)
+
+        isStealth = false
+        service.performHeartbeat()
+        let resumed = await TestHelpers.waitUntil { sendCount == 1 }
+        XCTAssertTrue(resumed)
+        // The loop kept rescheduling in Stealth, so nothing has to restart it.
+        XCTAssertEqual(scheduler.intervals, [40, 40, 40])
+    }
+
+    func test_switchToStealthModeDuringDecorrelationDelay_dropsThePendingBroadcast() async {
+        var isStealth = false
+        var sleeperContinuation: CheckedContinuation<Void, Never>?
+        var sendCount = 0
+        let service = makeService(
+            scheduler: MockGeohashPresenceScheduler(),
+            isStealthMode: { isStealth },
+            relaySender: { _, _ in sendCount += 1 },
+            sleeper: { _ in
+                await withCheckedContinuation { sleeperContinuation = $0 }
+            }
+        )
+
+        service.start()
+        service.performHeartbeat()
+        let delayStarted = await TestHelpers.waitUntil { sleeperContinuation != nil }
+        XCTAssertTrue(delayStarted)
+
+        isStealth = true
+        sleeperContinuation?.resume()
+        let sent = await TestHelpers.waitUntil({ sendCount > 0 }, timeout: TestConstants.negativeWaitWindow)
+
+        XCTAssertFalse(sent)
+    }
+
     func test_backgroundingDuringDecorrelationDelay_dropsThePendingBroadcast() async throws {
         let identity = try NostrIdentity.generate()
         var isForeground = true
@@ -319,6 +372,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
             GeohashChannel(level: .city, geohash: "9q8yy")
         ],
         isLocationAuthorized: @escaping () -> Bool = { true },
+        isStealthMode: @escaping () -> Bool = { false },
         torIsReady: @escaping () -> Bool = { true },
         torIsForeground: @escaping () -> Bool = { true },
         deriveIdentity: @escaping (String) throws -> NostrIdentity = { _ in try NostrIdentity.generate() },
@@ -335,6 +389,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
         return GeohashPresenceService(
             availableChannelsProvider: { availableChannels },
             isLocationAuthorized: isLocationAuthorized,
+            isStealthMode: isStealthMode,
             locationChanges: locationSubject.eraseToAnyPublisher(),
             torReadyPublisher: torReadySubject.eraseToAnyPublisher(),
             torIsReady: torIsReady,

@@ -85,12 +85,17 @@ extension BLELinkLayer: CBCentralManagerDelegate {
                 )
                 linkStateStore.setPeripheralState(restoredState, for: identifier)
             case .disconnected, .disconnecting:
+                // Skip dead handles restored from an earlier session so they
+                // neither occupy slots nor pollute recentPeripheralCache.
                 continue
             @unknown default:
                 continue
             }
         }
 
+        // Via the sampler (not a direct capture): it refreshes the cached
+        // background budget on main first, so the restore log shows the real
+        // wake window instead of the init sentinel.
         delegate?.linkLayerDidRequestBluetoothStatusLog(context: "central-restore")
 
         if central.state == .poweredOn {
@@ -144,6 +149,8 @@ extension BLELinkLayer: CBCentralManagerDelegate {
                     return
                 }
                 #if os(iOS)
+                // Wake on OS-level BLE connection events for peers exposing the
+                // BitChat service UUID even while backgrounded/suspended.
                 central.registerForConnectionEvents(options: [.serviceUUIDs: [BLEService.serviceUUID]])
                 #endif
 
@@ -151,10 +158,17 @@ extension BLELinkLayer: CBCentralManagerDelegate {
                 self.radio.pruneExpiredPendingConnects()
                 #if os(iOS)
                 if self.isAppActive {
+                    // `appDidBecomeActive` may have arrived before `.poweredOn`;
+                    // clear any restored background pending connects now that
+                    // CoreBluetooth accepts cancel commands.
                     self.radio.cancelStalePendingConnectsSynchronously()
                 }
                 #endif
 
+                // Links restored as connected have no characteristic in the new
+                // process; without rediscovery they sit connected-but-unusable
+                // until the peer disconnects. Runs here (not willRestoreState)
+                // because commands issued before poweredOn are dropped.
                 for state in self.linkStateStore.peripheralStates where state.isConnected
                     && state.characteristic == nil
                     && state.peripheral.state == .connected {
@@ -164,6 +178,8 @@ extension BLELinkLayer: CBCentralManagerDelegate {
 
                 self.adoptOSConnectedPeripherals(using: central)
 
+                // Start (or restart after state restoration) scanning. Restarting
+                // after restore flushes any stale CoreBluetooth duplicate filter.
                 if self.centralRestoredFromState {
                     self.centralRestoredFromState = false
                     self.radio.restartScanning()
@@ -173,6 +189,9 @@ extension BLELinkLayer: CBCentralManagerDelegate {
             }
 
         case .poweredOff:
+            // CoreBluetooth has already transitioned out of poweredOn. Do
+            // not issue stop/cancel commands now; they are rejected as API
+            // misuse. Retire our link state locally instead.
             SecureLogger.info("📴 Bluetooth powered off - cleaning up central state", category: .ble)
             radio.cancelFragmentScanPauses()
             let peripheralIDs = linkStateStore.peripheralStates.map { $0.peripheral.identifier.uuidString }
@@ -194,6 +213,10 @@ extension BLELinkLayer: CBCentralManagerDelegate {
             SecureLogger.error("❌ Bluetooth LE not supported on this device", category: .ble)
 
         case .resetting:
+            // Bluetooth stack is resetting - CoreBluetooth invalidates all
+            // existing peripheral handles and drops active connections without
+            // necessarily delivering didDisconnectPeripheral. Retire link state
+            // locally just like `.poweredOff` so reconnects rebuild cleanly.
             SecureLogger.info("🔄 Bluetooth stack resetting - cleaning up central state", category: .ble)
             radio.cancelFragmentScanPauses()
             let peripheralIDs = linkStateStore.peripheralStates.map { $0.peripheral.identifier.uuidString }
@@ -295,14 +318,22 @@ extension BLELinkLayer: CBCentralManagerDelegate {
             radio.recordDisconnectError(peripheralID: peripheralID, at: Date())
         }
 
+        // Only retain confirmed BitChat peers for wake-on-proximity pending
+        // connects; non-BitChat overflow collisions must never re-enter cache.
         if radio.isVerifiedBitChatPeripheral(peripheralID) {
             radio.recordRecentPeripheral(peripheral, peripheralID: peripheralID, at: Date())
         }
 
+        // Physical teardown now; identity retirement and peer-disconnect
+        // bookkeeping ride the link-event port. The scan restart and
+        // connect-slot refill below run on the next bleQueue turn, without an
+        // asyncAfter delay: iOS could suspend the app during that gap.
         serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         discardPeripheralLinkPhysical(peripheralID)
         emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: true))
 
+        // Immediately relax RSSI threshold when link count drops so rediscovery
+        // doesn't wait for a suspended 5s maintenance timer.
         let remainingDirectLinks = linkStateStore.connectedPeripheralCount + linkStateStore.subscribedCentralCount
         let connectedPeers = delegate?.linkLayerPeerSummary().connected ?? 0
         radio.updateRSSIThreshold(connectedCount: min(connectedPeers, remainingDirectLinks))
@@ -314,11 +345,17 @@ extension BLELinkLayer: CBCentralManagerDelegate {
         // `connect:`.
         bleQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
+            // Stop and start the scan in one turn (no stopScan -> asyncAfter
+            // gap) so the duplicate-suppression filter resets without risking
+            // suspension while isScanning == false.
             if self.centralManager?.state == .poweredOn {
                 self.radio.restartScanning()
             }
 
             #if os(iOS)
+            // Link lost while backgrounded (peer walked away): re-arm a single
+            // preemptible pending connect before iOS suspends this wake window,
+            // preserving the live-discovery slot reserve.
             if !self.isAppActive {
                 self.radio.armPendingBackgroundConnectImmediately(for: peripheral)
             }
@@ -392,11 +429,14 @@ extension BLELinkLayer: CBPeripheralDelegate {
         }
 
         guard let service = services.first(where: { $0.uuid == BLEService.serviceUUID }) else {
+            // Not a BitChat peer (e.g. Apple overflow-area bitmask hash
+            // collision) — suppress briefly and never arm pending connects.
             radio.markNonBitChatPeripheral(peripheralID: peripheralID)
             scheduleCancelPeripheralConnectionIfPoweredOn(peripheral)
             return
         }
 
+        // Confirmed BitChat peer — eligible for wake-on-proximity cache.
         radio.markVerifiedBitChatPeripheral(peripheral)
         peripheral.discoverCharacteristics([BLEService.characteristicUUID], for: service)
     }
@@ -428,6 +468,10 @@ extension BLELinkLayer: CBPeripheralDelegate {
             peripheral.setNotifyValue(true, for: characteristic)
             SecureLogger.debug("🔔 Subscribed to notifications from \(peripheral.name ?? "Unknown")", category: .ble)
 
+            // Wait for `didUpdateNotificationStateFor` to confirm CCCD
+            // notifications are active before sending our forced announce so
+            // `BLEAnnounceThrottle` doesn't swallow the post-CCCD announce.
+            // Fall back after a short delay if the callback is slow or skipped.
             bleQueue.asyncAfter(deadline: .now() + TransportConfig.blePostSubscribeFallbackAnnounceDelaySeconds) { [weak self] in
                 guard let self,
                       !self.isPanicSuspended,
@@ -489,6 +533,11 @@ extension BLELinkLayer: CBPeripheralDelegate {
             SecureLogger.error("❌ Invalid BLE frame length; reset notification stream", category: .ble)
         }
 
+        // Attribution — spoof rejection, announce binding, ingress
+        // recording — is engine work (the engine owns the bindings). Frames
+        // must hop up in decode order: the engine's serial slot ordering is
+        // the same-batch spoof protection, because an announce that binds this
+        // link is attributed before every frame that rode behind it.
         for frame in result.frames {
             guard let packet = BinaryProtocol.decode(frame) else {
                 let prefix = frame.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")

@@ -1867,9 +1867,123 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
-    @Test("Inbound account DMs send DELIVERED and live READ ACKs on connected .nostrDM pool without opening duplicate pools")
+    @Test("Account DELIVERED and READ ACKs leave on the gift-wrap pool, never on the socket that reads the inbox")
     @MainActor
-    func inboundAccountDMsTransmitAcksOverConnectedDMPoolWithoutOpeningDuplicatePool() async throws {
+    func accountAcksLeaveOnTheGiftWrapPoolAndNeverOnTheInboxSocket() async throws {
+        let fixture = try await makeAccountAckFixture()
+        let wrapContext = TorURLSession.IsolationContext.nostrDM.giftWrapSend
+
+        fixture.transport.sendDeliveryAckGeohash(
+            for: "acct-msg-live-1",
+            toRecipientHex: fixture.peerIdentity.publicKeyHex,
+            from: fixture.accountIdentity
+        )
+        fixture.transport.sendReadReceiptGeohash(
+            "acct-msg-live-1",
+            toRecipientHex: fixture.peerIdentity.publicKeyHex,
+            from: fixture.accountIdentity
+        )
+
+        // The gift-wrap pool has not finished its handshake (a slow relay):
+        // both acks wait for it. Neither falls back to the connected socket
+        // that named the account key in the inbox subscription.
+        let acksWaiting = await TestHelpers.waitUntil(
+            { fixture.relayManager.confirmedSends.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(acksWaiting)
+        let dmConn = try #require(fixture.registry.connection(context: .nostrDM, url: fixture.relay))
+        let wrapConn = try #require(fixture.registry.connection(context: wrapContext, url: fixture.relay))
+        #expect(dmConn.sentSubscriptionIDs() == ["chat-messages"])
+        #expect(dmConn.sentEventIDs().isEmpty)
+        #expect(wrapConn.sentEventIDs().isEmpty)
+
+        fixture.registry.completeHandshakes(context: wrapContext)
+        let acksSent = await TestHelpers.waitUntil(
+            { wrapConn.sentEventIDs().count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(acksSent, "DELIVERED and live READ ACKs must transmit once the gift-wrap socket is connected")
+        #expect(dmConn.sentEventIDs().isEmpty)
+        #expect(wrapConn.sentSubscriptionIDs().isEmpty)
+        #expect(fixture.relayManager.debugPendingMessageQueueCount == 0)
+        for relay in NostrRelayManager.builtInRelays {
+            #expect(fixture.relayManager.debugActivePoolContexts(for: relay) == [.nostrDM, wrapContext])
+        }
+        #expect(fixture.registry.requestedContexts == [.nostrDM, wrapContext])
+
+        let decodedTypes = try wrapConn.sentEvents().map { event -> (NoisePayloadType, String) in
+            let decoded = try decodeEmbeddedPayload(from: event, recipient: fixture.peerIdentity)
+            let mid = try #require(String(data: decoded.payload.data, encoding: .utf8))
+            #expect(decoded.packet.recipientID == nil)
+            #expect(decoded.packet.senderID != fixture.meshPeerID.routingData)
+            return (decoded.payload.type, mid)
+        }
+        #expect(decodedTypes.count == 2)
+        #expect(decodedTypes.contains { $0.0 == .delivered && $0.1 == "acct-msg-live-1" })
+        #expect(decodedTypes.contains { $0.0 == .readReceipt && $0.1 == "acct-msg-live-1" })
+        withExtendedLifetime(fixture.transport) {}
+    }
+
+    @Test("ACKs still waiting for the gift-wrap pool when the relays disconnect fail visibly and stay off the inbox socket")
+    @MainActor
+    func accountAcksFailVisiblyWhenRelaysDisconnectBeforeTheGiftWrapPoolOpens() async throws {
+        let fixture = try await makeAccountAckFixture()
+        let failedDeliveryAcks = OSAllocatedUnfairLock(initialState: [String]())
+        let completedReads = OSAllocatedUnfairLock(initialState: [Bool]())
+        fixture.transport.onDeliveryAckSendFailed = { failure in
+            if case .geohash(let messageID, _, _) = failure {
+                failedDeliveryAcks.withLock { $0.append(messageID) }
+            }
+        }
+        fixture.transport.onReadReceiptCompleted = { _, _, accepted, _ in
+            completedReads.withLock { $0.append(accepted) }
+        }
+
+        fixture.transport.sendDeliveryAckGeohash(
+            for: "acct-msg-wake-1",
+            toRecipientHex: fixture.peerIdentity.publicKeyHex,
+            from: fixture.accountIdentity
+        )
+        fixture.transport.sendReadReceiptGeohash(
+            "acct-msg-wake-1",
+            toRecipientHex: fixture.peerIdentity.publicKeyHex,
+            from: fixture.accountIdentity
+        )
+        let acksWaiting = await TestHelpers.waitUntil(
+            { fixture.relayManager.confirmedSends.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(acksWaiting)
+
+        // A short background wake ends before the gift-wrap pool opened.
+        fixture.relayManager.disconnect()
+
+        let reported = await TestHelpers.waitUntil(
+            { failedDeliveryAcks.withLock { $0 == ["acct-msg-wake-1"] } && completedReads.withLock { $0 == [false] } },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(reported, "the DELIVERED failure and the unsent READ must reach their retry paths")
+        let dmConn = try #require(fixture.registry.connection(context: .nostrDM, url: fixture.relay))
+        #expect(dmConn.sentEventIDs().isEmpty)
+        withExtendedLifetime(fixture.transport) {}
+    }
+
+    private struct AccountAckFixture {
+        let registry: AccountDMRelaySessionRegistry
+        let relayManager: NostrRelayManager
+        let transport: NostrTransport
+        let accountIdentity: NostrIdentity
+        let peerIdentity: NostrIdentity
+        let meshPeerID: PeerID
+        let relay: String
+    }
+
+    /// A transport wired to a relay manager whose standing `.nostrDM` pool is
+    /// connected and carries the account's inbox subscription. Every other
+    /// pool stalls its handshake until the test completes it.
+    @MainActor
+    private func makeAccountAckFixture() async throws -> AccountAckFixture {
         let keychain = MockKeychain()
         let idBridge = NostrIdentityBridge(keychain: keychain)
         let accountIdentity = try NostrIdentity.generate()
@@ -1890,8 +2004,10 @@ struct NostrTransportTests {
                 torIsForeground: { true },
                 awaitTorReady: { $0(true) },
                 makeSession: { registry.session(for: .nostrDM) },
+                // Only the timer between two waiting ACKs fires: an ACK waits
+                // until the test opens its pool or disconnects the relays.
                 scheduleAfter: { delay, action in
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                    if delay == TransportConfig.nostrReadAckInterval { action() }
                 },
                 now: { Date() },
                 jitterUnit: { 0.5 },
@@ -1902,16 +2018,22 @@ struct NostrTransportTests {
                 }
             )
         )
+        // A stalled handshake stays stalled until the test completes it.
+        relayManager.connectPingTimeoutSeconds = 0
 
-        // Pre-connect the standing .nostrDM pool (the only pool live during a silent push wake).
-        // Non-.nostrDM sessions intentionally stall their handshake ping so any duplicate .nostrGeo("dm-...")
-        // socket cannot finish connecting before disconnect(), reproducing the 6s silent push drop.
         relayManager.connect()
+        relayManager.subscribe(
+            filter: .giftWrapsFor(pubkey: accountIdentity.publicKeyHex),
+            id: "chat-messages",
+            isolationContext: .nostrDM,
+            handler: { _ in }
+        )
+        let relay = try #require(NostrRelayManager.builtInRelays.first)
         let standingConnected = await TestHelpers.waitUntil(
             {
                 relayManager.isDMRelayConnected
                     && NostrRelayManager.builtInRelays.allSatisfy {
-                        registry.connection(context: .nostrDM, url: $0) != nil
+                        registry.connection(context: .nostrDM, url: $0)?.sentSubscriptionIDs() == ["chat-messages"]
                     }
             },
             timeout: TestConstants.settleTimeout
@@ -1944,46 +2066,15 @@ struct NostrTransportTests {
             )
         )
         transport.senderPeerID = meshPeerID
-
-        transport.sendDeliveryAckGeohash(
-            for: "acct-msg-live-1",
-            toRecipientHex: peerIdentity.publicKeyHex,
-            from: accountIdentity
+        return AccountAckFixture(
+            registry: registry,
+            relayManager: relayManager,
+            transport: transport,
+            accountIdentity: accountIdentity,
+            peerIdentity: peerIdentity,
+            meshPeerID: meshPeerID,
+            relay: relay
         )
-        transport.sendReadReceiptGeohash(
-            "acct-msg-live-1",
-            toRecipientHex: peerIdentity.publicKeyHex,
-            from: accountIdentity
-        )
-
-        let expectedRelay = try #require(NostrRelayManager.builtInRelays.first)
-        let dmConn = try #require(registry.connection(context: .nostrDM, url: expectedRelay))
-
-        let acksSent = await TestHelpers.waitUntil(
-            { dmConn.sentEventIDs().count == 2 },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(acksSent, "DELIVERED and live READ ACKs must transmit immediately over the connected .nostrDM socket")
-        #expect(relayManager.debugPendingMessageQueueCount == 0)
-        for relay in NostrRelayManager.builtInRelays {
-            #expect(relayManager.debugActivePoolContexts(for: relay) == [.nostrDM])
-        }
-        #expect(registry.requestedContexts == [.nostrDM])
-
-        // Simulate silent push wake teardown after 6s: ACKs already left on .nostrDM.
-        relayManager.disconnect()
-
-        let decodedTypes = try dmConn.sentEvents().map { event -> (NoisePayloadType, String) in
-            let decoded = try decodeEmbeddedPayload(from: event, recipient: peerIdentity)
-            let mid = try #require(String(data: decoded.payload.data, encoding: .utf8))
-            #expect(decoded.packet.recipientID == nil)
-            #expect(decoded.packet.senderID != meshPeerID.routingData)
-            return (decoded.payload.type, mid)
-        }
-        #expect(decodedTypes.count == 2)
-        #expect(decodedTypes.contains { $0.0 == .delivered && $0.1 == "acct-msg-live-1" })
-        #expect(decodedTypes.contains { $0.0 == .readReceipt && $0.1 == "acct-msg-live-1" })
-        withExtendedLifetime(transport) {}
     }
 
     @Test("sendPrivateMessageConfirmed invokes completion(false, nil) when transport deallocates before execution")
@@ -2290,6 +2381,12 @@ private final class AccountDMRelaySessionRegistry: @unchecked Sendable {
             sessions[context]?.latestConnection(for: url)
         }
     }
+
+    /// Lets every connection of `context` finish its stalled handshake.
+    func completeHandshakes(context: TorURLSession.IsolationContext) {
+        let stalled = lock.withLock { sessions[context]?.allConnections() ?? [] }
+        stalled.forEach { $0.completeHandshake() }
+    }
 }
 
 private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unchecked Sendable {
@@ -2312,12 +2409,17 @@ private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unche
     func latestConnection(for url: String) -> AccountDMRelayMockConnection? {
         lock.withLock { connectionsByURL[url]?.last }
     }
+
+    func allConnections() -> [AccountDMRelayMockConnection] {
+        lock.withLock { connectionsByURL.values.flatMap { $0 } }
+    }
 }
 
 private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let completePingImmediately: Bool
     private var sentStrings: [String] = []
+    private var stalledPong: (@Sendable (Error?) -> Void)?
 
     init(completePingImmediately: Bool) {
         self.completePingImmediately = completePingImmediately
@@ -2344,7 +2446,18 @@ private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, 
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
         if completePingImmediately {
             pongReceiveHandler(nil)
+        } else {
+            lock.withLock { stalledPong = pongReceiveHandler }
         }
+    }
+
+    /// Answers the opening ping that a stalled connection held back.
+    func completeHandshake() {
+        let pong = lock.withLock { () -> (@Sendable (Error?) -> Void)? in
+            defer { stalledPong = nil }
+            return stalledPong
+        }
+        pong?(nil)
     }
 
     func sentEvents() -> [NostrEvent] {
@@ -2359,6 +2472,19 @@ private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, 
                 return nil
             }
             return event
+        }
+    }
+
+    func sentSubscriptionIDs() -> [String] {
+        let snapshot = lock.withLock { sentStrings }
+        return snapshot.compactMap { raw -> String? in
+            guard let data = raw.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  (arr[0] as? String) == "REQ" else {
+                return nil
+            }
+            return arr[1] as? String
         }
     }
 
