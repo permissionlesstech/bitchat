@@ -16,6 +16,8 @@ Install from the App Store, or build from source you have verified. A compiled b
 
 This matters more than it usually would: this repository has been the target of takedown demands, and when a repository or releases page disappears, mirrors appear that nobody can check.
 
+**Before downgrading on iOS or macOS**, wait for delivery or read receipts for pending private messages. If you are offline, postpone the downgrade. Versions before 2.2.2 can overwrite the [paged outbox](docs/ARCHITECTURE_V2.md#retrying-a-private-message) and permanently lose queued messages. A “sent” status alone does not confirm delivery.
+
 ## License
 
 This project is released into the public domain. See the [LICENSE](LICENSE) file for details.

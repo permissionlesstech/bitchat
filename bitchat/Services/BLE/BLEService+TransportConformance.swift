@@ -181,13 +181,24 @@ extension BLEService {
 
     // MARK: PendingPrivateMessageTransport
 
+    func privateMessageSessionGeneration(for peerID: PeerID) -> UUID? {
+        engine.noiseService.sessionGeneration(for: peerID.toShort())
+    }
+
     func sendPrivateMessage(
         _ content: String,
         to peerID: PeerID,
         messageID: String,
-        expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime)
+        expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime),
+        handoff: PrivateMessageHandoff? = nil
     ) {
-        engine.sendPrivateMessage(content, to: peerID, messageID: messageID, expiresAt: expiresAt)
+        engine.sendPrivateMessage(
+            content,
+            to: peerID,
+            messageID: messageID,
+            expiresAt: expiresAt,
+            handoff: handoff
+        )
     }
 
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID) {

@@ -239,6 +239,36 @@ struct MessageOutboxPageTests {
         #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
 
+    @Test
+    func sparseQueueCrossingTwelveMessagesDoesNotRewriteEveryPeer() {
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let keychain = MockKeychain()
+        var writes: [URL] = []
+        let store = MessageOutboxStore(keychain: keychain, fileURL: file, writeData: { data, url, options in
+            writes.append(url)
+            try data.write(to: url, options: options)
+        })
+        let peers = (1...25).map { PeerID(str: String(format: "%016x", $0)) }
+        for count in [12, 13, 12, 13, 24] {
+            let snapshot = Dictionary(uniqueKeysWithValues: peers.prefix(count).map { ($0, messages(1)) })
+            writes.removeAll()
+            store.save(snapshot)
+            #expect(writes.count == 1)
+            #expect(writes.first == file)
+            #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load() == snapshot)
+        }
+
+        // Once paged, a receipt at the upper boundary must not flip the layout back.
+        for count in [25, 24, 13, 12] {
+            let snapshot = Dictionary(uniqueKeysWithValues: peers.prefix(count).map { ($0, messages(1)) })
+            let reopened = MessageOutboxStore(keychain: keychain, fileURL: file)
+            _ = reopened.load()
+            reopened.save(snapshot)
+            #expect(FileManager.default.fileExists(atPath: directory.path) == (count > 12))
+            #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load() == snapshot)
+        }
+    }
+
     @Test @MainActor
     func offlineBacklogReusesUnchangedPages() {
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }

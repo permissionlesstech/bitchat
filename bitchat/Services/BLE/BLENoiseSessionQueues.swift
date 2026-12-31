@@ -5,6 +5,7 @@ struct BLEPendingPrivateMessage: Equatable {
     let content: String
     let messageID: String
     let expiresAt: Date
+    var handoff: PrivateMessageHandoff?
 }
 
 struct BLEPendingTypedPayload: Equatable {
@@ -19,7 +20,13 @@ struct BLENoiseSessionQueues {
     /// that never finishes a handshake cannot grow RAM without bound.
     static let maxTypedPayloadsPerPeer = 128
 
+    struct RateLimitedDrain {
+        let generation: UUID
+        var retryEvicted: (@MainActor @Sendable () -> Void)?
+    }
+
     private var privateMessagesByPeerID: [PeerID: [BLEPendingPrivateMessage]] = [:]
+    var rateLimitedDrains: [PeerID: RateLimitedDrain] = [:]
     private var typedPayloadsByPeerID: [PeerID: [BLEPendingTypedPayload]] = [:]
 
     var isEmpty: Bool {
@@ -28,6 +35,7 @@ struct BLENoiseSessionQueues {
 
     mutating func removeAll() {
         privateMessagesByPeerID.removeAll()
+        rateLimitedDrains.removeAll()
         typedPayloadsByPeerID.removeAll()
     }
 
@@ -38,18 +46,36 @@ struct BLENoiseSessionQueues {
         messageID: String,
         for peerID: PeerID,
         expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime),
+        handoff: PrivateMessageHandoff? = nil,
         now: Date = Date()
     ) {
         guard expiresAt >= now else { return }
+        // Even a live secure send can park here until the next rate window.
+        handoff?.markQueued()
         let peer = peerID.toShort()
         var messages = privateMessagesByPeerID[peer] ?? []
         messages.removeAll { $0.expiresAt < now }
-        guard !messages.contains(where: { $0.messageID == messageID }) else { return }
-        messages.append(BLEPendingPrivateMessage(content: content, messageID: messageID, expiresAt: expiresAt))
+        if let index = messages.firstIndex(where: { $0.messageID == messageID }) {
+            // A repeated flush replaces the router's handle, keeping FIFO and expiry.
+            messages[index].handoff = handoff
+            privateMessagesByPeerID[peer] = messages
+            return
+        }
+        messages.append(BLEPendingPrivateMessage(
+            content: content, messageID: messageID, expiresAt: expiresAt, handoff: handoff
+        ))
         if messages.count > PrivateMessageRetention.maxMessagesPerPeer {
-            messages.removeFirst()
+            evict(messages.removeFirst(), for: peer)
         }
         privateMessagesByPeerID[peer] = messages
+    }
+
+    private mutating func evict(_ message: BLEPendingPrivateMessage, for peer: PeerID) {
+        guard let handoff = message.handoff else { return }
+        handoff.markEvicted()
+        // Authentication normally wakes the router. If a burst fills the
+        // queue again afterwards, wake it once when the rate window clears.
+        rateLimitedDrains[peer]?.retryEvicted = handoff.retryEvicted
     }
 
     mutating func removePrivateMessage(_ messageID: String, for peerID: PeerID) {
@@ -81,6 +107,9 @@ struct BLENoiseSessionQueues {
         var seen = Set<String>()
         let retained = (messages + newer).filter { $0.expiresAt >= now && seen.insert($0.messageID).inserted }
         if !retained.isEmpty {
+            for entry in retained.dropLast(PrivateMessageRetention.maxMessagesPerPeer) {
+                evict(entry, for: peer)
+            }
             privateMessagesByPeerID[peer] = Array(retained.suffix(PrivateMessageRetention.maxMessagesPerPeer))
         }
     }

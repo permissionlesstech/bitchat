@@ -16,9 +16,13 @@ struct PrivateDeliveryAttempt {
     /// key can no longer be looked up after a block.
     private(set) var bridgeRecipientKey: Data?
 
-    /// Only a router-owned secure transmission needs another attempt after
-    /// authentication. BLE drains its own pre-handshake queue.
-    var sentOverSecureSession = false
+    /// BLE drains its own queued copies. Only a stale secure send or an
+    /// eviction returns retry ownership to the router on authentication.
+    var meshHandoff: PrivateMessageHandoff?
+    var needsAuthenticationRetry: Bool {
+        guard let meshHandoff else { return false }
+        return meshHandoff.state != .queued
+    }
     var failover: Task<Void, Never>?
     var nostrCourierFallback: Task<Void, Never>?
 
