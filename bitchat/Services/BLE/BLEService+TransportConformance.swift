@@ -158,6 +158,22 @@ extension BLEService: Transport {
         )
     }
 
+    func sendPrivateMessage(
+        _ content: String,
+        to peerID: PeerID,
+        recipientNickname: String,
+        messageID: String,
+        timestamp: Date
+    ) {
+        engine.sendPrivateMessage(
+            content,
+            to: peerID,
+            recipientNickname: recipientNickname,
+            messageID: messageID,
+            timestamp: timestamp
+        )
+    }
+
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
         engine.sendReadReceipt(receipt, to: peerID)
     }
@@ -185,9 +201,16 @@ extension BLEService {
         _ content: String,
         to peerID: PeerID,
         messageID: String,
+        composeTime: Date? = nil,
         expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime)
     ) {
-        engine.sendPrivateMessage(content, to: peerID, messageID: messageID, expiresAt: expiresAt)
+        engine.sendPrivateMessage(
+            content,
+            to: peerID,
+            messageID: messageID,
+            composeTime: composeTime,
+            expiresAt: expiresAt
+        )
     }
 
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID) {

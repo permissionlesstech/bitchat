@@ -387,7 +387,7 @@ extension BLEMeshEngine {
     private func emitAuthenticatedPeerStatePacket(to normalizedPeerID: PeerID) {
         let capabilities = localIdentityState.snapshot().advertisedCapabilities
         let state = AuthenticatedPeerStatePacket(
-            capabilities: capabilities,
+            capabilities: capabilities.union(.privateMessageComposeTime),
             signingPublicKey: noiseService.getSigningPublicKeyData()
         )
         guard let payload = BLENoisePayloadFactory.authenticatedPeerState(state) else {
@@ -612,7 +612,8 @@ extension BLEMeshEngine {
     func makeEncryptedNoisePacket(
         _ typedPayload: Data,
         to peerID: PeerID,
-        requiresAuthenticatedPrivateMediaReceipts: Bool = false
+        requiresAuthenticatedPrivateMediaReceipts: Bool = false,
+        expectedSessionGeneration: UUID? = nil
     ) throws -> BitchatPacket {
         let peerID = peerID.toShort()
         let encrypted: Data
@@ -631,7 +632,7 @@ extension BLEMeshEngine {
                 sessionGeneration: provenGeneration
             )
         } else {
-            encrypted = try noiseService.encrypt(typedPayload, for: peerID)
+            encrypted = try noiseService.encrypt(typedPayload, for: peerID, expectedSessionGeneration: expectedSessionGeneration)
         }
         return BitchatPacket(
             type: MessageType.noiseEncrypted.rawValue,

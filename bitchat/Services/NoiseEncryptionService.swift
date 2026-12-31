@@ -815,7 +815,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
     // MARK: - Encryption/Decryption
     
     /// Encrypt data for a specific peer
-    func encrypt(_ data: Data, for peerID: PeerID) throws -> Data {
+    func encrypt(_ data: Data, for peerID: PeerID, expectedSessionGeneration: UUID? = nil) throws -> Data {
         let normalizedPeerID = peerID.toShort()
         // Validate message size
         guard NoiseSecurityValidator.validateMessageSize(data) else {
@@ -834,6 +834,9 @@ final class NoiseEncryptionService: @unchecked Sendable {
             throw NoiseEncryptionError.handshakeRequired
         }
         
+        if let expectedSessionGeneration {
+            return try sessionManager.encrypt(data, for: normalizedPeerID, expectedSessionGeneration: expectedSessionGeneration)
+        }
         return try sessionManager.encrypt(data, for: normalizedPeerID)
     }
 

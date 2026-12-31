@@ -539,4 +539,21 @@ extension BLEPrivateMediaSessionStore {
         }
         return generation
     }
+
+    /// True iff the exact current Noise generation's authenticated peer state
+    /// (`0x21`) carried `capability`. Unlike `provenGeneration` this reads no
+    /// announce data, starts no probe and registers no waiter: an unproven or
+    /// stale generation simply answers false, and the caller sends legacy bytes.
+    func hasAuthenticatedCapability(
+        _ capability: PeerCapabilities,
+        for peerID: PeerID,
+        currentNoiseGeneration: UUID?
+    ) -> Bool {
+        let inputs = policyInputs(for: peerID)
+        guard let generation = inputs.sessionGeneration,
+              generation == currentNoiseGeneration,
+              let authenticated = inputs.authenticatedState,
+              authenticated.sessionGeneration == generation else { return false }
+        return authenticated.capabilities.contains(capability)
+    }
 }

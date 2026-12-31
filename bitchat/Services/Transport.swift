@@ -140,7 +140,7 @@ enum PrivateMessageRetention {
 /// A transport that keeps a second copy while establishing a session must
 /// honor the original deadline and allow the outbox to retire that copy.
 protocol PendingPrivateMessageTransport: Transport {
-    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, expiresAt: Date)
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, composeTime: Date?, expiresAt: Date)
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID)
 }
 
@@ -213,6 +213,10 @@ protocol Transport: AnyObject {
     func sendMessage(_ content: String, mentions: [String])
     func sendMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date)
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String)
+    /// Same send, plus the time the user composed the message (the router keeps
+    /// it across retries). A transport may put it on the wire only when the peer
+    /// proved it can read it; the default drops it and calls the legacy send.
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String, timestamp: Date)
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool)
     func sendBroadcastAnnounce()
@@ -297,6 +301,10 @@ extension Transport {
 
     func sendMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date) {
         sendMessage(content, mentions: mentions)
+    }
+
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String, timestamp: Date) {
+        sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
     }
 }
 
