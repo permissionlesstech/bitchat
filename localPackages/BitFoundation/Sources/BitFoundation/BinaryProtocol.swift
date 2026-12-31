@@ -209,7 +209,10 @@ public struct BinaryProtocol {
         case .uncompressed:
             break
         case .none:
-            if CompressionUtil.shouldCompress(payload) {
+            // An announce mixes two random keys with a nickname. A repeating nickname still shrinks,
+            // so peers that re-encode with the pre-2.1 rule to verify need the same decision here.
+            let isAnnounce = packet.type == MessageType.announce.rawValue
+            if CompressionUtil.shouldCompress(payload, wholePayloadRule: isAnnounce) {
                 // Only compress when we can represent the original length in the outbound frame
                 // and the compressed ratio stays within the decoder's per-type deflate cap.
                 let maxRepresentable = version == 2 ? Int(UInt32.max) : Int(UInt16.max)
