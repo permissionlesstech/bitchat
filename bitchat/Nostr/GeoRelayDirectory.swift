@@ -333,15 +333,12 @@ final class GeoRelayDirectory {
 
     /// Returns up to `count` relay URLs (wss://) closest to the geohash center.
     func closestRelays(toGeohash geohash: String, count: Int = 5) -> [String] {
-        // `decodeCenter` skips bytes it does not recognise and, for an empty
-        // string, returns (0, 0). A channel name that is not a geohash would
-        // otherwise rank relays around the Gulf of Guinea.
-        guard count > 0, Geohash.isValidGeohash(geohash) else { return [] }
-        let key = ClosestRelaysCacheKey(geohash: geohash, count: count)
+        guard count > 0, let normalized = Self.asciiLowercasedGeohash(geohash) else { return [] }
+        let key = ClosestRelaysCacheKey(geohash: normalized, count: count)
         if let cached = closestRelaysCache[key] {
             return cached
         }
-        let center = Geohash.decodeCenter(geohash)
+        guard let center = Geohash.decodeCenterIfValid(normalized) else { return [] }
         let result = closestRelays(toLat: center.lat, lon: center.lon, count: count)
         guard !entries.isEmpty else { return result }
         if closestRelaysCache.count >= 64 {
@@ -349,6 +346,27 @@ final class GeoRelayDirectory {
         }
         closestRelaysCache[key] = result
         return result
+    }
+
+    private static func asciiLowercasedGeohash(_ geohash: String) -> String? {
+        let utf8 = geohash.utf8
+        guard !utf8.isEmpty else { return nil }
+        var hasUppercase = false
+        for byte in utf8 {
+            guard byte < 128 else { return nil }
+            if byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z") {
+                hasUppercase = true
+            }
+        }
+        guard hasUppercase else { return geohash }
+        return String(unsafeUninitializedCapacity: utf8.count) { buffer in
+            var idx = 0
+            for byte in utf8 {
+                buffer[idx] = (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z")) ? (byte + 32) : byte
+                idx += 1
+            }
+            return idx
+        }
     }
 
     /// Returns up to `count` relay URLs (wss://) closest to the given coordinate.

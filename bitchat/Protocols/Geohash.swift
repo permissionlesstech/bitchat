@@ -93,20 +93,36 @@ enum Geohash {
         return ((bounds.latMin + bounds.latMax) * 0.5, (bounds.lonMin + bounds.lonMax) * 0.5)
     }
 
+    /// Decodes a geohash into the center latitude/longitude of its bounding box,
+    /// returning `nil` when empty or containing any non-base32 byte.
+    static func decodeCenterIfValid(_ geohash: String) -> (lat: Double, lon: Double)? {
+        guard let bounds = decodeBoundsIfValid(geohash) else { return nil }
+        return ((bounds.latMin + bounds.latMax) * 0.5, (bounds.lonMin + bounds.lonMax) * 0.5)
+    }
+
     /// Decodes a geohash into its latitude and longitude bounds.
     /// - Parameter geohash: Base32 geohash string.
     /// - Returns: (latMin, latMax, lonMin, lonMax)
     static func decodeBounds(_ geohash: String) -> (latMin: Double, latMax: Double, lonMin: Double, lonMax: Double) {
+        decodeBoundsIfValid(geohash) ?? (-90.0, 90.0, -180.0, 180.0)
+    }
+
+    /// Decodes a geohash into its latitude and longitude bounds, returning `nil`
+    /// when empty or containing any byte outside the ASCII base32 alphabet.
+    static func decodeBoundsIfValid(_ geohash: String) -> (latMin: Double, latMax: Double, lonMin: Double, lonMax: Double)? {
+        let utf8 = geohash.utf8
+        guard !utf8.isEmpty else { return nil }
+
         var latMin = -90.0
         var latMax = 90.0
         var lonMin = -180.0
         var lonMax = 180.0
 
         var isEven = true
-        for byte in geohash.utf8 {
-            guard byte < 128 else { continue }
+        for byte in utf8 {
+            guard byte < 128 else { return nil }
             let cd = Int(base32DecodeTable[Int(byte)])
-            guard cd >= 0 else { continue }
+            guard cd >= 0 else { return nil }
             var mask = 16
             while mask > 0 {
                 if isEven {
@@ -131,22 +147,21 @@ enum Geohash {
         let precision = utf8.count
         guard precision > 0 else { return [] }
 
-        // Fast integer bit-grid path for standard precisions 1...12 (zero FP math).
-        if precision <= 12 {
+        // Exact integer bit-grid path for precisions 1...24 (up to 60 bits per axis in UInt64, zero FP math).
+        if precision <= 24 {
             var lonBits = 0
             var latBits = 0
-            var lonGrid: UInt32 = 0
-            var latGrid: UInt32 = 0
+            var lonGrid: UInt64 = 0
+            var latGrid: UInt64 = 0
             var isEven = true
-            var valid = true
 
             for byte in utf8 {
-                guard byte < 128 else { valid = false; break }
+                guard byte < 128 else { return [] }
                 let cd = Int(base32DecodeTable[Int(byte)])
-                guard cd >= 0 else { valid = false; break }
+                guard cd >= 0 else { return [] }
                 var mask = 16
                 while mask > 0 {
-                    let bit: UInt32 = (cd & mask) != 0 ? 1 : 0
+                    let bit: UInt64 = (cd & mask) != 0 ? 1 : 0
                     if isEven {
                         lonGrid = (lonGrid &<< 1) | bit
                         lonBits &+= 1
@@ -159,33 +174,32 @@ enum Geohash {
                 }
             }
 
-            if valid {
-                let latMax = UInt32(1) &<< UInt32(latBits)
-                let lonMask = (UInt32(1) &<< UInt32(lonBits)) &- 1
-                let deltas: [(dLat: Int32, dLon: Int32)] = [
-                    (1, 0), (1, 1), (0, 1), (-1, 1),
-                    (-1, 0), (-1, -1), (0, -1), (1, -1)
-                ]
-                var result: [String] = []
-                result.reserveCapacity(8)
-                for (dLat, dLon) in deltas {
-                    let nextLatSigned = Int64(latGrid) + Int64(dLat)
-                    if nextLatSigned < 0 || nextLatSigned >= Int64(latMax) {
-                        continue
-                    }
-                    let nextLat = UInt32(nextLatSigned)
-                    let nextLon = UInt32(bitPattern: Int32(bitPattern: lonGrid) &+ dLon) & lonMask
-                    result.append(encodeGrid(latGrid: nextLat, latBits: latBits, lonGrid: nextLon, lonBits: lonBits, precision: precision))
+            let latMax = UInt64(1) &<< UInt64(latBits)
+            let lonMask = (UInt64(1) &<< UInt64(lonBits)) &- 1
+            let deltas: [(dLat: Int64, dLon: Int64)] = [
+                (1, 0), (1, 1), (0, 1), (-1, 1),
+                (-1, 0), (-1, -1), (0, -1), (1, -1)
+            ]
+            var result: [String] = []
+            result.reserveCapacity(8)
+            for (dLat, dLon) in deltas {
+                let nextLatSigned = Int64(bitPattern: latGrid) &+ dLat
+                if nextLatSigned < 0 || UInt64(bitPattern: nextLatSigned) >= latMax {
+                    continue
                 }
-                return result
+                let nextLat = UInt64(bitPattern: nextLatSigned)
+                let nextLon = UInt64(bitPattern: Int64(bitPattern: lonGrid) &+ dLon) & lonMask
+                result.append(encodeGrid(latGrid: nextLat, latBits: latBits, lonGrid: nextLon, lonBits: lonBits, precision: precision))
             }
+            return result
         }
 
-        let bounds = decodeBounds(geohash)
+        guard let bounds = decodeBoundsIfValid(geohash) else { return [] }
         let centerLat = (bounds.latMin + bounds.latMax) * 0.5
         let centerLon = (bounds.lonMin + bounds.lonMax) * 0.5
         let latHeight = bounds.latMax - bounds.latMin
         let lonWidth = bounds.lonMax - bounds.lonMin
+        guard latHeight > 0.0, lonWidth > 0.0 else { return [] }
 
         func wrapLongitude(_ lon: Double) -> Double {
             var wrapped = lon
@@ -211,9 +225,9 @@ enum Geohash {
 
     @inline(__always)
     private static func encodeGrid(
-        latGrid: UInt32,
+        latGrid: UInt64,
         latBits: Int,
-        lonGrid: UInt32,
+        lonGrid: UInt64,
         lonBits: Int,
         precision: Int
     ) -> String {
@@ -226,10 +240,10 @@ enum Geohash {
                 for b in 0..<5 {
                     let bit: Int
                     if isEven {
-                        bit = Int((lonGrid &>> UInt32(lonShift)) & 1)
+                        bit = Int((lonGrid &>> UInt64(lonShift)) & 1)
                         lonShift &-= 1
                     } else {
-                        bit = Int((latGrid &>> UInt32(latShift)) & 1)
+                        bit = Int((latGrid &>> UInt64(latShift)) & 1)
                         latShift &-= 1
                     }
                     ch |= bit &<< (4 &- b)

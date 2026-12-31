@@ -52,4 +52,40 @@ struct LocationChannelsTests {
         #expect(neighbors.isEmpty == false)
         #expect(neighbors.count < 8)
     }
+
+    @Test func geohashNeighborsRejectInvalidBytesAndKeepHighPrecision() {
+        #expect(Geohash.neighbors(of: "") == [])
+        #expect(Geohash.neighbors(of: "!!!") == [])
+        #expect(Geohash.neighbors(of: "u4pr!!") == [])
+        #expect(Geohash.neighbors(of: "u4aru") == [])
+        #expect(Geohash.neighbors(of: "u4pruydqqvj12!") == [])
+
+        let p13 = Geohash.neighbors(of: "u4pruydqqvj12")
+        #expect(p13.count == 8)
+        #expect(p13.allSatisfy { $0.count == 13 })
+
+        let pole22 = String(repeating: "z", count: 22)
+        let pole22Neighbors = Geohash.neighbors(of: pole22)
+        #expect(pole22Neighbors.count == 5)
+        #expect(!pole22Neighbors.contains(pole22))
+    }
+
+    @Test func geohashDecodeBoundsDoesNotTruncateInvalidCharactersToShorterCell() {
+        #expect(Geohash.decodeCenterIfValid("") == nil)
+        #expect(Geohash.decodeCenterIfValid("!!!") == nil)
+        #expect(Geohash.decodeCenterIfValid("u4pr!!") == nil)
+        #expect(Geohash.decodeCenterIfValid("u4aru") == nil)
+
+        let upper = Geohash.decodeCenterIfValid("U4PRU")
+        let lower = Geohash.decodeCenterIfValid("u4pru")
+        #expect(upper?.lat == lower?.lat)
+        #expect(upper?.lon == lower?.lon)
+        #expect(Geohash.decodeCenterIfValid("u4pruydqqvj12") != nil)
+
+        let corrupted = Geohash.decodeBounds("u4pr!!")
+        #expect(corrupted.latMin == -90.0)
+        #expect(corrupted.latMax == 90.0)
+        #expect(corrupted.lonMin == -180.0)
+        #expect(corrupted.lonMax == 180.0)
+    }
 }
