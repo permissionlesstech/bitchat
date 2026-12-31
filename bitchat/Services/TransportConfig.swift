@@ -286,8 +286,9 @@ enum TransportConfig {
     // bootstrap deadline) to attempt before unblocking pending EOSE callers.
     static let nostrTorReadyMaxWaitAttempts: Int = 3
     static let nostrPendingSendQueueCap: Int = 200
-    // Bounded per-event write retries and queue TTL for fire-and-forget sends
-    // whose async WebSocket write fails before delivery.
+    // Bounded per-event write retries for fire-and-forget sends whose async
+    // WebSocket write fails before delivery. The queue TTL is for ephemeral
+    // kinds only.
     static let nostrPendingSendMaxRetries: Int = 3
     static let nostrPendingSendTTLSeconds: TimeInterval = 600.0
     // Sample interval for the send-queue overflow warning (first + every Nth

@@ -354,13 +354,16 @@ extension NostrRelayManager {
         state.completion?(false)
     }
 
-    func isPendingSendExpired(enqueuedAt: Date, now: Date) -> Bool {
-        now.timeIntervalSince(enqueuedAt) >= TransportConfig.nostrPendingSendTTLSeconds
+    /// Only ephemeral kinds (20000-29999 in NIP-01) expire in the queue.
+    /// A stored event, such as a deletion, is still useful when it is sent late.
+    func isPendingSendExpired(_ event: NostrEvent, enqueuedAt: Date, now: Date) -> Bool {
+        (20_000..<30_000).contains(event.kind) &&
+            now.timeIntervalSince(enqueuedAt) >= TransportConfig.nostrPendingSendTTLSeconds
     }
 
-    func removeExpiredPendingSends() {
-        let now = dependencies.now()
-        messageQueue.removeAll { isPendingSendExpired(enqueuedAt: $0.enqueuedAt, now: now) }
+    func removeExpiredPendingSends(now: Date? = nil) {
+        let currentNow = now ?? dependencies.now()
+        messageQueue.removeAll { isPendingSendExpired($0.event, enqueuedAt: $0.enqueuedAt, now: currentNow) }
     }
 
     func sendFireAndForgetToRelay(
@@ -440,7 +443,7 @@ extension NostrRelayManager {
             return
         }
         let now = dependencies.now()
-        guard !isPendingSendExpired(enqueuedAt: entry.enqueuedAt, now: now) else { return }
+        guard !isPendingSendExpired(entry.event, enqueuedAt: entry.enqueuedAt, now: now) else { return }
         if let existingIndex = messageQueue.firstIndex(where: { $0.event.id == entry.event.id }) {
             messageQueue[existingIndex].pendingPools.insert(entry.poolKey)
             let priorRetries = messageQueue[existingIndex].retryCountByPool[entry.poolKey] ?? 0
@@ -484,8 +487,8 @@ extension NostrRelayManager {
     ) {
         let now = dependencies.now()
         let timestamp = enqueuedAt ?? now
-        guard !isPendingSendExpired(enqueuedAt: timestamp, now: now) else { return }
-        removeExpiredPendingSends()
+        guard !isPendingSendExpired(event, enqueuedAt: timestamp, now: now) else { return }
+        removeExpiredPendingSends(now: now)
         messageQueue.append(
             PendingSend(
                 event: event,
@@ -527,7 +530,7 @@ extension NostrRelayManager {
                 if item.requiresLocationAuthorization && !locationAuthorized {
                     continue
                 }
-                if isPendingSendExpired(enqueuedAt: item.enqueuedAt, now: now) {
+                if isPendingSendExpired(item.event, enqueuedAt: item.enqueuedAt, now: now) {
                     continue
                 }
                 if written < limit, item.pendingPools.contains(target) {
@@ -558,7 +561,7 @@ extension NostrRelayManager {
                 if item.requiresLocationAuthorization && !locationAuthorized {
                     continue
                 }
-                if isPendingSendExpired(enqueuedAt: item.enqueuedAt, now: now) {
+                if isPendingSendExpired(item.event, enqueuedAt: item.enqueuedAt, now: now) {
                     continue
                 }
                 for poolKey in item.pendingPools {
