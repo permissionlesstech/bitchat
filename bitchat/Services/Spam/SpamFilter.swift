@@ -63,6 +63,29 @@ final class SpamFilter: @unchecked Sendable {
         var lastActive: UInt64
     }
 
+    private struct TrigramPostings {
+        var sequences: [Int] = []
+        var head: Int = 0
+
+        mutating func append(_ sequence: Int) {
+            sequences.append(sequence)
+        }
+
+        /// Advances past the oldest sequence and returns `true` when empty so
+        /// the caller can drop the key without keeping dead entries.
+        mutating func popFirstAndReportEmpty() -> Bool {
+            head &+= 1
+            if head >= sequences.count {
+                return true
+            }
+            if head >= 16 && head &* 2 >= sequences.count {
+                sequences.removeFirst(head)
+                head = 0
+            }
+            return false
+        }
+    }
+
     private let lock = NSLock()
     private let clock: () -> Date
     private var _enabled = true
@@ -70,19 +93,27 @@ final class SpamFilter: @unchecked Sendable {
     private var senders: [String: SenderState] = [:]
     private var activity: UInt64 = 0
     /// Recent texts from every sender, for the cross-user repeat check.
-    private var recentTexts: [SharedEntry] = []
-    /// Sequence number of `recentTexts[0]`; entries are numbered in arrival order.
+    /// Head-indexed so eviction avoids O(N) `removeFirst()` array shifts.
+    private var recentTexts: [SharedEntry?] = []
+    private var recentTextsHead = 0
+    /// Sequence number of `recentTexts[recentTextsHead]`; entries are numbered in arrival order.
     private var recentTextsStart = 0
     /// Trigram hash to the sequence numbers of the recent texts containing it,
     /// oldest first, so a message only meets the texts it shares trigrams with.
-    private var recentTrigrams: [Int: [Int]] = [:]
-    private var verdicts: [String: SpamVerdict] = [:]
-    private var verdictOrder: [String] = []
-    private var verdictHead = 0
+    private var recentTrigrams: [Int: TrigramPostings] = [:]
+    private var verdictCache: BoundedCache<String, SpamVerdict>?
+    /// Reusable per-check scratch buffers guarded by `lock`.
+    private var sharedTrigramScratch: [Int] = []
+    private var diagonalsScratch: [Int] = []
 
     init(config: SpamFilterConfig = SpamFilterConfig(), clock: @escaping () -> Date = Date.init) {
         self._config = config
         self.clock = clock
+        self.verdictCache = Self.makeVerdictCache(limit: config.maxRememberedVerdicts)
+    }
+
+    private static func makeVerdictCache(limit: Int) -> BoundedCache<String, SpamVerdict>? {
+        limit > 0 ? BoundedCache(capacity: limit) : nil
     }
 
     var enabled: Bool {
@@ -127,6 +158,7 @@ final class SpamFilter: @unchecked Sendable {
         if let peerID = message.senderPeerID, peerID.isGeoChat || peerID.isGeoDM || peerID.isBridge {
             return false
         }
+        guard message.content.utf8.first == 0x5B else { return false }
         let categories: [MimeType.Category] = [.image, .audio, .file]
         return categories.contains { category in
             guard message.content.hasPrefix(category.messagePrefix) else { return false }
@@ -163,7 +195,7 @@ final class SpamFilter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard _enabled else { return .allowed }
-        if let verdict = verdicts[messageID] { return verdict }
+        if let verdict = verdictCache?.value(for: messageID) { return verdict }
 
         let config = _config
         let now = clock().timeIntervalSince1970
@@ -208,7 +240,7 @@ final class SpamFilter: @unchecked Sendable {
 
         senders[senderKey] = state
         evictSendersIfNeeded(limit: config.maxTrackedSenders)
-        remember(verdict, for: messageID, limit: config.maxRememberedVerdicts)
+        verdictCache?.set(messageID, value: verdict, refreshOrder: false)
         return verdict
     }
 
@@ -216,7 +248,7 @@ final class SpamFilter: @unchecked Sendable {
     /// counting it again. Lets mention notifications and haptics, which run
     /// after intake, skip what intake dropped.
     func wasHidden(messageID: String) -> Bool {
-        lock.withLock { _enabled && verdicts[messageID]?.isSpam == true }
+        lock.withLock { _enabled && verdictCache?.value(for: messageID)?.isSpam == true }
     }
 
     /// Forgets all senders, e.g. when the filter is toggled or the app is wiped.
@@ -268,11 +300,12 @@ final class SpamFilter: @unchecked Sendable {
     private func clearLocked() {
         senders.removeAll()
         recentTexts.removeAll()
+        recentTextsHead = 0
         recentTextsStart = 0
         recentTrigrams.removeAll()
-        verdicts.removeAll()
-        verdictOrder.removeAll()
-        verdictHead = 0
+        verdictCache = Self.makeVerdictCache(limit: _config.maxRememberedVerdicts)
+        sharedTrigramScratch.removeAll()
+        diagonalsScratch.removeAll()
         activity = 0
     }
 
@@ -294,17 +327,23 @@ final class SpamFilter: @unchecked Sendable {
         guard length >= config.minRepeatedMessageLength else { return false }
         // At most `historySize` comparisons, so no budget is needed.
         var budget = ComparisonBudget(comparisons: .max, alignments: .max)
-        let copies = state.history.filter { earlier in
+        var copies = 0
+        for earlier in state.history.reversed() {
             let overlap = RepetitionDetector.trigramOverlap(earlier.trigrams, message.trigrams)
-            return isNearCopy(earlier, message, sharedTrigrams: overlap, config: config, budget: &budget)
-        }.count
-        return copies > config.allowedRepeats
+            if isNearCopy(earlier, message, sharedTrigrams: overlap, config: config, budget: &budget) {
+                copies += 1
+                if copies > config.allowedRepeats { return true }
+            }
+        }
+        return false
     }
 
     /// Scans newest first, so the comparison budget falls on the oldest texts
     /// if a burst of look-alikes ever exhausts it.
     private func repeatsOtherSenders(_ senderKey: String, length: Int, message: Fingerprint, config: RepetitionConfig) -> Bool {
         guard length >= config.crossUserMinLength else { return false }
+        let activeCount = recentTexts.count - recentTextsHead
+        guard activeCount > 0 else { return false }
         var copies = 0
         var budget = ComparisonBudget(
             comparisons: config.crossUserMaxComparisons,
@@ -313,20 +352,38 @@ final class SpamFilter: @unchecked Sendable {
         // Shared distinct trigrams per recent text (by position), from the
         // index: the same counts `trigramOverlap` would find, without visiting
         // unrelated texts.
-        var shared = [Int](repeating: 0, count: recentTexts.count)
-        shared.withUnsafeMutableBufferPointer { shared in
+        if sharedTrigramScratch.count < activeCount {
+            sharedTrigramScratch = [Int](repeating: 0, count: activeCount)
+        } else {
+            sharedTrigramScratch.withUnsafeMutableBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    base.initialize(repeating: 0, count: activeCount)
+                }
+            }
+        }
+        sharedTrigramScratch.withUnsafeMutableBufferPointer { shared in
+            let sharedPtr = shared.baseAddress!
             for trigram in message.trigrams {
-                guard let sequences = recentTrigrams[trigram] else { continue }
-                for sequence in sequences { shared[sequence - recentTextsStart] += 1 }
+                guard let postings = recentTrigrams[trigram] else { continue }
+                postings.sequences.withUnsafeBufferPointer { seqBuf in
+                    let seqPtr = seqBuf.baseAddress!
+                    var idx = postings.head
+                    let end = postings.sequences.count
+                    while idx < end {
+                        sharedPtr[seqPtr[idx] &- recentTextsStart] &+= 1
+                        idx &+= 1
+                    }
+                }
             }
         }
         // Newest first. A zero threshold admits texts that share nothing.
-        for index in shared.indices.reversed() where shared[index] > 0 || config.minSharedTrigrams <= 0 {
-            let entry = recentTexts[index]
+        for offset in stride(from: activeCount - 1, through: 0, by: -1)
+            where sharedTrigramScratch[offset] > 0 || config.minSharedTrigrams <= 0 {
+            guard let entry = recentTexts[recentTextsHead + offset] else { continue }
             guard entry.senderKey != senderKey else { continue }
             guard !budget.isSpent else { break }
             let larger = max(entry.fingerprint.trigrams.count, message.trigrams.count)
-            let overlap = larger == 0 ? 1 : Double(shared[index]) / Double(larger)
+            let overlap = larger == 0 ? 1 : Double(sharedTrigramScratch[offset]) / Double(larger)
             guard isNearCopy(entry.fingerprint, message, sharedTrigrams: overlap, config: config, budget: &budget) else { continue }
             copies += 1
             if copies > config.crossUserAllowedRepeats { return true }
@@ -335,18 +392,31 @@ final class SpamFilter: @unchecked Sendable {
     }
 
     private func rememberRecentText(_ entry: SharedEntry, limit: Int) {
-        let sequence = recentTextsStart + recentTexts.count
+        let sequence = recentTextsStart + (recentTexts.count - recentTextsHead)
         recentTexts.append(entry)
-        for trigram in entry.fingerprint.trigrams { recentTrigrams[trigram, default: []].append(sequence) }
-        while recentTexts.count > limit {
-            let oldest = recentTexts.removeFirst()
+        for trigram in entry.fingerprint.trigrams {
+            recentTrigrams[trigram, default: TrigramPostings()].append(sequence)
+        }
+        while recentTexts.count - recentTextsHead > limit {
+            let oldest = recentTexts[recentTextsHead]
+            recentTexts[recentTextsHead] = nil
+            recentTextsHead &+= 1
+            recentTextsStart &+= 1
             // The oldest text holds the smallest sequence number in each of its lists.
-            for trigram in oldest.fingerprint.trigrams {
-                guard var sequences = recentTrigrams[trigram] else { continue }
-                sequences.removeFirst()
-                recentTrigrams[trigram] = sequences.isEmpty ? nil : sequences
+            if let oldest {
+                for trigram in oldest.fingerprint.trigrams {
+                    if recentTrigrams[trigram]?.popFirstAndReportEmpty() == true {
+                        recentTrigrams.removeValue(forKey: trigram)
+                    }
+                }
             }
-            recentTextsStart += 1
+        }
+        if recentTextsHead >= recentTexts.count {
+            recentTexts.removeAll(keepingCapacity: true)
+            recentTextsHead = 0
+        } else if recentTextsHead >= max(limit, 32) {
+            recentTexts.removeFirst(recentTextsHead)
+            recentTextsHead = 0
         }
     }
 
@@ -356,7 +426,7 @@ final class SpamFilter: @unchecked Sendable {
         var comparisons: Int
         var alignments: Int
         /// The message's character positions, built when a bound first needs them.
-        var positions: [Int: [Int]]?
+        var positions: RepetitionDetector.PositionIndex?
 
         var isSpent: Bool { comparisons <= 0 || alignments <= 0 }
     }
@@ -377,14 +447,14 @@ final class SpamFilter: @unchecked Sendable {
               sharedTrigrams >= config.minSharedTrigrams
         else { return false }
         budget.comparisons -= 1
-        let positions = budget.positions ?? RepetitionDetector.positions(message.text)
+        let positions = budget.positions ?? RepetitionDetector.PositionIndex(message.text)
         budget.positions = positions
         // The bound is symmetric, so it indexes the message, not each earlier text.
         guard Double(RepetitionDetector.alignmentUpperBound(
                   earlier.text,
-                  message.text,
                   positionsInB: positions,
-                  maxPeaks: config.maxAlignmentPeaks
+                  maxPeaks: config.maxAlignmentPeaks,
+                  diagonals: &diagonalsScratch
               )) / Double(longer) >= config.repeatedMessageSimilarity
         else { return false }
         budget.alignments -= 1
@@ -424,19 +494,5 @@ final class SpamFilter: @unchecked Sendable {
             .sorted { $0.value.lastActive < $1.value.lastActive }
             .prefix(senders.count - keep)
         for (key, _) in evicted { senders.removeValue(forKey: key) }
-    }
-
-    private func remember(_ verdict: SpamVerdict, for messageID: String, limit: Int) {
-        verdicts[messageID] = verdict
-        verdictOrder.append(messageID)
-        while verdictOrder.count - verdictHead > limit {
-            verdicts.removeValue(forKey: verdictOrder[verdictHead])
-            verdictHead += 1
-        }
-        // Compact once the consumed prefix dominates, keeping appends amortized O(1).
-        if verdictHead > limit {
-            verdictOrder.removeFirst(verdictHead)
-            verdictHead = 0
-        }
     }
 }
