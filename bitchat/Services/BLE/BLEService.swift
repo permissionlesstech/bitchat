@@ -190,6 +190,8 @@ final class BLEService: NSObject, @unchecked Sendable {
         refreshCachedBackgroundTimeRemaining()
         #endif
         linkLayer.handleAppDidEnterBackground()
+        // Backgrounding may precede a kill; flush the public-history archive
+        // outside its 30s maintenance cadence.
         engine.persistGossipArchiveNow()
         logBluetoothStatus("entered-background")
         scheduleBluetoothStatusSample(after: 15.0, context: "background-15s")
@@ -201,6 +203,9 @@ final class BLEService: NSObject, @unchecked Sendable {
 
     private func scheduleBluetoothStatusSample(after delay: TimeInterval, context: String) {
         #if DEBUG
+        // Sample the main-actor background budget first (async hop, never a
+        // sync wait), then log from bleQueue off the cache — bleQueue must
+        // never block on main.
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }

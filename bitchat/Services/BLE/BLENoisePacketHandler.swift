@@ -18,7 +18,7 @@ struct BLENoiseDecryptionResult {
 ///
 /// All queue hops (collections barrier writes, main-actor UI notification)
 /// and every `noiseService.*` crypto call live inside the closures supplied by
-/// `BLEService`, keeping the handler queue-agnostic and synchronously testable.
+/// `BLEMeshEngine`, keeping the handler queue-agnostic and synchronously testable.
 struct BLENoisePacketHandlerEnvironment {
     /// Local peer identity at the time the packet is handled.
     let localPeerID: () -> PeerID
