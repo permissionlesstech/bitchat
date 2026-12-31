@@ -55,6 +55,12 @@ extension ChatViewModel {
 
     // MARK: - Public Key and Identity Management
 
+    /// True when a selected account DM moved to its short or stable Noise thread.
+    @MainActor
+    func isAccountConversationHandoff(from previous: PeerID, to peerID: PeerID) -> Bool {
+        peerIdentityCoordinator.isAccountConversationHandoff(from: previous, to: peerID)
+    }
+
     @MainActor
     func isPeerBlocked(_ peerID: PeerID) -> Bool {
         peerIdentityCoordinator.isPeerBlocked(peerID)
