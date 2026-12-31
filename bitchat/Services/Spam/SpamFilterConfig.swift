@@ -23,6 +23,24 @@ struct SpamFilterConfig: Equatable {
     /// bursts, so buckets run on message time; older or future timestamps are
     /// clamped into `[now - maxBackdate, now]`.
     var maxBackdate: TimeInterval = 60 * 60
+    /// The same for mesh messages (see `SpamFilter.shouldHide`). Gossip sync
+    /// delivers them up to 6 hours old, and clamping them all to `maxBackdate`
+    /// would charge them as one burst and hide most of them.
+    var syncedHistoryBackdate: TimeInterval = TransportConfig.syncPublicMessageMaxAgeSeconds
+    /// The sender chose the time of a message, so everything judged further
+    /// back than `maxBackdate` also spends from three budgets counted on
+    /// arrival: messages, characters and links. Each allows a burst and then
+    /// half the live rate, which is all that made-up times can add.
+    /// Messages: 30, then 30 every 10 minutes.
+    var syncedHistoryBucket = TokenBucketConfig(capacity: 30, refillPerSecond: 30.0 / 600.0)
+    /// Characters of synced history: 12,000, then 6,000 every 10 minutes.
+    var syncedHistoryCharacterBucket = TokenBucketConfig(capacity: 12_000, refillPerSecond: 6_000.0 / 600.0)
+    /// Links in synced history: 10, then 10 every 10 minutes.
+    var syncedHistoryLinkBucket = TokenBucketConfig(capacity: 10, refillPerSecond: 10.0 / 600.0)
+    /// How many near-copies among a sender's recent messages such a message
+    /// may have, however far apart they claim to be: made-up times could
+    /// otherwise keep copies outside `RepetitionConfig.historyWindow`.
+    var syncedHistoryAllowedRepeats = 2
     /// Least recently active senders beyond this are forgotten.
     var maxTrackedSenders = 1_000
     /// Verdicts remembered by message ID so multi-path duplicates are judged once.
