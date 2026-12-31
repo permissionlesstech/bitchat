@@ -38,9 +38,15 @@ enum NostrPeerWireMode: String, Codable, Equatable, Sendable {
 final class NostrPeerInteropStore: Sendable {
     static let shared = NostrPeerInteropStore()
 
+    /// A contact's relay list and the `created_at` they signed it with.
+    private struct DMRelayList {
+        let relays: [String]
+        let createdAt: Int
+    }
+
     private struct State {
         var modesByPubkey: [String: NostrPeerWireMode] = [:]
-        var dmRelaysByPubkey: [String: [String]] = [:]
+        var dmRelaysByPubkey: [String: DMRelayList] = [:]
     }
 
     private let state = Mutex(State())
@@ -78,27 +84,26 @@ final class NostrPeerInteropStore: Sendable {
         state.withLock { $0.modesByPubkey }
     }
 
-    func recordDMRelays(_ relays: [String], forPubkeyHex pubkeyHex: String) {
+    /// Keeps the newest list: relays can hold different versions of it. An
+    /// empty list is kept as well, so an older one cannot come back.
+    func recordDMRelays(_ relays: [String], createdAt: Int, forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
-        let sanitized = Array(relays.prefix(Self.maxRelaysPerPeer))
+        let list = DMRelayList(relays: Array(relays.prefix(Self.maxRelaysPerPeer)), createdAt: createdAt)
         state.withLock { state in
-            if state.dmRelaysByPubkey.count >= Self.maxTrackedPeers && state.dmRelaysByPubkey[normalized] == nil {
-                if let firstKey = state.dmRelaysByPubkey.keys.first {
-                    state.dmRelaysByPubkey.removeValue(forKey: firstKey)
-                }
+            if let known = state.dmRelaysByPubkey[normalized] {
+                guard known.createdAt < createdAt else { return }
+            } else if state.dmRelaysByPubkey.count >= Self.maxTrackedPeers,
+                      let firstKey = state.dmRelaysByPubkey.keys.first {
+                state.dmRelaysByPubkey.removeValue(forKey: firstKey)
             }
-            if sanitized.isEmpty {
-                state.dmRelaysByPubkey.removeValue(forKey: normalized)
-            } else {
-                state.dmRelaysByPubkey[normalized] = sanitized
-            }
+            state.dmRelaysByPubkey[normalized] = list
         }
     }
 
     func dmRelays(forPubkeyHex pubkeyHex: String) -> [String] {
         let normalized = pubkeyHex.lowercased()
-        return state.withLock { $0.dmRelaysByPubkey[normalized] ?? [] }
+        return state.withLock { $0.dmRelaysByPubkey[normalized]?.relays ?? [] }
     }
 
     func resetForPanic() {

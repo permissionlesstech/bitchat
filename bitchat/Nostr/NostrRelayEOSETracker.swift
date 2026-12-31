@@ -25,6 +25,10 @@ struct NostrRelayEOSETracker {
     /// fails or drops stays a target, because it may reconnect and get the
     /// REQ. The fallback timer limits the wait.
     var keepsTargetsUntilFirstSend = false
+    /// Set for a caller that needs the answer of every relay: a target that is
+    /// still connecting holds the completion until it answers or drops out.
+    /// The fallback timer limits the wait.
+    var awaitsEveryTarget = false
     /// True once a REQ write succeeded or a relay answered with EOSE.
     /// `didSend` is already true while a write is still pending.
     var hasSentREQ = false
@@ -50,7 +54,8 @@ struct NostrRelayEOSETracker {
     /// Done when every relay that got the REQ has resolved, provided at least
     /// one did — or when every target dropped out entirely.
     var isComplete: Bool {
-        (didSend && awaitingEOSE.isEmpty) || (awaitingSend.isEmpty && awaitingEOSE.isEmpty)
+        guard awaitingEOSE.isEmpty else { return false }
+        return awaitingSend.isEmpty || (didSend && !awaitsEveryTarget)
     }
 
     func tracks(relayURL: String) -> Bool {

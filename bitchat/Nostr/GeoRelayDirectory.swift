@@ -404,6 +404,13 @@ final class GeoRelayDirectory {
         return top.map { "wss://\($0.host)" }
     }
 
+    /// Whether the directory names this relay. `relayURL` is normalized
+    /// (`NostrRelayURL.normalized`); entries have the same form without `wss://`.
+    func contains(relayURL: String) -> Bool {
+        ensureLocalEntriesLoaded()
+        return entries.contains { "wss://\($0.host)" == relayURL }
+    }
+
     // MARK: - Remote Fetch
     func prefetchIfNeeded(force: Bool = false) {
         guard !isFetching else { return }

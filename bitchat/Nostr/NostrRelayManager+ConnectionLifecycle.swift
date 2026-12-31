@@ -88,7 +88,7 @@ extension NostrRelayManager {
 
 
     func connectToRelayPool(_ poolKey: RelayPoolKey) {
-        guard dependencies.activationAllowed() else { return }
+        guard dependencies.activationAllowed(), mayConnect(to: poolKey) else { return }
         guard let url = URL(string: poolKey.url) else {
             SecureLogger.warning("Invalid relay URL: \(poolKey.url)", category: .nostr)
             return
@@ -529,10 +529,12 @@ extension NostrRelayManager {
         if !dependencies.activationAllowed() {
             return
         }
-        // A wrap pool that never opened keeps its backoff: the wrap that wanted
-        // it can be sent again. One that was open has nothing to come back for.
-        if wasConnected {
-            forgetUnusedGiftWrapSendPools(among: [poolKey])
+        // A pool to a default relay that never opened keeps its backoff: the
+        // wrap that wanted it can be sent again. A pool that was open has
+        // nothing to come back for. Neither has a listed relay without a copy,
+        // or a lookup that ended.
+        if wasConnected || poolKey.context == .contactListedGiftWrapSend || poolKey.context == .dmRelayListLookup {
+            forgetUnusedOnDemandPools { $0 == poolKey }
             guard relayIndexByKey[poolKey] != nil else { return }
         }
 

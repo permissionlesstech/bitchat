@@ -259,11 +259,13 @@ struct NostrProtocol {
         return try event.sign(with: senderIdentity.schnorrSigningKey())
     }
 
-    /// Parses valid `wss://` relay URLs from a verified NIP-17 kind-10050 event.
-    static func parseDMRelayList(from event: NostrEvent) -> [String] {
+    /// Parses valid `wss://` relay URLs from a verified NIP-17 kind-10050
+    /// event. Returns nil for any other event, and an empty array for a signed
+    /// list that names no usable relay.
+    static func parseDMRelayList(from event: NostrEvent) -> [String]? {
         guard event.kind == EventKind.dmRelayList.rawValue,
               event.isValidSignature() else {
-            return []
+            return nil
         }
         var seen = Set<String>()
         var result: [String] = []

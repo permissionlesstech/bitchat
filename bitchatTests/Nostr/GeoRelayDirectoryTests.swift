@@ -192,6 +192,25 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
     }
 
+    func test_contains_matchesNormalizedRelayURLsOnly() throws {
+        let harness = makeHarness(
+            cacheCSV: """
+            relay url,lat,lon
+            wss://one.example:443/,10,20
+            two.example:7443,11,21
+            """
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+
+        for known in ["wss://ONE.example:443/", "wss://two.example:7443"] {
+            XCTAssertTrue(directory.contains(relayURL: try XCTUnwrap(NostrRelayURL.normalized(known))), known)
+        }
+        for unknown in ["wss://two.example", "wss://one.example/path", "wss://sub.one.example", "wss://one.example.org"] {
+            XCTAssertFalse(directory.contains(relayURL: try XCTUnwrap(NostrRelayURL.normalized(unknown))), unknown)
+        }
+        XCTAssertFalse(directory.contains(relayURL: "one.example"))
+    }
+
     func test_closestRelays_breaksDistanceTiesDeterministicallyByHost() {
         // Same coordinates for all entries: selection must still be stable so
         // publishers and subscribers using the same directory agree on relays.

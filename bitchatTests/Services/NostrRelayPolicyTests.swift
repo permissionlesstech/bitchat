@@ -24,6 +24,25 @@ struct NostrRelayPolicyTests {
         #expect(tracker.isComplete)
     }
 
+    @Test func eoseTrackerThatAwaitsEveryTargetAlsoWaitsForUnconnectedOnes() {
+        var tracker = NostrRelayEOSETracker(
+            relayURLs: ["wss://a.example", "wss://b.example", "wss://c.example"],
+            epoch: 1,
+            allowsGrace: false,
+            callback: {}
+        )
+        tracker.awaitsEveryTarget = true
+        tracker.markSubscribed(relayURL: "wss://a.example")
+        tracker.recordEOSE(from: "wss://a.example")
+        #expect(!tracker.isComplete)
+        tracker.dropRelay("wss://b.example")
+        #expect(!tracker.isComplete)
+        tracker.markSubscribed(relayURL: "wss://c.example")
+        #expect(!tracker.isComplete)
+        tracker.recordEOSE(from: "wss://c.example")
+        #expect(tracker.isComplete)
+    }
+
     @Test func eoseTrackerCompletesWhenAllTargetsDropBeforeSending() {
         var tracker = NostrRelayEOSETracker(
             relayURLs: ["wss://a.example", "wss://b.example"],

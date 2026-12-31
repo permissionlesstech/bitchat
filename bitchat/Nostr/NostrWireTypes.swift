@@ -131,6 +131,16 @@ struct NostrFilter: Encodable {
         return filter
     }
 
+    // For one contact's NIP-17 DM relay list. The kind is replaceable, so a
+    // relay holds at most one per author.
+    static func dmRelayList(of pubkey: String) -> NostrFilter {
+        var filter = NostrFilter()
+        filter.kinds = [NostrProtocol.EventKind.dmRelayList.rawValue]
+        filter.authors = [pubkey]
+        filter.limit = 1
+        return filter
+    }
+
     // For the mesh bridge: rendezvous messages (kind 20000) and presence
     // (kind 20001) tagged `#r` with one or more cells (own + neighbors).
     static func bridgeRendezvous(_ cells: [String], since: Date? = nil, limit: Int = 200) -> NostrFilter {
