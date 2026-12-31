@@ -169,6 +169,33 @@ struct BLEPeerRegistryTests {
         #expect(registry.connectedCount == 0)
     }
 
+    @Test("a newly authenticated signing key starts a new order")
+    func newAuthenticatedKeyStartsANewOrder() throws {
+        var registry = BLEPeerRegistry()
+        _ = announce(&registry, nickname: "bobby", timestamp: 2_000, now: 100)
+        registry.bindAuthenticatedSigningPublicKey(Data(repeating: 0x66, count: 32), for: Self.orderedPeer)
+
+        let first = try #require(announce(&registry, nickname: "rob", timestamp: 1_500, signingKey: 0x66, now: 105))
+        #expect(!first.isOutdated)
+        #expect(registry.info(for: Self.orderedPeer)?.nickname == "rob")
+
+        // The new key's own announces are ordered from there.
+        let older = try #require(announce(&registry, nickname: "bob", timestamp: 1_400, signingKey: 0x66, now: 106))
+        #expect(older.isOutdated)
+        #expect(registry.info(for: Self.orderedPeer)?.nickname == "rob")
+    }
+
+    @Test("authenticating the same signing key again keeps the order")
+    func sameAuthenticatedKeyKeepsTheOrder() throws {
+        var registry = BLEPeerRegistry()
+        _ = announce(&registry, nickname: "bobby", timestamp: 2_000, now: 100)
+        registry.bindAuthenticatedSigningPublicKey(Data(repeating: 0x42, count: 32), for: Self.orderedPeer)
+
+        let older = try #require(announce(&registry, nickname: "bob", timestamp: 1_500, now: 105))
+        #expect(older.isOutdated)
+        #expect(registry.info(for: Self.orderedPeer)?.nickname == "bobby")
+    }
+
     @Test("the applied timestamp is forgotten with the peer")
     func removedPeerCanAnnounceWithAnEarlierClock() throws {
         var registry = BLEPeerRegistry()

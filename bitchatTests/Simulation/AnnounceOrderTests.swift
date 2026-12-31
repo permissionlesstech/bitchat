@@ -7,9 +7,11 @@ import Testing
 /// it, for example in a sync reply (#1834). Based on the reproduction there.
 @Suite(.serialized)
 struct AnnounceOrderTests {
+    private static let carol = PeerID(str: "ca401ca401ca401c")
+    private static let dave = PeerID(str: "da4eda4eda4eda4e")
+
     private struct Scenario {
         let bobID: PeerID
-        let daveID: PeerID
         let xavier: SimulatedMesh.Node
         let older: BitchatPacket
         let newer: BitchatPacket
@@ -25,65 +27,51 @@ struct AnnounceOrderTests {
         }
 
         var hasDaveEdge: Bool {
-            let edge = MeshTopologyEdge(bobID.toShort(), daveID.toShort())
+            let edge = MeshTopologyEdge(bobID.toShort(), AnnounceOrderTests.dave)
             return xavier.service.currentMeshTopology()?.edges.contains(edge) ?? false
         }
     }
 
-    /// Advances simulated time until a round brings no new frames.
-    private static func settle(_ mesh: SimulatedMesh) {
-        var settled = mesh.deliveredFrameCount
-        for _ in 0..<20 {
-            mesh.advanceTime(by: 2)
-            let now = mesh.deliveredFrameCount
-            if now == settled { break }
-            settled = now
-        }
+    /// An announce signed by `node`, as its own engine would send it.
+    private static func announce(
+        from node: SimulatedMesh.Node,
+        nickname: String,
+        neighbors: [PeerID],
+        timestamp: UInt64
+    ) throws -> BitchatPacket {
+        let payload = try #require(AnnouncementPacket(
+            nickname: nickname,
+            noisePublicKey: node.service.noiseStaticPublicKeyData(),
+            signingPublicKey: node.service.noiseSigningPublicKeyData(),
+            directNeighbors: neighbors.compactMap(\.routingData)
+        ).encode())
+        let packet = node.service.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: node.service.myPeerIDData,
+            recipientID: nil,
+            timestamp: timestamp,
+            payload: payload,
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        ))
+        try #require(packet.signature != nil)
+        return packet
     }
 
-    private static func lastAnnounce(from index: Int, in mesh: SimulatedMesh, nickname: String, neighbors: Int) -> BitchatPacket? {
-        mesh.emittedPackets(from: index).last {
-            guard $0.type == MessageType.announce.rawValue, !$0.isRSR,
-                  let announce = AnnouncementPacket.decode(from: $0.payload) else { return false }
-            return announce.nickname == nickname && (announce.directNeighbors ?? []).count == neighbors
-        }
-    }
-
-    /// bob announces as "bob" with one neighbor, then as "bobby" with a second
-    /// neighbor, dave. xavier has no link yet, so it has seen neither.
+    /// bob announces as "bob" with one neighbor, then a millisecond later as
+    /// "bobby" with a second neighbor, dave. xavier has seen neither.
     private static func makeScenario() throws -> Scenario {
         let mesh = SimulatedMesh()
         let bob = mesh.addNode(nickname: "bob")
-        mesh.addNode(nickname: "carol")
-        let dave = mesh.addNode(nickname: "dave")
         let xavier = mesh.addNode(nickname: "xavier")
-
-        mesh.connect(0, 1)
-        mesh.announceAll()
-        settle(mesh)
-        bob.service._test_resetAnnounceThrottle()
-        mesh.forceAnnounce(from: 0)
-        settle(mesh)
-        let older = try #require(lastAnnounce(from: 0, in: mesh, nickname: "bob", neighbors: 1))
-
-        mesh.connect(0, 2)
-        mesh.announceAll()
-        settle(mesh)
-        Thread.sleep(forTimeInterval: 0.01) // distinct millisecond timestamps
-        bob.service._test_resetAnnounceThrottle()
-        bob.service.setNickname("bobby")
-        mesh.pump()
-        settle(mesh)
-        let newer = try #require(lastAnnounce(from: 0, in: mesh, nickname: "bobby", neighbors: 2))
-        try #require(older.timestamp < newer.timestamp)
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
 
         return Scenario(
             bobID: bob.service.myPeerID,
-            daveID: dave.service.myPeerID,
             xavier: xavier,
-            older: older,
-            newer: newer,
-            link: .central(mesh.linkUUID(from: 0, at: 3))
+            older: try announce(from: bob, nickname: "bob", neighbors: [carol], timestamp: now - 1),
+            newer: try announce(from: bob, nickname: "bobby", neighbors: [carol, dave], timestamp: now),
+            link: .central(mesh.linkUUID(from: 0, at: 1))
         )
     }
 

@@ -254,9 +254,14 @@ struct BLEPeerRegistry: Sendable {
     }
 
     /// Replaces the announcement signing key only after the surrounding Noise
-    /// session proved possession of this peer's static key.
+    /// session proved possession of this peer's static key. A different key
+    /// starts a new announce order: the applied timestamp belongs to an
+    /// announce that the old key signed.
     mutating func bindAuthenticatedSigningPublicKey(_ key: Data, for peerID: PeerID) {
         guard var peer = peers[peerID.toShort()] else { return }
+        if peer.signingPublicKey != key {
+            peer.announceTimestamp = nil
+        }
         peer.signingPublicKey = key
         peers[peer.peerID] = peer
     }
