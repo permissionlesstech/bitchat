@@ -2129,6 +2129,72 @@ struct PushWakeupServiceTests {
         #expect(runtime.chatViewModel.privateMessages(for: expectedPeerID).map(\.id) == ["lulu-msg-1", "lulu-msg-2"])
     }
 
+    @Test @MainActor func tappingStandardNIP17PushBeforeAppActivePreservesEarliestUnreadAnchorAcrossBurst() throws {
+        let sender = try NostrIdentity.generate()
+        let suiteName = "push-nip17-burst-anchor-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
+
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+
+        let now = Date()
+        let t1 = Date(timeIntervalSince1970: Double(Int(now.timeIntervalSince1970) - 30))
+        let t2 = Date(timeIntervalSince1970: Double(Int(now.timeIntervalSince1970) - 20))
+        let t3 = Date(timeIntervalSince1970: Double(Int(now.timeIntervalSince1970) - 10))
+
+        func deliverPlainNIP17ThroughNSE(content text: String, at timestamp: Date) throws -> String {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: text,
+                recipientPubkey: localIdentity.publicKeyHex,
+                senderIdentity: sender,
+                peerWireMode: .standardNIP17Plaintext,
+                rumorCreatedAt: timestamp
+            )
+            let notifContent = UNMutableNotificationContent()
+            notifContent.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            _ = try #require(
+                NotificationServiceProcessor.process(
+                    content: notifContent,
+                    sharedDefaults: defaults,
+                    recipientPrivateKey: localIdentity.privateKey,
+                    now: now
+                )
+            )
+            return try #require(notifContent.userInfo["bitchat_handoff_id"] as? String)
+        }
+
+        _ = try deliverPlainNIP17ThroughNSE(content: "NIP-17 burst 1", at: t1)
+        _ = try deliverPlainNIP17ThroughNSE(content: "NIP-17 burst 2", at: t2)
+        let tappedHandoffID = try deliverPlainNIP17ThroughNSE(content: "NIP-17 burst 3", at: t3)
+
+        let runtime = makeIsolatedPushRuntime(defaults: defaults, idBridge: idBridge, now: now)
+        // Explicitly set `isAppActive = false` to reproduce iOS delivering
+        // `didReceive` notification tap before the foreground scene-active callback.
+        runtime.chatViewModel.setAppActive(false)
+        #expect(!runtime.chatViewModel.isAppActive)
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": tappedHandoffID
+            ],
+            isRemote: true
+        )
+
+        let expectedPeerID = PeerID(nostr_: sender.publicKeyHex)
+        let messages = runtime.chatViewModel.privateMessages(for: expectedPeerID)
+        #expect(messages.map(\.content) == ["NIP-17 burst 1", "NIP-17 burst 2", "NIP-17 burst 3"])
+        #expect(runtime.conversations.activeSessionUnreadAnchor?.firstUnreadMessageID == messages.first?.id)
+        #expect(!runtime.conversations.unreadConversations.contains(.directPeer(expectedPeerID)))
+        #expect(runtime.conversations.auditInvariants().isEmpty)
+    }
+
     @Test @MainActor func coldLaunchDrainBeforeNotificationResponseStillRoutesToTappedChat() throws {
         let sender = try NostrIdentity.generate()
         let otherSender = try NostrIdentity.generate()

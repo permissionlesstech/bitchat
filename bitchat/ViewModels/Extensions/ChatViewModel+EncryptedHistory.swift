@@ -211,6 +211,8 @@ extension ChatViewModel {
         restoreScopedReadReceipts(snapshot.scopedReadReceipts, withheld: snapshot.scopedWithheldReadReceipts)
         var restoredUnreadPeers = Set<PeerID>()
         var restoredFirstUnreadByPeer: [PeerID: String] = [:]
+        var didMergeIntoSelectedPeer = false
+        let selectedAnchorBefore = conversations.activeSessionUnreadAnchor
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
@@ -228,7 +230,10 @@ extension ChatViewModel {
                 }
             guard !retained.isEmpty else { continue }
             let convID = ConversationID.directPeer(peerID)
-            conversations.mergeRestoredPrivateMessages(retained, into: convID)
+            if conversations.mergeRestoredPrivateMessages(retained, into: convID),
+               peerID == selectedPrivateChatPeer {
+                didMergeIntoSelectedPeer = true
+            }
             if unreadSet.contains(rawPeerID) {
                 restoredUnreadPeers.insert(peerID)
                 if let firstUnreadID = snapshot.firstUnreadMessageIDByPeerID[rawPeerID] {
@@ -251,6 +256,10 @@ extension ChatViewModel {
         // If a chat was already open before async history restore finished,
         // fold any authenticated short/stable alias that just loaded from disk.
         if let selectedPeer = selectedPrivateChatPeer {
+            if let priorAnchor = selectedAnchorBefore,
+               priorAnchor.conversationID == .directPeer(selectedPeer) {
+                conversations.recordSessionUnreadAnchor(priorAnchor.firstUnreadMessageID, for: .directPeer(selectedPeer))
+            }
             if let restoredAnchorID = restoredFirstUnreadByPeer[selectedPeer] {
                 conversations.recordSessionUnreadAnchor(restoredAnchorID, for: .directPeer(selectedPeer))
             }
@@ -266,7 +275,11 @@ extension ChatViewModel {
             }
             // Re-land the open private timeline now that disk history (and any
             // restored unread boundary) has merged behind it.
-            conversations.requestPrivateLanding()
+            if didMergeIntoSelectedPeer
+                || didConsolidateSelectedPeer
+                || conversations.activeSessionUnreadAnchor != selectedAnchorBefore {
+                conversations.requestPrivateLanding()
+            }
         }
 
         // Replay any authenticated DELIVERED/READ receipts that arrived before
@@ -352,12 +365,14 @@ extension ConversationStore {
     /// live messages sent or received while initial/locked-screen load was
     /// pending: deduplicates by message ID, maintains timestamp order, and
     /// upgrades delivery status without ever downgrading newer live receipts.
-    func mergeRestoredPrivateMessages(_ restoredMessages: [BitchatMessage], into id: ConversationID) {
-        guard !restoredMessages.isEmpty else { return }
-        _ = appendBatch(restoredMessages, to: id)
+    @discardableResult
+    func mergeRestoredPrivateMessages(_ restoredMessages: [BitchatMessage], into id: ConversationID) -> Bool {
+        guard !restoredMessages.isEmpty else { return false }
+        let inserted = appendBatch(restoredMessages, to: id)
         for message in restoredMessages {
             _ = setDeliveryStatus(message.deliveryStatus, forMessageID: message.id, in: id)
         }
+        return !inserted.isEmpty
     }
 
     /// Applies restored unread flags without erasing live unread threads or

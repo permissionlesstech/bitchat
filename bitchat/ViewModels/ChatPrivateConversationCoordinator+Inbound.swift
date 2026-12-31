@@ -22,20 +22,75 @@ extension ChatPrivateConversationCoordinator {
         isSelfCopy: Bool,
         giftWrapID: String? = nil
     ) {
-        guard let context else { return }
+        _ = insertStandardNIP17Message(
+            messageID: messageID,
+            content: content,
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            recipientPubkeyHex: recipientPubkeyHex,
+            messageTimestamp: messageTimestamp,
+            isSelfCopy: isSelfCopy,
+            giftWrapID: giftWrapID,
+            applyLiveUnreadAndNotification: true
+        )
+    }
+
+    /// Immediately appends a standard NIP-17 DM already authenticated and
+    /// decrypted by `bitchatNotificationServiceExtension` without triggering
+    /// transient unread transitions or duplicate local notifications while the
+    /// caller drains a push handoff burst.
+    @discardableResult
+    func ingestPushDecryptedStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        recipientPubkeyHex: String,
+        messageTimestamp: Date
+    ) -> (conversationPeerID: PeerID, didInsert: Bool) {
+        insertStandardNIP17Message(
+            messageID: messageID,
+            content: content,
+            senderPubkey: senderPubkey,
+            convKey: convKey,
+            recipientPubkeyHex: recipientPubkeyHex,
+            messageTimestamp: messageTimestamp,
+            isSelfCopy: false,
+            giftWrapID: nil,
+            applyLiveUnreadAndNotification: false
+        )
+    }
+
+    private func insertStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        recipientPubkeyHex: String,
+        messageTimestamp: Date,
+        isSelfCopy: Bool,
+        giftWrapID: String?,
+        applyLiveUnreadAndNotification: Bool
+    ) -> (conversationPeerID: PeerID, didInsert: Bool) {
+        guard let context else { return (convKey, false) }
         if !isSelfCopy {
             if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
                 || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
-                return
+                return (convKey, false)
             }
         }
 
-        guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else { return }
-
         let accountPubkey = isSelfCopy ? context.nostrKeyMapping[convKey] : senderPubkey
+        guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else {
+            let resolvedPeerID = applyLiveUnreadAndNotification
+                ? convKey
+                : consolidateAccountConversationAliases(for: convKey, accountPubkey: accountPubkey)
+            return (resolvedPeerID, false)
+        }
+
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: accountPubkey)
         if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: accountPubkey) {
-            return
+            return (conversationPeerID, false)
         }
         if context.isDeletedPrivateMessage(
             messageID: messageID,
@@ -43,7 +98,7 @@ extension ChatPrivateConversationCoordinator {
             senderPubkey: senderPubkey,
             timestamp: messageTimestamp
         ) {
-            return
+            return (conversationPeerID, false)
         }
 
         if isSelfCopy {
@@ -59,11 +114,11 @@ extension ChatPrivateConversationCoordinator {
                 senderPeerID: context.myPeerID,
                 deliveryStatus: .sent
             )
-            context.appendPrivateMessage(message, to: conversationPeerID)
-            return
+            let didInsert = context.appendPrivateMessage(message, to: conversationPeerID)
+            return (conversationPeerID, didInsert)
         }
 
-        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+        let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: conversationPeerID)
         let message = processActionMessage(
             BitchatMessage(
                 id: messageID,
@@ -81,11 +136,15 @@ extension ChatPrivateConversationCoordinator {
         let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
         if context.absorbFinalizedPrivateVoiceNote(message) {
             PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
-            return
+            return (conversationPeerID, false)
         }
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
+        let didInsert = context.appendPrivateMessage(message, to: conversationPeerID)
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
+
+        guard applyLiveUnreadAndNotification else {
+            return (conversationPeerID, didInsert)
+        }
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
         let wasReadBefore = context.hasHandledRead(messageID, in: conversationPeerID)
@@ -105,6 +164,7 @@ extension ChatPrivateConversationCoordinator {
                 )
             }
         }
+        return (conversationPeerID, didInsert)
     }
 
     func handlePrivateMessage(
