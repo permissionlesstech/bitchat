@@ -123,7 +123,7 @@ struct ImageUtilsTests {
     }
 
     @Test
-    func imageDownsampler_cachesAndClearsOnPanicReset() throws {
+    func imageDownsampler_cachesAndClearsOnPanicReset() async throws {
         let sourceDir = makeTemporaryDirectoryURL("image-src-\(UUID().uuidString)")
         let dir = makeTemporaryDirectoryURL("image-cache-\(UUID().uuidString)")
         defer {
@@ -142,11 +142,12 @@ struct ImageUtilsTests {
         cache.reset()
         #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
 
-        // Exercise the static facade monotonically without positive cache-hit assertions
-        // that could race against parallel panic-wipe suites.
-        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
-        ImageDownsampler.resetForPanic()
-        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        // The reset empties the process-wide cache, so keep other suites out.
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+            ImageDownsampler.resetForPanic()
+            #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        }
     }
 
     @Test
