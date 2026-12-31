@@ -119,6 +119,8 @@ struct ContentView: View {
             switch locationChannelsModel.selectedChannel {
             case .location(let channel):
                 activePlaceChannel = channel
+                // The feed has its own composer; the shared text goes to the chat one.
+                activePlaceMode = .chat
                 selectedTab = .places
             case .mesh:
                 selectedTab = .nearby
