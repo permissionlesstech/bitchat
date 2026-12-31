@@ -124,29 +124,61 @@ extension ChatLiveVoiceCoordinator {
         return assembly
     }
 
-    /// Keeps the floor-courtesy and live-talker indicators pointing at whoever
-    /// is currently talking live in the public mesh channel, a DM, or a group.
+    /// Keeps the floor-courtesy, in-app live-talker, and Lock-Screen PTT speaker
+    /// indicators aligned on the same deterministic `(firstPacketAt, messageID)` order.
     func updatePublicTalkerIndicator() {
-        let publicTalker = assemblies.values.first { $0.scope == .publicMesh }?.nickname
-        context?.setActivePublicVoiceTalker(publicTalker)
+        guard let context else { return }
+        let selected = context.selectedPrivateChatPeer
+        let pinnedTarget = context.pinnedSystemPTTTarget
 
-        let selected = context?.selectedPrivateChatPeer
-        let matchingDirect = assemblies.values.first { assembly in
+        var earliestPublic: Assembly?
+        var earliestSelectedDirect: Assembly?
+        var earliestAnyDirect: Assembly?
+        var earliestPinned: Assembly?
+
+        for assembly in assemblies.values {
             switch assembly.scope {
-            case .directMessage:
-                return selected != nil && selected?.toShort() == assembly.peerID.toShort()
-            case .group(let groupPeerID):
-                return selected == groupPeerID
             case .publicMesh:
-                return false
+                if let current = earliestPublic {
+                    if Self.precedesInTalkerOrder(assembly, current) {
+                        earliestPublic = assembly
+                    }
+                } else {
+                    earliestPublic = assembly
+                }
+            case .directMessage, .group:
+                if let current = earliestAnyDirect {
+                    if Self.precedesInTalkerOrder(assembly, current) {
+                        earliestAnyDirect = assembly
+                    }
+                } else {
+                    earliestAnyDirect = assembly
+                }
+                if let selected, Self.matchesPinnedTarget(assembly, target: .privateChat(selected)) {
+                    if let current = earliestSelectedDirect {
+                        if Self.precedesInTalkerOrder(assembly, current) {
+                            earliestSelectedDirect = assembly
+                        }
+                    } else {
+                        earliestSelectedDirect = assembly
+                    }
+                }
             }
-        } ?? assemblies.values.first {
-            switch $0.scope {
-            case .directMessage, .group: return true
-            case .publicMesh: return false
+
+            if let pinnedTarget, Self.matchesPinnedTarget(assembly, target: pinnedTarget) {
+                if let current = earliestPinned {
+                    if Self.precedesInTalkerOrder(assembly, current) {
+                        earliestPinned = assembly
+                    }
+                } else {
+                    earliestPinned = assembly
+                }
             }
         }
 
+        context.setActivePublicVoiceTalker(earliestPublic?.nickname)
+
+        let matchingDirect = earliestSelectedDirect ?? earliestAnyDirect
         let directTalker: LiveVoiceTalker? = matchingDirect.map { assembly in
             switch assembly.scope {
             case .group(let groupPeerID):
@@ -155,8 +187,8 @@ extension ChatLiveVoiceCoordinator {
                 return LiveVoiceTalker(peerID: assembly.peerID, nickname: assembly.nickname)
             }
         }
-        context?.setActiveDirectVoiceTalker(directTalker)
-        refreshSystemPTTRemoteSpeaker()
+        context.setActiveDirectVoiceTalker(directTalker)
+        context.reportSystemPTTRemoteSpeaker(earliestPinned?.nickname)
     }
 
     #if os(iOS)
@@ -184,18 +216,55 @@ extension ChatLiveVoiceCoordinator {
     }
     #endif
 
-    /// Recomputes and reports the remote speaker strictly for the pinned Lock-Screen
-    /// / Dynamic Island PTT channel (`activeChannel?.target`).
-    func refreshSystemPTTRemoteSpeaker() {
-        systemPTTSpeakerReporter(pinnedSpeakerNickname())
+    /// Coalesces target change events onto the next main-actor turn so
+    /// `activeChannel` and `status` mutations settle once before reading the target.
+    func scheduleSystemPTTRemoteSpeakerRefresh(using context: any ChatLiveVoiceContext) {
+        guard !isSystemPTTRefreshScheduled else { return }
+        isSystemPTTRefreshScheduled = true
+        let generation = panicGeneration
+        DispatchQueue.main.async { [weak self, weak context] in
+            guard let self,
+                  let context,
+                  self.panicGeneration == generation,
+                  self.isSystemPTTRefreshScheduled else { return }
+            self.isSystemPTTRefreshScheduled = false
+            self.refreshSystemPTTRemoteSpeaker(using: context)
+        }
     }
 
-    private func pinnedSpeakerNickname() -> String? {
-        guard let pinnedTarget = pinnedSystemPTTTargetProvider() else { return nil }
-        return assemblies.values
-            .filter { Self.matchesPinnedTarget($0, target: pinnedTarget) }
-            .min { ($0.firstPacketAt, $0.messageID) < ($1.firstPacketAt, $1.messageID) }?
-            .nickname
+    /// Recomputes and reports the remote speaker strictly for the pinned Lock-Screen
+    /// / Dynamic Island PTT channel (`activeChannel?.target`).
+    private func refreshSystemPTTRemoteSpeaker(using context: any ChatLiveVoiceContext) {
+        guard let pinnedTarget = context.pinnedSystemPTTTarget else {
+            context.reportSystemPTTRemoteSpeaker(nil)
+            return
+        }
+        var earliestPinned: Assembly?
+        for assembly in assemblies.values where Self.matchesPinnedTarget(assembly, target: pinnedTarget) {
+            if let current = earliestPinned {
+                if Self.precedesInTalkerOrder(assembly, current) {
+                    earliestPinned = assembly
+                }
+            } else {
+                earliestPinned = assembly
+            }
+        }
+        context.reportSystemPTTRemoteSpeaker(earliestPinned?.nickname)
+    }
+
+    private static func precedesInTalkerOrder(_ lhs: Assembly, _ rhs: Assembly) -> Bool {
+        (lhs.firstPacketAt, lhs.messageID) < (rhs.firstPacketAt, rhs.messageID)
+    }
+
+    private static func isDirectVoicePeerID(_ peerID: PeerID) -> Bool {
+        switch peerID.prefix {
+        case .empty:
+            return peerID.isShort || peerID.isNoiseKeyHex
+        case .noise:
+            return peerID.isNoiseKeyHex
+        default:
+            return false
+        }
     }
 
     private static func matchesPinnedTarget(_ assembly: Assembly, target: VoiceNoteTarget) -> Bool {
@@ -205,8 +274,8 @@ extension ChatLiveVoiceCoordinator {
         case (.privateChat(let targetPeerID), .group(let groupPeerID)):
             return targetPeerID == groupPeerID
         case (.privateChat(let targetPeerID), .directMessage):
-            guard !targetPeerID.isEmpty,
-                  targetPeerID.prefix == .empty || targetPeerID.prefix == .noise else {
+            guard Self.isDirectVoicePeerID(targetPeerID),
+                  Self.isDirectVoicePeerID(assembly.peerID) else {
                 return false
             }
             return targetPeerID.toShort() == assembly.peerID.toShort()
@@ -431,7 +500,7 @@ extension ChatLiveVoiceCoordinator {
         }
     }
 
-    func cancelAssembly(_ assembly: Assembly) {
+    func cancelAssembly(_ assembly: Assembly, updateIndicators: Bool = true) {
         assembly.idleTask?.cancel()
         assembly.idleTask = nil
         assembly.gapRedrain?.cancel()
@@ -439,7 +508,9 @@ extension ChatLiveVoiceCoordinator {
         assembly.fileWriter?.closeSynchronously()
         assembly.fileWriter = nil
         assemblies.removeValue(forKey: assembly.key)
-        updatePublicTalkerIndicator()
+        if updateIndicators {
+            updatePublicTalkerIndicator()
+        }
         removeBubble(of: assembly)
         WaveformCache.shared.purge(url: assembly.fileURL)
         try? fileManager.removeItem(at: assembly.fileURL)

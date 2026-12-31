@@ -1,4 +1,5 @@
 import BitFoundation
+import Combine
 import Foundation
 
 /// Remote peer currently streaming a live voice burst in a DM.
@@ -84,6 +85,14 @@ protocol ChatLiveVoiceContext: AnyObject {
     /// (false in Stealth Mode, when local history is disabled, or in
     /// `.ephemeral` `duration == 0` conversations).
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool
+    /// Currently pinned iOS Lock-Screen / Dynamic Island Push-to-Talk target, if any.
+    var pinnedSystemPTTTarget: VoiceNoteTarget? { get }
+    /// Publishes whenever the pinned Lock-Screen PTT channel changes or activates.
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? { get }
+    /// Reports the active remote speaker nickname for the pinned Lock-Screen PTT channel.
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?)
+    /// Leaves any active Lock-Screen PTT channel (for example during panic wipe).
+    func leaveSystemPTTChannel()
 }
 
 extension ChatLiveVoiceContext {
@@ -96,6 +105,10 @@ extension ChatLiveVoiceContext {
     func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus? { nil }
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool { false }
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool { false }
+    var pinnedSystemPTTTarget: VoiceNoteTarget? { nil }
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? { nil }
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?) {}
+    func leaveSystemPTTChannel() {}
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -235,6 +248,30 @@ extension ChatViewModel: ChatLiveVoiceContext {
 
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? {
         conversations.directPeerID(forMessageID: messageID)
+    }
+
+    var pinnedSystemPTTTarget: VoiceNoteTarget? {
+        #if os(iOS)
+        systemPTTChannelManager.activeChannel?.target
+        #else
+        nil
+        #endif
+    }
+
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? {
+        #if os(iOS)
+        ChatLiveVoiceCoordinator.systemPTTTargetChanges(for: systemPTTChannelManager)
+        #else
+        nil
+        #endif
+    }
+
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?) {
+        systemPTTChannelManager.reportRemoteSpeaker(nickname)
+    }
+
+    func leaveSystemPTTChannel() {
+        systemPTTChannelManager.leaveCurrentChannel(abortActiveCapture: true)
     }
 
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool {

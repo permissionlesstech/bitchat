@@ -152,10 +152,8 @@ final class ChatLiveVoiceCoordinator {
     let fileStore: BLEIncomingFileStore
     private let blossomMediaService: BlossomMediaService
     let idleTimeoutSeconds: TimeInterval
-    let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
-    let systemPTTSpeakerReporter: @MainActor (String?) -> Void
-    private let systemPTTChannelLeaver: @MainActor () -> Void
     private var systemPTTObservationCancellables: Set<AnyCancellable> = []
+    var isSystemPTTRefreshScheduled = false
     let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
     let quotaFence = QuotaFence()
@@ -163,7 +161,7 @@ final class ChatLiveVoiceCoordinator {
     /// through the store's (injectable) file manager.
     var fileManager: FileManager { fileStore.fileManager }
     var assemblies: [AssemblyKey: Assembly] = [:]
-    private var panicGeneration: UInt64 = 0
+    var panicGeneration: UInt64 = 0
     private var pendingRemoteUpgradeTasks: [String: Task<Void, Never>] = [:]
     var finishedBursts: [AssemblyKey: FinishedBurst] = [:]
     /// Live capture filenames created by *this* coordinator instance so an
@@ -195,44 +193,16 @@ final class ChatLiveVoiceCoordinator {
         blossomMediaService: BlossomMediaService? = nil,
         sweepsOnInit: Bool = true,
         asyncStartupSweep: Bool = false,
-        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
-        pinnedSystemPTTTarget: (@MainActor () -> VoiceNoteTarget?)? = nil,
-        reportSystemPTTRemoteSpeaker: (@MainActor (String?) -> Void)? = nil,
-        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil,
-        leaveSystemPTTChannel: (@MainActor () -> Void)? = nil
+        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds
     ) {
         self.context = context
         self.fileStore = fileStore
         self.blossomMediaService = blossomMediaService ?? .shared
         self.idleTimeoutSeconds = idleTimeoutSeconds
-        self.pinnedSystemPTTTargetProvider = pinnedSystemPTTTarget ?? {
-            #if os(iOS)
-            SystemPTTChannelManager.shared.activeChannel?.target
-            #else
-            nil
-            #endif
-        }
-        self.systemPTTSpeakerReporter = reportSystemPTTRemoteSpeaker ?? { nickname in
-            SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
-        }
-        self.systemPTTChannelLeaver = leaveSystemPTTChannel ?? {
-            SystemPTTChannelManager.shared.leaveCurrentChannel(abortActiveCapture: true)
-        }
-        let resolvedTargetChanges: AnyPublisher<Void, Never>?
-        if let systemPTTTargetChanges {
-            resolvedTargetChanges = systemPTTTargetChanges
-        } else {
-            #if os(iOS)
-            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil && leaveSystemPTTChannel == nil)
-                ? Self.systemPTTTargetChanges(for: .shared)
-                : nil
-            #else
-            resolvedTargetChanges = nil
-            #endif
-        }
-        resolvedTargetChanges?
-            .sink { [weak self] in
-                self?.refreshSystemPTTRemoteSpeaker()
+        context.systemPTTTargetChanges?
+            .sink { [weak self, weak context] in
+                guard let self, let context else { return }
+                self.scheduleSystemPTTRemoteSpeakerRefresh(using: context)
             }
             .store(in: &systemPTTObservationCancellables)
         // Orphaned partial captures from a previous session (live-only bursts
@@ -356,13 +326,17 @@ final class ChatLiveVoiceCoordinator {
     /// without leaving an active Everyday Mode system PTT channel.
     func cancelActiveBurstsForMediaWipe() {
         panicGeneration &+= 1
+        isSystemPTTRefreshScheduled = false
         for task in pendingRemoteUpgradeTasks.values {
             task.cancel()
         }
         pendingRemoteUpgradeTasks.removeAll(keepingCapacity: false)
         quotaFence.invalidate()
-        for assembly in Array(assemblies.values) {
-            cancelAssembly(assembly)
+        let activeAssemblies = Array(assemblies.values)
+        assemblies.removeAll(keepingCapacity: false)
+        updatePublicTalkerIndicator()
+        for assembly in activeAssemblies {
+            cancelAssembly(assembly, updateIndicators: false)
         }
         for player in drainingPlayers.values {
             player.stop()
@@ -374,7 +348,6 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
-        updatePublicTalkerIndicator()
     }
 
     /// Stop every live file handle/player before the panic media directory is
@@ -382,7 +355,12 @@ final class ChatLiveVoiceCoordinator {
     /// through an unlinked file after the wipe returns.
     func resetForPanic() {
         cancelActiveBurstsForMediaWipe()
-        systemPTTChannelLeaver()
+        context?.leaveSystemPTTChannel()
+        // Invalidate again after `leaveSystemPTTChannel()` so any
+        // change event from clearing `activeChannel` during panic wipe
+        // cannot fire a post-wipe speaker refresh.
+        panicGeneration &+= 1
+        isSystemPTTRefreshScheduled = false
     }
 
     /// Called for every inbound private or group message: when it is the
