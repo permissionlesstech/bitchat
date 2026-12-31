@@ -19,7 +19,10 @@ enum RepetitionDetector {
     /// and splits off accents, then combining marks and invisible characters
     /// are dropped, whitespace runs become one space and the result is
     /// lowercased and capped to `maxLength` scalars.
-    static func normalize(_ text: String, maxLength: Int) -> [Int] {
+    ///
+    /// `keepsLetterMarks` keeps the marks that make another letter in scripts
+    /// such as kana, Devanagari and Thai: without them "パス" equals "バス".
+    static func normalize(_ text: String, maxLength: Int, keepsLetterMarks: Bool = false) -> [Int] {
         // Disguises add at most a few scalars per visible character; bound the work up front.
         let scalars = text.unicodeScalars
         let head = scalars.count > maxLength * 4
@@ -30,7 +33,8 @@ enum RepetitionDetector {
         var pendingSpace = false
         for scalar in head.decomposedStringWithCompatibilityMapping.unicodeScalars {
             if out.count >= maxLength { break }
-            if isMark(scalar) || isInvisible(scalar) { continue }
+            if isInvisible(scalar) { continue }
+            if isMark(scalar) && !(keepsLetterMarks && isLetterMark(scalar)) { continue }
             if isWhitespace(scalar) {
                 pendingSpace = !out.isEmpty
                 continue
@@ -59,6 +63,16 @@ enum RepetitionDetector {
         switch scalar.properties.generalCategory {
         case .nonspacingMark, .spacingMark, .enclosingMark: return true
         default: return false
+        }
+    }
+
+    /// A mark outside the blocks for accents, optional vowel points (Hebrew,
+    /// Arabic), decoration and variation selectors.
+    private static func isLetterMark(_ mark: Unicode.Scalar) -> Bool {
+        switch mark.value {
+        case 0x0300..<0x0780, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF,
+             0xFE00...0xFE0F, 0xFE20...0xFE2F, 0xE0100...0xE01EF: return false
+        default: return true
         }
     }
 

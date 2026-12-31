@@ -9,7 +9,7 @@
 import Foundation
 
 /// Tunables for `SpamFilter`. These are code-level knobs only; the user can
-/// just turn the filter on or off.
+/// just turn the filter on or off and list words to block.
 struct SpamFilterConfig: Equatable {
     /// Messages per sender: a burst of 6, then one more every 10 seconds.
     var messageBucket = TokenBucketConfig(capacity: 6, refillPerSecond: 1.0 / 10.0)

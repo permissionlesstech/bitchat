@@ -12629,6 +12629,750 @@
         }
       }
     },
+    "app_info.settings.blocked_words.subtitle": {
+      "comment": "Subtitle explaining what the blocked words list does",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ማንም ቢልካቸው፣ ከእነዚህ ቃላት አንዱን የያዙ አዲስ ይፋዊ መልዕክቶችን ይደብቃል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يخفي الرسائل العامة الجديدة التي تحتوي على أي من هذه الكلمات، أيًا كان مرسلها."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kimin göndərməsindən asılı olmayaraq, bu sözlərdən hər hansı biri olan yeni ictimai mesajları gizlədir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Хавае новыя публічныя паведамленні, у якіх ёсць любое з гэтых слоў, хто б іх ні адправіў."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скрива новите публични съобщения, които съдържат някоя от тези думи, независимо кой ги изпраща."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "যে-ই পাঠাক না কেন, এই শব্দগুলোর যেকোনো একটি থাকা নতুন পাবলিক বার্তা লুকায়।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئەو پەیامە گشتییە نوێیانە دەشارێتەوە کە هەر یەکێک لەم وشانەیان تێدایە، گرنگ نییە کێ ناردوویەتی."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skrývá nové veřejné zprávy, které obsahují některé z těchto slov, bez ohledu na to, kdo je posílá."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skjuler nye offentlige beskeder, der indeholder et af disse ord, uanset hvem der sender dem."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blendet neue öffentliche Nachrichten aus, die eines dieser Wörter enthalten, egal wer sie sendet."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αποκρύπτει νέα δημόσια μηνύματα που περιέχουν κάποια από αυτές τις λέξεις, όποιος κι αν τα στέλνει."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hides new public messages that contain any of these words, no matter who sends them."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oculta los mensajes públicos nuevos que contienen alguna de estas palabras, sin importar quién los envíe."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oculta los mensajes públicos nuevos que contienen alguna de estas palabras, sin importar quién los envíe."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پیام‌های عمومی جدیدی را که یکی از این واژه‌ها را دارند پنهان می‌کند، فرستنده هر کسی که باشد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Piilottaa uudet julkiset viestit, joissa on jokin näistä sanoista, lähettäjästä riippumatta."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Itinatago ang mga bagong public na mensahe na may alinman sa mga salitang ito, kahit sino pa ang nagpadala."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Masque les nouveaux messages publics qui contiennent l’un de ces mots, quel que soit l’expéditeur."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "આમાંથી કોઈ પણ શબ્દ ધરાવતા નવા જાહેર મેસેજ છુપાવે છે, ભલે તે કોઈએ પણ મોકલ્યા હોય."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yana ɓoye sababbin saƙonnin jama'a da ke ɗauke da ɗaya daga cikin waɗannan kalmomi, ko wane ne ya tura su."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מסתיר הודעות ציבוריות חדשות שמכילות אחת מהמילים האלה, לא משנה מי שולח אותן."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "इनमें से किसी भी शब्द वाले नए सार्वजनिक संदेश छुपाता है, चाहे उन्हें कोई भी भेजे।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skriva nove javne poruke koje sadrže bilo koju od ovih riječi, bez obzira na to tko ih šalje."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elrejti az új nyilvános üzeneteket, amelyek e szavak bármelyikét tartalmazzák, bárki is küldi őket."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menyembunyikan pesan publik baru yang berisi salah satu kata ini, siapa pun pengirimnya."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nasconde i nuovi messaggi pubblici che contengono una di queste parole, chiunque li invii."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信者に関係なく、これらの単語のいずれかを含む新しい公開メッセージを非表示にします。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "მალავს ახალ საჯარო შეტყობინებებს, რომლებიც ამ სიტყვებიდან რომელიმეს შეიცავს, ვინც არ უნდა აგზავნიდეს მათ."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Кім жібергеніне қарамастан, осы сөздердің кез келгені бар жаңа ашық хабарламаларды жасырады."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "លាក់សារសាធារណៈថ្មីៗដែលមានពាក្យណាមួយក្នុងចំណោមពាក្យទាំងនេះ មិនថានរណាជាអ្នកផ្ញើឡើយ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಯಾರೇ ಕಳುಹಿಸಿದರೂ, ಈ ಪದಗಳಲ್ಲಿ ಯಾವುದಾದರೂ ಒಂದನ್ನು ಹೊಂದಿರುವ ಹೊಸ ಸಾರ್ವಜನಿಕ ಸಂದೇಶಗಳನ್ನು ಮರೆಮಾಡುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "누가 보내든 이 단어 중 하나라도 포함된 새 공개 메시지를 숨깁니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ആര് അയച്ചാലും, ഈ വാക്കുകളിൽ ഏതെങ്കിലും ഉള്ള പുതിയ പൊതു സന്ദേശങ്ങൾ മറയ്ക്കുന്നു."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कोणीही पाठवले तरी, यांपैकी कोणताही शब्द असलेले नवीन सार्वजनिक संदेश लपवतो."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menyembunyikan mesej awam baharu yang mengandungi mana-mana perkataan ini, tidak kira siapa penghantarnya."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "မည်သူပို့သည်ဖြစ်စေ ဤစကားလုံးများထဲမှ တစ်ခုခုပါသော အများသုံးမက်ဆေ့ချ်အသစ်များကို ဖျောက်ထားပေးသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skjuler nye offentlige meldinger som inneholder et av disse ordene, uansett hvem som sender dem."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जसले पठाए पनि, यीमध्ये कुनै पनि शब्द भएका नयाँ सार्वजनिक सन्देश लुकाउँछ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbergt nieuwe openbare berichten die een van deze woorden bevatten, wie ze ook verstuurt."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇਨ੍ਹਾਂ ਵਿੱਚੋਂ ਕਿਸੇ ਵੀ ਸ਼ਬਦ ਵਾਲੇ ਨਵੇਂ ਜਨਤਕ ਸੁਨੇਹੇ ਲੁਕਾਉਂਦਾ ਹੈ, ਭਾਵੇਂ ਕੋਈ ਵੀ ਭੇਜੇ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ukrywa nowe publiczne wiadomości zawierające którekolwiek z tych słów, bez względu na to, kto je wysyła."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هغه نوي عامه پیغامونه پټوي چې له دې کلمو څخه کومه یوه پکې وي، که هر څوک یې لېږي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oculta novas mensagens públicas que contêm qualquer uma destas palavras, não importa quem as envie."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oculta novas mensagens públicas que contenham qualquer uma destas palavras, seja quem for que as envie."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ascunde mesajele publice noi care conțin oricare dintre aceste cuvinte, indiferent cine le trimite."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скрывает новые публичные сообщения, в которых есть любое из этих слов, кто бы их ни отправил."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "කවුරුන් එව්වත්, මෙම වචනවලින් ඕනෑම එකක් අඩංගු නව පොදු පණිවිඩ සඟවයි."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скрива нове јавне поруке које садрже било коју од ових речи, без обзира на то ко их шаље."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Döljer nya offentliga meddelanden som innehåller något av dessa ord, oavsett vem som skickar dem."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Huficha ujumbe mpya wa umma wenye neno lolote kati ya haya, bila kujali nani anautuma."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "யார் அனுப்பினாலும், இந்தச் சொற்களில் ஏதேனும் ஒன்றைக் கொண்ட புதிய பொதுச் செய்திகளை மறைக்கிறது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఎవరు పంపినా, ఈ పదాలలో ఏదైనా ఉన్న కొత్త పబ్లిక్ సందేశాలను దాచుతుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ซ่อนข้อความสาธารณะใหม่ที่มีคำใดคำหนึ่งเหล่านี้ ไม่ว่าใครจะเป็นผู้ส่ง"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kim gönderirse göndersin, bu kelimelerden herhangi birini içeren yeni herkese açık mesajları gizler."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Приховує нові публічні повідомлення, що містять будь-яке з цих слів, хто б їх не надіслав."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ان میں سے کسی بھی لفظ والے نئے عوامی پیغامات چھپاتا ہے، چاہے انہیں کوئی بھی بھیجے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kim yuborganidan qat’i nazar, shu so‘zlardan birortasi bor yangi ommaviy xabarlarni yashiradi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ẩn tin nhắn công khai mới có chứa bất kỳ từ nào trong số này, dù ai gửi đi nữa."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隱藏包含任何這些字詞的新公開訊息，不論由誰發送。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏包含其中任何词语的新公开消息，无论由谁发送。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隱藏包含其中任何字詞的新公開訊息，無論由誰傳送。"
+          }
+        }
+      }
+    },
+    "app_info.settings.blocked_words.title": {
+      "comment": "Title of the list of words that hide a public message, and label of the field that adds a word",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የታገዱ ቃላት"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "الكلمات المحظورة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bloklanmış sözlər"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Заблакаваныя словы"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Блокирани думи"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ব্লক করা শব্দ"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "وشە بلۆککراوەکان"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blokovaná slova"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blokerede ord"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blockierte Wörter"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αποκλεισμένες λέξεις"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked Words"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palabras bloqueadas"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palabras bloqueadas"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "واژه‌های مسدودشده"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estetyt sanat"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mga naka-block na salita"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mots bloqués"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "બ્લૉક કરેલા શબ્દો"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kalmomin da aka toshe"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מילים חסומות"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ब्लॉक किए गए शब्द"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blokirane riječi"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letiltott szavak"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kata yang diblokir"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parole bloccate"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブロックする単語"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "დაბლოკილი სიტყვები"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бұғатталған сөздер"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ពាក្យដែលបានទប់ស្កាត់"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ನಿರ್ಬಂಧಿಸಿದ ಪದಗಳು"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "차단할 단어"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ബ്ലോക്ക് ചെയ്ത വാക്കുകൾ"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ब्लॉक केलेले शब्द"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perkataan disekat"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပိတ်ဆို့ထားသော စကားလုံးများ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blokkerte ord"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ब्लक गरिएका शब्दहरू"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geblokkeerde woorden"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਬਲੌਕ ਕੀਤੇ ਸ਼ਬਦ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zablokowane słowa"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بندې شوې کلمې"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palavras bloqueadas"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palavras bloqueadas"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cuvinte blocate"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Заблокированные слова"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "අවහිර කළ වචන"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Блокиране речи"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blockerade ord"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maneno yaliyozuiwa"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "தடுக்கப்பட்ட சொற்கள்"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "బ్లాక్ చేసిన పదాలు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คำที่ถูกบล็อก"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engellenen kelimeler"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Заблоковані слова"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "بلاک کیے گئے الفاظ"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bloklangan so‘zlar"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Từ bị chặn"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已封鎖的字詞"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已屏蔽的词语"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已封鎖的字詞"
+          }
+        }
+      }
+    },
     "app_info.settings.bridge.cell": {
       "extractionState": "manual",
       "localizations": {

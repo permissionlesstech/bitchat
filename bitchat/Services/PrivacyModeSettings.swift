@@ -145,6 +145,9 @@ enum PrivacyModeSettings {
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: persistHistoryKey)
+        if !enabled {
+            SpamFilterSettings.deleteSavedBlockedWords(in: defaults)
+        }
         notificationCenter.post(
             name: didChangeNotification,
             object: nil,
@@ -239,6 +242,7 @@ enum PrivacyModeSettings {
             defaults.set(true, forKey: persistHistoryKey)
         case .stealth:
             defaults.set(false, forKey: persistHistoryKey)
+            SpamFilterSettings.deleteSavedBlockedWords(in: defaults)
             NostrTransport.sharedAckPacer.purgeReadReceipts()
         }
         notificationCenter.post(
