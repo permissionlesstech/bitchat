@@ -78,3 +78,41 @@ enum CommandInfo: String, Identifiable {
         return commands + [.ping, .trace, .group]
     }
 }
+
+/// Key that accepts a suggestion. Command suggestions handle Tab and Return differently on exact matches.
+enum AutocompleteAcceptKey: Equatable, Sendable {
+    case tab
+    case returnKey
+}
+
+/// Filters slash commands and detects usage-reminder mode.
+///
+/// After the first space, the matching command stays visible as a usage reminder.
+/// Keyboard navigation ignores usage reminders so arrow, Tab, Return, and Escape keys work normally.
+enum CommandSuggestions {
+    static func typedCommandAlias(in messageText: String) -> String? {
+        guard messageText.hasPrefix("/"),
+              let spaceIndex = messageText.firstIndex(of: " ")
+        else { return nil }
+        return String(messageText[..<spaceIndex]).lowercased()
+    }
+
+    static func isUsageReminder(in messageText: String) -> Bool {
+        typedCommandAlias(in: messageText) != nil
+    }
+
+    static func filteredCommands(
+        for messageText: String,
+        isGeoPublic: Bool,
+        isGeoDM: Bool
+    ) -> [CommandInfo] {
+        guard messageText.hasPrefix("/") else { return [] }
+        let commands = CommandInfo.all(isGeoPublic: isGeoPublic, isGeoDM: isGeoDM)
+        if let typed = typedCommandAlias(in: messageText) {
+            return commands.filter { $0.alias == typed && $0.placeholder != nil }
+        }
+        return commands.filter { command in
+            command.alias.starts(with: messageText.lowercased())
+        }
+    }
+}

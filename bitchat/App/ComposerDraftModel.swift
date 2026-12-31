@@ -14,8 +14,16 @@ import SwiftUI
 final class ComposerDraftModel {
     nonisolated static let resetForIdentityChangeNotification = Notification.Name("bitchat.composerDraftResetForIdentityChange")
 
-    var messageText = ""
+    var messageText = "" {
+        didSet {
+            if messageText != oldValue {
+                resetCommandSuggestionState()
+            }
+        }
+    }
     var replyTarget: MessageReplyTarget?
+    private(set) var selectedCommandSuggestionIndex = 0
+    private(set) var isCommandSuggestionsDismissed = false
 
     private var textSelectionStorage: TextSelection?
 
@@ -138,6 +146,7 @@ final class ComposerDraftModel {
 
     func replaceText(_ text: String, caretOffset: Int? = nil) {
         cancelAutocompleteDebounce()
+        resetCommandSuggestionState()
         messageText = text
         let insertionPoint = caretOffset.flatMap {
             text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)
@@ -205,6 +214,132 @@ final class ComposerDraftModel {
     func cancelAutocompleteDebounce() {
         autocompleteDebounceTask?.cancel()
         autocompleteDebounceTask = nil
+    }
+
+    // MARK: - Command Suggestions
+
+    func visibleCommandSuggestions(
+        isGeoPublic: Bool = false,
+        isGeoDM: Bool = false
+    ) -> [CommandInfo] {
+        guard !isCommandSuggestionsDismissed else { return [] }
+        return CommandSuggestions.filteredCommands(
+            for: messageText,
+            isGeoPublic: isGeoPublic,
+            isGeoDM: isGeoDM
+        )
+    }
+
+    func isCommandSuggestionsKeyboardActive(
+        isFocused: Bool = true,
+        isGeoPublic: Bool = false,
+        isGeoDM: Bool = false
+    ) -> Bool {
+        guard isFocused,
+              !isCommandSuggestionsDismissed,
+              !CommandSuggestions.isUsageReminder(in: messageText)
+        else { return false }
+        return !CommandSuggestions.filteredCommands(
+            for: messageText,
+            isGeoPublic: isGeoPublic,
+            isGeoDM: isGeoDM
+        ).isEmpty
+    }
+
+    func highlightedCommandSuggestionIndex(
+        isGeoPublic: Bool = false,
+        isGeoDM: Bool = false
+    ) -> Int? {
+        guard !isCommandSuggestionsDismissed,
+              !CommandSuggestions.isUsageReminder(in: messageText)
+        else { return nil }
+        let commands = CommandSuggestions.filteredCommands(
+            for: messageText,
+            isGeoPublic: isGeoPublic,
+            isGeoDM: isGeoDM
+        )
+        guard !commands.isEmpty else { return nil }
+        return min(max(selectedCommandSuggestionIndex, 0), commands.count - 1)
+    }
+
+    func moveCommandSuggestionSelection(
+        by delta: Int,
+        isFocused: Bool = true,
+        isGeoPublic: Bool = false,
+        isGeoDM: Bool = false
+    ) {
+        guard isFocused,
+              !isCommandSuggestionsDismissed,
+              !CommandSuggestions.isUsageReminder(in: messageText)
+        else { return }
+        let commands = CommandSuggestions.filteredCommands(
+            for: messageText,
+            isGeoPublic: isGeoPublic,
+            isGeoDM: isGeoDM
+        )
+        let count = commands.count
+        guard count > 0 else { return }
+        let current = min(max(selectedCommandSuggestionIndex, 0), count - 1)
+        selectedCommandSuggestionIndex = ((current + delta) % count + count) % count
+    }
+
+    /// Accepts the highlighted slash command on Tab or Return.
+    ///
+    /// Return does nothing when `messageText` already matches the highlighted alias.
+    /// Zero-argument commands like `/clear`, `/help`, and `/who` then submit on the first Return.
+    /// Tab always appends a trailing space.
+    func acceptSelectedCommandSuggestion(
+        key: AutocompleteAcceptKey,
+        isFocused: Bool = true,
+        isGeoPublic: Bool = false,
+        isGeoDM: Bool = false
+    ) -> Bool {
+        guard isFocused,
+              !isCommandSuggestionsDismissed,
+              !CommandSuggestions.isUsageReminder(in: messageText)
+        else { return false }
+        let commands = CommandSuggestions.filteredCommands(
+            for: messageText,
+            isGeoPublic: isGeoPublic,
+            isGeoDM: isGeoDM
+        )
+        guard !commands.isEmpty else { return false }
+        let index = min(max(selectedCommandSuggestionIndex, 0), commands.count - 1)
+        let selected = commands[index]
+        if key == .returnKey && messageText.lowercased() == selected.alias {
+            return false
+        }
+        replaceText(selected.alias + " ")
+        return true
+    }
+
+    /// Hides the command suggestion panel without clearing `messageText`.
+    /// The next text edit shows the panel again.
+    @discardableResult
+    func dismissCommandSuggestions(
+        isFocused: Bool = true,
+        isGeoPublic: Bool = false,
+        isGeoDM: Bool = false
+    ) -> Bool {
+        guard isCommandSuggestionsKeyboardActive(
+            isFocused: isFocused,
+            isGeoPublic: isGeoPublic,
+            isGeoDM: isGeoDM
+        ) else { return false }
+        isCommandSuggestionsDismissed = true
+        if selectedCommandSuggestionIndex != 0 {
+            selectedCommandSuggestionIndex = 0
+        }
+        return true
+    }
+
+    private func resetCommandSuggestionState() {
+        if selectedCommandSuggestionIndex != 0 {
+            selectedCommandSuggestionIndex = 0
+        }
+        if isCommandSuggestionsDismissed {
+            isCommandSuggestionsDismissed = false
+        }
     }
 }
 

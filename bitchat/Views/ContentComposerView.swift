@@ -116,11 +116,14 @@ struct ContentComposerView: View {
                 .padding(.horizontal, 12)
             }
 
-            if draftModel.messageText.hasPrefix("/") {
-                CommandSuggestionsView(messageText: Binding(
-                    get: { draftModel.messageText },
-                    set: { draftModel.replaceText($0) }
-                ))
+            if !draftModel.isCommandSuggestionsDismissed && draftModel.messageText.hasPrefix("/") {
+                CommandSuggestionsView(
+                    messageText: Binding(
+                        get: { draftModel.messageText },
+                        set: { draftModel.replaceText($0) }
+                    ),
+                    selectedIndex: draftModel.selectedCommandSuggestionIndex
+                )
             }
 
             if let talker = activeTalkerInCurrentContext {
@@ -138,6 +141,8 @@ struct ContentComposerView: View {
             }
 
             HStack(alignment: .center, spacing: 4) {
+                // Subscribe `body` to focus changes while keeping a live focus closure for the macOS monitor.
+                let _ = isComposerFocused
                 messageTextField
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
@@ -147,22 +152,56 @@ struct ContentComposerView: View {
                 #endif
                 .submitLabel(.send)
                 .modifier(AutocompleteKeyboardNavigationModifier(
-                    isActive: { autocompleteModel.isShowingAutocomplete(for: draftModel.id) },
-                    onMove: { delta in
-                        autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
+                    isFocused: { isTextFieldFocused.wrappedValue },
+                    isActive: {
+                        mentionSuggestionsAreActive || commandSuggestionsAreActive
                     },
-                    onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(in: draftModel)
+                    onMove: { delta in
+                        if mentionSuggestionsAreActive {
+                            autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
+                        } else {
+                            draftModel.moveCommandSuggestionSelection(
+                                by: delta,
+                                isGeoPublic: isGeoPublicContext,
+                                isGeoDM: isGeoDMContext
+                            )
+                        }
+                    },
+                    onAccept: { key in
+                        if mentionSuggestionsAreActive {
+                            return autocompleteModel.completeSelectedSuggestion(in: draftModel)
+                        }
+                        return draftModel.acceptSelectedCommandSuggestion(
+                            key: key,
+                            isGeoPublic: isGeoPublicContext,
+                            isGeoDM: isGeoDMContext
+                        )
                     },
                     onDismiss: {
-                        autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
+                        if mentionSuggestionsAreActive {
+                            autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
+                        } else {
+                            draftModel.dismissCommandSuggestions(
+                                isGeoPublic: isGeoPublicContext,
+                                isGeoDM: isGeoDMContext
+                            )
+                        }
                     }
                 ))
-                // Return while the mention panel is open completes the
-                // highlight instead of sending — matches command suggestions
-                // (#1504) and keeps Tab/Return/Escape on one convention.
+                // Return completes an open suggestion instead of sending.
+                // Exact command matches skip completion so commands like /clear send immediately.
                 .onSubmit {
                     if autocompleteModel.completeSelectedSuggestion(in: draftModel) {
+                        isTextFieldFocused.wrappedValue = true
+                        return
+                    }
+                    if draftModel.acceptSelectedCommandSuggestion(
+                        key: .returnKey,
+                        isFocused: true,
+                        isGeoPublic: isGeoPublicContext,
+                        isGeoDM: isGeoDMContext
+                    ) {
+                        isTextFieldFocused.wrappedValue = true
                         return
                     }
                     onSendMessage()
@@ -282,6 +321,29 @@ private struct ComposerTextField: View {
 }
 
 private extension ContentComposerView {
+    var isComposerFocused: Bool {
+        isTextFieldFocused.wrappedValue
+    }
+
+    var isGeoPublicContext: Bool {
+        locationChannelsModel.selectedChannel.isLocation
+    }
+
+    var isGeoDMContext: Bool {
+        privateConversationModel.selectedPeerID?.isGeoDM == true
+    }
+
+    var mentionSuggestionsAreActive: Bool {
+        autocompleteModel.isShowingAutocomplete(for: draftModel.id)
+    }
+
+    var commandSuggestionsAreActive: Bool {
+        draftModel.isCommandSuggestionsKeyboardActive(
+            isGeoPublic: isGeoPublicContext,
+            isGeoDM: isGeoDMContext
+        )
+    }
+
     var isRAMOnlyConversation: Bool {
         guard let peerID = privateConversationModel.selectedPeerID else { return false }
         return !privateConversationModel.allowsEncryptedMediaDiskCache(for: peerID)
@@ -830,13 +892,16 @@ private extension ContentComposerView {
     }
 }
 
-/// Arrow/Tab/Return/Escape navigation for the mention suggestion list.
+/// Arrow/Tab/Return/Escape navigation shared by the `@mention` and `/command`
+/// suggestion panels.
 ///
 /// On macOS the single-line field editor consumes `moveUp:`/`moveDown:` itself,
 /// so arrow keys never reach SwiftUI while the composer has focus — the same
 /// reason command suggestions (#1504) use an `NSEvent` local monitor. Mentions
-/// follow that mechanism on macOS and use `.onKeyPress` on iOS.
-private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
+/// and commands share this modifier on macOS and use `.onKeyPress` on iOS.
+struct AutocompleteKeyboardNavigationModifier: ViewModifier {
+    /// Live focus check so focus transitions update interception even across sheet boundaries.
+    let isFocused: () -> Bool
     /// Live activity check, not a captured Bool. The macOS monitor closure is
     /// registered once for the view's lifetime; a plain `Bool` would freeze
     /// the value captured at install time (this is a value type), so a panel
@@ -845,63 +910,181 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
     /// state on every event.
     let isActive: () -> Bool
     let onMove: (Int) -> Void
-    let onAccept: () -> Bool
+    let onAccept: (AutocompleteAcceptKey) -> Bool
     let onDismiss: () -> Void
 
     #if os(macOS)
-    @State private var keyMonitor: Any?
+    @State private var coordinator = AutocompleteKeyMonitorCoordinator()
     #endif
 
     func body(content: Content) -> some View {
         #if os(macOS)
         content
-            .onAppear { installKeyMonitor() }
-            .onDisappear { removeKeyMonitor() }
+            .background(
+                AutocompleteWindowAnchor(
+                    coordinator: coordinator,
+                    isFocused: isFocused,
+                    isActive: isActive,
+                    onMove: onMove,
+                    onAccept: onAccept,
+                    onDismiss: onDismiss
+                )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            )
+            .onAppear {
+                coordinator.updateCallbacks(
+                    isFocused: isFocused,
+                    isActive: isActive,
+                    onMove: onMove,
+                    onAccept: onAccept,
+                    onDismiss: onDismiss
+                )
+                coordinator.installMonitor()
+            }
+            .onDisappear {
+                coordinator.removeMonitor()
+            }
         #else
         content
             .onKeyPress(.upArrow) {
-                guard isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 onMove(-1)
                 return .handled
             }
             .onKeyPress(.downArrow) {
-                guard isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 onMove(1)
                 return .handled
             }
             .onKeyPress(.tab) {
-                guard isActive() else { return .ignored }
-                return onAccept() ? .handled : .ignored
+                guard isFocused(), isActive() else { return .ignored }
+                return onAccept(.tab) ? .handled : .ignored
             }
             .onKeyPress(.escape) {
-                guard isActive() else { return .ignored }
+                guard isFocused(), isActive() else { return .ignored }
                 onDismiss()
                 return .handled
             }
         #endif
     }
+}
 
-    #if os(macOS)
-    private func installKeyMonitor() {
-        guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            handleKeyDown(event)
+#if os(macOS)
+private struct AutocompleteWindowAnchor: NSViewRepresentable {
+    let coordinator: AutocompleteKeyMonitorCoordinator
+    let isFocused: () -> Bool
+    let isActive: () -> Bool
+    let onMove: (Int) -> Void
+    let onAccept: (AutocompleteAcceptKey) -> Bool
+    let onDismiss: () -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        coordinator.anchorView = view
+        coordinator.updateCallbacks(
+            isFocused: isFocused,
+            isActive: isActive,
+            onMove: onMove,
+            onAccept: onAccept,
+            onDismiss: onDismiss
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        coordinator.anchorView = nsView
+        coordinator.updateCallbacks(
+            isFocused: isFocused,
+            isActive: isActive,
+            onMove: onMove,
+            onAccept: onAccept,
+            onDismiss: onDismiss
+        )
+    }
+}
+
+@MainActor
+final class AutocompleteKeyMonitorCoordinator {
+    weak var anchorView: NSView?
+    nonisolated(unsafe) private var keyMonitor: Any?
+    private var isFocused: () -> Bool = { false }
+    private var isActive: () -> Bool = { false }
+    private var onMove: (Int) -> Void = { _ in }
+    private var onAccept: (AutocompleteAcceptKey) -> Bool = { _ in false }
+    private var onDismiss: () -> Void = {}
+
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
         }
     }
 
-    private func removeKeyMonitor() {
+    func updateCallbacks(
+        isFocused: @escaping () -> Bool = { true },
+        isActive: @escaping () -> Bool,
+        onMove: @escaping (Int) -> Void,
+        onAccept: @escaping (AutocompleteAcceptKey) -> Bool,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.isFocused = isFocused
+        self.isActive = isActive
+        self.onMove = onMove
+        self.onAccept = onAccept
+        self.onDismiss = onDismiss
+    }
+
+    /// Builds the `NSEvent` local monitor closure without collapsing a consumed `nil` result.
+    func makeMonitorHandler() -> (NSEvent) -> NSEvent? {
+        { [weak self] event in
+            guard let self else { return event }
+            return self.handleKeyDown(event)
+        }
+    }
+
+    func installMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown,
+            handler: makeMonitorHandler()
+        )
+    }
+
+    func removeMonitor() {
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
         }
         keyMonitor = nil
     }
 
+    /// Checks that `eventWindow` matches `hostWindow` with an active field editor and no sheet.
+    /// Together with `isFocused`, this keeps sheets, search bars, and other windows untouched.
+    static func isWindowEligibleForInterception(
+        hostWindow: NSWindow?,
+        eventWindow: NSWindow?
+    ) -> Bool {
+        guard let hostWindow,
+              eventWindow === hostWindow,
+              hostWindow.attachedSheet == nil,
+              let editor = hostWindow.firstResponder as? NSTextView,
+              !editor.hasMarkedText() else {
+            return false
+        }
+        return true
+    }
+
     /// Standard autocomplete navigation (aligned with #1504): arrows move
     /// the highlight, return/tab insert, escape dismisses. Returning nil
     /// consumes the event so return completes instead of sending while the
     /// list is up. Inactive monitors pass everything through.
-    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-        guard isActive(),
+    func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard isFocused(),
+              Self.isWindowEligibleForInterception(
+                  hostWindow: anchorView?.window,
+                  eventWindow: event.window
+              ),
+              isActive(),
               event.modifierFlags.isDisjoint(with: [.command, .option, .control]) else {
             return event
         }
@@ -913,8 +1096,10 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
         case 125: // down arrow
             onMove(1)
             return nil
-        case 36, 48: // return, tab
-            return onAccept() ? nil : event
+        case 36, 76: // return, keypad enter
+            return onAccept(.returnKey) ? nil : event
+        case 48: // tab
+            return onAccept(.tab) ? nil : event
         case 53: // escape
             onDismiss()
             return nil
@@ -922,8 +1107,8 @@ private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
             return event
         }
     }
-    #endif
 }
+#endif
 
 struct ComposerActionFrame: ViewModifier {
     // Match the .title2 scaling used by the composer's size-24 icons.
