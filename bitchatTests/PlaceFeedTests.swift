@@ -491,6 +491,7 @@ struct PlaceFeedManagerTests {
             channel: channel,
             senderNickname: "tester",
             board: board,
+            draft: PlaceFeedDraft(),
             isTeleported: false,
             notesManager: manager
         )
