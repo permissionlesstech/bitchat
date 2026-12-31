@@ -396,7 +396,7 @@ private final class MutableMediaRetryClock: @unchecked Sendable {
 struct ChatMediaTransferCoordinatorContextTests {
 
     @Test @MainActor
-    func enqueueMediaMessage_privateChatAppendsAndRecordsDedupKey() async {
+    func enqueueMediaMessage_privateChatAppendsWithoutPublicDedupKey() async {
         let context = MockChatMediaTransferContext()
         let coordinator = ChatMediaTransferCoordinator(context: context)
         let peerID = PeerID(str: "1122334455667788")
@@ -409,7 +409,8 @@ struct ChatMediaTransferCoordinatorContextTests {
         #expect(message.recipientNickname == "alice")
         #expect(message.senderPeerID == context.myPeerID)
         #expect(message.deliveryStatus == .sending)
-        #expect(context.recordedContentKeys == ["[voice] note.m4a"])
+        // Private rows never pass the public pipeline's content-window dedup.
+        #expect(context.recordedContentKeys.isEmpty)
         #expect(context.appendedPublicMessages.isEmpty)
     }
 
@@ -425,6 +426,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         #expect(!message.isPrivate)
         #expect(message.sender == "me")
         #expect(context.privateChats.isEmpty)
+        #expect(context.recordedContentKeys == ["mesh|\(context.myPeerID.id)|[image] pic.jpg"])
     }
 
     @Test @MainActor
