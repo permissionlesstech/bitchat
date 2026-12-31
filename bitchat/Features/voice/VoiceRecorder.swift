@@ -1,6 +1,7 @@
 import BitLogger
 import Foundation
 import AVFoundation
+import Synchronization
 
 /// The small surface of `AVAudioRecorder` that `VoiceRecorder` owns. Keeping
 /// it behind a protocol lets lifecycle races be tested without opening the
@@ -39,16 +40,15 @@ actor VoiceRecorder {
     /// Identity of one press/hold. Every lifecycle mutation must present the
     /// same owner that started the recorder, so a stale finish or cancel from
     /// another hold cannot stop or delete the current recording.
-    final class RecordingOwner: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
+    final class RecordingOwner: Sendable {
+        private let cancelled = Mutex(false)
 
         var isCancelled: Bool {
-            lock.withLock { cancelled }
+            cancelled.withLock { $0 }
         }
 
         func markCancelled() {
-            lock.withLock { cancelled = true }
+            cancelled.withLock { $0 = true }
         }
     }
 

@@ -1,5 +1,6 @@
 import BitLogger
 import Foundation
+import Synchronization
 #if os(iOS)
 import UIKit
 #endif
@@ -15,7 +16,16 @@ import UIKit
 ///   `docs/BLE-ARCHITECTURE-V3.md`'s ABBA-deadlock freedom guarantee.
 /// - Always releases the task on expiration, idle timeout, foreground return,
 ///   panic suspension, or deinit.
-final class BLEBackgroundWakeCoordinator: @unchecked Sendable {
+final class BLEBackgroundWakeCoordinator: Sendable {
+    private struct WakeState: @unchecked Sendable {
+        var activeToken: UInt = 0
+        var activeAcquisitionID: UInt64 = 0
+        var nextAcquisitionID: UInt64 = 0
+        var leaseGeneration: UInt64 = 0
+        var pendingBeginGeneration: UInt64?
+        var releaseWorkItem: DispatchWorkItem?
+    }
+
     struct Provider: Sendable {
         let beginTask: @MainActor @Sendable (_ name: String, _ expirationHandler: @escaping @Sendable () -> Void) -> UInt
         let endTask: @MainActor @Sendable (_ token: UInt) -> Void
@@ -49,17 +59,11 @@ final class BLEBackgroundWakeCoordinator: @unchecked Sendable {
         }
     }
 
-    private let lock = NSLock()
+    private let state = Mutex(WakeState())
     private let provider: Provider
     private let timerQueue: DispatchQueue
     private let taskName: String
     private let minDuration: TimeInterval
-    private var activeToken: UInt = 0
-    private var activeAcquisitionID: UInt64 = 0
-    private var nextAcquisitionID: UInt64 = 0
-    private var leaseGeneration: UInt64 = 0
-    private var pendingBeginGeneration: UInt64?
-    private var releaseWorkItem: DispatchWorkItem?
 
     init(
         taskName: String = "chat.bitchat.ble.wake",
@@ -79,7 +83,7 @@ final class BLEBackgroundWakeCoordinator: @unchecked Sendable {
 
     /// True while a background wake lease is currently held or being acquired.
     var isActive: Bool {
-        lock.withLock { activeToken != 0 || pendingBeginGeneration != nil }
+        state.withLock { $0.activeToken != 0 || $0.pendingBeginGeneration != nil }
     }
 
     /// Acquires or extends a coalesced background task lease for `duration`
@@ -91,50 +95,46 @@ final class BLEBackgroundWakeCoordinator: @unchecked Sendable {
         duration: TimeInterval = TransportConfig.bleBackgroundWakeLeaseSeconds
     ) {
         let clampedDuration = max(minDuration, min(duration, 25.0))
-        let shouldAcquire: Bool
-        let generation: UInt64
-
-        lock.lock()
-        leaseGeneration &+= 1
-        generation = leaseGeneration
-        scheduleReleaseLocked(for: generation, after: clampedDuration)
-        shouldAcquire = (activeToken == 0 && pendingBeginGeneration == nil)
-        if shouldAcquire {
-            pendingBeginGeneration = generation
+        let shouldAcquire = state.withLock { state -> Bool in
+            state.leaseGeneration &+= 1
+            let generation = state.leaseGeneration
+            scheduleReleaseLocked(&state, for: generation, after: clampedDuration)
+            let acquire = (state.activeToken == 0 && state.pendingBeginGeneration == nil)
+            if acquire {
+                state.pendingBeginGeneration = generation
+            }
+            return acquire
         }
-        lock.unlock()
 
         guard shouldAcquire else { return }
 
         let acquireOnMain: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
-            let stillWanted = self.lock.withLock {
-                self.pendingBeginGeneration != nil
-            }
-            guard stillWanted else { return }
-
-            let (capturedGeneration, acquisitionID) = self.lock.withLock { () -> (UInt64, UInt64) in
-                self.nextAcquisitionID &+= 1
-                return (self.leaseGeneration, self.nextAcquisitionID)
+            guard let (capturedGeneration, acquisitionID) = self.state.withLock({ state -> (UInt64, UInt64)? in
+                guard state.pendingBeginGeneration != nil else { return nil }
+                state.nextAcquisitionID &+= 1
+                return (state.leaseGeneration, state.nextAcquisitionID)
+            }) else {
+                return
             }
             let token = self.provider.beginTask(self.taskName) { [weak self] in
                 self?.handleSystemExpiration(acquisitionID: acquisitionID)
             }
 
-            let tokenToEndImmediately: UInt? = self.lock.withLock {
-                self.pendingBeginGeneration = nil
+            let tokenToEndImmediately: UInt? = self.state.withLock { state in
+                state.pendingBeginGeneration = nil
                 guard token != 0 else {
-                    self.releaseWorkItem?.cancel()
-                    self.releaseWorkItem = nil
+                    state.releaseWorkItem?.cancel()
+                    state.releaseWorkItem = nil
                     return nil
                 }
                 // If `endWakeWindow()` ran while the async hop to main was in
                 // flight, release the freshly acquired token immediately.
-                guard self.leaseGeneration == capturedGeneration || self.releaseWorkItem != nil else {
+                guard state.leaseGeneration == capturedGeneration || state.releaseWorkItem != nil else {
                     return token
                 }
-                self.activeToken = token
-                self.activeAcquisitionID = acquisitionID
+                state.activeToken = token
+                state.activeAcquisitionID = acquisitionID
                 return nil
             }
 
@@ -159,37 +159,37 @@ final class BLEBackgroundWakeCoordinator: @unchecked Sendable {
     /// Releases any held background task immediately (e.g. on foreground return,
     /// panic suspension, or when background prep finished cleanly).
     func endWakeWindow() {
-        let tokenToEnd: UInt = lock.withLock {
-            leaseGeneration &+= 1
-            pendingBeginGeneration = nil
-            releaseWorkItem?.cancel()
-            releaseWorkItem = nil
-            let token = activeToken
-            activeToken = 0
-            activeAcquisitionID = 0
+        let tokenToEnd: UInt = state.withLock { state in
+            state.leaseGeneration &+= 1
+            state.pendingBeginGeneration = nil
+            state.releaseWorkItem?.cancel()
+            state.releaseWorkItem = nil
+            let token = state.activeToken
+            state.activeToken = 0
+            state.activeAcquisitionID = 0
             return token
         }
         guard tokenToEnd != 0 else { return }
         finishOnMain(tokenToEnd)
     }
 
-    private func scheduleReleaseLocked(for generation: UInt64, after delay: TimeInterval) {
-        releaseWorkItem?.cancel()
+    private func scheduleReleaseLocked(_ state: inout WakeState, for generation: UInt64, after delay: TimeInterval) {
+        state.releaseWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.releaseIfGenerationMatches(generation)
         }
-        releaseWorkItem = work
+        state.releaseWorkItem = work
         timerQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func releaseIfGenerationMatches(_ generation: UInt64) {
-        let tokenToEnd: UInt = lock.withLock {
-            guard leaseGeneration == generation else { return 0 }
-            pendingBeginGeneration = nil
-            releaseWorkItem = nil
-            let token = activeToken
-            activeToken = 0
-            activeAcquisitionID = 0
+        let tokenToEnd: UInt = state.withLock { state in
+            guard state.leaseGeneration == generation else { return 0 }
+            state.pendingBeginGeneration = nil
+            state.releaseWorkItem = nil
+            let token = state.activeToken
+            state.activeToken = 0
+            state.activeAcquisitionID = 0
             return token
         }
         guard tokenToEnd != 0 else { return }
@@ -197,18 +197,18 @@ final class BLEBackgroundWakeCoordinator: @unchecked Sendable {
     }
 
     private func handleSystemExpiration(acquisitionID: UInt64) {
-        let tokenToEnd: UInt = lock.withLock {
+        let tokenToEnd: UInt = state.withLock { state in
             // Only expire if this callback belongs to the currently active task.
-            guard activeToken != 0, activeAcquisitionID == acquisitionID else {
+            guard state.activeToken != 0, state.activeAcquisitionID == acquisitionID else {
                 return 0
             }
-            leaseGeneration &+= 1
-            pendingBeginGeneration = nil
-            releaseWorkItem?.cancel()
-            releaseWorkItem = nil
-            let token = activeToken
-            activeToken = 0
-            activeAcquisitionID = 0
+            state.leaseGeneration &+= 1
+            state.pendingBeginGeneration = nil
+            state.releaseWorkItem?.cancel()
+            state.releaseWorkItem = nil
+            let token = state.activeToken
+            state.activeToken = 0
+            state.activeAcquisitionID = 0
             return token
         }
         guard tokenToEnd != 0 else { return }

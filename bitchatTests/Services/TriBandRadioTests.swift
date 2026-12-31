@@ -446,6 +446,20 @@ private func makeIsolatedDefaults() -> UserDefaults {
     return defaults
 }
 
+/// The peer's answer to the Point-to-Verify commitment carried by `commitData`.
+private func proximityVerifyAnswer(toCommit commitData: Data, discoveryTokenData: Data, nonce: Data) -> Data {
+    guard case let .commit(commitment)? = UWBHandshakePayload.decode(commitData)?.proximityVerifyStep,
+          let answer = UWBHandshakePayload(
+              proximityVerify: .answer(nonce: nonce, inReplyToCommitment: commitment),
+              discoveryTokenData: discoveryTokenData,
+              timestampMs: 1_765_000_000_000
+          ) else {
+        Issue.record("Expected a Point-to-Verify commitment to answer")
+        return Data()
+    }
+    return answer.encode()
+}
+
 // MARK: - Protocol & Crypto Tests
 
 @Suite("TriBandRadioPayloads & LoRaFrameCodec")
@@ -636,18 +650,17 @@ struct UWBRangingServiceTests {
         #expect(sentHandshakes.count == 1)
         #expect(service.verificationState == .awaitingToken(peerID: peer))
 
-        // Peer replies with its UWB discovery token + fresh 16-byte nonce over Noise
+        // Peer answers our commitment with its UWB discovery token + fresh 16-byte nonce over Noise
         let peerNonce = Data(repeating: 0x55, count: 16)
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: sentHandshakes[0],
             discoveryTokenData: Data("remote-peer-token".utf8),
-            challengeNonce: peerNonce,
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply.encode(), from: peer)
+            nonce: peerNonce
+        )
+        service.handleInboundHandshakePayload(reply, from: peer)
         #expect(backend.ranPeers.count == 1)
-        // Must not ping-pong a second handshake after receiving the reply
-        #expect(sentHandshakes.count == 1)
+        // The answer is followed by one message only: the reveal of our nonce
+        #expect(sentHandshakes.count == 2)
 
         // Two close samples, then peer moves away (0.80 m) -> resets consecutive count
         backend.emitSample(for: peer, distance: 0.25)
@@ -792,8 +805,8 @@ struct UWBRangingServiceTests {
         #expect(alice.startProximityVerification(with: bobID))
 
         // Bob MUST reciprocate his existing token + fresh nonce exactly once (no loop),
-        // and Alice MUST call runSession on her replacement NISession!
-        #expect(aToBCount == 2)
+        // Alice MUST call runSession on her replacement NISession and then reveal her nonce!
+        #expect(aToBCount == 3)
         #expect(bToACount == 2)
         #expect(backendA.ranPeers.count == 2)
         #expect(backendB.ranPeers.count == 2)
@@ -1025,10 +1038,12 @@ struct UWBRangingServiceTests {
             userDefaults: defaultsA,
             tokenExchangeTimeoutSeconds: 0.04
         )
+        // Bob waits for Alice's reveal with the same kind of timeout. Only
+        // Alice's is under test here, so his must not run out first.
         let bob = UWBRangingService(
             backend: backendB,
             userDefaults: defaultsB,
-            tokenExchangeTimeoutSeconds: 0.04
+            tokenExchangeTimeoutSeconds: 3_600
         )
         alice.setEnabled(true)
         bob.setEnabled(true)
@@ -1113,7 +1128,7 @@ struct UWBRangingServiceTests {
             backend: backendB,
             now: { now },
             userDefaults: defaultsB,
-            tokenExchangeTimeoutSeconds: 1.0
+            tokenExchangeTimeoutSeconds: 3_600
         )
         aliceFIFO.setEnabled(true)
         bobFIFO.setEnabled(true)
@@ -1146,13 +1161,15 @@ struct UWBRangingServiceTests {
         #expect(bobFIFO.startProximityVerification(with: aliceID))
         #expect(bToA.count == 2)
 
-        while !bToA.isEmpty {
-            aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+        // Bob's commitment, Alice's answer, Bob's reveal.
+        while !bToA.isEmpty || !aToB.isEmpty {
+            while !bToA.isEmpty {
+                aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+            }
+            while !aToB.isEmpty {
+                bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+            }
         }
-        while !aToB.isEmpty {
-            bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
-        }
-        #expect(aToB.isEmpty && bToA.isEmpty)
 
         for _ in 0..<3 {
             backendA.emitSample(for: bobID, distance: 0.18)
@@ -1364,13 +1381,12 @@ struct UWBRangingServiceTests {
         // `.readyToConfirm` MUST be cleared and SAS confirmation MUST fail silently.
         blockedPeers.remove(bob)
         #expect(service.startProximityVerification(with: bob))
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: sentHandshakes[sentHandshakes.count - 1].0,
             discoveryTokenData: Data("bob-verify-token".utf8),
-            challengeNonce: Data(repeating: 0x44, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply.encode(), from: bob)
+            nonce: Data(repeating: 0x44, count: 16)
+        )
+        service.handleInboundHandshakePayload(reply, from: bob)
         for _ in 0..<3 {
             backend.emitSample(for: bob, distance: 0.20)
             currentTime = currentTime.addingTimeInterval(0.3)
@@ -1389,13 +1405,12 @@ struct UWBRangingServiceTests {
         // Also confirm `handlePeerBlocked` clears `.readyToConfirm` directly.
         blockedPeers.remove(bob)
         #expect(service.startProximityVerification(with: bob))
-        let reply2 = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply2 = proximityVerifyAnswer(
+            toCommit: sentHandshakes[sentHandshakes.count - 1].0,
             discoveryTokenData: Data("bob-verify-token-2".utf8),
-            challengeNonce: Data(repeating: 0x45, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        service.handleInboundHandshakePayload(reply2.encode(), from: bob)
+            nonce: Data(repeating: 0x45, count: 16)
+        )
+        service.handleInboundHandshakePayload(reply2, from: bob)
         for _ in 0..<3 {
             backend.emitSample(for: bob, distance: 0.20)
             currentTime = currentTime.addingTimeInterval(0.3)
@@ -1511,13 +1526,15 @@ struct WiFiBulkTransferServiceTests {
             }
         }
         var declinedFallback = false
-        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true }))
+        let startedDecline = sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true })
+        #expect(startedDecline)
         #expect(await TestHelpers.waitUntil { declinedFallback })
 
         // Case 2: Peer never responds -> timeout triggers BLE fallback
         sender.sendOfferPayload = { _, _ in }
         var timeoutFallback = false
-        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true }))
+        let startedTimeout = sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true })
+        #expect(startedTimeout)
         #expect(await TestHelpers.waitUntil { timeoutFallback })
     }
 
@@ -1604,7 +1621,8 @@ struct WiFiBulkTransferServiceTests {
             content: Data(repeating: 0x3C, count: 32_768)
         )
 
-        #expect(senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {}))
+        let startedPreExec = senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {})
+        #expect(startedPreExec)
         senderA.resetForPanic()
 
         for _ in 0..<4 { await Task.yield() }
@@ -1628,12 +1646,13 @@ struct WiFiBulkTransferServiceTests {
         senderB.sendOfferPayload = { data, _ in sentOffersB.append(data) }
 
         var fallbackCalledB = false
-        #expect(senderB.startBulkSend(
+        let startedInFlight = senderB.startBulkSend(
             packet,
             to: bob,
             transferID: "in-flight-stealth",
             onFallbackToBLE: { fallbackCalledB = true }
-        ))
+        )
+        #expect(startedInFlight)
 
         // Wait until `startSenderListener` has entered and is deterministically suspended.
         #expect(await TestHelpers.waitUntil {
@@ -1684,13 +1703,14 @@ struct WiFiBulkTransferServiceTests {
             mimeType: "image/jpeg",
             content: imageBytes
         )
-        #expect(sender.startBulkSend(
+        let startedAuthBurst = sender.startBulkSend(
             packet,
             to: bob,
             transferID: "auth-burst-1",
             onSucceeded: { senderSucceeded = true },
             onFallbackToBLE: { Issue.record("Unexpected BLE fallback") }
-        ))
+        )
+        #expect(startedAuthBurst)
 
         #expect(await TestHelpers.waitUntil { capturedOfferData != nil })
         let offerData = try #require(capturedOfferData)
@@ -1845,11 +1865,13 @@ struct WiFiBulkTransferServiceTests {
         sender.setEnabled(true)
 
         let cancelledProgressLock = OSAllocatedUnfairLock(initialState: [String]())
-        let progressCancellable = progressManager.publisher.sink { event in
-            if case .cancelled(let id, _, _) = event {
-                cancelledProgressLock.withLock { $0.append(id) }
+        let progressCancellable = progressManager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                if case .cancelled(let id, _, _) = event {
+                    cancelledProgressLock.withLock { $0.append(id) }
+                }
             }
-        }
         defer { progressCancellable.cancel() }
 
         let bob = PeerID(str: "2222222222222222")
@@ -1878,18 +1900,20 @@ struct WiFiBulkTransferServiceTests {
 
         var bobFallback = false
         var carolFallback = false
-        #expect(sender.startBulkSend(
+        let startedBob = sender.startBulkSend(
             packet,
             to: bob,
             transferID: "outbound-bob",
             onFallbackToBLE: { bobFallback = true }
-        ))
-        #expect(sender.startBulkSend(
+        )
+        #expect(startedBob)
+        let startedCarol = sender.startBulkSend(
             packet,
             to: carol,
             transferID: "outbound-carol",
             onFallbackToBLE: { carolFallback = true }
-        ))
+        )
+        #expect(startedCarol)
         #expect(progressManager.snapshot(id: "outbound-bob") != nil)
         #expect(progressManager.snapshot(id: "outbound-carol") != nil)
 
@@ -1926,12 +1950,13 @@ struct WiFiBulkTransferServiceTests {
         // Verify Gate 2 async `isPeerBlocked` check cancels without BLE fallback and notifies callback.
         let dave = PeerID(str: "4444444444444444")
         var daveFallback = false
-        #expect(sender.startBulkSend(
+        let startedDave = sender.startBulkSend(
             packet,
             to: dave,
             transferID: "outbound-dave-gate2",
             onFallbackToBLE: { daveFallback = true }
-        ))
+        )
+        #expect(startedDave)
         let daveListenerStarted = await TestHelpers.waitUntil({
             outboundGate.hasEntered("outbound-dave-gate2")
         })
@@ -1947,12 +1972,13 @@ struct WiFiBulkTransferServiceTests {
         #expect(!sentOffers.contains { $0.1 == dave })
 
         // Verify startBulkSend fails closed synchronously once peer is blocked.
-        #expect(!sender.startBulkSend(
+        let startedAfterBlock = sender.startBulkSend(
             packet,
             to: dave,
             transferID: "outbound-dave-after-block",
             onFallbackToBLE: { daveFallback = true }
-        ))
+        )
+        #expect(!startedAfterBlock)
 
         // Late decline from already-blocked Bob must NOT trigger BLE fallback.
         if let decline = WiFiBulkAcceptPayload(transferID: "outbound-bob", accepted: false, declineReason: .busy) {
@@ -2015,12 +2041,13 @@ struct WiFiBulkTransferServiceTests {
             senderB.handleInboundAcceptPayload(acceptData, from: bob)
         }
 
-        #expect(senderB.startBulkSend(
+        let startedRace = senderB.startBulkSend(
             packet,
             to: bob,
             transferID: "inbound-race-tx",
             onFallbackToBLE: {}
-        ))
+        )
+        #expect(startedRace)
 
         let reachedReturnGate = await TestHelpers.waitUntil({
             gateLock.withLock { $0.entered && $0.continuation != nil }
@@ -2117,7 +2144,8 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fellBack1 = false
-        #expect(sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true }))
+        let startedDenied = sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true })
+        #expect(startedDenied)
         #expect(await TestHelpers.waitUntil { fellBack1 })
         #expect(receivedAccepts1.count == 1)
         #expect(receivedAccepts1.first?.accepted == false)
@@ -2163,7 +2191,8 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fellBack2 = false
-        #expect(sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true }))
+        let startedHang = sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true })
+        #expect(startedHang)
         #expect(await TestHelpers.waitUntil { fellBack2 })
         #expect(!prematureAcceptSent)
         #expect(sender2.activeTransferCount == 0)
@@ -2208,12 +2237,13 @@ struct WiFiBulkTransferServiceTests {
         }
 
         var fallbackCount = 0
-        #expect(sender.startBulkSend(
+        let startedDup = sender.startBulkSend(
             file,
             to: bob,
             transferID: "dup-accept-1",
             onFallbackToBLE: { fallbackCount += 1 }
-        ))
+        )
+        #expect(startedDup)
 
         #expect(await TestHelpers.waitUntil { offerSent })
         // Second duplicate `accepted: true` after `armOfferTimeout` has completed.
@@ -2594,15 +2624,17 @@ struct LoRaBridgeServiceTests {
         @MainActor
         final class SyncCounter {
             private var cancelled = false
+            private let track: @MainActor () -> Void
             var count = 0
 
             init(_ track: @escaping @MainActor () -> Void) {
-                arm(track)
+                self.track = track
+                arm()
             }
 
             func cancel() { cancelled = true }
 
-            private func arm(_ track: @escaping @MainActor () -> Void) {
+            private func arm() {
                 guard !cancelled else { return }
                 withObservationTracking {
                     track()
@@ -2610,7 +2642,7 @@ struct LoRaBridgeServiceTests {
                     MainActor.assumeIsolated {
                         guard let self, !self.cancelled else { return }
                         self.count += 1
-                        self.arm(track)
+                        self.arm()
                     }
                 }
             }
@@ -2717,13 +2749,12 @@ struct TriBandRadioCoordinatorTests {
         // Drive UWB Point-to-Verify through coordinator commit and confirm exact SAS-bound fingerprint passes through
         let peer = PeerID(str: "0102030405060708")
         #expect(uwb.startProximityVerification(with: peer))
-        let reply = UWBHandshakePayload(
-            purpose: .proximityVerify,
+        let reply = proximityVerifyAnswer(
+            toCommit: transport.sentUWB[transport.sentUWB.count - 1].0,
             discoveryTokenData: Data("peer-token".utf8),
-            challengeNonce: Data(repeating: 0x33, count: 16),
-            timestampMs: 1_765_000_000_000
-        )!
-        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+            nonce: Data(repeating: 0x33, count: 16)
+        )
+        uwb.handleInboundHandshakePayload(reply, from: peer)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
@@ -2739,7 +2770,12 @@ struct TriBandRadioCoordinatorTests {
         // If the live-session check rejects commit (e.g. rotated/disconnected session), coordinator returns false
         allowVerificationCommit = false
         #expect(uwb.startProximityVerification(with: peer))
-        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+        let secondReply = proximityVerifyAnswer(
+            toCommit: transport.sentUWB[transport.sentUWB.count - 1].0,
+            discoveryTokenData: Data("peer-token".utf8),
+            nonce: Data(repeating: 0x34, count: 16)
+        )
+        uwb.handleInboundHandshakePayload(secondReply, from: peer)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
         uwbBackend.emitSample(for: peer, distance: 0.20)
@@ -3027,12 +3063,13 @@ struct TriBandRadioCoordinatorTests {
             content: Data(repeating: 0x2A, count: 24_000)
         )
         var bobFallback = false
-        #expect(wifi.startBulkSend(
+        let startedCoord = wifi.startBulkSend(
             filePacket,
             to: bobShort,
             transferID: "coord-bob-tx",
             onFallbackToBLE: { bobFallback = true }
-        ))
+        )
+        #expect(startedCoord)
         let listenerStarted = await TestHelpers.waitUntil({
             coordGate.hasEntered("coord-bob-tx")
         })
@@ -3323,9 +3360,12 @@ struct TriBandRadioCoordinatorTests {
             )
 
             var bobFallback = false
-            #expect(wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true }))
-            #expect(wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true }))
-            #expect(wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {}))
+            let startedRetained = wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true })
+            let startedUnretained = wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true })
+            let startedCarolPeer = wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {})
+            #expect(startedRetained)
+            #expect(startedUnretained)
+            #expect(startedCarolPeer)
 
             let progressActive = await TestHelpers.waitUntil({
                 if case .partiallyDelivered = viewModel.privateChats[bobID]?.first(where: { $0.id == bobRetainedMsgID })?.deliveryStatus,
@@ -3339,11 +3379,13 @@ struct TriBandRadioCoordinatorTests {
             #expect(progressActive)
 
             let cancelledLock = OSAllocatedUnfairLock(initialState: Set<String>())
-            let cancelSink = TransferProgressManager.shared.publisher.sink { event in
-                if case .cancelled(let id, _, _) = event {
-                    cancelledLock.withLock { _ = $0.insert(id) }
+            let cancelSink = TransferProgressManager.shared.publisher
+                .receive(on: DispatchQueue.main)
+                .sink { event in
+                    if case .cancelled(let id, _, _) = event {
+                        cancelledLock.withLock { _ = $0.insert(id) }
+                    }
                 }
-            }
             defer { cancelSink.cancel() }
 
             viewModel.blockMeshPeer(peerID: bobID, displayName: "bob")

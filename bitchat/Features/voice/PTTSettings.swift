@@ -9,6 +9,7 @@
 import Foundation
 import Observation
 #if os(iOS)
+import Synchronization
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -62,18 +63,17 @@ enum PTTSettings {
     static let liveVoiceDidChangeNotification = Notification.Name("chat.bitchat.ptt.liveVoiceDidChange")
 
     #if os(iOS)
-    private final class LiveVoiceRevisionStore: @unchecked Sendable {
-        private let lock = NSLock()
-        private var revisionsByStore: [ObjectIdentifier: UInt64] = [:]
+    private final class LiveVoiceRevisionStore: Sendable {
+        private let revisionsByStore = Mutex<[ObjectIdentifier: UInt64]>([:])
 
         func current(for defaults: UserDefaults) -> UInt64 {
-            lock.withLock { revisionsByStore[ObjectIdentifier(defaults), default: 0] }
+            let key = ObjectIdentifier(defaults)
+            return revisionsByStore.withLock { $0[key, default: 0] }
         }
 
         func bump(for defaults: UserDefaults) {
-            lock.withLock {
-                revisionsByStore[ObjectIdentifier(defaults), default: 0] &+= 1
-            }
+            let key = ObjectIdentifier(defaults)
+            revisionsByStore.withLock { $0[key, default: 0] &+= 1 }
         }
     }
 

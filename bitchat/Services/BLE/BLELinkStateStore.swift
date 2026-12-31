@@ -1,6 +1,7 @@
 import BitFoundation
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
+import Synchronization
 
 struct BLEPeripheralLinkState {
     let peripheral: CBPeripheral
@@ -30,6 +31,67 @@ struct BLEPeripheralLinkState {
     var assembler: NotificationStreamAssembler
 }
 
+/// Immutable, thread-safe metadata projection of `BLEPeripheralLinkState`
+/// (deliberately omitting `assembler` so cross-queue readers never share or
+/// copy `NotificationStreamAssembler.buffer`).
+struct BLEPeripheralLinkSnapshot: @unchecked Sendable, Equatable {
+    let peripheral: CBPeripheral
+    let characteristic: CBCharacteristic?
+    let isConnecting: Bool
+    let isConnected: Bool
+    let lastConnectionAttempt: Date?
+    let isBackgroundPendingConnect: Bool
+    let pendingArmedAt: Date?
+    let lastConnectedAt: Date?
+    let isFringeLink: Bool
+
+    init(from state: BLEPeripheralLinkState) {
+        self.peripheral = state.peripheral
+        self.characteristic = state.characteristic
+        self.isConnecting = state.isConnecting
+        self.isConnected = state.isConnected
+        self.lastConnectionAttempt = state.lastConnectionAttempt
+        self.isBackgroundPendingConnect = state.isBackgroundPendingConnect
+        self.pendingArmedAt = state.pendingArmedAt
+        self.lastConnectedAt = state.lastConnectedAt
+        self.isFringeLink = state.isFringeLink
+    }
+
+    static func == (lhs: BLEPeripheralLinkSnapshot, rhs: BLEPeripheralLinkSnapshot) -> Bool {
+        lhs.peripheral === rhs.peripheral
+            && lhs.characteristic === rhs.characteristic
+            && lhs.isConnecting == rhs.isConnecting
+            && lhs.isConnected == rhs.isConnected
+            && lhs.lastConnectionAttempt == rhs.lastConnectionAttempt
+            && lhs.isBackgroundPendingConnect == rhs.isBackgroundPendingConnect
+            && lhs.pendingArmedAt == rhs.pendingArmedAt
+            && lhs.lastConnectedAt == rhs.lastConnectedAt
+            && lhs.isFringeLink == rhs.isFringeLink
+    }
+}
+
+/// Lock-backed, non-blocking read projection of `BLELinkStateStore` plus the
+/// published peripheral GATT characteristic. Updated atomically on `bleQueue`
+/// so cross-queue readers (`messageQueue`, `mesh.sync`, main, tests) never
+/// block on `bleQueue.sync` or CoreBluetooth XPC stalls.
+struct BLELinkStateSnapshot: @unchecked Sendable {
+    fileprivate(set) var peripherals: [String: BLEPeripheralLinkSnapshot] = [:]
+    fileprivate(set) var subscribedCentrals: [CBCentral] = []
+    fileprivate(set) var publishedCharacteristic: CBMutableCharacteristic?
+
+    var peripheralStates: [BLEPeripheralLinkSnapshot] {
+        Array(peripherals.values)
+    }
+
+    var hasActiveLinks: Bool {
+        !subscribedCentrals.isEmpty || peripherals.values.contains { $0.isConnected }
+    }
+
+    func state(forPeripheralID peripheralID: String) -> BLEPeripheralLinkSnapshot? {
+        peripherals[peripheralID]
+    }
+}
+
 struct BLEDirectLinkState: Equatable {
     let hasPeripheral: Bool
     let hasCentral: Bool
@@ -51,16 +113,21 @@ struct BLESubscribedCentralSnapshot {
 // BLELinkBindings; this store owns only physical link state.
 
 /// Owns the PHYSICAL BLE link state (peripheral connections we hold as
-/// central, and central subscriptions we serve as peripheral) — CB object
-/// handles, connect lifecycles, characteristics, and stream assemblers.
-/// Identity↔link bindings live on `BLELinkBindings`. The store has no
-/// internal locking: every access must happen on the single owning queue
-/// (the BLE queue). Other queues must go through BLEService's
-/// `readLinkState`, which hops to that queue. Call `assumeOwnership(of:)`
-/// to have debug builds trap any access from the wrong queue.
-final class BLELinkStateStore {
+/// central, central subscriptions we serve as peripheral, and the published
+/// peripheral GATT characteristic) — CB object handles, connect lifecycles,
+/// characteristics, and stream assemblers. Identity↔link bindings live on
+/// `BLELinkBindings`.
+///
+/// Mutations and direct store reads remain confined to the owning `bleQueue`
+/// (enforced in DEBUG via `assumeOwnership(of:)`). Structural link metadata is
+/// mirrored under a leaf `Mutex<BLELinkStateSnapshot>` so cross-queue readers
+/// via `readSnapshot(_:)` / `BLELinkLayer.readLinkState(_:)` never need
+/// `bleQueue.sync` and cannot stall behind CoreBluetooth XPC barriers.
+final class BLELinkStateStore: @unchecked Sendable {
     private(set) var peripherals: [String: BLEPeripheralLinkState] = [:]
     private(set) var subscribedCentrals: [CBCentral] = []
+    private var _publishedCharacteristic: CBMutableCharacteristic?
+    private let snapshotLock = Mutex(BLELinkStateSnapshot())
 
     #if DEBUG
     private var ownerQueue: DispatchQueue?
@@ -81,6 +148,25 @@ final class BLELinkStateStore {
             dispatchPrecondition(condition: .onQueue(queue))
         }
         #endif
+    }
+
+    /// Non-blocking, lock-backed read of physical link metadata. Safe from any
+    /// queue (`messageQueue`, `mesh.sync`, `bleQueue`, main, tests); `snapshotLock`
+    /// is strictly a leaf lock and never held across CoreBluetooth calls.
+    func readSnapshot<T>(_ body: (BLELinkStateSnapshot) -> T) -> T {
+        let snapshot = snapshotLock.withLock { $0 }
+        return body(snapshot)
+    }
+
+    var publishedCharacteristic: CBMutableCharacteristic? {
+        assertOwned()
+        return _publishedCharacteristic
+    }
+
+    func setPublishedCharacteristic(_ characteristic: CBMutableCharacteristic?) {
+        assertOwned()
+        _publishedCharacteristic = characteristic
+        snapshotLock.withLock { $0.publishedCharacteristic = characteristic }
     }
 
     var peripheralStates: [BLEPeripheralLinkState] {
@@ -180,6 +266,8 @@ final class BLELinkStateStore {
     func setPeripheralState(_ state: BLEPeripheralLinkState, for peripheralID: String) {
         assertOwned()
         peripherals[peripheralID] = state
+        let projected = BLEPeripheralLinkSnapshot(from: state)
+        snapshotLock.withLock { $0.peripherals[peripheralID] = projected }
     }
 
     @discardableResult
@@ -190,21 +278,32 @@ final class BLELinkStateStore {
         assertOwned()
         guard peripherals[peripheralID] != nil else { return nil }
         update(&peripherals[peripheralID]!)
-        return peripherals[peripheralID]
+        let updated = peripherals[peripheralID]!
+        let projected = BLEPeripheralLinkSnapshot(from: updated)
+        snapshotLock.withLock { $0.peripherals[peripheralID] = projected }
+        return updated
     }
 
     /// Mutates a peripheral's state in place (creating via `makeDefault` if absent)
-    /// without bumping COW refcounts on `assembler.buffer`.
+    /// without bumping COW refcounts on `assembler.buffer`. Skips acquiring the
+    /// snapshot lock on hot RX stream updates when only `assembler` changed.
     func modifyPeripheral<Result>(
         _ peripheralID: String,
         default makeDefault: () -> BLEPeripheralLinkState,
         _ body: (inout BLEPeripheralLinkState) -> Result
     ) -> Result {
         assertOwned()
-        if peripherals[peripheralID] == nil {
+        let existed = peripherals[peripheralID] != nil
+        if !existed {
             peripherals[peripheralID] = makeDefault()
         }
-        return body(&peripherals[peripheralID]!)
+        let before = existed ? BLEPeripheralLinkSnapshot(from: peripherals[peripheralID]!) : nil
+        let result = body(&peripherals[peripheralID]!)
+        let after = BLEPeripheralLinkSnapshot(from: peripherals[peripheralID]!)
+        if !existed || before != after {
+            snapshotLock.withLock { $0.peripherals[peripheralID] = after }
+        }
+        return result
     }
 
     func beginConnecting(to peripheral: CBPeripheral, at date: Date, isFringeLink: Bool = false) {
@@ -278,31 +377,42 @@ final class BLELinkStateStore {
         assertOwned()
         guard !subscribedCentrals.contains(central) else { return }
         subscribedCentrals.append(central)
+        let updatedCentrals = subscribedCentrals
+        snapshotLock.withLock { $0.subscribedCentrals = updatedCentrals }
     }
 
     func removeSubscribedCentral(_ central: CBCentral) {
         assertOwned()
         subscribedCentrals.removeAll { $0.identifier == central.identifier }
+        let updatedCentrals = subscribedCentrals
+        snapshotLock.withLock { $0.subscribedCentrals = updatedCentrals }
     }
 
     func removePeripheral(_ peripheralID: String) {
         assertOwned()
         peripherals.removeValue(forKey: peripheralID)
+        snapshotLock.withLock { _ = $0.peripherals.removeValue(forKey: peripheralID) }
     }
 
     func clearPeripherals() {
         assertOwned()
         peripherals.removeAll()
+        snapshotLock.withLock { $0.peripherals.removeAll() }
     }
 
     func clearCentrals() {
         assertOwned()
         subscribedCentrals.removeAll()
+        snapshotLock.withLock { $0.subscribedCentrals.removeAll() }
     }
 
     func clearAll() {
         assertOwned()
         peripherals.removeAll()
         subscribedCentrals.removeAll()
+        snapshotLock.withLock {
+            $0.peripherals.removeAll()
+            $0.subscribedCentrals.removeAll()
+        }
     }
 }

@@ -339,6 +339,20 @@ final class PrivateConversationModel {
             && PrivacyModeSettings.shouldPersistPrivateHistory(in: chatViewModel.userDefaults)
     }
 
+    func bindComposerDraft(_ draftModel: ComposerDraftModel) {
+        draftModel.bindIdentityChangeReset(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
+    func bindSharedContentImport(_ sharedContentImportModel: SharedContentImportModel) {
+        sharedContentImportModel.bindIdentityChangeReset(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
     func reloadIdentityAfterRestore(
         previousNostrIdentity: NostrIdentity? = nil,
         didReplaceIdentity: Bool? = nil
@@ -356,11 +370,15 @@ final class PrivateConversationModel {
         } ?? false
         let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
         if didIdentityChange {
-            chatViewModel.commandProcessor.cancelInFlightPayTasks()
+            chatViewModel.commandProcessor.invalidateInFlightPays()
             chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.mediaTransferCoordinator.resetForPanic()
             chatViewModel.liveVoiceCoordinator.resetForPanic()
+            // Fence the push extension before Notification Center is emptied, so
+            // a push that is still being decrypted for the old identity cannot
+            // show its alert after the clear.
+            chatViewModel.resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: notificationCenter)
             chatViewModel.notificationService.clearAllNotificationsForPanic()
             chatViewModel.cancelAllLegacyPrivateMediaConsents()
             chatViewModel.privateConversationCoordinator.resetForPanic()
@@ -387,9 +405,10 @@ final class PrivateConversationModel {
             NostrPeerInteropStore.shared.resetForPanic()
             NostrTransport.sharedAckPacer.resetForPanic()
             chatViewModel.clearReadReceiptsForPanic()
+            chatViewModel.cancelPendingHistoryAndExpirationTasks()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
-            chatViewModel.identityManager.clearAllIdentityData()
+            chatViewModel.clearIdentityStore()
             chatViewModel.peerIdentityStore.clearAll()
             if peerIdentityStore !== chatViewModel.peerIdentityStore {
                 peerIdentityStore.clearAll()
@@ -713,6 +732,7 @@ final class PrivateConversationModel {
     }
 
     func clearHistory(for peerID: PeerID) {
+        chatViewModel.discardQueuedDMs(chatViewModel.privateMessages(for: peerID), to: peerID)
         conversations.clear(.directPeer(peerID))
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         settingsRevision &+= 1
@@ -786,13 +806,12 @@ final class PrivateConversationModel {
         }
         .store(in: &observations)
 
-        notificationCenter.publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated {
-                    _ = self?.refreshMultiDeviceSelfCopySync()
-                }
-            }
-            .store(in: &cancellables)
+        Self.subscribeDeviceLinkingChanges(
+            center: notificationCenter,
+            linkingService: linkingService,
+            model: self
+        )
+        .store(in: &cancellables)
 
         notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
             .receive(on: DispatchQueue.main)
@@ -817,6 +836,26 @@ final class PrivateConversationModel {
             self?.settingsRevision &+= 1
         }
         .store(in: &observations)
+    }
+
+    private nonisolated static func subscribeDeviceLinkingChanges(
+        center: NotificationCenter,
+        linkingService: DeviceLinkingService,
+        model: PrivateConversationModel
+    ) -> AnyCancellable {
+        center
+            .publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
+            .sink { [weak model] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        _ = model?.refreshMultiDeviceSelfCopySync()
+                    }
+                } else {
+                    Task { @MainActor [weak model] in
+                        _ = model?.refreshMultiDeviceSelfCopySync()
+                    }
+                }
+            }
     }
 
     private func observePeerIdentityStore() {

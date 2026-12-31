@@ -8,7 +8,7 @@ import Tor
 import UserNotifications
 #if os(iOS)
 import BackgroundTasks
-import os
+import Synchronization
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -197,6 +197,7 @@ final class AppRuntime {
             resolvedSharedContentStore = nil
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
+        self.privateConversationModel.bindSharedContentImport(sharedContentImportModel)
         var cancelPendingHandoffDrain: (@MainActor () -> Void)?
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
@@ -530,14 +531,28 @@ final class AppRuntime {
             dependencies.startNetworkActivation()
         }
 
-        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
+        return await dependencies.performPushBackgroundWakeFetch(dependencies.pushWakeupBudgetSeconds) { [weak self] in
             guard let self, !Task.isCancelled else { return nil }
             didEnterRelaySync = true
             return await self.performBackgroundWakeRelaySync()
         }
     }
 
+    /// Keeps a wake open while an ack for one of its messages has no answer
+    /// from a relay. An ack opens its own relay connection after the message
+    /// arrives, so it can need longer than the sync, and the disconnect at the
+    /// end of the wake would fail it. Stops 2 seconds before the wake's limit.
+    private func waitForGiftWrapAcks(wakeStartedAt: Date) async {
+        let step = 0.5
+        var remaining = dependencies.pushWakeupBudgetSeconds - 2 - Date().timeIntervalSince(wakeStartedAt)
+        while remaining >= step, !Task.isCancelled, dependencies.hasUnconfirmedGiftWraps() {
+            await dependencies.sleepForPushWakeup(step)
+            remaining -= step
+        }
+    }
+
     private func performBackgroundWakeRelaySync() async -> Int? {
+        let startedAt = Date()
         backgroundWakeLeaseCount += 1
         defer {
             backgroundWakeLeaseCount = max(0, backgroundWakeLeaseCount - 1)
@@ -611,6 +626,7 @@ final class AppRuntime {
         }
         chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
         await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
+        await waitForGiftWrapAcks(wakeStartedAt: startedAt)
         guard !Task.isCancelled else { return nil }
         let afterMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
         if chatViewModel.hasUnsavedPrivateHistoryChanges || afterMessageCount != beforeMessageCount {
@@ -654,41 +670,68 @@ final class AppRuntime {
 
     func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
         scheduleBackgroundRefreshIfNeeded()
-        let stateLock = OSAllocatedUnfairLock(initialState: (completed: false, expired: false))
+        final class RefreshState: Sendable {
+            private struct State: Sendable {
+                var completed = false
+                var expired = false
+                var expirationFallback: Task<Void, Never>?
+            }
+
+            private let state = Mutex(State())
+
+            func claimCompletion() -> Bool {
+                state.withLock { state in
+                    guard !state.completed else { return false }
+                    state.completed = true
+                    return true
+                }
+            }
+
+            func markExpired() {
+                state.withLock { $0.expired = true }
+            }
+
+            func replaceFallback(_ fallback: Task<Void, Never>) -> Task<Void, Never>? {
+                state.withLock { state in
+                    let previous = state.expirationFallback
+                    state.expirationFallback = fallback
+                    return previous
+                }
+            }
+
+            func takeFallbackAndReadExpired() -> (fallback: Task<Void, Never>?, expired: Bool) {
+                state.withLock { state in
+                    let fallback = state.expirationFallback
+                    state.expirationFallback = nil
+                    return (fallback, state.expired)
+                }
+            }
+        }
+        let refreshState = RefreshState()
         nonisolated(unsafe) let refreshTask = task
         let completeOnce: @Sendable (Bool) -> Void = { success in
-            let shouldComplete = stateLock.withLock { state -> Bool in
-                guard !state.completed else { return false }
-                state.completed = true
-                return true
-            }
-            guard shouldComplete else { return }
+            guard refreshState.claimCompletion() else { return }
             refreshTask.setTaskCompleted(success: success)
         }
         let workTask = Task { @MainActor [weak self] in
             guard let self else { return PushWakeupFetchOutcome.failed }
             return await self.performBackgroundRefreshWork()
         }
-        let expirationFallbackLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let expirationHandler: @Sendable () -> Void = {
-            stateLock.withLock { $0.expired = true }
+            refreshState.markExpired()
             workTask.cancel()
             let fallback = Task.detached {
                 try? await Task.sleep(for: .seconds(1))
                 completeOnce(false)
             }
-            let previous = expirationFallbackLock.withLock { slot -> Task<Void, Never>? in
-                let prev = slot
-                slot = fallback
-                return prev
-            }
+            let previous = refreshState.replaceFallback(fallback)
             previous?.cancel()
         }
         task.expirationHandler = expirationHandler
         let outcome = await workTask.value
         task.expirationHandler = nil
-        expirationFallbackLock.withLock { $0 }?.cancel()
-        let didExpire = stateLock.withLock { $0.expired }
+        let (fallback, didExpire) = refreshState.takeFallbackAndReadExpired()
+        fallback?.cancel()
         completeOnce(!didExpire && outcome != .failed)
     }
 
@@ -840,8 +883,17 @@ final class AppRuntime {
     }
     #elseif os(macOS)
     func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed else { return }
+        guard chatViewModel.networkActivationAllowed else {
+            if dependencies.isMacApplicationActive() {
+                chatViewModel.setAppActive(true)
+            }
+            return
+        }
         chatViewModel.pruneAllExpiredPrivateMessages()
+        if dependencies.isMacApplicationActive() {
+            chatViewModel.setAppActive(true)
+            chatViewModel.handleDidBecomeActive()
+        }
         guard dependencies.activationAllowed() else { return }
         cancelForegroundTorReconnectTask()
         dependencies.disconnectNostrRelays()
@@ -1008,6 +1060,13 @@ private extension AppRuntime {
             .store(in: &cancellables)
         #elseif os(macOS)
         NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.chatViewModel.setAppActive(false)
+            }
+            .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.chatViewModel.setAppActive(false)

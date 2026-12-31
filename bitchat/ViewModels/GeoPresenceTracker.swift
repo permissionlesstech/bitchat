@@ -136,8 +136,8 @@ final class GeoPresenceTracker {
         // crafted Kind 20001 presence heartbeats with non-empty payloads.
         guard event.kind == NostrProtocol.EventKind.ephemeralEvent.rawValue else { return }
         guard let rawContent = event.content.trimmedOrNilIfEmpty,
-              rawContent.count <= 16_000 else { return }
-        let content = rawContent
+              rawContent.utf8.count <= String.maxFeedContentUTF8Bytes else { return }
+        let content = rawContent.clampedCombiningMarks
         // Spam neither hints at a lively nearby chat nor notifies. Same
         // event ID as the open channel's copy, so it is judged only once.
         if context.spamFilter.check(

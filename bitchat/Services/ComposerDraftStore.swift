@@ -8,6 +8,7 @@
 
 import Foundation
 import BitFoundation
+import Synchronization
 
 /// Holds unfinished composer text per conversation so switching mesh /
 /// geohash / DM channels does not silently discard what someone was typing.
@@ -25,8 +26,7 @@ enum ComposerDraftStore {
     /// Cap how many conversations keep a draft; oldest entries fall off first.
     static let maxDraftCount = 64
 
-    private nonisolated(unsafe) static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
-    private static let lock = NSLock()
+    private static let cache = Mutex(BoundedCache<String, String>(capacity: maxDraftCount))
 
     enum Key: Hashable, Equatable {
         case mesh
@@ -80,12 +80,12 @@ enum ComposerDraftStore {
 
     static func load(_ key: Key, scope: UUID? = nil) -> String {
         let resolvedKey = storageKey(for: key, scope: scope)
-        return lock.withLock { cache.value(for: resolvedKey) ?? "" }
+        return cache.withLock { $0.value(for: resolvedKey) ?? "" }
     }
 
     static func save(_ text: String, for key: Key, scope: UUID? = nil) {
         let resolvedKey = storageKey(for: key, scope: scope)
-        lock.withLock {
+        cache.withLock { cache in
             let trimmed = String(text.prefix(maxDraftLength))
             if trimmed.isEmpty {
                 cache.remove(resolvedKey)
@@ -97,7 +97,7 @@ enum ComposerDraftStore {
 
     static func clear(scope: UUID) {
         let prefix = "\(scope.uuidString.lowercased())|"
-        lock.withLock {
+        cache.withLock { cache in
             for key in cache.allValues.keys where key.hasPrefix(prefix) {
                 cache.remove(key)
             }
@@ -105,13 +105,13 @@ enum ComposerDraftStore {
     }
 
     static func reset() {
-        lock.withLock { cache.removeAll(keepingCapacity: false) }
+        cache.withLock { $0.removeAll(keepingCapacity: false) }
     }
 
     /// Test helper: replace the in-memory map (and return the previous one).
     @discardableResult
     static func replaceAllForTesting(_ newEntries: [String: String] = [:]) -> [String: String] {
-        lock.withLock {
+        cache.withLock { cache in
             let previous = cache.allValues
             cache.removeAll(keepingCapacity: false)
             for (key, value) in newEntries {
@@ -122,6 +122,6 @@ enum ComposerDraftStore {
     }
 
     static func countForTesting() -> Int {
-        lock.withLock { cache.count }
+        cache.withLock { $0.count }
     }
 }

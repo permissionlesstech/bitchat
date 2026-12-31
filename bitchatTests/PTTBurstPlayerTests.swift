@@ -154,7 +154,7 @@ struct PTTBurstPlayerTests {
         // Fresh exclusivity slot: parallel tests must not steal this player's
         // app-wide playback slot mid-test (the async session acquire opens
         // suspension windows the old synchronous start never had).
-        let player = try #require(PTTBurstPlayer(
+        let candidate = PTTBurstPlayer(
             coordinator: coordinator,
             exclusivity: VoiceNotePlaybackCoordinator(),
             makeEngine: {
@@ -162,7 +162,8 @@ struct PTTBurstPlayerTests {
                 box.engines.append(engine)
                 return engine
             }
-        ))
+        )
+        let player = try #require(candidate)
         return (player, { box.engines })
     }
 
@@ -224,7 +225,7 @@ struct PTTBurstPlayerTests {
         let exclusivity = VoiceNotePlaybackCoordinator()
         final class EngineBox { var engines: [MockPlaybackEngine] = [] }
         let box = EngineBox()
-        let player = try #require(PTTBurstPlayer(
+        let candidate = PTTBurstPlayer(
             coordinator: coordinator,
             exclusivity: exclusivity,
             makeEngine: {
@@ -232,7 +233,8 @@ struct PTTBurstPlayerTests {
                 box.engines.append(engine)
                 return engine
             }
-        ))
+        )
+        let player = try #require(candidate)
 
         player.enqueue(try encodeSineFrames())
         await waitUntil { session.categoryCallCount == 1 }

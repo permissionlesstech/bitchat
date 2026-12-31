@@ -132,7 +132,7 @@ extension ChatViewModel: ChatPublicConversationContext {
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
         identityManager.setNostrBlocked(pubkeyHexLowercased, isBlocked: isBlocked)
         if isBlocked {
-            privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+            dropQueuedDMsToBlockedPeers()
         }
     }
 

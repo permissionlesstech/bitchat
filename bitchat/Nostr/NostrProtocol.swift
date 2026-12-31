@@ -4,6 +4,7 @@ import BitSecp256k1
 import Foundation
 import CryptoKit
 import Security
+import Synchronization
 
 // Note: This file depends on Data extension from BinaryEncodingUtils.swift
 // Make sure BinaryEncodingUtils.swift is included in the target
@@ -901,49 +902,51 @@ struct NostrProtocol {
     /// Bounded, panic-wipeable cache of static-static private-envelope symmetric
     /// keys and winning Y-parity, eliminating repeated secp256k1 ECDH + HKDF
     /// across DMs in active conversations and history syncs.
-    private final class SharedKeyCache: @unchecked Sendable {
-        struct PairKey: Hashable {
+    private final class SharedKeyCache: Sendable {
+        struct PairKey: Hashable, Sendable {
             // periphery:ignore - read only via the synthesized Hashable
             let localPubkeyHex: String
             // periphery:ignore - read only via the synthesized Hashable
             let peerPubkeyHex: String
         }
-        struct Entry {
+        struct Entry: Sendable {
             var evenKey: Data?
             var oddKey: Data?
             var preferredParity: UInt8? // 0x02 or 0x03
             var nip44ConversationKey: Data?
         }
-        private var cache = BoundedCache<PairKey, Entry>(capacity: 256)
-        private var generation: UInt64 = 0
-        private let lock = NSLock()
+        private struct State {
+            var cache = BoundedCache<PairKey, Entry>(capacity: 256)
+            var generation: UInt64 = 0
+        }
+        private let state = Mutex(State())
 
         func currentGeneration() -> UInt64 {
-            lock.withLock { generation }
+            state.withLock { $0.generation }
         }
 
         func entry(for pair: PairKey) -> Entry? {
-            lock.withLock { cache.value(for: pair) }
+            state.withLock { $0.cache.value(for: pair) }
         }
 
         func update(for pair: PairKey, expectedGeneration: UInt64, mutate: (inout Entry) -> Void) {
-            lock.withLock {
-                guard generation == expectedGeneration else { return }
-                var entry = cache.value(for: pair) ?? Entry()
+            state.withLock { state in
+                guard state.generation == expectedGeneration else { return }
+                var entry = state.cache.value(for: pair) ?? Entry()
                 mutate(&entry)
-                _ = cache.set(pair, value: entry, refreshOrder: true)
+                _ = state.cache.set(pair, value: entry, refreshOrder: true)
             }
         }
 
         func clear() {
-            lock.withLock {
-                generation &+= 1
-                cache.mutateAllValues { entry in
+            state.withLock { state in
+                state.generation &+= 1
+                state.cache.mutateAllValues { entry in
                     Self.zeroize(&entry.evenKey)
                     Self.zeroize(&entry.oddKey)
                     Self.zeroize(&entry.nip44ConversationKey)
                 }
-                cache.removeAll(keepingCapacity: false)
+                state.cache.removeAll(keepingCapacity: false)
             }
         }
 

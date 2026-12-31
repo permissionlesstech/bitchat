@@ -3,7 +3,7 @@ import Foundation
 
 /// The upward half of the link-layer port: everything the bleQueue link
 /// layer tells the engine, as one enumerable surface with one engine
-/// entry point (`BLEService.handleLinkEvent`). CoreBluetooth delegates
+/// entry point (`BLEMeshEngine.handleLinkEvent`). CoreBluetooth delegates
 /// shrink to physical bookkeeping plus event emission, and the simulated
 /// mesh drives the engine through exactly the same seam.
 ///

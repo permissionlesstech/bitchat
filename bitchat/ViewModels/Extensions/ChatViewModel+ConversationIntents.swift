@@ -106,6 +106,15 @@ extension ChatViewModel {
         }
     }
 
+    /// Stops the delivery of cleared messages that still wait in the outbox,
+    /// under any ID that the peer's queue can have.
+    @MainActor
+    func discardQueuedDMs(_ messages: [BitchatMessage], to peerID: PeerID) {
+        let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+        let peerIDs = [peerID, aliases.noiseKeyPeerID, aliases.nostrPeerID].compactMap { $0 }
+        messageRouter.markDelivered(messages.map(\.id), for: peerIDs + peerIDs.map { $0.toShort() })
+    }
+
     /// Empties the peer's chat but keeps the conversation alive (`/clear`).
     @MainActor
     func clearPrivateChat(_ peerID: PeerID) {
@@ -314,6 +323,7 @@ extension ChatViewModel {
             // file. Only IDs with no surviving copy are removed from every
             // direct conversation and have their payload unlinked.
             let outgoingPlan = currentRemovalPlan()
+            discardQueuedDMs(messagesToClear, to: peerID)
             let removableOutgoingMedia = outgoingMedia.filter {
                 !hasRemainingCopy(of: $0.id, after: outgoingPlan)
             }
@@ -618,12 +628,33 @@ extension ChatViewModel {
         }
         let fingerprint = noiseKey.sha256Fingerprint()
         for group in groupStore.groups {
-            if let member = group.members.first(where: { $0.fingerprint == fingerprint }),
-               let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) {
+            if let verifiedHex = locallyVerifiedGroupMemberNostrHex(forFingerprint: fingerprint, in: group) {
                 storedHexes.append(verifiedHex)
             }
         }
         return storedHexes.contains { $0 != incomingHex }
+    }
+
+    @MainActor
+    private func locallyVerifiedGroupMemberNostrHex(
+        forFingerprint fingerprint: String,
+        in group: BitchatGroup
+    ) -> String? {
+        guard groupStore.isLocallyParticipated(groupID: group.groupID),
+              let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+              let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
+            return nil
+        }
+        let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
+        let localSigningKey = identityManager.sessionBoundSigningPublicKey(forFingerprint: fingerprint)
+            ?? identityManager
+                .getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+                .first(where: { $0.fingerprint == fingerprint })?
+                .signingPublicKey
+        guard let localSigningKey, localSigningKey == member.signingKey else {
+            return nil
+        }
+        return verifiedHex
     }
 
     /// True when `noiseKey` is already known locally via Favorites, identity
@@ -649,7 +680,8 @@ extension ChatViewModel {
             return true
         }
         if groupStore.groups.contains(where: { group in
-            group.members.contains(where: { $0.fingerprint == fingerprint })
+            groupStore.isLocallyParticipated(groupID: group.groupID)
+                && group.members.contains(where: { $0.fingerprint == fingerprint })
         }) {
             return true
         }
@@ -722,11 +754,7 @@ extension ChatViewModel {
                 return true
             }
             return groupStore.groups.contains { group in
-                guard let member = group.members.first(where: { $0.fingerprint == fingerprint }),
-                      let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
-                    return false
-                }
-                return verifiedHex == incomingHex
+                locallyVerifiedGroupMemberNostrHex(forFingerprint: fingerprint, in: group) == incomingHex
             }
         }()
         if alreadyBoundToSameNpub {
@@ -734,10 +762,11 @@ extension ChatViewModel {
         }
 
         // Known BLE-only / unbound peer: require a verified Ed25519 co-signature
-        // from our locally Noise-authenticated signing key (never TOFU).
+        // from our locally Noise-authenticated (session-bound, never merely vouched)
+        // signing key (never TOFU).
         if isNoiseKeyLocallyKnown(noiseKey) {
             guard hasVerifiedEd25519Binding,
-                  let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
+                  let authSigningKey = identityManager.sessionBoundSigningPublicKey(forFingerprint: fingerprint),
                   authSigningKey == signingKey else {
                 SecureLogger.warning(
                     "🚫 Rejecting unauthenticated Nostr binding onto locally known BLE Noise key \(fingerprint.prefix(8))…",

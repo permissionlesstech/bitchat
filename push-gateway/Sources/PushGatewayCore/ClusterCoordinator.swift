@@ -214,7 +214,8 @@ public enum ClusterDNS {
         guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
             return nil
         }
-        return String(cString: buffer).lowercased()
+        let utf8Bytes = buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:))
+        return String(bytes: utf8Bytes, encoding: .utf8)?.lowercased()
     }
 
     /// Resolves all IPv6 (AAAA) addresses for `hostname` via POSIX `getaddrinfo`.
@@ -247,7 +248,10 @@ public enum ClusterDNS {
                 var sin6 = UnsafeRawPointer(aiAddr).assumingMemoryBound(to: sockaddr_in6.self).pointee
                 var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
                 if inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                    addresses.insert(String(cString: buffer).lowercased())
+                    let utf8Bytes = buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:))
+                    if let ip = String(bytes: utf8Bytes, encoding: .utf8) {
+                        addresses.insert(ip.lowercased())
+                    }
                 }
             }
             current = info.ai_next
@@ -415,6 +419,10 @@ public final class ClusterCoordinator: @unchecked Sendable {
 
     public static let defaultSyncPageLimit = RegistrationStore.defaultSyncPageLimit
     public static let defaultMaxSyncPages = 256
+    /// Maximum real-time mutations buffered for serial peer replication. Excess
+    /// bursts shed oldest queued pushes cleanly while periodic anti-entropy sync
+    /// reconciles the authoritative store state without starving peer sockets.
+    public static let maxQueuedReplications = 256
     /// Overlap window subtracted from `lastSeenSyncAt` during delta `seenEventIDs` syncs
     /// so clock skew and multi-hop propagation across regions never drop recent dedup keys.
     private static let seenDeltaOverlapSeconds: TimeInterval = 15 * 60
@@ -437,6 +445,11 @@ public final class ClusterCoordinator: @unchecked Sendable {
         let remoteDigest: String
     }
 
+    private enum QueuedReplication: Sendable {
+        case register(pubkeyHex: String, device: DeviceRegistration)
+        case unregister(pubkeyHex: String, token: String, deletedAt: Date)
+    }
+
     private var discoveredPeers: [ClusterPeer]
     private var failureCountsByNodeID: [String: Int] = [:]
     private var dnsMissCountsByNodeID: [String: Int] = [:]
@@ -449,6 +462,9 @@ public final class ClusterCoordinator: @unchecked Sendable {
     private var roundRobinCursor = 0
     private var syncTimer: DispatchSourceTimer?
     private var suspectProbeWorkItem: DispatchWorkItem?
+    private var pendingReplications: [QueuedReplication] = []
+    private var pendingReplicationHead = 0
+    private var replicationDrainTask: Task<Void, Never>?
     private var isRunning = false
     private var isSyncInProgress = false
     private var isSuspectProbeInProgress = false
@@ -630,16 +646,21 @@ public final class ClusterCoordinator: @unchecked Sendable {
     }
 
     public func stop() {
-        let (timer, suspectItem): (DispatchSourceTimer?, DispatchWorkItem?) = lock.withLock {
+        let (timer, suspectItem, drainTask): (DispatchSourceTimer?, DispatchWorkItem?, Task<Void, Never>?) = lock.withLock {
             isRunning = false
             let t = syncTimer
             syncTimer = nil
             let s = suspectProbeWorkItem
             suspectProbeWorkItem = nil
-            return (t, s)
+            pendingReplications.removeAll(keepingCapacity: false)
+            pendingReplicationHead = 0
+            let d = replicationDrainTask
+            replicationDrainTask = nil
+            return (t, s, d)
         }
         timer?.cancel()
         suspectItem?.cancel()
+        drainTask?.cancel()
     }
 
     private func runPeerDiscoveryOffPool() async -> [ClusterPeer]? {
@@ -679,6 +700,73 @@ public final class ClusterCoordinator: @unchecked Sendable {
         let postSyncTopologyChanged = recomputeActiveNodes()
         if topologyChanged || postSyncTopologyChanged || stateChanged {
             onTopologyOrStateChanged()
+        }
+    }
+
+    /// Number of real-time mutations currently waiting in the bounded replication queue.
+    public var pendingReplicationCount: Int {
+        lock.withLock {
+            max(0, pendingReplications.count - pendingReplicationHead)
+        }
+    }
+
+    /// Enqueues a registration mutation for bounded, serialized real-time peer fan-out.
+    /// Avoids spawning unbounded unstructured `Task`s per incoming HTTP request.
+    public func enqueueRegisterReplication(pubkeyHex: String, device: DeviceRegistration) {
+        enqueueReplication(.register(pubkeyHex: pubkeyHex, device: device))
+    }
+
+    /// Enqueues an unregistration tombstone mutation for bounded, serialized real-time peer fan-out.
+    public func enqueueUnregisterReplication(pubkeyHex: String, token: String, deletedAt: Date) {
+        enqueueReplication(.unregister(pubkeyHex: pubkeyHex, token: token, deletedAt: deletedAt))
+    }
+
+    private func enqueueReplication(_ item: QueuedReplication) {
+        lock.withLock {
+            let liveCount = pendingReplications.count - pendingReplicationHead
+            if liveCount >= Self.maxQueuedReplications {
+                pendingReplicationHead += 1
+            }
+            pendingReplications.append(item)
+            if pendingReplicationHead >= 64 && pendingReplicationHead * 2 >= pendingReplications.count {
+                pendingReplications.removeFirst(pendingReplicationHead)
+                pendingReplicationHead = 0
+            }
+            if replicationDrainTask == nil {
+                replicationDrainTask = Task { [weak self] in
+                    await self?.drainReplicationQueue()
+                }
+            }
+        }
+    }
+
+    private func drainReplicationQueue() async {
+        while !Task.isCancelled {
+            let next: QueuedReplication? = lock.withLock {
+                guard pendingReplicationHead < pendingReplications.count else {
+                    pendingReplications.removeAll(keepingCapacity: false)
+                    pendingReplicationHead = 0
+                    replicationDrainTask = nil
+                    return nil
+                }
+                let item = pendingReplications[pendingReplicationHead]
+                pendingReplicationHead += 1
+                if pendingReplicationHead >= 64 && pendingReplicationHead * 2 >= pendingReplications.count {
+                    pendingReplications.removeFirst(pendingReplicationHead)
+                    pendingReplicationHead = 0
+                }
+                return item
+            }
+            guard let next else { return }
+            switch next {
+            case .register(let pubkeyHex, let device):
+                await replicateRegister(pubkeyHex: pubkeyHex, device: device)
+            case .unregister(let pubkeyHex, let token, let deletedAt):
+                await replicateUnregister(pubkeyHex: pubkeyHex, token: token, deletedAt: deletedAt)
+            }
+        }
+        lock.withLock {
+            replicationDrainTask = nil
         }
     }
 
@@ -1224,7 +1312,7 @@ public final class ClusterCoordinator: @unchecked Sendable {
     }
 
     private static func logError(_ message: String) {
-        fputs("ClusterCoordinator warning: \(message)\n", stderr)
+        PushGatewayIO.writeStderr("ClusterCoordinator warning: \(message)")
     }
 
     private static func scrubbedErrorSummary(_ error: Error) -> String {

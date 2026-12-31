@@ -2,7 +2,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import Combine
-import os
+import Synchronization
 import Tor
 
 // Minimal Nostr transport conforming to Transport for offline sending
@@ -157,48 +157,49 @@ final class NostrTransport: Transport, @unchecked Sendable {
     // When `senderPeerIDProvider` is wired (production bootstrap), this reads
     // the live mesh peer ID at send time so a panic-wipe identity rotation
     // never embeds the pre-wipe peer ID in subsequent Nostr envelopes.
-    private let stateLock = NSLock()
-    private var storedSenderPeerID = PeerID(str: "")
-    /// Preserves the original kind-14 rumor `created_at` per outgoing NIP-17
-    /// `messageID` across retries so recipients deduplicate retries as the same rumor ID.
-    private var nip17RumorCreatedAtByKey = BoundedCache<String, Date>(capacity: 256)
-    private var nip17RumorCacheGeneration: UInt64 = 0
-    private var _senderPeerIDProvider: (@Sendable () -> PeerID)?
+    private struct TransportLockState {
+        var storedSenderPeerID = PeerID(str: "")
+        var nip17RumorCreatedAtByKey = BoundedCache<String, Date>(capacity: 256)
+        var nip17RumorCacheGeneration: UInt64 = 0
+        var senderPeerIDProvider: (@Sendable () -> PeerID)?
+    }
+
+    private let state = Mutex(TransportLockState())
     var senderPeerIDProvider: (@Sendable () -> PeerID)? {
-        get { stateLock.withLock { _senderPeerIDProvider } }
-        set { stateLock.withLock { _senderPeerIDProvider = newValue } }
+        get { state.withLock { $0.senderPeerIDProvider } }
+        set { state.withLock { $0.senderPeerIDProvider = newValue } }
     }
     var senderPeerID: PeerID {
         get {
-            let (provider, stored) = stateLock.withLock { (_senderPeerIDProvider, storedSenderPeerID) }
+            let (provider, stored) = state.withLock { ($0.senderPeerIDProvider, $0.storedSenderPeerID) }
             return provider?() ?? stored
         }
         set {
-            stateLock.withLock {
-                _senderPeerIDProvider = nil
-                storedSenderPeerID = newValue
+            state.withLock { state in
+                state.senderPeerIDProvider = nil
+                state.storedSenderPeerID = newValue
             }
         }
     }
 
     private func resolveNIP17RumorCreatedAt(for rumorKey: String, expectedGeneration: UInt64) -> Date {
-        stateLock.withLock {
-            if nip17RumorCacheGeneration != expectedGeneration {
-                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
-                nip17RumorCacheGeneration = expectedGeneration
+        state.withLock { state in
+            if state.nip17RumorCacheGeneration != expectedGeneration {
+                state.nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
+                state.nip17RumorCacheGeneration = expectedGeneration
             }
-            if let cached = nip17RumorCreatedAtByKey.value(for: rumorKey) {
+            if let cached = state.nip17RumorCreatedAtByKey.value(for: rumorKey) {
                 return cached
             }
             let now = Date()
-            nip17RumorCreatedAtByKey.set(rumorKey, value: now, refreshOrder: false)
+            state.nip17RumorCreatedAtByKey.set(rumorKey, value: now, refreshOrder: false)
             return now
         }
     }
 
     private func clearNIP17RumorCreatedAt(for rumorKey: String) {
-        stateLock.withLock {
-            _ = nip17RumorCreatedAtByKey.remove(rumorKey)
+        state.withLock { state in
+            _ = state.nip17RumorCreatedAtByKey.remove(rumorKey)
         }
     }
 
@@ -285,9 +286,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var lanes: [String: Lane] = [:]
         private var generation: UInt64 = 0
-        private let generationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        private let generationLock = Mutex<UInt64>(0)
         private var readReceiptGeneration: UInt64 = 0
-        private let readReceiptGenerationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        private let readReceiptGenerationLock = Mutex<UInt64>(0)
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
         private let scheduleAfter: Scheduler
 
@@ -1298,6 +1299,20 @@ extension NostrTransport {
         return nil
     }
 
+    /// The context a wrap from `senderIdentity` to `recipientHex` is sent in.
+    /// A wrap to the sender's own key (the copy for a linked device) leaves
+    /// the context of the wraps to other people: on one relay connection, a
+    /// wrap to the same key after each message would name the sender.
+    private static func wrapContext(
+        _ context: TorURLSession.IsolationContext,
+        recipientHex: String,
+        senderIdentity: NostrIdentity
+    ) -> TorURLSession.IsolationContext {
+        recipientHex.lowercased() == senderIdentity.publicKeyHex.lowercased()
+            ? context.ownKeyGiftWrapSend
+            : context
+    }
+
     /// Creates and sends a gift-wrapped private message event.
     /// The NIP-17 wrap (2× ECDH + ChaCha20 + 2× Schnorr) runs off the main actor
     /// while fencing delivery against panic-wipe generation bumps.
@@ -1316,6 +1331,7 @@ extension NostrTransport {
         let generation = expectedGeneration ?? dependencies.ackPacer.fastGeneration()
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let dependencies = self.dependencies
+        let isolationContext = Self.wrapContext(isolationContext, recipientHex: recipientHex, senderIdentity: senderIdentity)
         Task.detached(priority: .userInitiated) {
             guard let event = try? NostrProtocol.createPrivateMessage(
                 content: content,
@@ -1392,7 +1408,8 @@ extension NostrTransport {
                     return
                 }
                 dependencies.registerPendingGiftWrap(event.id)
-                dependencies.dispatchEventImmediately(event, isolationContext: .nostrDM) { [weak self] accepted in
+                let context = Self.wrapContext(.nostrDM, recipientHex: recipientHex, senderIdentity: senderIdentity)
+                dependencies.dispatchEventImmediately(event, isolationContext: context) { [weak self] accepted in
                     if accepted {
                         self?.clearNIP17RumorCreatedAt(for: rumorKey)
                     }
@@ -1445,7 +1462,10 @@ extension NostrTransport {
                       dependencies.ackPacer.fastGeneration() == expectedGeneration,
                       self.shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
                 dependencies.registerPendingGiftWrap(selfCopy.id)
-                dependencies.dispatchEvent(selfCopy, isolationContext: .nostrDM)
+                dependencies.dispatchEvent(
+                    selfCopy,
+                    isolationContext: TorURLSession.IsolationContext.nostrDM.ownKeyGiftWrapSend
+                )
             }
         }
     }

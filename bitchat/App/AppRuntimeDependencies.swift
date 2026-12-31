@@ -4,6 +4,8 @@ import Foundation
 import Tor
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Runtime service seams injected into `AppRuntime` so startup, lifecycle,
@@ -48,18 +50,19 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
-    var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
+    var activationAllowed: @MainActor @Sendable () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
     var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
     var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
+    var hasUnconfirmedGiftWraps: () -> Bool = { NostrRelayManager.shared.hasUnconfirmedGiftWraps }
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
     var configurePushExtensionSyncProviders: (
         _ blockedNostrPubkeys: @escaping () -> Set<String>,
         _ isFingerprintBlocked: @escaping (String) -> Bool,
-        _ nostrKeyMapping: @escaping () -> [PeerID: String],
+        _ nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
         _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool
     ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral in
         PushWakeupService.shared.configureExtensionSyncProviders(
@@ -82,7 +85,7 @@ struct AppRuntimeDependencies {
             peerNickname: nickname
         )
     }
-    var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
+    var hasLinkedDevices: @MainActor @Sendable () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
     var syncPendingCashuWithMints: () async -> Void = {
         await CashuWalletStore.shared.syncPendingWithMints(respectingRecoveryBackoff: true)
     }
@@ -100,6 +103,8 @@ struct AppRuntimeDependencies {
     }
     #if os(iOS)
     var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
+    #elseif os(macOS)
+    var isMacApplicationActive: () -> Bool = { NSApp?.isActive ?? false }
     #endif
     var isApplicationBackgrounded: () -> Bool = {
         #if os(iOS)
@@ -112,6 +117,8 @@ struct AppRuntimeDependencies {
         PushWakeupSettings.isEnabled() && PrivacyModeSettings.mode != .stealth
     }
     var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
+    /// Limit of the whole wake. A wake that reaches it counts as failed.
+    var pushWakeupBudgetSeconds: TimeInterval = 18.0
     var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
     var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
         guard duration > 0 else { return }
@@ -199,6 +206,7 @@ struct AppRuntimeDependencies {
             connectNostrRelays: {},
             recoverFailedNostrRelays: {},
             isNostrDMRelayConnected: { false },
+            hasUnconfirmedGiftWraps: { false },
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
             configurePushExtensionSyncProviders: { _, _, _, _ in },

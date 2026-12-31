@@ -14,11 +14,13 @@ struct TransferProgressManagerTests {
         var cancellable: AnyCancellable?
         let recorder = EventRecorder()
 
-        cancellable = manager.publisher.sink { event in
-            if case .started(let id, let total) = event {
-                recorder.append("started:\(id):\(total)")
+        cancellable = manager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                if case .started(let id, let total) = event {
+                    recorder.append("started:\(id):\(total)")
+                }
             }
-        }
 
         manager.start(id: transferID, totalFragments: 3)
 
@@ -41,18 +43,20 @@ struct TransferProgressManagerTests {
         var cancellable: AnyCancellable?
         let recorder = EventRecorder()
 
-        cancellable = manager.publisher.sink { event in
-            switch event {
-            case .started(let id, let total):
-                recorder.append("started:\(id):\(total)")
-            case .updated(let id, let sent, let total):
-                recorder.append("updated:\(id):\(sent):\(total)")
-            case .completed(let id, let total):
-                recorder.append("completed:\(id):\(total)")
-            case .cancelled, .rejected:
-                break
+        cancellable = manager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                switch event {
+                case .started(let id, let total):
+                    recorder.append("started:\(id):\(total)")
+                case .updated(let id, let sent, let total):
+                    recorder.append("updated:\(id):\(sent):\(total)")
+                case .completed(let id, let total):
+                    recorder.append("completed:\(id):\(total)")
+                case .cancelled, .rejected:
+                    break
+                }
             }
-        }
 
         manager.start(id: transferID, totalFragments: 1)
         manager.recordFragmentSent(id: transferID)
@@ -79,16 +83,18 @@ struct TransferProgressManagerTests {
         var cancellable: AnyCancellable?
         let recorder = EventRecorder()
 
-        cancellable = manager.publisher.sink { event in
-            switch event {
-            case .started(let id, let total):
-                recorder.append("started:\(id):\(total)")
-            case .cancelled(let id, let sent, let total):
-                recorder.append("cancelled:\(id):\(sent):\(total)")
-            case .updated, .completed, .rejected:
-                break
+        cancellable = manager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                switch event {
+                case .started(let id, let total):
+                    recorder.append("started:\(id):\(total)")
+                case .cancelled(let id, let sent, let total):
+                    recorder.append("cancelled:\(id):\(sent):\(total)")
+                case .updated, .completed, .rejected:
+                    break
+                }
             }
-        }
 
         manager.start(id: transferID, totalFragments: 4)
         manager.recordFragmentSent(id: transferID)
@@ -112,11 +118,13 @@ struct TransferProgressManagerTests {
         let manager = TransferProgressManager()
         let transferID = "transfer-visible-reject"
         let recorder = EventRecorder()
-        let cancellable = manager.publisher.sink { event in
-            if case .rejected(let id, let reason) = event {
-                recorder.append("rejected:\(id):\(reason)")
+        let cancellable = manager.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                if case .rejected(let id, let reason) = event {
+                    recorder.append("rejected:\(id):\(reason)")
+                }
             }
-        }
 
         manager.rejectBeforeStart(id: transferID, reason: "upgrade required")
 
