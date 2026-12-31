@@ -7,10 +7,10 @@
 //   triggering a panic wipe immediately unregisters and deletes all push tokens).
 // - Stores APNs device tokens only in the Keychain (primary service, covered by
 //   `deleteAllKeychainData()`).
-// - Registers with a user-configured / self-hostable push relay gateway over
-//   Tor-routed `TorURLSession`, sending only the APNs token, platform, and a
-//   daily-rotating blinded wake tag (or kind-1059 recipient pubkey filter) —
-//   never private keys, contacts, or message plaintext.
+// - Registers with the push relay gateway over Tor-routed `TorURLSession`,
+//   sending the APNs token, platform, bundle ID and account Nostr pubkey (the
+//   gateway matches kind-1059 events by that pubkey; the blinded wake tag it
+//   also sends is unused) — never private keys, contacts, or message plaintext.
 // - Handles silent APNs pushes (`content-available: 1`) and `BGAppRefreshTask`
 //   by briefly waking Nostr DM relays, decrypting incoming envelopes locally,
 //   posting redacted/configured local notifications, flushing encrypted history,
