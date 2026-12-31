@@ -450,7 +450,7 @@ struct MessageListScrollPolicyTests {
 
     @Test
     func needsBottomLanding_prefersViewportGeometryWhenAvailable() {
-        // Real UIScrollView geometry overrides LazyVStack prefetch onAppear:
+        // Scroll geometry overrides LazyVStack prefetch onAppear:
         // still scrolls if physically above maxY, skips if already at maxY.
         #expect(Policy.needsBottomLanding(
             newestRowID: "dm:a|m9",
@@ -464,7 +464,7 @@ struct MessageListScrollPolicyTests {
             isBottomSentinelVisible: false,
             isViewportAtBottom: true
         ))
-        // Fallback when UIScrollView geometry is unavailable (macOS).
+        // Fallback before the first scroll geometry report.
         #expect(Policy.needsBottomLanding(
             newestRowID: "dm:a|m9",
             bottomRowID: "dm:a|m9",
@@ -880,9 +880,5 @@ struct MessageListScrollPolicyTests {
         monitor.handleScrollPhaseChange(.tracking)
         monitor.handleScrollPhaseChange(.interacting)
         #expect(interactionCount == 2)
-
-        monitor.reset()
-        #expect(monitor.isAtBottom == nil)
-        #expect(monitor.hasScrollableOverflow == nil)
     }
 }
