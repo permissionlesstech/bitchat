@@ -541,6 +541,7 @@ struct HistoryUnreadAndCommandFixTests {
             func isPeerConnected(_: PeerID) -> Bool { false }
             func isPeerReachable(_: PeerID) -> Bool { false }
             func activeMeshPeerCount() -> Int { 0 }
+            func isNearbyAlertSuppressed(for _: PeerID) -> Bool { false }
             func updateEncryptionStatusForPeers() {}
             func notifyNetworkAvailable(peerCount _: Int) {}
         }
