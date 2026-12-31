@@ -279,9 +279,112 @@ struct ChatMessageFormatterTests {
         })
     }
 
+    @Test func lightningURIsBolt11AndLnurlCollapseCleanlyWithoutDuplicateSpacing() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let bolt11 = "lnbc1" + String(repeating: "q", count: 55)
+        let lnurl = "lnurl1" + String(repeating: "p", count: 24)
+        let uri = "lightning:\(bolt11)"
+        let message = BitchatMessage(
+            id: "fmt-ln-1",
+            sender: "alice",
+            content: "a \(uri) b \(bolt11) c \(lnurl) d",
+            timestamp: Date(),
+            isRelay: false
+        )
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        #expect(String(body.characters) == "a   b   c   d")
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        #expect(String(text.characters).contains("a   b   c   d"))
+    }
+
+    @Test func hashtagsLinkifyOnlyStandaloneValidGeohashesInBothFormats() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-geo-tags-1",
+            sender: "alice",
+            content: "#U4PRU #swift #a foo#u4pru #0123456789bcd",
+            timestamp: Date(),
+            isRelay: false
+        )
+
+        for formatted in [
+            formatter.formatMessageBody(message, colorScheme: .dark),
+            formatter.formatMessageAsText(message, colorScheme: .dark)
+        ] {
+            let geoLinks = formatted.runs
+                .compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                .filter { $0.scheme == "bitchat" && $0.host == "geohash" }
+            #expect(geoLinks.map(\.absoluteString) == ["bitchat://geohash/u4pru"])
+        }
+    }
+
+    @Test func mentionsWithSuffixHighlightOnlyMatchingOwnIdentity() {
+        let transport = MockTransport()
+        transport.myPeerID = PeerID(str: "deadbeef01234567")
+        let viewModel = makeViewModel(transport: transport)
+        viewModel.nickname = "jack"
+        let ownSuffix = String(viewModel.meshService.myPeerID.id.prefix(4))
+        let wrongSuffix = ownSuffix == "ffff" ? "0000" : "ffff"
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-mention-suffix-1",
+            sender: "bob",
+            content: "hi @jack#\(ownSuffix) and @jack#\(wrongSuffix)",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "00000000000000b2"),
+            mentions: ["jack"]
+        )
+
+        let body = formatter.formatMessageBody(message, colorScheme: .light)
+        let selfColor = PeerColorContrast.selfColor(isDark: false)
+        let palette = AppTheme.liquidGlass.palette(for: .light)
+
+        var mentionColors: [String: Color?] = [:]
+        var lastToken = ""
+        for run in body.runs {
+            let slice = String(body[run.range].characters)
+            let color = run.attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self]
+            if slice == "@jack" {
+                lastToken = slice
+                mentionColors[lastToken] = color
+            } else if slice == "#\(ownSuffix)" || slice == "#\(wrongSuffix)" {
+                mentionColors["@jack" + slice] = mentionColors[lastToken] ?? nil
+            }
+        }
+        #expect(mentionColors["@jack#\(ownSuffix)"] == selfColor)
+        #expect(mentionColors["@jack#\(wrongSuffix)"] == palette.accentBlue)
+    }
+
+    @Test func oversizedMessagesBypassRichTokenFormatting() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let oversized = "see https://bitchat.free #u4pru " + String(repeating: "x", count: 4050)
+        let message = BitchatMessage(
+            id: "fmt-oversized-1",
+            sender: "bob",
+            content: oversized,
+            timestamp: Date(),
+            isRelay: false
+        )
+
+        for formatted in [
+            formatter.formatMessageBody(message, colorScheme: .dark),
+            formatter.formatMessageAsText(message, colorScheme: .dark)
+        ] {
+            let nonSenderLinks = formatted.runs
+                .compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                .filter { $0.scheme != "bitchat" || $0.host != "user" }
+            #expect(nonSenderLinks.isEmpty)
+        }
+    }
+
     // MARK: - Helpers
 
-    private func makeViewModel() -> ChatViewModel {
+    private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
         let keychain = MockKeychain()
         // A private location manager: the shared one is switched by other
         // suites running in parallel, and a switch resets the roster.
@@ -292,7 +395,7 @@ struct ChatMessageFormatterTests {
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
-            transport: MockTransport(),
+            transport: transport,
             locationManager: LocationChannelManager(storage: locationStorage),
             userDefaults: locationStorage,
             panicMediaWipe: {}
