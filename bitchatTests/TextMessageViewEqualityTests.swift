@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import BitFoundation
 @testable import bitchat
@@ -95,6 +96,36 @@ struct TextMessageViewEqualityTests {
             groupPosition: MessageGroupPosition(isFirstInGroup: true, isLastInGroup: false)
         )
 
+        #expect(before != after)
+    }
+
+    /// The block action of a row uses its conversation target, so SwiftUI must
+    /// not keep a row that has an old target.
+    @Test
+    func changedBlockTargetOfMessageRowComparesDifferent() {
+        let message = makeMessage()
+        let dmPeer = PeerID(str: "0102030405060708")
+        let geo = GeohashChannel(level: .city, geohash: "u4pruy")
+        let makeRow = { (blockTarget: ConversationTarget?) in
+            MessageRowView(
+                message: message,
+                privatePeer: nil,
+                reactions: [],
+                isHighlighted: false,
+                conversationTarget: blockTarget,
+                showSidebar: .constant(false),
+                onInsertMention: { _ in },
+                onReply: { _ in },
+                onReact: { _ in },
+                onTapQuote: { _, _ in }
+            )
+        }
+
+        let before = makeRow(.publicChannel(.mesh))
+        let identical = makeRow(.publicChannel(.mesh))
+        let after = makeRow(.privateChat(peerID: dmPeer, channel: .location(geo)))
+
+        #expect(before == identical)
         #expect(before != after)
     }
 }

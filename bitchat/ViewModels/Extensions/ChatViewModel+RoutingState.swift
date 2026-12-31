@@ -88,6 +88,10 @@ extension ChatViewModel {
     }
 
     /// Drops every key mapping that resolves to the given (lowercased) Nostr pubkey.
+    /// Leaves `geoDMGeohashByPeerID` intact so blocking and immediately unblocking a
+    /// GeoDM peer still routes notices to the peer's origin geohash; panic wipe
+    /// (`clearNostrKeyMappingsForPanic`) and conversation deletion
+    /// (`removeGeoDMGeohash`) clear geohash bindings.
     @MainActor
     func removeNostrKeyMappings(matchingPubkeyHexLowercased hex: String) {
         guard let matchedPeerIDs = nostrPeerIDsByLowercasedPubkey.removeValue(forKey: hex) else {
@@ -95,7 +99,6 @@ extension ChatViewModel {
         }
         for key in matchedPeerIDs {
             nostrKeyMapping.removeValue(forKey: key)
-            geoDMGeohashByPeerID.removeValue(forKey: key)
         }
     }
 
