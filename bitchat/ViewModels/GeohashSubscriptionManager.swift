@@ -114,7 +114,7 @@ extension ChatViewModel: GeohashSubscriptionContext {
     }
 
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool {
-        !locationManager.availableChannels.contains { $0.geohash == geohash }
+        !locationManager.availableChannels.containsRegionalGeohash(geohash)
     }
 }
 
