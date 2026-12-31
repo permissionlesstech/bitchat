@@ -83,6 +83,8 @@ struct ContentComposerView: View {
     @State private var micOwnerID = UUID()
     @State private var pressStartedHold = false
     @State private var pressFinishedNormally = false
+    @State private var bridgeScopeHint: String?
+    @State private var bridgeScopeHintTask: Task<Void, Never>?
     @GestureState private var isMicPressed = false
 
     var body: some View {
@@ -131,6 +133,8 @@ struct ContentComposerView: View {
                 recordingIndicator
             } else if let hint = voiceRecordingVM.briefHint {
                 briefVoiceHintPill(hint)
+            } else if let hint = bridgeScopeHint {
+                hintPill(hint, systemImage: bridgeScopeIcon)
             }
 
             if let reply = draftModel.replyTarget {
@@ -339,8 +343,11 @@ private extension ContentComposerView {
     /// other islands in this area) vs nearby-only (radio range, no internet
     /// copy exists for any gateway to carry).
     var nearbyOnlyToggle: some View {
-        Button(action: { bridgeService.nearbyOnly.toggle() }) {
-            Image(systemName: bridgeService.nearbyOnly ? "antenna.radiowaves.left.and.right" : "network")
+        Button(action: {
+            bridgeService.nearbyOnly.toggle()
+            showBridgeScopeHint()
+        }) {
+            Image(systemName: bridgeScopeIcon)
                 .font(.bitchatSystem(size: 16))
                 .foregroundColor(bridgeService.nearbyOnly ? palette.secondary : Color.cyan.opacity(0.9))
                 .frame(width: 28, height: 28)
@@ -350,6 +357,22 @@ private extension ContentComposerView {
         .accessibilityLabel(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnA11y : Strings.nearbyOnlyOffA11y)
         .accessibilityIdentifier("bitchat.composer.nearby_only")
         .help(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnHelp : Strings.nearbyOnlyOffHelp)
+    }
+
+    var bridgeScopeIcon: String {
+        bridgeService.nearbyOnly ? "antenna.radiowaves.left.and.right" : "network"
+    }
+
+    /// iOS has no hover, so tapping the globe/antenna toggle also shows the
+    /// same explanation macOS puts in the tooltip.
+    func showBridgeScopeHint() {
+        bridgeScopeHint = bridgeService.nearbyOnly ? Strings.nearbyOnlyOnHelp : Strings.nearbyOnlyOffHelp
+        bridgeScopeHintTask?.cancel()
+        bridgeScopeHintTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            bridgeScopeHint = nil
+        }
     }
 
     /// States where a message will land: the DM partner's name for private
@@ -504,8 +527,12 @@ private extension ContentComposerView {
     }
 
     func briefVoiceHintPill(_ message: String) -> some View {
+        hintPill(message, systemImage: isLiveVoiceReadyNow ? "dot.radiowaves.left.and.right" : "mic.fill")
+    }
+
+    func hintPill(_ message: String, systemImage: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: isLiveVoiceReadyNow ? "dot.radiowaves.left.and.right" : "mic.fill")
+            Image(systemName: systemImage)
                 .font(.bitchatSystem(size: 11, weight: .semibold))
                 .foregroundColor(composerAccentColor)
             Text(verbatim: message)
