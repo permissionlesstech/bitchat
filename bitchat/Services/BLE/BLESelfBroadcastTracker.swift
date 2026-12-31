@@ -21,8 +21,9 @@ struct BLESelfBroadcastTracker {
         entriesByDedupID[Self.dedupID(for: packet)] = Entry(messageID: messageID, sentAt: sentAt)
     }
 
-    mutating func takeMessageID(for packet: BitchatPacket) -> String? {
-        entriesByDedupID.removeValue(forKey: Self.dedupID(for: packet))?.messageID
+    /// Keeps the entry, because more than one peer can return the same packet.
+    func messageID(for packet: BitchatPacket) -> String? {
+        entriesByDedupID[Self.dedupID(for: packet)]?.messageID
     }
 
     mutating func prune(before cutoff: Date) {

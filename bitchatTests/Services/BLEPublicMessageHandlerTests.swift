@@ -9,13 +9,13 @@ struct BLEPublicMessageHandlerTests {
         var peers: [PeerID: BLEPeerInfo] = [:]
         var signedName: String?
         var verifyPacketSignatureResult = false
-        var selfBroadcastMessageID: String?
+        var selfBroadcastTracker = BLESelfBroadcastTracker()
 
         var peersSnapshotReads = 0
         var verifyPacketSignatureQueries: [PeerID] = []
         var signedNameQueries: [PeerID] = []
         var trackedPackets: [BitchatPacket] = []
-        var selfBroadcastTakes: [BitchatPacket] = []
+        var selfBroadcastLookups: [BitchatPacket] = []
         var deliveries: [(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)] = []
     }
 
@@ -49,9 +49,9 @@ struct BLEPublicMessageHandlerTests {
             trackPacketSeen: { packet in
                 recorder.trackedPackets.append(packet)
             },
-            takeSelfBroadcastMessageID: { packet in
-                recorder.selfBroadcastTakes.append(packet)
-                return recorder.selfBroadcastMessageID
+            selfBroadcastMessageID: { packet in
+                recorder.selfBroadcastLookups.append(packet)
+                return recorder.selfBroadcastTracker.messageID(for: packet)
             },
             deliverPublicMessage: { peerID, nickname, content, timestamp, messageID in
                 recorder.deliveries.append((peerID, nickname, content, timestamp, messageID))
@@ -77,7 +77,7 @@ struct BLEPublicMessageHandlerTests {
         // Signature is verified, then the registry's collision-resolved name is preferred.
         #expect(recorder.signedNameQueries == [remotePeerID])
         #expect(recorder.trackedPackets.count == 1)
-        #expect(recorder.selfBroadcastTakes.isEmpty)
+        #expect(recorder.selfBroadcastLookups.isEmpty)
         #expect(recorder.deliveries.count == 1)
         #expect(recorder.deliveries.first?.peerID == remotePeerID)
         #expect(recorder.deliveries.first?.nickname == "Alice")
@@ -265,20 +265,48 @@ struct BLEPublicMessageHandlerTests {
         let now = Date(timeIntervalSince1970: 1_000)
         let recorder = Recorder()
         recorder.verifyPacketSignatureResult = true
-        recorder.selfBroadcastMessageID = "original-id"
         let handler = makeHandler(recorder: recorder, now: now)
         // RSR + TTL 0 marks a sync replay of our own broadcast, not a self echo.
         var packet = makeMessagePacket(sender: localPeerID, content: "mine", timestamp: timestamp(now), ttl: 0)
         packet.isRSR = true
+        recorder.selfBroadcastTracker.record(messageID: "original-id", packet: packet, sentAt: now)
 
         handler.handle(packet, from: localPeerID)
 
         #expect(recorder.verifyPacketSignatureQueries == [localPeerID])
-        #expect(recorder.selfBroadcastTakes.count == 1)
+        #expect(recorder.selfBroadcastLookups.count == 1)
         #expect(recorder.deliveries.count == 1)
         #expect(recorder.deliveries.first?.peerID == localPeerID)
         #expect(recorder.deliveries.first?.nickname == recorder.localNickname)
         #expect(recorder.deliveries.first?.messageID == "original-id")
+
+        // A second peer can return the same message. Another ID would toggle
+        // a reaction twice.
+        handler.handle(packet, from: localPeerID)
+
+        #expect(recorder.deliveries.map(\.messageID) == ["original-id", "original-id"])
+    }
+
+    @Test
+    func selfSyncReplayOfAnUnknownMessageGetsTheStableID() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let recorder = Recorder()
+        recorder.verifyPacketSignatureResult = true
+        let handler = makeHandler(recorder: recorder, now: now)
+        var packet = makeMessagePacket(sender: localPeerID, content: "mine", timestamp: timestamp(now), ttl: 0)
+        packet.isRSR = true
+
+        // Two peers can answer the same sync round. Both copies need one ID,
+        // or the timeline shows the message twice.
+        handler.handle(packet, from: localPeerID)
+        handler.handle(packet, from: localPeerID)
+
+        let stableID = MeshMessageIdentity.stableID(
+            senderIDHex: localPeerID.id,
+            timestampMs: timestamp(now),
+            content: "mine"
+        )
+        #expect(recorder.deliveries.map(\.messageID) == [stableID, stableID])
     }
 
     @Test
@@ -322,7 +350,7 @@ struct BLEPublicMessageHandlerTests {
     private func expectNoSideEffects(_ recorder: Recorder) {
         #expect(recorder.signedNameQueries.isEmpty)
         #expect(recorder.trackedPackets.isEmpty)
-        #expect(recorder.selfBroadcastTakes.isEmpty)
+        #expect(recorder.selfBroadcastLookups.isEmpty)
         #expect(recorder.deliveries.isEmpty)
     }
 

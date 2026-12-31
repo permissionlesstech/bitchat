@@ -59,6 +59,42 @@ struct BLEFragmentHandlerTests {
         #expect(recorder.reinjectedPackets.isEmpty)
     }
 
+    /// Fragments of a sync reply carry the author as sender, so a long own
+    /// message comes back as own fragments. Without assembly the sync filter
+    /// never lists the message, and peers send it again in every round.
+    @Test(arguments: [
+        (MessageType.message.rawValue, true, 1),
+        (MessageType.boardPost.rawValue, true, 1),
+        (MessageType.fileTransfer.rawValue, true, 0),
+        (MessageType.message.rawValue, false, 0)
+    ])
+    func ownFragmentsAreAssembledOnlyForSyncedMessagesAndBoardPosts(
+        type: UInt8,
+        isRSR: Bool,
+        expectedAssemblies: Int
+    ) throws {
+        let rig = SyncReplyRig()
+        rig.requestSyncManager.registerRequest(to: remotePeerID)
+        let handler = makeHandler(rig: rig)
+        let own = BitchatPacket(
+            type: type,
+            senderID: try #require(localPeerID.routingData),
+            recipientID: nil,
+            timestamp: SyncReplyRig.nowMs - 60_000,
+            payload: Self.incompressiblePayload(count: 1_200),
+            signature: nil,
+            ttl: 0,
+            isRSR: isRSR
+        )
+
+        for fragment in try fragments(of: own, servedTo: localPeerID) {
+            handler.handle(fragment, from: localPeerID, boundPeerID: remotePeerID)
+        }
+
+        #expect(rig.reinjectedPackets.count == expectedAssemblies)
+        #expect(rig.reinjectedPackets.allSatisfy { $0.packet.payload == own.payload && $0.packet.isRSR })
+    }
+
     @Test
     func malformedFragmentPayloadIsIgnored() {
         let recorder = Recorder()
