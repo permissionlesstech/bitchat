@@ -144,7 +144,7 @@ final class GeoPresenceTracker {
             senderKey: SpamFilter.nostrSenderKey(pubkeyHex: event.pubkey),
             messageID: event.id,
             content: content,
-            timestamp: SpamFilterConfig.geohashJudgedTime(Date(timeIntervalSince1970: TimeInterval(event.created_at)))
+            timestamp: min(Date(timeIntervalSince1970: TimeInterval(event.created_at)), Date())
         ).isSpam {
             return
         }

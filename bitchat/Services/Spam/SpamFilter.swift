@@ -61,9 +61,33 @@ final class SpamFilter: @unchecked Sendable {
         var rate: TokenBucketSchedule
         var history: [Fingerprint] = []
         var lastActive: UInt64
-        /// Arrival-time budget for synced history (`SpamFilterConfig.syncedHistoryBucket`); nil = full.
-        var syncedHistoryTokens: Double?
-        var syncedHistoryRefilledAt: ContinuousClock.Instant?
+        var syncedHistory: ArrivalBudget
+    }
+
+    /// What synced history may cost by the time it arrives, in the order of `SenderState.rate`.
+    private struct ArrivalBudget {
+        private let buckets: [TokenBucketConfig]
+        private var tokens: [Double]
+        private var refilledAt: ContinuousClock.Instant?
+
+        init(buckets: [TokenBucketConfig]) {
+            self.buckets = buckets
+            tokens = buckets.map(\.capacity)
+        }
+
+        /// The first bucket that cannot pay `costs`, or nil.
+        mutating func firstShort(at arrival: ContinuousClock.Instant, costs: [Double]) -> Int? {
+            let seconds = refilledAt.map { max(0, $0.duration(to: arrival) / .seconds(1)) } ?? 0
+            refilledAt = arrival
+            for index in buckets.indices {
+                tokens[index] = min(buckets[index].capacity, tokens[index] + seconds * buckets[index].refillPerSecond)
+            }
+            return buckets.indices.first { tokens[$0] < costs[$0] }
+        }
+
+        mutating func spend(_ costs: [Double]) {
+            for index in buckets.indices { tokens[index] -= costs[index] }
+        }
     }
 
     private let lock = NSLock()
@@ -115,6 +139,9 @@ final class SpamFilter: @unchecked Sendable {
 
     /// Returns true when the message must be kept out of the chat.
     /// `senderKey` must identify the author stably within a transport.
+    ///
+    /// Gossip sync delivers hours of history at once, so messages from the
+    /// mesh are trusted back to `SpamFilterConfig.syncedHistoryBackdate`.
     func shouldHide(_ message: BitchatMessage, senderKey: String) -> Bool {
         check(message, senderKey: senderKey).isSpam
     }
@@ -126,8 +153,15 @@ final class SpamFilter: @unchecked Sendable {
             content: message.content,
             timestamp: message.timestamp,
             isText: !Self.isMeshAttachment(message),
-            allowReactionExemption: message.sender != "system"
+            allowReactionExemption: message.sender != "system",
+            mayBeSyncedHistory: Self.isFromMesh(message)
         )
+    }
+
+    /// Whether a mesh peer sent this, and not a geohash or bridged sender.
+    private static func isFromMesh(_ message: BitchatMessage) -> Bool {
+        guard let peerID = message.senderPeerID else { return true }
+        return !(peerID.isGeoChat || peerID.isGeoDM || peerID.isBridge)
     }
 
     /// A received image, voice note or file, which the timeline shows as
@@ -136,9 +170,7 @@ final class SpamFilter: @unchecked Sendable {
     /// mesh senders can attach files: the same line in a geohash or bridged
     /// message stays text, so the prefix can't dodge the text checks there.
     static func isMeshAttachment(_ message: BitchatMessage) -> Bool {
-        if let peerID = message.senderPeerID, peerID.isGeoChat || peerID.isGeoDM || peerID.isBridge {
-            return false
-        }
+        guard isFromMesh(message) else { return false }
         let categories: [MimeType.Category] = [.image, .audio, .file]
         return categories.contains { category in
             guard message.content.hasPrefix(category.messagePrefix) else { return false }
@@ -152,7 +184,8 @@ final class SpamFilter: @unchecked Sendable {
         messageID: String,
         content: String,
         timestamp: Date,
-        isText: Bool = true
+        isText: Bool = true,
+        mayBeSyncedHistory: Bool = false
     ) -> SpamVerdict {
         checkCore(
             senderKey: senderKey,
@@ -160,7 +193,8 @@ final class SpamFilter: @unchecked Sendable {
             content: content,
             timestamp: timestamp,
             isText: isText,
-            allowReactionExemption: true
+            allowReactionExemption: true,
+            mayBeSyncedHistory: mayBeSyncedHistory
         )
     }
 
@@ -170,7 +204,8 @@ final class SpamFilter: @unchecked Sendable {
         content: String,
         timestamp: Date,
         isText: Bool,
-        allowReactionExemption: Bool
+        allowReactionExemption: Bool,
+        mayBeSyncedHistory: Bool
     ) -> SpamVerdict {
         lock.lock()
         defer { lock.unlock() }
@@ -179,12 +214,17 @@ final class SpamFilter: @unchecked Sendable {
 
         let config = _config
         let now = clock().timeIntervalSince1970
-        let oldestTrusted = now - config.maxBackdate
+        let oldestTrusted = now - (mayBeSyncedHistory ? config.syncedHistoryBackdate : config.maxBackdate)
         let time = min(max(timestamp.timeIntervalSince1970, oldestTrusted), now)
+        // The sender chose the time, and beyond the usual window it buys room for more messages.
+        let isSyncedHistory = mayBeSyncedHistory && now - time > config.maxBackdate
         // Taken out while it changes, so its arrays aren't copied on write.
         var state = senders.removeValue(forKey: senderKey) ?? SenderState(
             rate: TokenBucketSchedule(buckets: [config.messageBucket, config.characterBucket, config.linkBucket]),
-            lastActive: 0
+            lastActive: 0,
+            syncedHistory: ArrivalBudget(buckets: [
+                config.syncedHistoryBucket, config.syncedHistoryCharacterBucket, config.syncedHistoryLinkBucket
+            ])
         )
         activity += 1
         state.lastActive = activity
@@ -200,12 +240,18 @@ final class SpamFilter: @unchecked Sendable {
         if let text, let fingerprint {
             if hasRepeatedCharacters(text, config: repetition) {
                 verdict = .repeatedCharacters
-            } else if repeatsHistory(state, length: text.count, message: fingerprint, config: repetition) {
+            } else if repeatsHistory(
+                state,
+                length: text.count,
+                message: fingerprint,
+                isSyncedHistory: isSyncedHistory,
+                config: config
+            ) {
                 verdict = .repeatedMessage
             } else if repeatsOtherSenders(senderKey, length: text.count, message: fingerprint, config: repetition) {
                 verdict = .repeatedAcrossUsers
             } else {
-                verdict = admitRate(&state, content: content, time: time, now: now, isText: effectiveIsText, config: config)
+                verdict = admitRate(&state, content: content, time: time, isText: effectiveIsText, isSyncedHistory: isSyncedHistory)
             }
             state.history.append(fingerprint)
             if state.history.count > repetition.historySize {
@@ -215,7 +261,7 @@ final class SpamFilter: @unchecked Sendable {
                 rememberRecentText(SharedEntry(senderKey: senderKey, fingerprint: fingerprint), limit: repetition.crossUserHistorySize)
             }
         } else {
-            verdict = admitRate(&state, content: content, time: time, now: now, isText: effectiveIsText, config: config)
+            verdict = admitRate(&state, content: content, time: time, isText: effectiveIsText, isSyncedHistory: isSyncedHistory)
         }
 
         senders[senderKey] = state
@@ -302,15 +348,29 @@ final class SpamFilter: @unchecked Sendable {
         )
     }
 
-    private func repeatsHistory(_ state: SenderState, length: Int, message: Fingerprint, config: RepetitionConfig) -> Bool {
-        guard length >= config.minRepeatedMessageLength else { return false }
+    private func repeatsHistory(
+        _ state: SenderState,
+        length: Int,
+        message: Fingerprint,
+        isSyncedHistory: Bool,
+        config: SpamFilterConfig
+    ) -> Bool {
+        let repetition = config.repetition
+        guard length >= repetition.minRepeatedMessageLength else { return false }
         // At most `historySize` comparisons, so no budget is needed.
         var budget = ComparisonBudget(comparisons: .max, alignments: .max)
-        let copies = state.history.filter { earlier in
+        var recentCopies = 0
+        var copies = 0
+        for earlier in state.history {
+            let isRecent = isWithinHistoryWindow(earlier, message, config: repetition)
+            guard isRecent || isSyncedHistory else { continue }
             let overlap = RepetitionDetector.trigramOverlap(earlier.trigrams, message.trigrams)
-            return isNearCopy(earlier, message, sharedTrigrams: overlap, config: config, budget: &budget)
-        }.count
-        return copies > config.allowedRepeats
+            guard hasSameText(earlier, message, sharedTrigrams: overlap, config: repetition, budget: &budget) else { continue }
+            copies += 1
+            if isRecent { recentCopies += 1 }
+        }
+        return recentCopies > repetition.allowedRepeats ||
+            (isSyncedHistory && copies > max(config.syncedHistoryAllowedRepeats, repetition.allowedRepeats))
     }
 
     /// Scans newest first, so the comparison budget falls on the oldest texts
@@ -339,7 +399,9 @@ final class SpamFilter: @unchecked Sendable {
             guard !budget.isSpent else { break }
             let larger = max(entry.fingerprint.trigrams.count, message.trigrams.count)
             let overlap = larger == 0 ? 1 : Double(shared[index]) / Double(larger)
-            guard isNearCopy(entry.fingerprint, message, sharedTrigrams: overlap, config: config, budget: &budget) else { continue }
+            guard isWithinHistoryWindow(entry.fingerprint, message, config: config),
+                  hasSameText(entry.fingerprint, message, sharedTrigrams: overlap, config: config, budget: &budget)
+            else { continue }
             copies += 1
             if copies > config.crossUserAllowedRepeats { return true }
         }
@@ -373,10 +435,14 @@ final class SpamFilter: @unchecked Sendable {
         var isSpent: Bool { comparisons <= 0 || alignments <= 0 }
     }
 
-    /// The cheap checks (time, length, `sharedTrigrams`, their
-    /// `trigramOverlap`) cost nothing from `budget`; the diagonal bound spends
-    /// a comparison and `align` an alignment.
-    private func isNearCopy(
+    private func isWithinHistoryWindow(_ earlier: Fingerprint, _ message: Fingerprint, config: RepetitionConfig) -> Bool {
+        abs(earlier.time - message.time) <= config.historyWindow
+    }
+
+    /// The cheap checks (length, `sharedTrigrams`, their `trigramOverlap`)
+    /// cost nothing from `budget`; the diagonal bound spends a comparison and
+    /// `align` an alignment.
+    private func hasSameText(
         _ earlier: Fingerprint,
         _ message: Fingerprint,
         sharedTrigrams: Double,
@@ -384,8 +450,7 @@ final class SpamFilter: @unchecked Sendable {
         budget: inout ComparisonBudget
     ) -> Bool {
         let longer = max(earlier.text.count, message.text.count)
-        guard abs(earlier.time - message.time) <= config.historyWindow,
-              lengthsCanMatch(earlier.text.count, message.text.count, config: config),
+        guard lengthsCanMatch(earlier.text.count, message.text.count, config: config),
               sharedTrigrams >= config.minSharedTrigrams
         else { return false }
         budget.comparisons -= 1
@@ -418,28 +483,20 @@ final class SpamFilter: @unchecked Sendable {
         _ state: inout SenderState,
         content: String,
         time: TimeInterval,
-        now: TimeInterval,
         isText: Bool,
-        config: SpamFilterConfig
+        isSyncedHistory: Bool
     ) -> SpamVerdict {
-        // Synced history is judged on its message time, which the sender chose, so it also
-        // spends an arrival-time budget: backdating then buys little over the live rate.
-        let isSyncedHistory = now - time > config.syncedHistoryAge
-        if isSyncedHistory {
-            let bucket = config.syncedHistoryBucket
-            let arrival = arrivalClock()
-            let elapsed = state.syncedHistoryRefilledAt.map { max(0, $0.duration(to: arrival) / .seconds(1)) } ?? 0
-            let tokens = min(bucket.capacity, (state.syncedHistoryTokens ?? bucket.capacity) + elapsed * bucket.refillPerSecond)
-            state.syncedHistoryTokens = tokens
-            state.syncedHistoryRefilledAt = arrival
-            guard tokens >= 1 else { return .messageRate }
-        }
         let characters = isText ? Double(content.unicodeScalars.count) : 0
         let links = isText ? Double(LinkCounter.count(content)) : 0
-        switch state.rate.tryAdmit(at: time, costs: [1, characters, links]) {
-        case nil:
-            if isSyncedHistory { state.syncedHistoryTokens = (state.syncedHistoryTokens ?? 1) - 1 }
-            return .allowed
+        let costs = [1, characters, links]
+        // Synced history also pays on arrival, so that made-up times buy little over the live rate.
+        var exceeded = isSyncedHistory ? state.syncedHistory.firstShort(at: arrivalClock(), costs: costs) : nil
+        if exceeded == nil {
+            exceeded = state.rate.tryAdmit(at: time, costs: costs)
+            if exceeded == nil, isSyncedHistory { state.syncedHistory.spend(costs) }
+        }
+        switch exceeded {
+        case nil: return .allowed
         case 0: return .messageRate
         case 1: return .characterRate
         default: return .linkRate

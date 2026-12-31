@@ -23,16 +23,31 @@ import Testing
             arrivalClock: { [unowned self] in self.arrival }
         )
 
+        func advance(seconds: Double) {
+            now = now.addingTimeInterval(seconds)
+            arrival = arrival.advanced(by: .seconds(seconds))
+        }
+
         func send(_ content: String, sender: String = "noise:alice", minutesAgo: Double) -> SpamVerdict {
-            defer { nextID += 1 }
             // A sync response arrives as one burst, 100 ms apart.
-            now = now.addingTimeInterval(0.1)
-            arrival = arrival.advanced(by: .milliseconds(100))
+            advance(seconds: 0.1)
+            return check(content, sender: sender, timestamp: now.addingTimeInterval(-minutesAgo * 60))
+        }
+
+        /// Judges one mesh message that arrives now.
+        func check(
+            _ content: String,
+            sender: String = "noise:alice",
+            messageID: String? = nil,
+            timestamp: Date
+        ) -> SpamVerdict {
+            defer { nextID += 1 }
             return filter.check(
                 senderKey: sender,
-                messageID: "m\(nextID)",
+                messageID: messageID ?? "m\(nextID)",
                 content: content,
-                timestamp: now.addingTimeInterval(-minutesAgo * 60)
+                timestamp: timestamp,
+                mayBeSyncedHistory: true
             )
         }
     }
@@ -56,8 +71,9 @@ import Testing
         "sunset from the hill is really worth the walk"
     ]
 
-    @Test func trustWindowCoversTheMeshSyncWindow() {
-        #expect(SpamFilterConfig().maxBackdate >= TransportConfig.syncPublicMessageMaxAgeSeconds)
+    @Test func onlySyncedHistoryIsTrustedOverTheMeshSyncWindow() {
+        #expect(SpamFilterConfig().syncedHistoryBackdate >= TransportConfig.syncPublicMessageMaxAgeSeconds)
+        #expect(SpamFilterConfig().maxBackdate == 60 * 60)
     }
 
     @Test func syncedHistoryUpToSixHoursOldIsShown() {
@@ -160,37 +176,109 @@ import Testing
     }
 
     @Test func aSenderWhoBackdatesGainsLittleOverTheLiveRate() {
-        var now = Date(timeIntervalSince1970: 2_000_000)
-        var arrival = ContinuousClock.now
-        let filter = SpamFilter(clock: { now }, arrivalClock: { arrival })
-        let lines = Self.prose(600)
+        let h = Harness()
         // One message per second for 10 minutes, each claiming to be 10 s after the last,
         // starting 6 hours back: on message time alone, every one would pass.
-        let start = now.addingTimeInterval(-6 * 60 * 60 + 60)
+        let start = h.now.addingTimeInterval(-6 * 60 * 60 + 60)
         var allowed = 0
-        for (i, line) in lines.enumerated() {
-            now = now.addingTimeInterval(1)
-            arrival = arrival.advanced(by: .seconds(1))
-            let verdict = filter.check(
-                senderKey: "noise:mallory",
-                messageID: "b\(i)",
-                content: line,
-                timestamp: start.addingTimeInterval(Double(i) * 10)
-            )
-            if verdict == .allowed { allowed += 1 }
+        for (i, line) in Self.prose(600).enumerated() {
+            h.advance(seconds: 1)
+            if h.check(line, timestamp: start.addingTimeInterval(Double(i) * 10)) == .allowed { allowed += 1 }
         }
         // 30 at once, then 30 every 10 minutes: about 60, close to the live 6 + 60.
         #expect((55...61).contains(allowed))
     }
 
-    // MARK: - Geohash keeps one hour
+    @Test func madeUpTimesAddAtMostHalfTheLiveRateForSomeoneWhoAlsoWritesLive() {
+        let h = Harness()
+        let lines = Self.prose(1_200)
+        let start = h.now
+        var live = 0
+        var backdated = 0
+        for second in 0..<600 {
+            if h.check(lines[2 * second], timestamp: h.now) == .allowed { live += 1 }
+            let claimed = start.addingTimeInterval(-5 * 60 * 60 + Double(second) * 10)
+            if h.check(lines[2 * second + 1], timestamp: claimed) == .allowed { backdated += 1 }
+            h.advance(seconds: 1)
+        }
+        #expect((65...66).contains(live))
+        // The burst of 30, and 30 more in the 10 minutes.
+        #expect((58...60).contains(backdated))
+    }
 
-    @Test func geohashJudgedTime_clampsIntoTheLastHour() {
+    @Test func madeUpTimesDoNotLetOneTextThroughAgainAndAgain() {
+        let h = Harness()
+        // 25 copies in one burst, each claiming to be 11 minutes after the last,
+        // so no two are inside the 10-minute repeat window.
+        let copies = (0..<25).map { i in
+            h.send(
+                "is anyone around the camp tonight" + String(repeating: "!", count: i % 3),
+                minutesAgo: 350 - Double(i) * 11
+            )
+        }
+        #expect(copies.filter { $0 == .allowed }.count == 3)
+        #expect(copies.dropFirst(3).allSatisfy { $0 == .repeatedMessage })
+        // Their other messages are still shown.
+        #expect(h.send(Self.lines[0], minutesAgo: 70) == .allowed)
+    }
+
+    @Test func longTextsInSyncedHistoryAreCappedOnArrival() {
+        let h = Harness()
+        // 25 posts of 1,000 characters, 11 minutes apart by their own times.
+        let words = Self.prose(25 * 25)
+        let posts = (0..<25).map { words[($0 * 25)..<($0 * 25 + 25)].joined() }
+        let verdicts = posts.enumerated().map { i, post in h.send(post, minutesAgo: 350 - Double(i) * 11) }
+        #expect(posts.allSatisfy { $0.count == 1_000 })
+        #expect(verdicts.filter { $0 == .allowed }.count == 12)
+        #expect(verdicts.dropFirst(12).allSatisfy { $0 == .characterRate })
+    }
+
+    @Test func linksInSyncedHistoryAreCappedOnArrival() {
+        let h = Harness()
+        let verdicts = Self.prose(25).enumerated().map { i, line in
+            h.send("\(line) https://example.com/\(i)", minutesAgo: 350 - Double(i) * 11)
+        }
+        #expect(verdicts.filter { $0 == .allowed }.count == 10)
+        #expect(verdicts.dropFirst(10).allSatisfy { $0 == .linkRate })
+    }
+
+    @Test func theArrivalBudgetsBeginJustPastOneHour() {
         let now = Date(timeIntervalSince1970: 2_000_000)
-        let hour = SpamFilterConfig.geohashMaxBackdate
-        #expect(hour == 60 * 60)
-        #expect(SpamFilterConfig.geohashJudgedTime(now.addingTimeInterval(-3 * hour), now: now) == now.addingTimeInterval(-hour))
-        #expect(SpamFilterConfig.geohashJudgedTime(now.addingTimeInterval(-600), now: now) == now.addingTimeInterval(-600))
-        #expect(SpamFilterConfig.geohashJudgedTime(now.addingTimeInterval(600), now: now) == now)
+        let arrival = ContinuousClock.now
+        // Enough room by message time, so that only arrival can limit a sender.
+        let filter = SpamFilter(
+            config: SpamFilterConfig(
+                messageBucket: TokenBucketConfig(capacity: 100, refillPerSecond: 1),
+                characterBucket: TokenBucketConfig(capacity: 100_000, refillPerSecond: 1)
+            ),
+            clock: { now },
+            arrivalClock: { arrival }
+        )
+        let lines = Self.prose(120)
+        func allowed(_ sender: String, lines: ArraySlice<String>, age: TimeInterval) -> Int {
+            lines.enumerated().filter { i, line in
+                filter.check(
+                    senderKey: sender,
+                    messageID: "\(sender)\(i)",
+                    content: line,
+                    timestamp: now.addingTimeInterval(-age),
+                    mayBeSyncedHistory: true
+                ) == .allowed
+            }.count
+        }
+        #expect(allowed("noise:a", lines: lines[0..<40], age: 60 * 60) == 40)
+        #expect(allowed("noise:b", lines: lines[40..<80], age: 60 * 60 + 1) == 30)
+        #expect(allowed("noise:c", lines: lines[80..<120], age: 6 * 60 * 60) == 30)
+    }
+
+    @Test func historyIsShownNewestFirstTooAndASecondDeliveryCostsNothing() {
+        let h = Harness()
+        let messages = Self.prose(30).enumerated().map { i, line in
+            (id: "n\(i)", line: line, time: h.now.addingTimeInterval(-(350 - Double(i) * 9) * 60))
+        }
+        for _ in 0..<2 {
+            let verdicts = messages.reversed().map { h.check($0.line, messageID: $0.id, timestamp: $0.time) }
+            #expect(verdicts.allSatisfy { $0 == .allowed })
+        }
     }
 }

@@ -18,35 +18,33 @@ struct SpamFilterConfig: Equatable {
     /// Links per sender: 2 per minute, refilled continuously (one every 30 seconds).
     var linkBucket = TokenBucketConfig(capacity: 2, refillPerSecond: 2.0 / 60.0)
     var repetition = RepetitionConfig()
-    /// How far in the past a message timestamp is trusted. Relay backfill and
-    /// gossip sync deliver history in bursts, so buckets run on message time;
-    /// older or future timestamps are clamped into `[now - maxBackdate, now]`.
-    /// Gossip sync serves public mesh messages up to 6 hours old, so a
-    /// shorter window would charge all older history at one instant and hide
-    /// most of it. Geohash messages keep a 1-hour window (`geohashMaxBackdate`).
-    var maxBackdate: TimeInterval = TransportConfig.syncPublicMessageMaxAgeSeconds
-    /// Messages judged more than `syncedHistoryAge` back can only come from gossip sync. Their
-    /// message time buys budget, so a sender who backdates its own posts would pass faster than
-    /// the live rate. Such messages also spend from this per-sender budget, counted on arrival
-    /// time (`ContinuousClock`): a burst of 30, then 30 every 10 minutes. A real sync burst fits in it.
+    /// How far in the past a message timestamp is trusted. Relay backfill
+    /// (geohash subscribes to the last hour) and gossip sync deliver history in
+    /// bursts, so buckets run on message time; older or future timestamps are
+    /// clamped into `[now - maxBackdate, now]`.
+    var maxBackdate: TimeInterval = 60 * 60
+    /// The same for mesh messages (see `SpamFilter.shouldHide`). Gossip sync
+    /// delivers them up to 6 hours old, and clamping them all to `maxBackdate`
+    /// would charge them as one burst and hide most of them.
+    var syncedHistoryBackdate: TimeInterval = TransportConfig.syncPublicMessageMaxAgeSeconds
+    /// The sender chose the time of a message, so everything judged further
+    /// back than `maxBackdate` also spends from three budgets counted on
+    /// arrival: messages, characters and links. Each allows a burst and then
+    /// half the live rate, which is all that made-up times can add.
+    /// Messages: 30, then 30 every 10 minutes.
     var syncedHistoryBucket = TokenBucketConfig(capacity: 30, refillPerSecond: 30.0 / 600.0)
-    var syncedHistoryAge: TimeInterval = 60 * 60
+    /// Characters of synced history: 12,000, then 6,000 every 10 minutes.
+    var syncedHistoryCharacterBucket = TokenBucketConfig(capacity: 12_000, refillPerSecond: 6_000.0 / 600.0)
+    /// Links in synced history: 10, then 10 every 10 minutes.
+    var syncedHistoryLinkBucket = TokenBucketConfig(capacity: 10, refillPerSecond: 10.0 / 600.0)
+    /// How many near-copies among a sender's recent messages such a message
+    /// may have, however far apart they claim to be: made-up times could
+    /// otherwise keep copies outside `RepetitionConfig.historyWindow`.
+    var syncedHistoryAllowedRepeats = 2
     /// Least recently active senders beyond this are forgotten.
     var maxTrackedSenders = 1_000
     /// Verdicts remembered by message ID so multi-path duplicates are judged once.
     var maxRememberedVerdicts = 4_000
-
-    /// How far in the past a geohash message timestamp is trusted: the
-    /// history a geohash subscription asks relays for, as on Android. A
-    /// relay's `since` is fixed when the subscription starts, so in a long
-    /// session an older backdated event can still arrive.
-    static let geohashMaxBackdate = TransportConfig.nostrGeohashInitialLookbackSeconds
-
-    /// The time a geohash message is judged at: its timestamp, clamped into
-    /// `[now - geohashMaxBackdate, now]`.
-    static func geohashJudgedTime(_ timestamp: Date, now: Date = Date()) -> Date {
-        min(max(timestamp, now.addingTimeInterval(-geohashMaxBackdate)), now)
-    }
 }
 
 struct TokenBucketConfig: Equatable {

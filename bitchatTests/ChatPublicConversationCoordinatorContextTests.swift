@@ -868,6 +868,17 @@ struct ChatPublicConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func handlePublicMessage_bridgedHistoryOlderThanAnHour_keepsTheOneHourWindow() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        // A bridge brings messages from relays, not from gossip sync.
+        ingestHistory(from: PeerID(bridge: String(repeating: "b2", count: 32)), into: coordinator)
+
+        #expect(context.enqueuedMessageIDs.count == 6)
+    }
+
+    @Test @MainActor
     func clearCurrentPublicTimeline_meshPurgesArchiveButLocationPreservesMeshArchive() async {
         let context = MockChatPublicConversationContext()
         let coordinator = ChatPublicConversationCoordinator(context: context)
