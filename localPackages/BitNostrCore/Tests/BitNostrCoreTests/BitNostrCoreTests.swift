@@ -36,6 +36,13 @@ struct BitNostrCoreTests {
         #expect(decrypted == "hello bitnostrcore")
     }
 
+    @Test("NIP44v2 unpad accepts a slice")
+    func nip44UnpadAcceptsASlice() throws {
+        let padded = Data([0x00, 0x02]) + Data("hi".utf8) + Data(count: 30)
+        let slice = (Data(repeating: 0xEE, count: 5) + padded).dropFirst(5)
+        #expect(try NIP44v2.unpad(slice) == NIP44v2.unpad(padded))
+    }
+
     @Test("XChaCha20Poly1305Compat seal and open roundtrip")
     func xchachaRoundtrip() throws {
         let key = Data(repeating: 0x42, count: 32)
