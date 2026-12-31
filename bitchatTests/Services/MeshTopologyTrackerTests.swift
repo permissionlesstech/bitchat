@@ -327,4 +327,61 @@ struct MeshTopologyTrackerTests {
         #expect(tracker.computeRoute(from: local, to: neighbor, now: t1) == [])
     }
 
+    @Test func eachPeerNeedsAConfirmedLinkToAHolder() throws {
+        let tracker = MeshTopologyTracker()
+        let holder1 = try hex("0101010101010101")
+        let holder2 = try hex("0202020202020202")
+        let peer1 = try hex("0303030303030303")
+        let peer2 = try hex("0404040404040404")
+        tracker.updateNeighbors(for: holder1, neighbors: [peer1])
+        tracker.updateNeighbors(for: holder2, neighbors: [peer2])
+        tracker.updateNeighbors(for: peer1, neighbors: [holder1])
+        tracker.updateNeighbors(for: peer2, neighbors: [holder2])
+
+        // Different holders may serve different peers.
+        #expect(tracker.isEachPeer([peer1, peer2], linkedToAnyOf: [holder1, holder2]))
+        // One peer without a link to a holder is enough to say no.
+        #expect(!tracker.isEachPeer([peer1, peer2], linkedToAnyOf: [holder1]))
+        #expect(!tracker.isEachPeer([peer1], linkedToAnyOf: []))
+        // No peer is left to serve.
+        #expect(tracker.isEachPeer([], linkedToAnyOf: [holder1]))
+        // An ID that cannot be a peer is never served.
+        #expect(!tracker.isEachPeer([Data()], linkedToAnyOf: [holder1]))
+    }
+
+    /// `nil` means that the node sent no neighbor list.
+    @Test(arguments: [
+        (holderClaims: true, peerClaims: false as Bool?),
+        (holderClaims: true, peerClaims: nil),
+        (holderClaims: false, peerClaims: true),
+        (holderClaims: nil, peerClaims: true)
+    ] as [(holderClaims: Bool?, peerClaims: Bool?)])
+    func oneSidedClaimIsNoLink(holderClaims: Bool?, peerClaims: Bool?) throws {
+        let tracker = MeshTopologyTracker()
+        let holder = try hex("0101010101010101")
+        let peer = try hex("0202020202020202")
+        if let holderClaims {
+            tracker.updateNeighbors(for: holder, neighbors: holderClaims ? [peer] : [])
+        }
+        if let peerClaims {
+            tracker.updateNeighbors(for: peer, neighbors: peerClaims ? [holder] : [])
+        }
+
+        #expect(!tracker.isEachPeer([peer], linkedToAnyOf: [holder]))
+    }
+
+    @Test(arguments: [(holderAge: 59.0, peerAge: 59.0, linked: true),
+                      (holderAge: 60.0, peerAge: 0.0, linked: false),
+                      (holderAge: 0.0, peerAge: 60.0, linked: false)])
+    func staleNeighborListIsNoLink(holderAge: TimeInterval, peerAge: TimeInterval, linked: Bool) throws {
+        let tracker = MeshTopologyTracker()
+        let holder = try hex("0101010101010101")
+        let peer = try hex("0202020202020202")
+        let now = Date(timeIntervalSince1970: 4_000)
+        tracker.updateNeighbors(for: holder, neighbors: [peer], at: now.addingTimeInterval(-holderAge))
+        tracker.updateNeighbors(for: peer, neighbors: [holder], at: now.addingTimeInterval(-peerAge))
+
+        #expect(tracker.isEachPeer([peer], linkedToAnyOf: [holder], now: now) == linked)
+    }
+
 }

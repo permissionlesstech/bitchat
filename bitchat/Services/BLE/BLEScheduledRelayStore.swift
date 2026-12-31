@@ -38,6 +38,10 @@ struct BLEScheduledRelayStore {
         relays.isEmpty
     }
 
+    func contains(messageID: String) -> Bool {
+        relays[messageID] != nil
+    }
+
     /// Admits `workItem` while enforcing `maxCapacity`. When full, evicts and
     /// cancels the oldest pending item in the lowest priority tier `<= priority`.
     /// If every pending item has strictly higher priority than `priority`,

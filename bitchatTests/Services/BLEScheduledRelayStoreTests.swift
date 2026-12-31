@@ -32,9 +32,12 @@ struct BLEScheduledRelayStoreTests {
 
         let admitted = store.schedule(workItem, messageID: "relay")
         #expect(admitted)
+        #expect(store.contains(messageID: "relay"))
+        #expect(!store.contains(messageID: "missing"))
 
         let didCancel = store.cancel(messageID: "relay")
         #expect(didCancel)
+        #expect(!store.contains(messageID: "relay"))
         #expect(workItem.isCancelled)
         #expect(store.isEmpty)
         let didCancelAgain = store.cancel(messageID: "relay")

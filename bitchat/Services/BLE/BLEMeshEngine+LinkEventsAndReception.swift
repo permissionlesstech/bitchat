@@ -684,7 +684,8 @@ extension BLEMeshEngine {
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
-            // jitter window, cancel our scheduled relay in dense graphs.
+            // jitter window, cancel our scheduled relay in dense graphs. A
+            // node that may be the only path to a peer keeps its relay.
             // Fragments, directed packets, and live types that gossip sync
             // never stores (voice frames, gateway/bridge carriers) are
             // excluded: a leaf behind this node has no other way to get them.
@@ -693,7 +694,9 @@ extension BLEMeshEngine {
                packet.type != MessageType.nostrCarrier.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
-               BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
+               BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount),
+               scheduledRelays.contains(messageID: messageID),
+               otherPeersCanGetBroadcastWithoutUs(packet, messageID: messageID) {
                 scheduledRelays.cancel(messageID: messageID)
             }
             return
@@ -706,6 +709,17 @@ extension BLEMeshEngine {
             boundPeerID: linkBoundPeerID,
             ingressLink: link
         )
+    }
+
+    /// True when every connected peer sent this broadcast to us, wrote it, or
+    /// has a confirmed link to a peer that sent it to us. Peers without a
+    /// fresh neighbor list give `false`, so the relay stays.
+    private func otherPeersCanGetBroadcastWithoutUs(_ packet: BitchatPacket, messageID: String) -> Bool {
+        let holders = ingressLinks.allPeerIDs(forMessageID: messageID).compactMap { routingData(for: $0) }
+        let remaining = peerRegistry.connectedRoutingData.filter {
+            $0 != packet.senderID && !holders.contains($0)
+        }
+        return meshTopology.isEachPeer(remaining, linkedToAnyOf: holders)
     }
 
     func handleReceivedPacket(
@@ -816,11 +830,7 @@ extension BLEMeshEngine {
             )
         }
         
-        if dropDuplicatePacketIfNeeded(
-            context: context,
-            messageID: messageID,
-            isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
-        ) { return }
+        if dropDuplicatePacketIfNeeded(packet, context: context, messageID: messageID) { return }
         
         // Update peer info without verbose logging - update the peer we received from, not the original sender
         updatePeerLastSeen(peerID)
@@ -966,9 +976,9 @@ extension BLEMeshEngine {
     }
 
     func dropDuplicatePacketIfNeeded(
+        _ packet: BitchatPacket,
         context: BLEReceivedPacketContext,
-        messageID: String,
-        isBroadcast: Bool
+        messageID: String
     ) -> Bool {
         guard context.shouldDeduplicate, messageDeduplicator.isDuplicate(messageID) else {
             return false
@@ -978,9 +988,13 @@ extension BLEMeshEngine {
             SecureLogger.debug("⚠️ Duplicate packet ignored pkt=\(Self.packetLogKey(messageID))", category: .ble)
         }
 
+        // A copy that was reassembled from fragments or came over LoRa skips
+        // the per-link check, so the same rule for the relay applies here.
         let connectedCount = peerRegistry.connectedCount
-        if isBroadcast,
-           BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
+        if BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
+           BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount),
+           scheduledRelays.contains(messageID: messageID),
+           otherPeersCanGetBroadcastWithoutUs(packet, messageID: messageID) {
             if scheduledRelays.cancel(messageID: messageID), context.logsHandlingDetails {
                 SecureLogger.debug(
                     "🔁 Relay cancelled (dup suppress) pkt=\(Self.packetLogKey(messageID)) deg=\(connectedCount)",
