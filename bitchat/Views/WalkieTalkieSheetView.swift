@@ -87,7 +87,9 @@ enum WalkiePadSecondaryControl: Equatable, Sendable {
 }
 
 struct WalkieTalkieSheetView: View {
+    @Environment(AppChromeModel.self) var appChromeModel
     @Environment(ConversationUIModel.self) var conversationUIModel
+    @Environment(LocationChannelsModel.self) var locationChannelsModel
     @Environment(PrivateConversationModel.self) var privateConversationModel
     @Environment(PeerListModel.self) var peerListModel
     var voiceRecordingVM: VoiceRecordingViewModel
@@ -135,6 +137,21 @@ struct WalkieTalkieSheetView: View {
             return .briefHint(hint)
         }
         return .idleHint
+    }
+
+    @MainActor
+    static func selectNearbyChannel(
+        privateConversationModel: PrivateConversationModel,
+        locationChannelsModel: LocationChannelsModel,
+        appChromeModel: AppChromeModel
+    ) {
+        if privateConversationModel.selectedPeerID != nil {
+            privateConversationModel.endConversation()
+        }
+        if case .location = locationChannelsModel.selectedChannel {
+            locationChannelsModel.select(.mesh)
+        }
+        appChromeModel.requestRootTab(.nearby)
     }
 
     /// Whether the user can switch channels from inside the Walkie-Talkie deck.
@@ -482,9 +499,11 @@ struct WalkieTalkieSheetView: View {
             if allowsChannelSwitching {
                 Menu {
                     Button {
-                        if privateConversationModel.selectedPeerID != nil {
-                            privateConversationModel.endConversation()
-                        }
+                        Self.selectNearbyChannel(
+                            privateConversationModel: privateConversationModel,
+                            locationChannelsModel: locationChannelsModel,
+                            appChromeModel: appChromeModel
+                        )
                     } label: {
                         HStack {
                             Label(

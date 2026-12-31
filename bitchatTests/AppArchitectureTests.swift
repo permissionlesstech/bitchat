@@ -2708,4 +2708,223 @@ struct AppArchitectureTests {
         #expect(willPresentResult.0)
         #expect(willPresentResult.1 == [.banner, .sound])
     }
+
+    @Test("Public #mesh live voice visibility tracks Nearby tab state through PublicChatModel")
+    @MainActor
+    func publicMeshLiveVoiceVisibilityTracksNearbyTabState() async throws {
+        let suiteName = "AppArchitectureTests.publicMeshLiveVoice.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let locationManager = makeArchitectureLocationManager()
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            sharedContentStore: nil,
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+
+        var playerCalls = 0
+        let liveVoice = runtime.chatViewModel.liveVoiceCoordinator
+        liveVoice.liveVoiceEnabled = { true }
+        liveVoice.publicAutoPlayEnabled = { true }
+        liveVoice.isAppActiveForAutoPlay = { true }
+        liveVoice.makeBurstPlayer = {
+            playerCalls += 1
+            return nil
+        }
+
+        let speaker = PeerID(str: "bbbbccccdddd0002")
+        func sendPublicBurst(_ tag: UInt8) throws {
+            let burstID = Data(repeating: tag, count: VoiceBurstPacket.burstIDSize)
+            let start = try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+            let cancel = try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .canceled))
+            liveVoice.handlePublicVoiceFramePayload(from: speaker, nickname: "bob", payload: start.encode(), timestamp: Date())
+            liveVoice.handlePublicVoiceFramePayload(from: speaker, nickname: "bob", payload: cancel.encode(), timestamp: Date())
+        }
+
+        // Fail closed on startup before ContentView confirms Nearby is on screen,
+        // even though activeChannel defaults to .mesh and no private chat is open.
+        #expect(runtime.chatViewModel.activeChannel == .mesh)
+        #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x01)
+        #expect(playerCalls == 0)
+
+        // Showing Nearby with no DM open enables public #mesh live voice auto-play.
+        runtime.publicChatModel.setViewingNearbyMesh(true)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x02)
+        #expect(playerCalls == 1)
+
+        // Switching to Chats, Settings, or the Places list with no place open leaves
+        // activeChannel == .mesh and selectedPrivateChatPeer == nil, but sets
+        // isViewingNearbyMesh = false — public #mesh live voice must not auto-play.
+        runtime.publicChatModel.setViewingNearbyMesh(false)
+        #expect(runtime.chatViewModel.activeChannel == .mesh)
+        #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x03)
+        #expect(playerCalls == 1)
+
+        // Returning to Nearby re-enables the gate.
+        runtime.publicChatModel.setViewingNearbyMesh(true)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x04)
+        #expect(playerCalls == 2)
+
+        // Opening a DM or switching to a location channel still closes the gate
+        // even before setViewingNearbyMesh(false) runs.
+        let dmPeer = PeerID(str: "aaaabbbbccccdddd")
+        runtime.chatViewModel.selectedPrivateChatPeer = dmPeer
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x05)
+        #expect(playerCalls == 2)
+        runtime.chatViewModel.selectedPrivateChatPeer = nil
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+
+        let place = GeohashChannel(level: .city, geohash: "u4pru")
+        runtime.locationChannelsModel.select(.location(place))
+        await waitUntil { runtime.chatViewModel.activeChannel == .location(place) }
+        #expect(runtime.chatViewModel.activeChannel == .location(place))
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x06)
+        #expect(playerCalls == 2)
+
+        runtime.locationChannelsModel.select(.mesh)
+        await waitUntil { runtime.chatViewModel.activeChannel == .mesh }
+        #expect(runtime.chatViewModel.activeChannel == .mesh)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x07)
+        #expect(playerCalls == 3)
+    }
+
+    @Test("Walkie-Talkie Nearby (#mesh) menu selection switches off Chats/DM to Nearby so public #mesh live voice plays")
+    @MainActor
+    func walkieTalkieSelectNearbyChannelSwitchesRootTabToNearbyAndReopensPublicMeshGate() async throws {
+        let suiteName = "AppArchitectureTests.walkieTalkieNearbySwitch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let locationManager = makeArchitectureLocationManager()
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            sharedContentStore: nil,
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+
+        var playerCalls = 0
+        let liveVoice = runtime.chatViewModel.liveVoiceCoordinator
+        liveVoice.liveVoiceEnabled = { true }
+        liveVoice.publicAutoPlayEnabled = { true }
+        liveVoice.isAppActiveForAutoPlay = { true }
+        liveVoice.makeBurstPlayer = {
+            playerCalls += 1
+            return nil
+        }
+
+        let speaker = PeerID(str: "bbbbccccdddd0002")
+        func sendPublicBurst(_ tag: UInt8) throws {
+            let burstID = Data(repeating: tag, count: VoiceBurstPacket.burstIDSize)
+            let start = try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+            let cancel = try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .canceled))
+            liveVoice.handlePublicVoiceFramePayload(from: speaker, nickname: "bob", payload: start.encode(), timestamp: Date())
+            liveVoice.handlePublicVoiceFramePayload(from: speaker, nickname: "bob", payload: cancel.encode(), timestamp: Date())
+        }
+
+        // Simulate two-column layout on Chats (or Places) tab with an inline DM open:
+        // a Place channel was previously selected, the user switched to Chats, opened a DM,
+        // and opened the modal Walkie-Talkie deck.
+        let place = GeohashChannel(level: .city, geohash: "u4pru")
+        runtime.locationChannelsModel.select(.location(place))
+        await waitUntil {
+            runtime.chatViewModel.activeChannel == .location(place)
+                && runtime.locationChannelsModel.selectedChannel == .location(place)
+        }
+        #expect(runtime.chatViewModel.activeChannel == .location(place))
+        #expect(runtime.locationChannelsModel.selectedChannel == .location(place))
+        var selectedTab: AppRootTab = .chats
+        let dmPeer = PeerID(str: "aaaabbbbccccdddd")
+        runtime.privateConversationModel.openConversation(for: dmPeer)
+        runtime.publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && runtime.privateConversationModel.selectedPeerID == nil)
+
+        #expect(runtime.privateConversationModel.selectedPeerID == dmPeer)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x21)
+        #expect(playerCalls == 0)
+
+        // User chooses "Nearby (#mesh)" in the Walkie-Talkie deck menu.
+        WalkieTalkieSheetView.selectNearbyChannel(
+            privateConversationModel: runtime.privateConversationModel,
+            locationChannelsModel: runtime.locationChannelsModel,
+            appChromeModel: runtime.appChromeModel
+        )
+
+        #expect(runtime.privateConversationModel.selectedPeerID == nil)
+        #expect(runtime.appChromeModel.requestedRootTab == .nearby)
+        if let targetTab = runtime.appChromeModel.consumeRequestedRootTab() {
+            selectedTab = targetTab
+        }
+        #expect(selectedTab == .nearby)
+        await waitUntil {
+            runtime.chatViewModel.activeChannel == .mesh
+                && runtime.locationChannelsModel.selectedChannel == .mesh
+        }
+        #expect(runtime.chatViewModel.activeChannel == .mesh)
+        #expect(runtime.locationChannelsModel.selectedChannel == .mesh)
+
+        // ContentView's onChange(of: selectedTab) / onChange(of: selectedPrivatePeerID)
+        // resyncs Nearby viewing state, reopening public #mesh live voice auto-play.
+        runtime.publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && runtime.privateConversationModel.selectedPeerID == nil)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x22)
+        #expect(playerCalls == 1)
+    }
 }

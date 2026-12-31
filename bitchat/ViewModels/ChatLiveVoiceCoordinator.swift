@@ -16,6 +16,12 @@ final class ChatLiveVoiceCoordinator {
     /// suites through the shared UserDefaults-backed preference (which now
     /// defaults OFF).
     var liveVoiceEnabled: () -> Bool = { PTTSettings.liveVoiceEnabled }
+    /// Injectable so tests exercise public `#mesh` auto-play gating without
+    /// mutating shared `UserDefaults.standard`.
+    var publicAutoPlayEnabled: () -> Bool = { PTTSettings.publicAutoPlayEnabled }
+    /// Injectable so tests exercise foreground auto-play gating on headless
+    /// runners where `NSApplication.shared.isActive` is false.
+    var isAppActiveForAutoPlay: () -> Bool = { PTTSettings.isAppActive }
     /// Injectable so tests exercise Stealth Mode fetch gating without mutating
     /// shared `UserDefaults.standard`.
     var isStealthMode: () -> Bool = { PrivacyModeSettings.mode == .stealth }
