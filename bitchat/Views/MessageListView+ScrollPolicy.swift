@@ -42,7 +42,7 @@ extension MessageListContentView {
                     .clipShape(Capsule())
                     .fixedSize(horizontal: true, vertical: false)
             } else {
-                Text(verbatim: label.lowercased())
+                Text(verbatim: label)
                     .bitchatFont(size: 11, weight: .semibold)
                     .foregroundColor(palette.accent)
                     .fixedSize(horizontal: true, vertical: false)
@@ -72,9 +72,24 @@ extension MessageListContentView {
             contextKey: contextKey
         ) else { return }
 
-        let current = liveWindowCount(privatePeer)
-        let newCount = min(allMessages.count, current + TransportConfig.uiWindowStepCount)
-        guard newCount != current else { return }
+        let storedCount = liveWindowCount(privatePeer)
+        let unreadAnchorID = currentUnreadBoundary(
+            for: privatePeer,
+            contextKey: contextKey,
+            messages: allMessages
+        )?.firstUnreadMessageID
+        let effectiveCurrent = MessageListScrollPolicy.windowCountIncludingMessage(
+            current: storedCount,
+            messageID: unreadAnchorID,
+            in: allMessages
+        )
+        let newCount = MessageListScrollPolicy.expandedWindowCount(
+            current: storedCount,
+            step: TransportConfig.uiWindowStepCount,
+            unreadAnchorMessageID: unreadAnchorID,
+            in: allMessages
+        )
+        guard newCount > effectiveCurrent else { return }
         setWindowCount(newCount, privatePeer)
         // The window's first row moved up with it: re-take the mark's window
         // so a scrolled-up reader keeps holding the new first row.
@@ -254,10 +269,18 @@ extension MessageListContentView {
         let currentMessages = liveMessages(privatePeer)
         isAtBottom = true
         unseenCount = 0
+        let effectiveWindow = effectiveWindowCount(
+            for: privatePeer,
+            contextKey: expectedContextKey,
+            messages: currentMessages
+        )
+        if effectiveWindow != liveWindowCount(privatePeer) {
+            setWindowCount(effectiveWindow, privatePeer)
+        }
         timelineMark = MessageListScrollPolicy.TimelineMark(
             contextKey: expectedContextKey,
             messages: currentMessages,
-            windowCount: liveWindowCount(privatePeer)
+            windowCount: effectiveWindow
         )
         guard newestRowID(for: privatePeer) != nil else { return }
 
@@ -347,10 +370,18 @@ extension MessageListContentView {
         bottomSettledContextKey = nil
         isAtBottom = (target == .bottom)
         unseenCount = 0
+        let effectiveWindow = effectiveWindowCount(
+            for: privatePeer,
+            contextKey: expectedContextKey,
+            messages: currentMessages
+        )
+        if effectiveWindow != liveWindowCount(privatePeer) {
+            setWindowCount(effectiveWindow, privatePeer)
+        }
         timelineMark = MessageListScrollPolicy.TimelineMark(
             contextKey: expectedContextKey,
             messages: currentMessages,
-            windowCount: liveWindowCount(privatePeer)
+            windowCount: effectiveWindow
         )
 
         guard newestRowID(for: privatePeer) != nil else {
@@ -467,7 +498,17 @@ extension MessageListContentView {
                 consumedControlMessageIDs: consumedControlMessageIDs
             )
         } ?? MessageListScrollPolicy.Appended()
-        let currentWindowCount = liveWindowCount(privatePeer)
+        let storedWindowCount = liveWindowCount(privatePeer)
+        let unreadAnchorID = currentUnreadBoundary(
+            for: privatePeer,
+            contextKey: contextKey,
+            messages: messages
+        )?.firstUnreadMessageID
+        let currentWindowCount = MessageListScrollPolicy.windowCountIncludingMessage(
+            current: storedWindowCount,
+            messageID: unreadAnchorID,
+            in: messages
+        )
         let newestIsOwn = MessageListScrollPolicy.newestRenderedMessage(
             in: messages,
             consumedControlMessageIDs: consumedControlMessageIDs
@@ -498,19 +539,20 @@ extension MessageListContentView {
         }
 
         // Record the window this render kept: for a scrolled-up reader,
-        // widened over what landed below its first row instead of dropping
-        // that row (grown by the appended count if the mark lost track of
-        // it). A follow keeps it too: rows changing above the viewport in the
-        // same update as the scroll make SwiftUI hold its position instead.
-        let keptWindowCount = isAtBottom
-            ? currentWindowCount
-            : MessageListScrollPolicy.windowCountKeepingFirstRow(
-                current: currentWindowCount,
-                mark: mark,
-                appendedCount: appended.total,
-                in: messages
-            )
-        if keptWindowCount != currentWindowCount {
+        // preserve `mark`'s first row against `storedWindowCount` before
+        // applying any active unread-boundary floor so incoming traffic does
+        // not double-count `appended.total`. A follow keeps it too: rows
+        // changing above the viewport in the same update as the scroll make
+        // SwiftUI hold its position instead.
+        let keptWindowCount = MessageListScrollPolicy.renderedWindowCount(
+            storedCount: storedWindowCount,
+            unreadAnchorMessageID: hasNewOwnMessage ? nil : unreadAnchorID,
+            isAtBottom: isAtBottom,
+            mark: mark,
+            appendedCount: appended.total,
+            in: messages
+        )
+        if keptWindowCount != storedWindowCount {
             setWindowCount(keptWindowCount, privatePeer)
         }
         timelineMark = MessageListScrollPolicy.TimelineMark(contextKey: contextKey, messages: messages, windowCount: keptWindowCount)

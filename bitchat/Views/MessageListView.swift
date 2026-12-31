@@ -255,26 +255,19 @@ struct MessageListContentView: View {
             )
             : nil
 
-        // Ensure any active unread boundary is included in the suffix window
-        // even when a backlog exceeds the default initial window count.
-        let windowWithUnread = MessageListScrollPolicy.windowCountIncludingMessage(
-            current: currentWindowCount,
-            messageID: unreadBoundary?.firstUnreadMessageID,
+        // While the reader is scrolled up, preserve the marked first row
+        // against stored `currentWindowCount` before applying any active
+        // unread-boundary floor, so incoming messages widen the suffix window
+        // once rather than double-counting `appendedCount` on top of the
+        // already-grown unread floor.
+        let renderedWindowCount = MessageListScrollPolicy.renderedWindowCount(
+            storedCount: currentWindowCount,
+            unreadAnchorMessageID: unreadBoundary?.firstUnreadMessageID,
+            isAtBottom: isAtBottom,
+            mark: contextMark(for: contextKey),
+            appendedCount: 0,
             in: messages
         )
-
-        // While the reader is scrolled up, messages landing below the
-        // window's first row widen the window in this same render instead of
-        // pushing that row out of the top, which would shift what they are
-        // reading (onTimelineChange then records the wider window).
-        let renderedWindowCount = isAtBottom
-            ? windowWithUnread
-            : MessageListScrollPolicy.windowCountKeepingFirstRow(
-                current: windowWithUnread,
-                mark: contextMark(for: contextKey),
-                appendedCount: 0,
-                in: messages
-            )
         let windowedSlice = messages.suffix(renderedWindowCount)
 
         let filteredMessages: [BitchatMessage] = windowedSlice.filter { message in
@@ -751,9 +744,36 @@ extension MessageListContentView {
         let initialCount = privatePeer == nil
             ? TransportConfig.uiWindowInitialCountPublic
             : TransportConfig.uiWindowInitialCountPrivate
-        guard liveWindowCount(privatePeer) > initialCount else { return }
-        setWindowCount(initialCount, privatePeer)
-        timelineMark = contextMark(for: contextKey)?.withWindowCount(initialCount, in: messages)
+        let unreadBoundary = currentUnreadBoundary(
+            for: privatePeer,
+            contextKey: contextKey,
+            messages: messages
+        )
+        let targetCount = MessageListScrollPolicy.restingWindowCountAtBottom(
+            initialCount: initialCount,
+            unreadAnchorMessageID: unreadBoundary?.firstUnreadMessageID,
+            in: messages
+        )
+        guard liveWindowCount(privatePeer) > targetCount else { return }
+        setWindowCount(targetCount, privatePeer)
+        timelineMark = contextMark(for: contextKey)?.withWindowCount(targetCount, in: messages)
+    }
+
+    func effectiveWindowCount(
+        for privatePeer: PeerID?,
+        contextKey: String,
+        messages: [BitchatMessage]
+    ) -> Int {
+        let unreadBoundary = currentUnreadBoundary(
+            for: privatePeer,
+            contextKey: contextKey,
+            messages: messages
+        )
+        return MessageListScrollPolicy.windowCountIncludingMessage(
+            current: liveWindowCount(privatePeer),
+            messageID: unreadBoundary?.firstUnreadMessageID,
+            in: messages
+        )
     }
 
     /// The timeline mark, if it was taken in `contextKey`.
