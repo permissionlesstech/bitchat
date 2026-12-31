@@ -70,6 +70,13 @@ struct InvitePageTests {
         #expect(CrewInvite.parse(url: appLink) == invite)
     }
 
+    @Test
+    func pageOffersAppStoreAndGooglePlayDownloads() throws {
+        let page = try String(contentsOf: Self.pageURL, encoding: .utf8)
+        #expect(page.contains("href=\"\(ChannelShare.appStoreURL)\""))
+        #expect(page.contains("href=\"\(ChannelShare.playStoreURL)\""))
+    }
+
     /// The link that the page puts behind "Open in bitchat" for `link`.
     private static func openInAppLink(for link: URL) throws -> URL {
         let page = try String(contentsOf: pageURL, encoding: .utf8)

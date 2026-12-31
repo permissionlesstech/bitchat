@@ -52311,373 +52311,373 @@
       }
     },
     "channel.share.payload": {
-      "comment": "Plain-text share payload for a location channel; %1$@ is the geohash, %2$@ is the App Store URL",
+      "comment": "Plain-text share payload for a location channel; %1$@ is the geohash, %2$@ is the App Store URL, %3$@ is the Google Play URL",
       "extractionState": "manual",
       "localizations": {
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በbitchat ላይ የ #%1$@ ቻናልን ይቀላቀሉ: bitchat://geohash/%1$@ — ለbitchat አዲስ ነዎት? ከዚህ ያግኙት: %2$@ ከዚያም በቦታ ቻናሎች ስር #%1$@ ይጻፉ።"
+            "value": "በbitchat ላይ የ #%1$@ ቻናልን ይቀላቀሉ: bitchat://geohash/%1$@ — ለbitchat አዲስ ነዎት? ከዚህ ያግኙት: %2$@ / %3$@ ከዚያም በቦታ ቻናሎች ስር #%1$@ ይጻፉ።"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "انضم إلى قناة #%1$@ على bitchat: bitchat://geohash/%1$@ — جديد على bitchat؟ حمّله من %2$@ ثم اكتب #%1$@ ضمن قنوات الموقع."
+            "value": "انضم إلى قناة #%1$@ على bitchat: bitchat://geohash/%1$@ — جديد على bitchat؟ حمّله من %2$@ / %3$@ ثم اكتب #%1$@ ضمن قنوات الموقع."
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat tətbiqində #%1$@ kanalına qoşulun: bitchat://geohash/%1$@ — bitchat sizin üçün yenidir? %2$@ ünvanından yükləyin, sonra məkan kanalları bölməsində #%1$@ yazın."
+            "value": "bitchat tətbiqində #%1$@ kanalına qoşulun: bitchat://geohash/%1$@ — bitchat sizin üçün yenidir? %2$@ / %3$@ ünvanından yükləyin, sonra məkan kanalları bölməsində #%1$@ yazın."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Далучайцеся да канала #%1$@ у bitchat: bitchat://geohash/%1$@ — упершыню ў bitchat? Спампуйце тут: %2$@, а потым увядзіце #%1$@ у мясцовых каналах."
+            "value": "Далучайцеся да канала #%1$@ у bitchat: bitchat://geohash/%1$@ — упершыню ў bitchat? Спампуйце тут: %2$@ / %3$@, а потым увядзіце #%1$@ у мясцовых каналах."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Присъединете се към канала #%1$@ в bitchat: bitchat://geohash/%1$@ — нови сте в bitchat? Изтеглете го от %2$@ и въведете #%1$@ в локалните канали."
+            "value": "Присъединете се към канала #%1$@ в bitchat: bitchat://geohash/%1$@ — нови сте в bitchat? Изтеглете го от %2$@ / %3$@ и въведете #%1$@ в локалните канали."
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat-এ #%1$@ চ্যানেলে যোগ দিন: bitchat://geohash/%1$@ — bitchat-এ নতুন? %2$@ থেকে নিন, তারপর লোকেশন চ্যানেলে #%1$@ টাইপ করুন।"
+            "value": "bitchat-এ #%1$@ চ্যানেলে যোগ দিন: bitchat://geohash/%1$@ — bitchat-এ নতুন? %2$@ / %3$@ থেকে নিন, তারপর লোকেশন চ্যানেলে #%1$@ টাইপ করুন।"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "پەیوەندی بکە بە کەناڵی #%1$@ لەسەر bitchat: bitchat://geohash/%1$@ — نوێیت لە bitchat؟ لە %2$@ دایبەزێنە پاشان لە ژێر کەناڵەکانی شوێندا #%1$@ بنووسە."
+            "value": "پەیوەندی بکە بە کەناڵی #%1$@ لەسەر bitchat: bitchat://geohash/%1$@ — نوێیت لە bitchat؟ لە %2$@ / %3$@ دایبەزێنە پاشان لە ژێر کەناڵەکانی شوێندا #%1$@ بنووسە."
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Přidejte se do kanálu #%1$@ v bitchat: bitchat://geohash/%1$@ — neznáte bitchat? Stáhněte si ho na %2$@ a pak v místních kanálech zadejte #%1$@."
+            "value": "Přidejte se do kanálu #%1$@ v bitchat: bitchat://geohash/%1$@ — neznáte bitchat? Stáhněte si ho na %2$@ / %3$@ a pak v místních kanálech zadejte #%1$@."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deltag i kanalen #%1$@ på bitchat: bitchat://geohash/%1$@ — ny i bitchat? Hent den på %2$@, og skriv derefter #%1$@ under stedkanaler."
+            "value": "Deltag i kanalen #%1$@ på bitchat: bitchat://geohash/%1$@ — ny i bitchat? Hent den på %2$@ / %3$@, og skriv derefter #%1$@ under stedkanaler."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tritt dem #%1$@-Kanal auf bitchat bei: bitchat://geohash/%1$@ — neu bei bitchat? Hole es unter %2$@ und tippe dann #%1$@ unter Standort-Kanäle."
+            "value": "Tritt dem #%1$@-Kanal auf bitchat bei: bitchat://geohash/%1$@ — neu bei bitchat? Hole es unter %2$@ / %3$@ und tippe dann #%1$@ unter Standort-Kanäle."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Μπείτε στο κανάλι #%1$@ στο bitchat: bitchat://geohash/%1$@ — πρώτη φορά στο bitchat; Αποκτήστε το από %2$@ και έπειτα πληκτρολογήστε #%1$@ στα κανάλια τοποθεσίας."
+            "value": "Μπείτε στο κανάλι #%1$@ στο bitchat: bitchat://geohash/%1$@ — πρώτη φορά στο bitchat; Αποκτήστε το από %2$@ / %3$@ και έπειτα πληκτρολογήστε #%1$@ στα κανάλια τοποθεσίας."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Join the #%1$@ channel on bitchat: bitchat://geohash/%1$@ — new to bitchat? Get it at %2$@ then type #%1$@ under location channels."
+            "value": "Join the #%1$@ channel on bitchat: bitchat://geohash/%1$@ — new to bitchat? Get it at %2$@ / %3$@ then type #%1$@ under location channels."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Únete al canal #%1$@ en bitchat: bitchat://geohash/%1$@ — ¿nuevo en bitchat? Consíguelo en %2$@ y luego escribe #%1$@ en canales de ubicación."
+            "value": "Únete al canal #%1$@ en bitchat: bitchat://geohash/%1$@ — ¿nuevo en bitchat? Consíguelo en %2$@ / %3$@ y luego escribe #%1$@ en canales de ubicación."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Únete al canal #%1$@ en bitchat: bitchat://geohash/%1$@ — ¿Nuevo en bitchat? Descárgalo en %2$@ y luego escribe #%1$@ en canales de ubicación."
+            "value": "Únete al canal #%1$@ en bitchat: bitchat://geohash/%1$@ — ¿Nuevo en bitchat? Descárgalo en %2$@ / %3$@ y luego escribe #%1$@ en canales de ubicación."
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "به کانال #%1$@ در bitchat بپیوندید: bitchat://geohash/%1$@ — تازه‌واردید؟ از %2$@ بگیرید و سپس #%1$@ را در کانال‌های موقعیت وارد کنید."
+            "value": "به کانال #%1$@ در bitchat بپیوندید: bitchat://geohash/%1$@ — تازه‌واردید؟ از %2$@ / %3$@ بگیرید و سپس #%1$@ را در کانال‌های موقعیت وارد کنید."
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Liity kanavalle #%1$@ bitchat-sovelluksessa: bitchat://geohash/%1$@ – uusi bitchat-käyttäjä? Hanki sovellus osoitteesta %2$@ ja kirjoita #%1$@ sijaintikanavissa."
+            "value": "Liity kanavalle #%1$@ bitchat-sovelluksessa: bitchat://geohash/%1$@ – uusi bitchat-käyttäjä? Hanki sovellus osoitteesta %2$@ / %3$@ ja kirjoita #%1$@ sijaintikanavissa."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sumali sa #%1$@ channel sa bitchat: bitchat://geohash/%1$@ — bago sa bitchat? Kunin ito sa %2$@ tapos i-type ang #%1$@ sa mga channel ng lokasyon."
+            "value": "Sumali sa #%1$@ channel sa bitchat: bitchat://geohash/%1$@ — bago sa bitchat? Kunin ito sa %2$@ / %3$@ tapos i-type ang #%1$@ sa mga channel ng lokasyon."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rejoins le canal #%1$@ sur bitchat : bitchat://geohash/%1$@ — nouveau sur bitchat ? Télécharge-le sur %2$@ puis saisis #%1$@ dans les canaux localisation."
+            "value": "Rejoins le canal #%1$@ sur bitchat : bitchat://geohash/%1$@ — nouveau sur bitchat ? Télécharge-le sur %2$@ / %3$@ puis saisis #%1$@ dans les canaux localisation."
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat પર #%1$@ ચેનલમાં જોડાઓ: bitchat://geohash/%1$@ — bitchat માં નવા છો? તેને %2$@ પરથી મેળવો અને પછી સ્થળ ચેનલોમાં #%1$@ ટાઇપ કરો."
+            "value": "bitchat પર #%1$@ ચેનલમાં જોડાઓ: bitchat://geohash/%1$@ — bitchat માં નવા છો? તેને %2$@ / %3$@ પરથી મેળવો અને પછી સ્થળ ચેનલોમાં #%1$@ ટાઇપ કરો."
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shiga tashar #%1$@ a bitchat: bitchat://geohash/%1$@ — sabo ne a bitchat? Samu shi a %2$@ sannan ka rubuta #%1$@ ƙarƙashin tashoshin wuri."
+            "value": "Shiga tashar #%1$@ a bitchat: bitchat://geohash/%1$@ — sabo ne a bitchat? Samu shi a %2$@ / %3$@ sannan ka rubuta #%1$@ ƙarƙashin tashoshin wuri."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "הצטרף לערוץ #%1$@ ב-bitchat: bitchat://geohash/%1$@ — חדש ב-bitchat? הורד מ-%2$@ ואז הקלד #%1$@ תחת ערוצי מיקום."
+            "value": "הצטרף לערוץ #%1$@ ב-bitchat: bitchat://geohash/%1$@ — חדש ב-bitchat? הורד מ-%2$@ / %3$@ ואז הקלד #%1$@ תחת ערוצי מיקום."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat पर #%1$@ चैनल से जुड़ें: bitchat://geohash/%1$@ — bitchat नए हैं? %2$@ से पाएँ, फिर लोकेशन चैनल में #%1$@ टाइप करें।"
+            "value": "bitchat पर #%1$@ चैनल से जुड़ें: bitchat://geohash/%1$@ — bitchat नए हैं? %2$@ / %3$@ से पाएँ, फिर लोकेशन चैनल में #%1$@ टाइप करें।"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pridružite se kanalu #%1$@ u aplikaciji bitchat: bitchat://geohash/%1$@ — prvi put koristite bitchat? Preuzmite ga na %2$@ i upišite #%1$@ pod lokacijskim kanalima."
+            "value": "Pridružite se kanalu #%1$@ u aplikaciji bitchat: bitchat://geohash/%1$@ — prvi put koristite bitchat? Preuzmite ga na %2$@ / %3$@ i upišite #%1$@ pod lokacijskim kanalima."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Csatlakozz a #%1$@ csatornához a bitchat alkalmazásban: bitchat://geohash/%1$@ — új neked a bitchat? Töltsd le innen: %2$@, majd írd be a helycsatornáknál: #%1$@."
+            "value": "Csatlakozz a #%1$@ csatornához a bitchat alkalmazásban: bitchat://geohash/%1$@ — új neked a bitchat? Töltsd le innen: %2$@ / %3$@, majd írd be a helycsatornáknál: #%1$@."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gabung ke kanal #%1$@ di bitchat: bitchat://geohash/%1$@ — baru di bitchat? Unduh di %2$@ lalu ketik #%1$@ di kanal lokasi."
+            "value": "Gabung ke kanal #%1$@ di bitchat: bitchat://geohash/%1$@ — baru di bitchat? Unduh di %2$@ / %3$@ lalu ketik #%1$@ di kanal lokasi."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Entra nel canale #%1$@ su bitchat: bitchat://geohash/%1$@ — nuovo su bitchat? Scaricalo da %2$@ e poi digita #%1$@ nei canali posizione."
+            "value": "Entra nel canale #%1$@ su bitchat: bitchat://geohash/%1$@ — nuovo su bitchat? Scaricalo da %2$@ / %3$@ e poi digita #%1$@ nei canali posizione."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat の #%1$@ チャンネルに参加: bitchat://geohash/%1$@ — はじめてですか？ %2$@ から入手し、ロケーションチャンネルで #%1$@ と入力してください。"
+            "value": "bitchat の #%1$@ チャンネルに参加: bitchat://geohash/%1$@ — はじめてですか？ %2$@ / %3$@ から入手し、ロケーションチャンネルで #%1$@ と入力してください。"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "შეუერთდით #%1$@ არხს bitchat-ზე: bitchat://geohash/%1$@ — ახალი ხართ bitchat-ში? ჩამოტვირთეთ აქედან: %2$@, შემდეგ აკრიფეთ #%1$@ ადგილის არხებში."
+            "value": "შეუერთდით #%1$@ არხს bitchat-ზე: bitchat://geohash/%1$@ — ახალი ხართ bitchat-ში? ჩამოტვირთეთ აქედან: %2$@ / %3$@, შემდეგ აკრიფეთ #%1$@ ადგილის არხებში."
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ішіндегі #%1$@ арнасына қосылыңыз: bitchat://geohash/%1$@ — bitchat әлі жоқ па? %2$@ сілтемесінен жүктеп алып, орын арналарында #%1$@ деп теріңіз."
+            "value": "bitchat ішіндегі #%1$@ арнасына қосылыңыз: bitchat://geohash/%1$@ — bitchat әлі жоқ па? %2$@ / %3$@ сілтемесінен жүктеп алып, орын арналарында #%1$@ деп теріңіз."
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "ចូលរួមឆានែល #%1$@ លើ bitchat៖ bitchat://geohash/%1$@ — ទើបប្រើ bitchat មែនទេ? ទាញយកនៅ %2$@ រួចវាយ #%1$@ ក្នុងឆានែលទីតាំង។"
+            "value": "ចូលរួមឆានែល #%1$@ លើ bitchat៖ bitchat://geohash/%1$@ — ទើបប្រើ bitchat មែនទេ? ទាញយកនៅ %2$@ / %3$@ រួចវាយ #%1$@ ក្នុងឆានែលទីតាំង។"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ನಲ್ಲಿ #%1$@ ಚಾನೆಲ್ ಸೇರಿ: bitchat://geohash/%1$@ — bitchat ಗೆ ಹೊಸಬರೇ? %2$@ ನಿಂದ ಪಡೆಯಿರಿ, ನಂತರ ಸ್ಥಳ ಚಾನೆಲ್‌ಗಳ ಅಡಿಯಲ್ಲಿ #%1$@ ಎಂದು ಟೈಪ್ ಮಾಡಿ."
+            "value": "bitchat ನಲ್ಲಿ #%1$@ ಚಾನೆಲ್ ಸೇರಿ: bitchat://geohash/%1$@ — bitchat ಗೆ ಹೊಸಬರೇ? %2$@ / %3$@ ನಿಂದ ಪಡೆಯಿರಿ, ನಂತರ ಸ್ಥಳ ಚಾನೆಲ್‌ಗಳ ಅಡಿಯಲ್ಲಿ #%1$@ ಎಂದು ಟೈಪ್ ಮಾಡಿ."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat의 #%1$@ 채널에 참여하세요: bitchat://geohash/%1$@ — bitchat이 처음이신가요? %2$@ 에서 받은 뒤 위치 채널에서 #%1$@을(를) 입력하세요."
+            "value": "bitchat의 #%1$@ 채널에 참여하세요: bitchat://geohash/%1$@ — bitchat이 처음이신가요? %2$@ / %3$@ 에서 받은 뒤 위치 채널에서 #%1$@을(를) 입력하세요."
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat-ലെ #%1$@ ചാനലിൽ ചേരുക: bitchat://geohash/%1$@ — bitchat-ൽ പുതിയതാണോ? %2$@ എന്നതിൽ നിന്ന് നേടി ലൊക്കേഷൻ ചാനലുകൾക്ക് കീഴിൽ #%1$@ എന്ന് ടൈപ്പ് ചെയ്യുക."
+            "value": "bitchat-ലെ #%1$@ ചാനലിൽ ചേരുക: bitchat://geohash/%1$@ — bitchat-ൽ പുതിയതാണോ? %2$@ / %3$@ എന്നതിൽ നിന്ന് നേടി ലൊക്കേഷൻ ചാനലുകൾക്ക് കീഴിൽ #%1$@ എന്ന് ടൈപ്പ് ചെയ്യുക."
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat वरील #%1$@ चॅनेलमध्ये सामील व्हा: bitchat://geohash/%1$@ — bitchat वर नवीन आहात का? ते %2$@ वरून मिळवा आणि नंतर लोकेशन चॅनेल्समध्ये #%1$@ टाइप करा."
+            "value": "bitchat वरील #%1$@ चॅनेलमध्ये सामील व्हा: bitchat://geohash/%1$@ — bitchat वर नवीन आहात का? ते %2$@ / %3$@ वरून मिळवा आणि नंतर लोकेशन चॅनेल्समध्ये #%1$@ टाइप करा."
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sertai saluran #%1$@ di bitchat: bitchat://geohash/%1$@ — baharu di bitchat? Dapatkannya di %2$@ kemudian taip #%1$@ di bawah kanal lokasi."
+            "value": "Sertai saluran #%1$@ di bitchat: bitchat://geohash/%1$@ — baharu di bitchat? Dapatkannya di %2$@ / %3$@ kemudian taip #%1$@ di bawah kanal lokasi."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ပေါ်ရှိ #%1$@ ချန်နယ်တွင် ပါဝင်ပါ: bitchat://geohash/%1$@ — bitchat ကို အသစ်သုံးမည်ဆိုပါက %2$@ တွင် ရယူပြီး တည်နေရာ ချန်နယ်များအောက်၌ #%1$@ ဟု ရိုက်ထည့်ပါ။"
+            "value": "bitchat ပေါ်ရှိ #%1$@ ချန်နယ်တွင် ပါဝင်ပါ: bitchat://geohash/%1$@ — bitchat ကို အသစ်သုံးမည်ဆိုပါက %2$@ / %3$@ တွင် ရယူပြီး တည်နေရာ ချန်နယ်များအောက်၌ #%1$@ ဟု ရိုက်ထည့်ပါ။"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bli med i kanalen #%1$@ på bitchat: bitchat://geohash/%1$@ – ny i bitchat? Last den ned på %2$@ og skriv #%1$@ under stedskanaler."
+            "value": "Bli med i kanalen #%1$@ på bitchat: bitchat://geohash/%1$@ – ny i bitchat? Last den ned på %2$@ / %3$@ og skriv #%1$@ under stedskanaler."
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat मा #%1$@ च्यानलमा सामेल हुनुहोस्: bitchat://geohash/%1$@ — bitchat मा नयाँ? %2$@ बाट लिनुहोस्, त्यसपछि स्थान च्यानलमा #%1$@ टाइप गर्नुहोस्।"
+            "value": "bitchat मा #%1$@ च्यानलमा सामेल हुनुहोस्: bitchat://geohash/%1$@ — bitchat मा नयाँ? %2$@ / %3$@ बाट लिनुहोस्, त्यसपछि स्थान च्यानलमा #%1$@ टाइप गर्नुहोस्।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Doe mee met het #%1$@-kanaal op bitchat: bitchat://geohash/%1$@ — nieuw bij bitchat? Haal het op %2$@ en typ daarna #%1$@ onder locatiekanalen."
+            "value": "Doe mee met het #%1$@-kanaal op bitchat: bitchat://geohash/%1$@ — nieuw bij bitchat? Haal het op %2$@ / %3$@ en typ daarna #%1$@ onder locatiekanalen."
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat 'ਤੇ #%1$@ ਚੈਨਲ ਵਿੱਚ ਸ਼ਾਮਲ ਹੋਵੋ: bitchat://geohash/%1$@ — bitchat 'ਤੇ ਨਵੇਂ ਹੋ? ਇਸ ਨੂੰ %2$@ ਤੋਂ ਪ੍ਰਾਪਤ ਕਰੋ ਅਤੇ ਫਿਰ ਟਿਕਾਣਾ ਚੈਨਲਾਂ ਹੇਠ #%1$@ ਟਾਈਪ ਕਰੋ।"
+            "value": "bitchat 'ਤੇ #%1$@ ਚੈਨਲ ਵਿੱਚ ਸ਼ਾਮਲ ਹੋਵੋ: bitchat://geohash/%1$@ — bitchat 'ਤੇ ਨਵੇਂ ਹੋ? ਇਸ ਨੂੰ %2$@ / %3$@ ਤੋਂ ਪ੍ਰਾਪਤ ਕਰੋ ਅਤੇ ਫਿਰ ਟਿਕਾਣਾ ਚੈਨਲਾਂ ਹੇਠ #%1$@ ਟਾਈਪ ਕਰੋ।"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dołącz do kanału #%1$@ w bitchat: bitchat://geohash/%1$@ — nowość w bitchat? Pobierz z %2$@, a potem wpisz #%1$@ w kanałach lokalizacji."
+            "value": "Dołącz do kanału #%1$@ w bitchat: bitchat://geohash/%1$@ — nowość w bitchat? Pobierz z %2$@ / %3$@, a potem wpisz #%1$@ w kanałach lokalizacji."
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "په bitchat کې له #%1$@ کانال سره یوځای شئ: bitchat://geohash/%1$@ — په bitchat کې نوي یاست؟ له %2$@ څخه یې ترلاسه کړئ او بیا د موقعیت کانالونو لاندې #%1$@ ولیکئ."
+            "value": "په bitchat کې له #%1$@ کانال سره یوځای شئ: bitchat://geohash/%1$@ — په bitchat کې نوي یاست؟ له %2$@ / %3$@ څخه یې ترلاسه کړئ او بیا د موقعیت کانالونو لاندې #%1$@ ولیکئ."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Entre no canal #%1$@ no bitchat: bitchat://geohash/%1$@ — novo no bitchat? Baixe em %2$@ e depois digite #%1$@ em canais de localização."
+            "value": "Entre no canal #%1$@ no bitchat: bitchat://geohash/%1$@ — novo no bitchat? Baixe em %2$@ / %3$@ e depois digite #%1$@ em canais de localização."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Junta-te ao canal #%1$@ no bitchat: bitchat://geohash/%1$@ — novo no bitchat? Obtém-no em %2$@ e depois escreve #%1$@ em canais de localização."
+            "value": "Junta-te ao canal #%1$@ no bitchat: bitchat://geohash/%1$@ — novo no bitchat? Obtém-no em %2$@ / %3$@ e depois escreve #%1$@ em canais de localização."
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alătură-te canalului #%1$@ pe bitchat: bitchat://geohash/%1$@ — ești nou pe bitchat? Descarcă-l de la %2$@, apoi tastează #%1$@ la canalele de locație."
+            "value": "Alătură-te canalului #%1$@ pe bitchat: bitchat://geohash/%1$@ — ești nou pe bitchat? Descarcă-l de la %2$@ / %3$@, apoi tastează #%1$@ la canalele de locație."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Присоединяйся к каналу #%1$@ в bitchat: bitchat://geohash/%1$@ — впервые в bitchat? Скачай на %2$@, затем введи #%1$@ в каналах локации."
+            "value": "Присоединяйся к каналу #%1$@ в bitchat: bitchat://geohash/%1$@ — впервые в bitchat? Скачай на %2$@ / %3$@, затем введи #%1$@ в каналах локации."
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat හි #%1$@ නාලිකාවට එක් වන්න: bitchat://geohash/%1$@ — bitchat වෙත අලුත්ද? %2$@ වෙතින් එය ලබාගෙන ස්ථාන නාලිකා යටතේ #%1$@ ටයිප් කරන්න."
+            "value": "bitchat හි #%1$@ නාලිකාවට එක් වන්න: bitchat://geohash/%1$@ — bitchat වෙත අලුත්ද? %2$@ / %3$@ වෙතින් එය ලබාගෙන ස්ථාන නාලිකා යටතේ #%1$@ ටයිප් කරන්න."
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Придружите се каналу #%1$@ на bitchat-у: bitchat://geohash/%1$@ — нови сте на bitchat-у? Преузмите га на %2$@, а затим укуцајте #%1$@ у локалним каналима."
+            "value": "Придружите се каналу #%1$@ на bitchat-у: bitchat://geohash/%1$@ — нови сте на bitchat-у? Преузмите га на %2$@ / %3$@, а затим укуцајте #%1$@ у локалним каналима."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gå med i #%1$@-kanalen på bitchat: bitchat://geohash/%1$@ — ny på bitchat? Hämta den på %2$@ och skriv sedan #%1$@ under platskanaler."
+            "value": "Gå med i #%1$@-kanalen på bitchat: bitchat://geohash/%1$@ — ny på bitchat? Hämta den på %2$@ / %3$@ och skriv sedan #%1$@ under platskanaler."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jiunge na chaneli ya #%1$@ kwenye bitchat: bitchat://geohash/%1$@ — mgeni kwenye bitchat? Ipakue kupitia %2$@ kisha andika #%1$@ chini ya chaneli za eneo."
+            "value": "Jiunge na chaneli ya #%1$@ kwenye bitchat: bitchat://geohash/%1$@ — mgeni kwenye bitchat? Ipakue kupitia %2$@ / %3$@ kisha andika #%1$@ chini ya chaneli za eneo."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat-இல் #%1$@ சேனலில் சேரவும்: bitchat://geohash/%1$@ — bitchat புதியவரா? %2$@ இல் பெற்று, பின்னர் இட சேனல்களில் #%1$@ என தட்டச்சு செய்யவும்."
+            "value": "bitchat-இல் #%1$@ சேனலில் சேரவும்: bitchat://geohash/%1$@ — bitchat புதியவரா? %2$@ / %3$@ இல் பெற்று, பின்னர் இட சேனல்களில் #%1$@ என தட்டச்சு செய்யவும்."
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat లో #%1$@ ఛానెల్‌లో చేరండి: bitchat://geohash/%1$@ — bitchat కు కొత్తవారా? %2$@ నుండి పొంది, ఆపై లొకేషన్ ఛానెల్‌లలో #%1$@ అని టైప్ చేయండి."
+            "value": "bitchat లో #%1$@ ఛానెల్‌లో చేరండి: bitchat://geohash/%1$@ — bitchat కు కొత్తవారా? %2$@ / %3$@ నుండి పొంది, ఆపై లొకేషన్ ఛానెల్‌లలో #%1$@ అని టైప్ చేయండి."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เข้าร่วมช่อง #%1$@ บน bitchat: bitchat://geohash/%1$@ — ใหม่กับ bitchat? ดาวน์โหลดที่ %2$@ แล้วพิมพ์ #%1$@ ในช่องตามตำแหน่ง"
+            "value": "เข้าร่วมช่อง #%1$@ บน bitchat: bitchat://geohash/%1$@ — ใหม่กับ bitchat? ดาวน์โหลดที่ %2$@ / %3$@ แล้วพิมพ์ #%1$@ ในช่องตามตำแหน่ง"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat'te #%1$@ kanalına katıl: bitchat://geohash/%1$@ — bitchat'te yeni misin? %2$@ adresinden indir, sonra konum kanallarında #%1$@ yaz."
+            "value": "bitchat'te #%1$@ kanalına katıl: bitchat://geohash/%1$@ — bitchat'te yeni misin? %2$@ / %3$@ adresinden indir, sonra konum kanallarında #%1$@ yaz."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Приєднуйся до каналу #%1$@ у bitchat: bitchat://geohash/%1$@ — вперше в bitchat? Завантаж на %2$@, потім введи #%1$@ у каналах локації."
+            "value": "Приєднуйся до каналу #%1$@ у bitchat: bitchat://geohash/%1$@ — вперше в bitchat? Завантаж на %2$@ / %3$@, потім введи #%1$@ у каналах локації."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat پر #%1$@ چینل میں شامل ہوں: bitchat://geohash/%1$@ — bitchat نئے ہیں؟ %2$@ سے حاصل کریں، پھر لوکیشن چینلز میں #%1$@ ٹائپ کریں۔"
+            "value": "bitchat پر #%1$@ چینل میں شامل ہوں: bitchat://geohash/%1$@ — bitchat نئے ہیں؟ %2$@ / %3$@ سے حاصل کریں، پھر لوکیشن چینلز میں #%1$@ ٹائپ کریں۔"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ilovasidagi #%1$@ kanaliga qo‘shiling: bitchat://geohash/%1$@ — bitchat siz uchun yangimi? Uni %2$@ manzilidan o‘rnating, so‘ng joylashuv kanallari bo‘limida #%1$@ deb yozing."
+            "value": "bitchat ilovasidagi #%1$@ kanaliga qo‘shiling: bitchat://geohash/%1$@ — bitchat siz uchun yangimi? Uni %2$@ / %3$@ manzilidan o‘rnating, so‘ng joylashuv kanallari bo‘limida #%1$@ deb yozing."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tham gia kênh #%1$@ trên bitchat: bitchat://geohash/%1$@ — mới dùng bitchat? Tải tại %2$@ rồi nhập #%1$@ trong kênh vị trí."
+            "value": "Tham gia kênh #%1$@ trên bitchat: bitchat://geohash/%1$@ — mới dùng bitchat? Tải tại %2$@ / %3$@ rồi nhập #%1$@ trong kênh vị trí."
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "加入 bitchat 上的 #%1$@ 頻道：bitchat://geohash/%1$@ — 初次使用 bitchat？前往 %2$@ 取得，然後在位置頻道中輸入 #%1$@。"
+            "value": "加入 bitchat 上的 #%1$@ 頻道：bitchat://geohash/%1$@ — 初次使用 bitchat？前往 %2$@ / %3$@ 取得，然後在位置頻道中輸入 #%1$@。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "加入 bitchat 上的 #%1$@ 频道：bitchat://geohash/%1$@ — 初次使用 bitchat？前往 %2$@ 获取，然后在位置频道中输入 #%1$@。"
+            "value": "加入 bitchat 上的 #%1$@ 频道：bitchat://geohash/%1$@ — 初次使用 bitchat？前往 %2$@ / %3$@ 获取，然后在位置频道中输入 #%1$@。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "加入 bitchat 上的 #%1$@ 頻道：bitchat://geohash/%1$@ — 初次使用 bitchat？前往 %2$@ 取得，然後在位置頻道中輸入 #%1$@。"
+            "value": "加入 bitchat 上的 #%1$@ 頻道：bitchat://geohash/%1$@ — 初次使用 bitchat？前往 %2$@ / %3$@ 取得，然後在位置頻道中輸入 #%1$@。"
           }
         }
       }
@@ -162491,373 +162491,373 @@
       }
     },
     "friend_invite.share_payload": {
-      "comment": "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL",
+      "comment": "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL, %4$@ is Google Play URL",
       "extractionState": "manual",
       "localizations": {
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በbitchat ላይ በግል ለመወያየት ያክሉኝ (@%1$@) — ከመስመር ውጭ ቢሆንም እንኳ:\n%2$@\n\nbitchatን ያግኙ: %3$@"
+            "value": "በbitchat ላይ በግል ለመወያየት ያክሉኝ (@%1$@) — ከመስመር ውጭ ቢሆንም እንኳ:\n%2$@\n\nbitchatን ያግኙ: %3$@ / %4$@"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "أضفني (@%1$@) على bitchat للدردشة بخصوصية — حتى دون اتصال:\n%2$@\n\nاحصل على bitchat: %3$@"
+            "value": "أضفني (@%1$@) على bitchat للدردشة بخصوصية — حتى دون اتصال:\n%2$@\n\nاحصل على bitchat: %3$@ / %4$@"
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hətta oflayn da şəxsi söhbət etmək üçün məni (@%1$@) bitchat tətbiqində əlavə et:\n%2$@\n\nbitchat yüklə: %3$@"
+            "value": "Hətta oflayn da şəxsi söhbət etmək üçün məni (@%1$@) bitchat tətbiqində əlavə et:\n%2$@\n\nbitchat yüklə: %3$@ / %4$@"
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Дадайце мяне (@%1$@) у bitchat для прыватных зносін — нават без інтэрнэту:\n%2$@\n\nСпампаваць bitchat: %3$@"
+            "value": "Дадайце мяне (@%1$@) у bitchat для прыватных зносін — нават без інтэрнэту:\n%2$@\n\nСпампаваць bitchat: %3$@ / %4$@"
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Добави ме (@%1$@) в bitchat, за да си пишем лично — дори офлайн:\n%2$@\n\nИзтегли bitchat: %3$@"
+            "value": "Добави ме (@%1$@) в bitchat, за да си пишем лично — дори офлайн:\n%2$@\n\nИзтегли bitchat: %3$@ / %4$@"
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ব্যক্তিগত চ্যাটের জন্য আমাকে (@%1$@) bitchat-এ যোগ করুন — অফলাইনেও:\n%2$@\n\nbitchat ডাউনলোড করুন: %3$@"
+            "value": "ব্যক্তিগত চ্যাটের জন্য আমাকে (@%1$@) bitchat-এ যোগ করুন — অফলাইনেও:\n%2$@\n\nbitchat ডাউনলোড করুন: %3$@ / %4$@"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "زیادم بکە (@%1$@) لەسەر bitchat بۆ چاتی تایبەت — تەنانەت بە ئۆفلاینیش:\n%2$@\n\nbitchat دابەزێنە: %3$@"
+            "value": "زیادم بکە (@%1$@) لەسەر bitchat بۆ چاتی تایبەت — تەنانەت بە ئۆفلاینیش:\n%2$@\n\nbitchat دابەزێنە: %3$@ / %4$@"
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Přidejte si mě (@%1$@) na bitchat pro soukromý chat — i offline:\n%2$@\n\nZískejte bitchat: %3$@"
+            "value": "Přidejte si mě (@%1$@) na bitchat pro soukromý chat — i offline:\n%2$@\n\nZískejte bitchat: %3$@ / %4$@"
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tilføj mig (@%1$@) på bitchat for at chatte privat — selv offline:\n%2$@\n\nHent bitchat: %3$@"
+            "value": "Tilføj mig (@%1$@) på bitchat for at chatte privat — selv offline:\n%2$@\n\nHent bitchat: %3$@ / %4$@"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Füge mich (@%1$@) auf bitchat hinzu, um privat zu chatten — sogar offline:\n%2$@\n\nbitchat holen: %3$@"
+            "value": "Füge mich (@%1$@) auf bitchat hinzu, um privat zu chatten — sogar offline:\n%2$@\n\nbitchat holen: %3$@ / %4$@"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Πρόσθεσέ με (@%1$@) στο bitchat για προσωπικές συνομιλίες — ακόμη και εκτός σύνδεσης:\n%2$@\n\nΑπόκτησε το bitchat: %3$@"
+            "value": "Πρόσθεσέ με (@%1$@) στο bitchat για προσωπικές συνομιλίες — ακόμη και εκτός σύνδεσης:\n%2$@\n\nΑπόκτησε το bitchat: %3$@ / %4$@"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add me (@%1$@) on bitchat to chat privately — even offline:\n%2$@\n\nGet bitchat: %3$@"
+            "value": "Add me (@%1$@) on bitchat to chat privately — even offline:\n%2$@\n\nGet bitchat: %3$@ / %4$@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Añádeme (@%1$@) en bitchat para chatear en privado — incluso sin conexión:\n%2$@\n\nDescarga bitchat: %3$@"
+            "value": "Añádeme (@%1$@) en bitchat para chatear en privado — incluso sin conexión:\n%2$@\n\nDescarga bitchat: %3$@ / %4$@"
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agrégame (@%1$@) en bitchat para chatear en privado — incluso sin conexión:\n%2$@\n\nDescarga bitchat: %3$@"
+            "value": "Agrégame (@%1$@) en bitchat para chatear en privado — incluso sin conexión:\n%2$@\n\nDescarga bitchat: %3$@ / %4$@"
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "مرا (@%1$@) در bitchat اضافه کن تا خصوصی گفتگو کنیم — حتی آفلاین:\n%2$@\n\nدریافت bitchat: %3$@"
+            "value": "مرا (@%1$@) در bitchat اضافه کن تا خصوصی گفتگو کنیم — حتی آفلاین:\n%2$@\n\nدریافت bitchat: %3$@ / %4$@"
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lisää minut (@%1$@) bitchat-sovelluksessa, niin voimme keskustella yksityisesti – myös ilman verkkoa:\n%2$@\n\nHanki bitchat: %3$@"
+            "value": "Lisää minut (@%1$@) bitchat-sovelluksessa, niin voimme keskustella yksityisesti – myös ilman verkkoa:\n%2$@\n\nHanki bitchat: %3$@ / %4$@"
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Idagdag ako (@%1$@) sa bitchat para makapag-chat nang pribado — kahit offline:\n%2$@\n\nKunin ang bitchat: %3$@"
+            "value": "Idagdag ako (@%1$@) sa bitchat para makapag-chat nang pribado — kahit offline:\n%2$@\n\nKunin ang bitchat: %3$@ / %4$@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ajoute-moi (@%1$@) sur bitchat pour discuter en privé — même hors ligne :\n%2$@\n\nTélécharger bitchat : %3$@"
+            "value": "Ajoute-moi (@%1$@) sur bitchat pour discuter en privé — même hors ligne :\n%2$@\n\nTélécharger bitchat : %3$@ / %4$@"
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "ખાનગી ચેટ કરવા માટે મને (@%1$@) bitchat પર ઉમેરો — ઑફલાઇન પણ:\n%2$@\n\nbitchat મેળવો: %3$@"
+            "value": "ખાનગી ચેટ કરવા માટે મને (@%1$@) bitchat પર ઉમેરો — ઑફલાઇન પણ:\n%2$@\n\nbitchat મેળવો: %3$@ / %4$@"
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ƙara ni (@%1$@) a bitchat don hira ta sirri — ko ba tare da intanet ba:\n%2$@\n\nSamu bitchat: %3$@"
+            "value": "Ƙara ni (@%1$@) a bitchat don hira ta sirri — ko ba tare da intanet ba:\n%2$@\n\nSamu bitchat: %3$@ / %4$@"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "הוסף אותי (@%1$@) ב-bitchat לצ׳אט פרטי — גם בלי אינטרנט:\n%2$@\n\nהורד את bitchat: %3$@"
+            "value": "הוסף אותי (@%1$@) ב-bitchat לצ׳אט פרטי — גם בלי אינטרנט:\n%2$@\n\nהורד את bitchat: %3$@ / %4$@"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "निजी चैट के लिए मुझे (@%1$@) bitchat पर जोड़ें — ऑफ़लाइन भी:\n%2$@\n\nbitchat प्राप्त करें: %3$@"
+            "value": "निजी चैट के लिए मुझे (@%1$@) bitchat पर जोड़ें — ऑफ़लाइन भी:\n%2$@\n\nbitchat प्राप्त करें: %3$@ / %4$@"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dodajte me (@%1$@) u aplikaciji bitchat za privatni razgovor — čak i bez interneta:\n%2$@\n\nPreuzmite bitchat: %3$@"
+            "value": "Dodajte me (@%1$@) u aplikaciji bitchat za privatni razgovor — čak i bez interneta:\n%2$@\n\nPreuzmite bitchat: %3$@ / %4$@"
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adj hozzá (@%1$@) a bitchat alkalmazásban, hogy privátban cseveghessünk — akár offline is:\n%2$@\n\nbitchat letöltése: %3$@"
+            "value": "Adj hozzá (@%1$@) a bitchat alkalmazásban, hogy privátban cseveghessünk — akár offline is:\n%2$@\n\nbitchat letöltése: %3$@ / %4$@"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tambahkan saya (@%1$@) di bitchat untuk mengobrol secara pribadi — bahkan saat offline:\n%2$@\n\nDapatkan bitchat: %3$@"
+            "value": "Tambahkan saya (@%1$@) di bitchat untuk mengobrol secara pribadi — bahkan saat offline:\n%2$@\n\nDapatkan bitchat: %3$@ / %4$@"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aggiungimi (@%1$@) su bitchat per chattare in privato — anche offline:\n%2$@\n\nScarica bitchat: %3$@"
+            "value": "Aggiungimi (@%1$@) su bitchat per chattare in privato — anche offline:\n%2$@\n\nScarica bitchat: %3$@ / %4$@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat で私 (@%1$@) を追加して、オフラインでもプライベートにチャットしよう:\n%2$@\n\nbitchat を入手: %3$@"
+            "value": "bitchat で私 (@%1$@) を追加して、オフラインでもプライベートにチャットしよう:\n%2$@\n\nbitchat を入手: %3$@ / %4$@"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "დამიმატეთ (@%1$@) bitchat-ზე პირადი მიმოწერისთვის — ოფლაინშიც კი:\n%2$@\n\nჩამოტვირთეთ bitchat: %3$@"
+            "value": "დამიმატეთ (@%1$@) bitchat-ზე პირადი მიმოწერისთვის — ოფლაინშიც კი:\n%2$@\n\nჩამოტვირთეთ bitchat: %3$@ / %4$@"
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Жеке сөйлесу үшін — тіпті офлайн кезде де — мені (@%1$@) bitchat ішінде қосыңыз:\n%2$@\n\nbitchat жүктеп алу: %3$@"
+            "value": "Жеке сөйлесу үшін — тіпті офлайн кезде де — мені (@%1$@) bitchat ішінде қосыңыз:\n%2$@\n\nbitchat жүктеп алу: %3$@ / %4$@"
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "បន្ថែមខ្ញុំ (@%1$@) លើ bitchat ដើម្បីជជែកឯកជន — ទោះបីក្រៅបណ្ដាញក៏ដោយ៖\n%2$@\n\nទាញយក bitchat៖ %3$@"
+            "value": "បន្ថែមខ្ញុំ (@%1$@) លើ bitchat ដើម្បីជជែកឯកជន — ទោះបីក្រៅបណ្ដាញក៏ដោយ៖\n%2$@\n\nទាញយក bitchat៖ %3$@ / %4$@"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ಆಫ್‌ಲೈನ್‌ನಲ್ಲಿಯೂ ಖಾಸಗಿಯಾಗಿ ಚಾಟ್ ಮಾಡಲು bitchat ನಲ್ಲಿ ನನ್ನನ್ನು (@%1$@) ಸೇರಿಸಿ:\n%2$@\n\nbitchat ಪಡೆಯಿರಿ: %3$@"
+            "value": "ಆಫ್‌ಲೈನ್‌ನಲ್ಲಿಯೂ ಖಾಸಗಿಯಾಗಿ ಚಾಟ್ ಮಾಡಲು bitchat ನಲ್ಲಿ ನನ್ನನ್ನು (@%1$@) ಸೇರಿಸಿ:\n%2$@\n\nbitchat ಪಡೆಯಿರಿ: %3$@ / %4$@"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat에서 저(@%1$@)를 추가하고 오프라인에서도 비공개로 대화하세요:\n%2$@\n\nbitchat 받기: %3$@"
+            "value": "bitchat에서 저(@%1$@)를 추가하고 오프라인에서도 비공개로 대화하세요:\n%2$@\n\nbitchat 받기: %3$@ / %4$@"
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "ഓഫ്‌ലൈനിലും സ്വകാര്യമായി ചാറ്റ് ചെയ്യാൻ bitchat-ൽ എന്നെ (@%1$@) ചേർക്കുക:\n%2$@\n\nbitchat നേടുക: %3$@"
+            "value": "ഓഫ്‌ലൈനിലും സ്വകാര്യമായി ചാറ്റ് ചെയ്യാൻ bitchat-ൽ എന്നെ (@%1$@) ചേർക്കുക:\n%2$@\n\nbitchat നേടുക: %3$@ / %4$@"
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "खाजगी चॅटसाठी — अगदी ऑफलाइन असतानाही — मला (@%1$@) bitchat वर जोडा:\n%2$@\n\nbitchat मिळवा: %3$@"
+            "value": "खाजगी चॅटसाठी — अगदी ऑफलाइन असतानाही — मला (@%1$@) bitchat वर जोडा:\n%2$@\n\nbitchat मिळवा: %3$@ / %4$@"
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tambah saya (@%1$@) di bitchat untuk bersembang secara peribadi — walaupun di luar talian:\n%2$@\n\nDapatkan bitchat: %3$@"
+            "value": "Tambah saya (@%1$@) di bitchat untuk bersembang secara peribadi — walaupun di luar talian:\n%2$@\n\nDapatkan bitchat: %3$@ / %4$@"
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "အော့ဖ်လိုင်းတွင်ပင် သီးသန့်စကားပြောနိုင်ရန် bitchat တွင် ကျွန်ုပ် (@%1$@) ကို ထည့်ပါ:\n%2$@\n\nbitchat ရယူရန်: %3$@"
+            "value": "အော့ဖ်လိုင်းတွင်ပင် သီးသန့်စကားပြောနိုင်ရန် bitchat တွင် ကျွန်ုပ် (@%1$@) ကို ထည့်ပါ:\n%2$@\n\nbitchat ရယူရန်: %3$@ / %4$@"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Legg meg til (@%1$@) på bitchat for å chatte privat – selv uten nett:\n%2$@\n\nSkaff bitchat: %3$@"
+            "value": "Legg meg til (@%1$@) på bitchat for å chatte privat – selv uten nett:\n%2$@\n\nSkaff bitchat: %3$@ / %4$@"
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "निजी च्याटका लागि मलाई (@%1$@) bitchat मा थप्नुहोस् — अफलाइनमा पनि:\n%2$@\n\nbitchat प्राप्त गर्नुहोस्: %3$@"
+            "value": "निजी च्याटका लागि मलाई (@%1$@) bitchat मा थप्नुहोस् — अफलाइनमा पनि:\n%2$@\n\nbitchat प्राप्त गर्नुहोस्: %3$@ / %4$@"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Voeg mij (@%1$@) toe op bitchat om privé te chatten — zelfs offline:\n%2$@\n\nDownload bitchat: %3$@"
+            "value": "Voeg mij (@%1$@) toe op bitchat om privé te chatten — zelfs offline:\n%2$@\n\nDownload bitchat: %3$@ / %4$@"
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "ਨਿੱਜੀ ਗੱਲਬਾਤ ਕਰਨ ਲਈ — ਭਾਵੇਂ ਆਫ਼ਲਾਈਨ ਹੋਵੇ — ਮੈਨੂੰ bitchat 'ਤੇ (@%1$@) ਸ਼ਾਮਲ ਕਰੋ:\n%2$@\n\nbitchat ਪ੍ਰਾਪਤ ਕਰੋ: %3$@"
+            "value": "ਨਿੱਜੀ ਗੱਲਬਾਤ ਕਰਨ ਲਈ — ਭਾਵੇਂ ਆਫ਼ਲਾਈਨ ਹੋਵੇ — ਮੈਨੂੰ bitchat 'ਤੇ (@%1$@) ਸ਼ਾਮਲ ਕਰੋ:\n%2$@\n\nbitchat ਪ੍ਰਾਪਤ ਕਰੋ: %3$@ / %4$@"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dodaj mnie (@%1$@) w bitchat, aby rozmawiać prywatnie — nawet offline:\n%2$@\n\nPobierz bitchat: %3$@"
+            "value": "Dodaj mnie (@%1$@) w bitchat, aby rozmawiać prywatnie — nawet offline:\n%2$@\n\nPobierz bitchat: %3$@ / %4$@"
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "ما (@%1$@) په bitchat کې اضافه کړئ تر څو خصوصي خبرې وکړو — ان په افلاین حالت کې:\n%2$@\n\nbitchat ترلاسه کړئ: %3$@"
+            "value": "ما (@%1$@) په bitchat کې اضافه کړئ تر څو خصوصي خبرې وکړو — ان په افلاین حالت کې:\n%2$@\n\nbitchat ترلاسه کړئ: %3$@ / %4$@"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Me adicione (@%1$@) no bitchat para conversar em privado — até mesmo offline:\n%2$@\n\nBaixe o bitchat: %3$@"
+            "value": "Me adicione (@%1$@) no bitchat para conversar em privado — até mesmo offline:\n%2$@\n\nBaixe o bitchat: %3$@ / %4$@"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adiciona-me (@%1$@) no bitchat para conversarmos em privado — mesmo offline:\n%2$@\n\nObtém o bitchat: %3$@"
+            "value": "Adiciona-me (@%1$@) no bitchat para conversarmos em privado — mesmo offline:\n%2$@\n\nObtém o bitchat: %3$@ / %4$@"
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adaugă-mă (@%1$@) pe bitchat ca să vorbim privat — chiar și offline:\n%2$@\n\nDescarcă bitchat: %3$@"
+            "value": "Adaugă-mă (@%1$@) pe bitchat ca să vorbim privat — chiar și offline:\n%2$@\n\nDescarcă bitchat: %3$@ / %4$@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Добавь меня (@%1$@) в bitchat, чтобы общаться приватно — даже офлайн:\n%2$@\n\nСкачать bitchat: %3$@"
+            "value": "Добавь меня (@%1$@) в bitchat, чтобы общаться приватно — даже офлайн:\n%2$@\n\nСкачать bitchat: %3$@ / %4$@"
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "නොබැඳිව පවා පෞද්ගලිකව කතාබස් කිරීමට bitchat හි මා (@%1$@) එක් කරගන්න:\n%2$@\n\nbitchat ලබා ගන්න: %3$@"
+            "value": "නොබැඳිව පවා පෞද්ගලිකව කතාබස් කිරීමට bitchat හි මා (@%1$@) එක් කරගන්න:\n%2$@\n\nbitchat ලබා ගන්න: %3$@ / %4$@"
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Додај ме (@%1$@) на bitchat за приватно ћаскање — чак и ван мреже:\n%2$@\n\nПреузми bitchat: %3$@"
+            "value": "Додај ме (@%1$@) на bitchat за приватно ћаскање — чак и ван мреже:\n%2$@\n\nПреузми bitchat: %3$@ / %4$@"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lägg till mig (@%1$@) på bitchat för att chatta privat — även offline:\n%2$@\n\nSkaffa bitchat: %3$@"
+            "value": "Lägg till mig (@%1$@) på bitchat för att chatta privat — även offline:\n%2$@\n\nSkaffa bitchat: %3$@ / %4$@"
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Niongeze (@%1$@) kwenye bitchat tuzungumze kwa faragha — hata nje ya mtandao:\n%2$@\n\nPata bitchat: %3$@"
+            "value": "Niongeze (@%1$@) kwenye bitchat tuzungumze kwa faragha — hata nje ya mtandao:\n%2$@\n\nPata bitchat: %3$@ / %4$@"
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "ஆஃப்லைனிலும் தனிப்பட்ட முறையில் அரட்டை அடிக்க bitchat-இல் என்னை (@%1$@) சேர்க்கவும்:\n%2$@\n\nbitchat-ஐப் பெறுக: %3$@"
+            "value": "ஆஃப்லைனிலும் தனிப்பட்ட முறையில் அரட்டை அடிக்க bitchat-இல் என்னை (@%1$@) சேர்க்கவும்:\n%2$@\n\nbitchat-ஐப் பெறுக: %3$@ / %4$@"
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "ప్రైవేట్‌గా చాట్ చేయడానికి — ఆఫ్‌లైన్‌లో కూడా — bitchat లో నన్ను (@%1$@) జోడించండి:\n%2$@\n\nbitchat పొందండి: %3$@"
+            "value": "ప్రైవేట్‌గా చాట్ చేయడానికి — ఆఫ్‌లైన్‌లో కూడా — bitchat లో నన్ను (@%1$@) జోడించండి:\n%2$@\n\nbitchat పొందండి: %3$@ / %4$@"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เพิ่มฉัน (@%1$@) บน bitchat เพื่อแชทแบบส่วนตัว — แม้ในขณะออฟไลน์:\n%2$@\n\nดาวน์โหลด bitchat: %3$@"
+            "value": "เพิ่มฉัน (@%1$@) บน bitchat เพื่อแชทแบบส่วนตัว — แม้ในขณะออฟไลน์:\n%2$@\n\nดาวน์โหลด bitchat: %3$@ / %4$@"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Çevrimdışı bile özel sohbet etmek için beni (@%1$@) bitchat'te ekle:\n%2$@\n\nbitchat'i indir: %3$@"
+            "value": "Çevrimdışı bile özel sohbet etmek için beni (@%1$@) bitchat'te ekle:\n%2$@\n\nbitchat'i indir: %3$@ / %4$@"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Додай мене (@%1$@) у bitchat, щоб спілкуватися приватно — навіть офлайн:\n%2$@\n\nЗавантажити bitchat: %3$@"
+            "value": "Додай мене (@%1$@) у bitchat, щоб спілкуватися приватно — навіть офлайн:\n%2$@\n\nЗавантажити bitchat: %3$@ / %4$@"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "نجی چیٹ کے لیے مجھے (@%1$@) bitchat پر شامل کریں — آف لائن بھی:\n%2$@\n\nbitchat حاصل کریں: %3$@"
+            "value": "نجی چیٹ کے لیے مجھے (@%1$@) bitchat پر شامل کریں — آف لائن بھی:\n%2$@\n\nbitchat حاصل کریں: %3$@ / %4$@"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat ilovasida hatto oflayn ham shaxsiy suhbatlashish uchun meni (@%1$@) qo‘shing:\n%2$@\n\nbitchat ni yuklab olish: %3$@"
+            "value": "bitchat ilovasida hatto oflayn ham shaxsiy suhbatlashish uchun meni (@%1$@) qo‘shing:\n%2$@\n\nbitchat ni yuklab olish: %3$@ / %4$@"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Thêm tôi (@%1$@) trên bitchat để trò chuyện riêng tư — kể cả khi ngoại tuyến:\n%2$@\n\nTải bitchat: %3$@"
+            "value": "Thêm tôi (@%1$@) trên bitchat để trò chuyện riêng tư — kể cả khi ngoại tuyến:\n%2$@\n\nTải bitchat: %3$@ / %4$@"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 bitchat 加入我（@%1$@），即使離線亦可私密聊天：\n%2$@\n\n取得 bitchat： %3$@"
+            "value": "在 bitchat 加入我（@%1$@），即使離線亦可私密聊天：\n%2$@\n\n取得 bitchat： %3$@ / %4$@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 bitchat 上添加我 (@%1$@)，离线也能私密畅聊：\n%2$@\n\n获取 bitchat： %3$@"
+            "value": "在 bitchat 上添加我 (@%1$@)，离线也能私密畅聊：\n%2$@\n\n获取 bitchat： %3$@ / %4$@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 bitchat 加入我 (@%1$@)，就算離線也能私密聊天：\n%2$@\n\n下載 bitchat： %3$@"
+            "value": "在 bitchat 加入我 (@%1$@)，就算離線也能私密聊天：\n%2$@\n\n下載 bitchat： %3$@ / %4$@"
           }
         }
       }
