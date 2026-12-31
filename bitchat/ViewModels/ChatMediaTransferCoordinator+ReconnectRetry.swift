@@ -614,6 +614,6 @@ extension ChatMediaTransferCoordinator {
     }
 
     func applicationFilesDirectory() throws -> URL {
-        try Self.makeApplicationFilesDirectory()
+        try Self.makeApplicationFilesDirectory(in: mediaBaseDirectory)
     }
 }
