@@ -29,6 +29,14 @@ extension ChatViewModel {
     }
 
     @MainActor
+    func clearDerivedGeoDeliveryAcks(preservingAccountPubkeyHex: String?) {
+        let preserved = preservingAccountPubkeyHex?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        sentGeoDeliveryAcks = sentGeoDeliveryAcks.filter { $0.recipientPubkeyHex == preserved }
+    }
+
+    @MainActor
     private func notifyReadStateMutated() {
         guard !isRestoringPersistedHistory else { return }
         schedulePersistPrivateHistory()

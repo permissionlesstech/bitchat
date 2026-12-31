@@ -7,7 +7,6 @@ import Foundation
 /// message ID sent to two identities never shows that one person owns both.
 struct NostrInboundDMKey: Hashable {
     let messageID: String
-    // periphery:ignore - read only via the synthesized Hashable (set-key identity)
     let recipientPubkeyHex: String
 
     init(messageID: String, recipientPubkeyHex: String) {
@@ -159,6 +158,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
         messageID: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
+    func cancelDeferredGeohashRelaySends()
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
@@ -317,6 +317,7 @@ extension ChatPrivateConversationContext {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
     }
+    func cancelDeferredGeohashRelaySends() {}
 }
 
 extension ChatViewModel: ChatPrivateConversationContext {
@@ -386,6 +387,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
             return cached.identity
         }
         let identity = try idBridge.deriveIdentity(forGeohash: geohash)
+        if case .absent = lastObservedDeviceSeedState,
+           case .present(let seed) = idBridge.persistedDeviceSeedState() {
+            lastObservedDeviceSeedState = .present(seed)
+        }
         cachedGeohashIdentity = (geohash, identity)
         return identity
     }
@@ -421,6 +426,11 @@ extension ChatViewModel: ChatPrivateConversationContext {
             messageID: messageID,
             completion: completion
         )
+    }
+
+    func cancelDeferredGeohashRelaySends() {
+        (nostrRelayManager ?? NostrRelayManager.shared).cancelDeferredGeohashSends()
+        geohashNostrTransportStorage?.cancelDeferredGeohashSends()
     }
 
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
