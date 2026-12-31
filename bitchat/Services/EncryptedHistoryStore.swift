@@ -417,7 +417,7 @@ final class EncryptedHistoryStore {
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
                 case empty
-                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], [BitchatMessage], SymmetricKey)
+                case loaded(Snapshot, [BlossomMediaService.OrphanedCachedMedia], [BitchatMessage], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
                 case keyLost
@@ -509,8 +509,8 @@ final class EncryptedHistoryStore {
                     self.isLoadInFlight = false
                     self.rewriteFileAfterLoadDropped(dropped, keeping: pruned)
                     runWithTestCacheScope {
-                        for descriptor in orphanedMedia {
-                            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                        for media in orphanedMedia {
+                            media.removeFromCache()
                         }
                         completion(pruned, true)
                     }
@@ -605,8 +605,8 @@ final class EncryptedHistoryStore {
             let decoded = try sealedStore.openJSON(Snapshot.self, from: sealedBytes, using: key)
                 .movingLocationThreadsToGeohashKeys()
             let (pruned, orphanedMedia, dropped) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
-            for descriptor in orphanedMedia {
-                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            for media in orphanedMedia {
+                media.removeFromCache()
             }
             loadUnavailable = false
             applyLoadedTimers(pruned.timersByPeerID)
