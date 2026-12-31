@@ -205,12 +205,12 @@ extension AppInfoView {
                 }
             }
 
-            #if os(iOS)
             // 3. Notifications (zero-config toggle; custom gateway URL lives in Advanced)
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(verbatim: String(localized: "app_info.settings.notifications.title", defaultValue: "NOTIFICATIONS", comment: "Section header for background push notifications"))
 
                 settingsCard {
+                    #if os(iOS)
                     settingToggle(
                         title: Text(String(localized: "push.wakeup.title_friendly", defaultValue: "Background Notifications", comment: "Friendly settings toggle title for zero-config background push notifications")),
                         subtitle: Text(String(localized: "push.wakeup.subtitle_friendly", defaultValue: "Wake bitchat when private messages arrive while closed. End-to-end encrypted and decrypted only on your device.", comment: "Friendly settings toggle subtitle for background push notifications")),
@@ -230,16 +230,31 @@ extension AppInfoView {
                     .disabled(privacyMode == .stealth)
                     .accessibilityIdentifier("bitchat.settings.push_notifications")
 
+                    if privacyMode != .stealth && pushWakeupEnabled {
+                        pushWakeupStatusLabel
+                    }
+
+                    Divider().opacity(0.35)
+                    #endif
+
+                    settingToggle(
+                        title: Text(verbatim: Strings.Settings.nearbyAlertsTitle),
+                        subtitle: Text(verbatim: Strings.Settings.nearbyAlertsSubtitle),
+                        isOn: Binding(
+                            get: { nearbyAlertsEnabled && privacyMode == .everyday },
+                            set: { NotificationPrivacySettings.setNearbyAlertsEnabled($0) }
+                        )
+                    )
+                    .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.nearby_alerts")
+
                     if privacyMode == .stealth {
                         Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
                             .bitchatFont(size: 11)
                             .foregroundColor(secondaryTextColor)
-                    } else if pushWakeupEnabled {
-                        pushWakeupStatusLabel
                     }
                 }
             }
-            #endif
 
             // 4. Sync, Wallet & Appearance
             VStack(alignment: .leading, spacing: 10) {

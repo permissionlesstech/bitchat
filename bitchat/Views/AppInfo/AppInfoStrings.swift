@@ -90,6 +90,8 @@ extension AppInfoView {
 
             static let hidePreviewsTitle = String(localized: "app_info.settings.hide_previews.title", defaultValue: "Hide Message Previews", comment: "Title of the setting that keeps message text, sender names, and geohashes out of lock-screen notifications")
             static let hidePreviewsSubtitle = String(localized: "app_info.settings.hide_previews.subtitle", defaultValue: "Notifications say something arrived without showing the message, sender, or place. Anyone holding your locked phone learns nothing from the lock screen. On by default.", comment: "Subtitle explaining what hiding notification message previews does")
+            static let nearbyAlertsTitle = String(localized: "app_info.settings.nearby_alerts.title", defaultValue: "Nearby Alerts", comment: "Title of the setting that turns the alert about nearby mesh peers on or off")
+            static let nearbyAlertsSubtitle = String(localized: "app_info.settings.nearby_alerts.subtitle", defaultValue: "Tells you when people using bitchat are nearby. Message alerts are not affected.", comment: "Subtitle explaining the switch for the alert shown when mesh peers come into range")
             static let ramOnlyAlwaysOnNote = String(localized: "app_info.settings.ram_only.always_on", defaultValue: "Always on while chat history is off.", comment: "Caption shown under privacy settings forced on because local chat history is disabled")
             #if os(iOS)
             static let hideAppSwitcherTitle = String(localized: "app_info.settings.hide_app_switcher.title", defaultValue: "Hide Screen in App Switcher", comment: "Title of the iOS setting that covers the screen with a placeholder when backgrounded")

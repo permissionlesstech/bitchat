@@ -70,7 +70,7 @@ final class AppRuntime {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
             if PrivacyModeSettings.currentMode(in: userDefaults) == .stealth {
-                NotificationService.shared.clearNearbyNotificationsForStealth()
+                NotificationService.shared.clearNearbyNotifications()
             }
             ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         }

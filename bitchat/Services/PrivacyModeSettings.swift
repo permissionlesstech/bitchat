@@ -278,7 +278,7 @@ enum PrivacyModeSettings {
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
-            notificationService.clearNearbyNotificationsForStealth()
+            notificationService.clearNearbyNotifications()
             ptt.leaveCurrentChannel()
             radar.wipe()
             location.handleStealthModeActivated()
