@@ -464,24 +464,18 @@ extension MessageListContentView {
             MessageListScrollPolicy.appended(
                 since: $0,
                 in: messages,
-                consumedControlMessageIDs: consumedControlMessageIDs
+                consumedControlMessageIDs: consumedControlMessageIDs,
+                isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
             )
         } ?? MessageListScrollPolicy.Appended()
         let currentWindowCount = liveWindowCount(privatePeer)
-        let newestIsOwn = MessageListScrollPolicy.newestRenderedMessage(
-            in: messages,
-            consumedControlMessageIDs: consumedControlMessageIDs
-        ).map { conversationUIModel.isSentByCurrentUser($0) } ?? false
-        let hasNewOwnMessage = newestIsOwn && appended.rendered > 0
         if scenePhase != .active {
             didReceiveTimelineChangeWhileInactive = true
         }
         let reaction = MessageListScrollPolicy.reaction(
             mark: mark,
             messages: messages,
-            newestIsOwn: newestIsOwn,
-            appendedCount: appended.total,
-            renderedAppendedCount: appended.rendered,
+            appended: appended,
             windowCount: currentWindowCount,
             isAtBottom: isAtBottom
         )
@@ -493,7 +487,7 @@ extension MessageListContentView {
 
         // Sending a new message in this DM means the user has caught up;
         // clear the session unread divider and jump immediately to the bottom.
-        if hasNewOwnMessage {
+        if appended.newestIsOwn {
             onClearUnreadAnchor?(privatePeer)
         }
 
@@ -522,7 +516,7 @@ extension MessageListContentView {
             // Ensure we consider ourselves at bottom for subsequent messages
             isAtBottom = true
             unseenCount = 0
-            if hasNewOwnMessage {
+            if appended.newestIsOwn {
                 scrollToBottom(on: proxy, privatePeer: privatePeer)
             } else {
                 followToBottom(privatePeer: privatePeer, proxy: proxy)

@@ -278,8 +278,7 @@ struct MessageListContentView: View {
         let windowedSlice = messages.suffix(renderedWindowCount)
 
         let filteredMessages: [BitchatMessage] = windowedSlice.filter { message in
-            message.content.hasNonWhitespaceContent
-                && !reactionSummary.consumedControlMessageIDs.contains(message.id)
+            MessageListScrollPolicy.rendersRow(message, consumedControlMessageIDs: reactionSummary.consumedControlMessageIDs)
         }
         let groupPositions = MessageGroupingPolicy.positions(
             for: filteredMessages,
