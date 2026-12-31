@@ -106,7 +106,8 @@ extension MessageListContentView {
             if !conversationUIModel.isSelfSender(peerID: peerID, displayName: displayName) {
                 selectedProfileTarget = MessageSenderProfileTarget(
                     peerID: peerID,
-                    fallbackDisplayName: displayName
+                    fallbackDisplayName: displayName,
+                    sourcePublicChannel: selectedPublicChannel
                 )
             }
 

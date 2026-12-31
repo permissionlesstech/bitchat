@@ -650,6 +650,7 @@ struct MessageListContentView: View {
                 peerID: target.peerID,
                 conversationPeerID: isCurrentOneToOneDM ? privatePeer : nil,
                 fallbackDisplayName: target.fallbackDisplayName,
+                sourcePublicChannel: target.sourcePublicChannel,
                 isInDirectChat: isCurrentOneToOneDM,
                 actions: ContactDetailActions(
                     onDirectMessage: isCurrentOneToOneDM ? nil : {
@@ -738,6 +739,7 @@ struct MessageSenderProfileTarget: Identifiable {
     let id = UUID()
     let peerID: PeerID
     let fallbackDisplayName: String?
+    let sourcePublicChannel: ChannelID?
 }
 
 extension MessageListContentView {
