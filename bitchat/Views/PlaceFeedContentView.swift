@@ -119,14 +119,14 @@ struct PlaceFeedContent: View {
         )
     }
 
-    private var visibleItems: [NoticeItem] {
+    private func visibleItems(excluding blockedPubkeys: Set<String>) -> [NoticeItem] {
         PlaceFeedOrganizer.organize(
             items: mergedItems,
             sort: sort,
             filter: filter,
             query: searchQuery,
-            blockedPubkeys: webOfTrust.blockedNostrPubkeys(),
-            replyCount: { manager.replyCount(forRootID: $0) },
+            blockedPubkeys: blockedPubkeys,
+            replyCount: { manager.replyCount(forRootID: $0, excludingAuthors: blockedPubkeys) },
             reactionCount: { manager.totalReactionCount(forNoteID: $0) },
             isVouched: { item in
                 guard let note = item.nostrNote else { return false }
@@ -186,7 +186,8 @@ struct PlaceFeedContent: View {
     }
 
     private var scrollList: some View {
-        let items = visibleItems
+        let blockedPubkeys = webOfTrust.blockedNostrPubkeys()
+        let items = visibleItems(excluding: blockedPubkeys)
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 filterBar
@@ -203,7 +204,7 @@ struct PlaceFeedContent: View {
                             item: item,
                             geohash: geohash,
                             isOwn: own,
-                            replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
+                            replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id, excludingAuthors: blockedPubkeys) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
                             onSelectAuthorProfile: { selectedAuthorProfile = $0 },
                             onOpenThread: {
