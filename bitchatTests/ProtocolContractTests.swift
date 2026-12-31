@@ -49,6 +49,12 @@ struct ProtocolContractTests {
         #expect(CommandInfo.all(isGeoPublic: false, isGeoDM: false).contains(.ping))
         #expect(CommandInfo.all(isGeoPublic: true, isGeoDM: false).contains(.ping) == false)
         #expect(CommandInfo.all(isGeoPublic: false, isGeoDM: true).contains(.group) == false)
+        // `/pay` takes a sat amount or a pasted token, and the placeholder is
+        // where a user learns that the amount form exists.
+        let payForms = (CommandInfo.pay.placeholder ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+            .split(separator: "|")
+        #expect(payForms.count == 2)
     }
 
     @Test
