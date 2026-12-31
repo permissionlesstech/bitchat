@@ -1169,7 +1169,30 @@ final class UWBRangingService {
         postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
-            if let oldest = sessions.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
+            // A verification the user is standing next to outranks passive radar.
+            // Finished or orphaned Point-to-Verify slots go before a live check.
+            let liveVerify = verificationProgress?.peerID
+            let gracePeers = Set(postConfirmCleanupTasks.keys)
+            if let oldest = sessions.min(by: { lhs, rhs in
+                let left: Int
+                if lhs.key == liveVerify {
+                    left = 2
+                } else if lhs.value.purpose != .proximityVerify || gracePeers.contains(lhs.key) {
+                    left = 0
+                } else {
+                    left = 1
+                }
+                let right: Int
+                if rhs.key == liveVerify {
+                    right = 2
+                } else if rhs.value.purpose != .proximityVerify || gracePeers.contains(rhs.key) {
+                    right = 0
+                } else {
+                    right = 1
+                }
+                if left != right { return left < right }
+                return lhs.value.startedAt < rhs.value.startedAt
+            })?.key {
                 stopSession(for: oldest, notifyPeer: true)
             }
         }
