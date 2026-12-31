@@ -42,6 +42,9 @@ final class PrivateChatManager {
     /// scope (an account Nostr alias) folds into the target thread.
     var carryReadRecords: ((_ from: PeerID, _ to: PeerID) -> Void)?
 
+    /// Runs after a chat is opened, switched or closed.
+    var onSelectionChanged: (() -> Void)?
+
     init(meshService: Transport? = nil, conversationStore: ConversationStore? = nil) {
         self.meshService = meshService
         self.conversationStore = conversationStore
@@ -167,12 +170,14 @@ final class PrivateChatManager {
         // `selectedConversationID`; `selectedPeer` mirrors the change.
         conversationStore?.setSelectedPrivatePeer(peerID)
         markAsRead(from: peerID)
+        onSelectionChanged?()
     }
 
     /// End the current private chat (selection returns to the active public
     /// channel's conversation).
     func endChat() {
         conversationStore?.setSelectedPrivatePeer(nil)
+        onSelectionChanged?()
     }
 
     /// Clears the unread indicator for a peer's direct conversation.
