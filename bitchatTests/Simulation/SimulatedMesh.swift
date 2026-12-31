@@ -76,6 +76,7 @@ final class SimulatedMesh: @unchecked Sendable {
             noiseResponderHandshakeTimeout: noiseResponderHandshakeTimeout,
             engineScheduler: scheduler
         )
+        service.courierStore = CourierStore(persistsToDisk: false)
         let index = nodes.count
         let node = Node(service: service, scheduler: scheduler)
         // An earlier node's engine can fire its tap (which reads `emitted`
