@@ -407,6 +407,164 @@ struct PushWakeupServiceTests {
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
     }
 
+    @MainActor
+    private struct DisabledPush {
+        let defaults: UserDefaults
+        let keychain = PreviewKeychainManager()
+        let stealth = MutableFlag(false)
+        let status = MutableBox(200)
+        let requests = RequestRecorder()
+        let identity: NostrIdentity
+        let service: PushWakeupService
+        let dependencies: PushWakeupService.Dependencies
+
+        init(suite: String, torGate: AsyncGate? = nil, requestGate: AsyncGate? = nil) async throws {
+            let online = MutableFlag(false)
+            defaults = try #require(UserDefaults(suiteName: suite))
+            identity = try NostrIdentity.generate()
+            dependencies = .init(
+                isNetworkActivationAllowed: { online.value },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    await torGate?.wait()
+                    return true
+                },
+                isStealthMode: { [stealth] in stealth.value },
+                performRequest: { [requests, status] request in
+                    requests.record(request)
+                    if requests.all.count == 1, request.url?.path == "/v1/unregister" {
+                        await requestGate?.wait()
+                    }
+                    let response = HTTPURLResponse(url: request.url!, statusCode: status.value, httpVersion: nil, headerFields: nil)!
+                    return (Data(), response)
+                },
+                currentNostrIdentity: { [identity] in identity },
+                requestSystemPushRegistration: {},
+                now: { Date() }
+            )
+            service = PushWakeupService(keychain: keychain, defaults: defaults, dependencies: dependencies)
+            service.updateDeviceToken(Data([0xDE, 0xAD]))
+            PushWakeupSettings.setEnabled(true, in: defaults)
+            PushWakeupSettings.setRegisteredGatewayURL("https://registered.example.com", in: defaults)
+            await service.configure(enabled: false, gatewayURL: "https://edited.example.com")
+            online.value = true
+        }
+    }
+
+    @Test @MainActor func offlineDisableRetriesUntilConfirmedInEverydayMode() async throws {
+        let suite = "push-retry-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let push = try await DisabledPush(suite: suite)
+        #expect(push.requests.all.isEmpty)
+
+        let relaunched = PushWakeupService(keychain: push.keychain, defaults: push.defaults, dependencies: push.dependencies)
+        push.status.value = 503
+        await relaunched.refreshRegistrationIfNeeded()
+        push.status.value = 204
+        await relaunched.refreshRegistrationIfNeeded()
+        await relaunched.refreshRegistrationIfNeeded()
+
+        #expect(push.requests.all.compactMap { $0.url?.absoluteString } == [
+            "https://registered.example.com/v1/unregister",
+            "https://registered.example.com/v1/unregister"
+        ])
+        let retry = try #require(push.requests.last)
+        #expect(retry.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Nostr ") == true)
+        let body = try #require(retry.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: String])
+        #expect(json == ["token": "dead", "pubkey": push.identity.publicKeyHex])
+        #expect(PushWakeupSettings.registeredGatewayURL(in: push.defaults).isEmpty)
+        #expect(!PushWakeupSettings.isEnabled(in: push.defaults))
+        #expect(relaunched.state == .disabled)
+    }
+
+    @Test @MainActor func stealthWipesPendingUnregisterWithoutRetrying() async throws {
+        let suite = "push-retry-stealth-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let push = try await DisabledPush(suite: suite)
+        push.stealth.value = true
+        await push.service.refreshRegistrationIfNeeded()
+        #expect(push.requests.all.isEmpty)
+
+        let oneShot = push.service.activateStealthModeSynchronously()
+        #expect(oneShot?.url?.absoluteString == "https://registered.example.com/v1/unregister")
+        #expect(!push.service.hasDeviceToken)
+        #expect(push.keychain.getIdentityKey(forKey: "apnsDeviceToken") == nil)
+        #expect(PushWakeupSettings.registeredGatewayURL(in: push.defaults).isEmpty)
+        await push.service.refreshRegistrationIfNeeded()
+        push.stealth.value = false
+        await push.service.refreshRegistrationIfNeeded()
+        #expect(push.requests.all.isEmpty)
+    }
+
+    @Test @MainActor func enteringStealthWhileRetryWaitsForTorCancelsIt() async throws {
+        let suite = "push-retry-tor-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let gate = AsyncGate()
+        let push = try await DisabledPush(suite: suite, torGate: gate)
+        let retry = Task {
+            await push.service.refreshRegistrationIfNeeded()
+            await gate.open() // Also release the observer if the retry was skipped.
+        }
+        await gate.waitUntilWaiting()
+        #expect(await gate.hasWaiter)
+        push.stealth.value = true
+        push.service.activateStealthModeSynchronously()
+        await gate.open()
+        await retry.value
+        #expect(push.requests.all.isEmpty)
+        #expect(!push.service.hasDeviceToken)
+        #expect(PushWakeupSettings.registeredGatewayURL(in: push.defaults).isEmpty)
+    }
+
+    @Test @MainActor func reenableDuringUnregisterRetryRestoresRegistration() async throws {
+        let suite = "push-retry-enable-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let gate = AsyncGate()
+        let push = try await DisabledPush(suite: suite, requestGate: gate)
+        let retry = Task {
+            await push.service.refreshRegistrationIfNeeded()
+            await gate.open() // Also release the observer if the retry was skipped.
+        }
+        await gate.waitUntilWaiting()
+        await push.service.refreshRegistrationIfNeeded()
+        await push.service.configure(enabled: true, gatewayURL: "https://registered.example.com")
+        await gate.open()
+        await retry.value
+        #expect(push.requests.all.compactMap { $0.url?.path } == ["/v1/unregister", "/v1/register", "/v1/register"])
+        #expect(PushWakeupSettings.isEnabled(in: push.defaults))
+        #expect(PushWakeupSettings.lastSyncedAt(in: push.defaults) != nil)
+    }
+
+    @Test @MainActor func identityReplacementRevokesPendingRegistrationWithPreviousIdentity() async throws {
+        let suite = "push-retry-identity-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let push = try await DisabledPush(suite: suite)
+        let replacement = try NostrIdentity.generate()
+        var dependencies = push.dependencies
+        dependencies.currentNostrIdentity = { replacement }
+        let restored = PushWakeupService(keychain: push.keychain, defaults: push.defaults, dependencies: dependencies)
+        await restored.handleIdentityReplaced(previousIdentity: push.identity)
+        await restored.refreshRegistrationIfNeeded()
+        #expect(push.requests.all.count == 1)
+        let body = try #require(push.requests.last?.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: String])
+        #expect(json["pubkey"] == push.identity.publicKeyHex)
+        #expect(PushWakeupSettings.registeredGatewayURL(in: push.defaults).isEmpty)
+    }
+
+    @Test @MainActor func panicRevokesAndClearsPendingUnregister() async throws {
+        let suite = "push-retry-panic-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let push = try await DisabledPush(suite: suite)
+        let plan = try #require(push.service.preparePanicRevocation())
+        #expect(plan.request.url?.absoluteString == "https://registered.example.com/v1/unregister")
+        push.service.wipeLocalStateForPanic()
+        await push.service.refreshRegistrationIfNeeded()
+        #expect(PushWakeupSettings.registeredGatewayURL(in: push.defaults).isEmpty)
+        #expect(push.requests.all.isEmpty)
+    }
+
     @Test @MainActor func switchingGatewayUnregistersPreviousBeforeRegisteringReplacement() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-switch-gw-\(UUID().uuidString)"
@@ -2584,6 +2742,7 @@ private final class MockPushActivationProxyController: NetworkActivationProxyCon
 private actor AsyncGate {
     private var isOpen = false
     private var waitingCount = 0
+    var hasWaiter: Bool { waitingCount > 0 }
     private var waitContinuations: [CheckedContinuation<Void, Never>] = []
     private var observerContinuations: [CheckedContinuation<Void, Never>] = []
 

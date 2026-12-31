@@ -427,12 +427,11 @@ final class PushWakeupService {
                 preserveEphemeralPrivacyMode: !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
             )
             dependencies.unregisterSystemPushRegistration()
-            if !unregisterTarget.isEmpty {
-                await unregisterFromGateway(gatewayURL: unregisterTarget)
-            }
-            PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
             state = .disabled
+            if !unregisterTarget.isEmpty {
+                await unregisterDisabledPush(at: unregisterTarget)
+            }
             return
         }
 
@@ -823,12 +822,40 @@ final class PushWakeupService {
             && PushWakeupSettings.isEnabled(in: defaults)
     }
 
+    /// Keep the last registered URL until the gateway confirms removal. Stealth
+    /// activation and panic wipe clear it synchronously, invalidating any retry.
+    private func unregisterDisabledPush(at gateway: String) async {
+        let gen = wipeGeneration
+        guard inFlightRegistrationGeneration != gen else { return }
+        inFlightRegistrationGeneration = gen
+        defer {
+            if inFlightRegistrationGeneration == gen {
+                inFlightRegistrationGeneration = nil
+            }
+        }
+
+        let confirmed = await unregisterFromGateway(gatewayURL: gateway)
+        guard gen == wipeGeneration else { return }
+        if PushWakeupSettings.isEnabled(in: defaults) {
+            // A late unregister can undo a concurrent re-enable at the gateway.
+            PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
+            await syncRegistrationWithGateway()
+        } else if confirmed || dependencies.isStealthMode() {
+            PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
+        }
+    }
+
+    /// Retries an unconfirmed Everyday Mode opt-out while push is off.
     /// Refreshes the gateway registration when push is enabled and either no sync
     /// has succeeded yet or `registrationRefreshInterval` (7 days) has elapsed,
     /// keeping active devices inside the gateway's 30-day inactivity TTL.
     func refreshRegistrationIfNeeded() async {
-        guard !dependencies.isStealthMode(),
-              PushWakeupSettings.isEnabled(in: defaults) else {
+        guard !dependencies.isStealthMode() else { return }
+        let registeredGateway = PushWakeupSettings.registeredGatewayURL(in: defaults)
+        guard PushWakeupSettings.isEnabled(in: defaults) else {
+            if !registeredGateway.isEmpty {
+                await unregisterDisabledPush(at: registeredGateway)
+            }
             return
         }
         let gen = wipeGeneration
@@ -837,7 +864,6 @@ final class PushWakeupService {
         }
         let now = dependencies.now()
         let expectedGateway = Self.normalizedGatewayURL(PushWakeupSettings.effectiveGatewayURL(in: defaults))
-        let registeredGateway = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let gatewayMatches = !registeredGateway.isEmpty
             && Self.normalizedGatewayURL(registeredGateway).caseInsensitiveCompare(expectedGateway) == .orderedSame
         if gatewayMatches,
@@ -1007,15 +1033,16 @@ final class PushWakeupService {
         state = .failed(lastErrorDescription)
     }
 
+    @discardableResult
     func unregisterFromGateway(
         gatewayURL explicitGatewayURL: String? = nil,
         identity explicitIdentity: NostrIdentity? = nil,
         tokenHexOverride: String? = nil
-    ) async {
+    ) async -> Bool {
         let gen = wipeGeneration
         guard let tokenHex = tokenHexOverride ?? loadStoredDeviceTokenHex(),
               let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
-            return
+            return false
         }
         let candidate = explicitGatewayURL ?? {
             let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
@@ -1026,25 +1053,25 @@ final class PushWakeupService {
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled),
               await dependencies.isNetworkActivationAllowed(),
               wipeGeneration == gen else {
-            return
+            return false
         }
         if torEnabled {
-            guard await dependencies.awaitTorReady() else { return }
+            guard await dependencies.awaitTorReady() else { return false }
             guard wipeGeneration == gen,
                   await dependencies.isNetworkActivationAllowed(),
                   wipeGeneration == gen else {
-                return
+                return false
             }
         }
         let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
-        guard let endpointURL = URL(string: endpointString) else { return }
+        guard let endpointURL = URL(string: endpointString) else { return false }
 
         struct UnregisterBody: Encodable {
             let token: String
             let pubkey: String
         }
         guard let bodyData = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex)) else {
-            return
+            return false
         }
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
@@ -1060,7 +1087,8 @@ final class PushWakeupService {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         request.httpBody = bodyData
-        _ = try? await dependencies.performRequest(request)
+        guard let (_, response) = try? await dependencies.performRequest(request) else { return false }
+        return (200..<300).contains(response.statusCode)
     }
 
     // MARK: - Background Silent Push & BGAppRefresh Fetch Orchestration
