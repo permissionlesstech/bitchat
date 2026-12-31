@@ -93,10 +93,11 @@ struct LocalizationCoverageTests {
     }
 
     @Test func everyNotificationServiceProcessorKeyExistsInNSECatalog() throws {
-        let source = try String(
-            contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Services/Push/NotificationServiceProcessor.swift"),
-            encoding: .utf8
-        )
+        let pushFolder = Self.repoRoot.appendingPathComponent("bitchat/Services/Push")
+        let source = try FileManager.default.contentsOfDirectory(at: pushFolder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("NotificationServiceProcessor") }
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
         let pattern = try NSRegularExpression(pattern: #"localized\(\s*"([^"]+)""#)
         let range = NSRange(source.startIndex..., in: source)
         var referencedKeys = Set<String>()

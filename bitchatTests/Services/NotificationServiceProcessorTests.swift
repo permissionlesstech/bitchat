@@ -62,6 +62,29 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.sanitizePreviewText("hello\nworld") == "hello world")
     }
 
+    @Test(arguments: MessageInteractionCodec.quickReactionPalette + ["👍🏽", "🧑🏽‍❤️‍💋‍🧑🏾", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣"])
+    func previewShowsReactionLikeTheAppAlert(emoji: String) {
+        let payload = MessageInteractionCodec.encodeReaction(emoji: emoji, toMessageID: UUID().uuidString)
+        let preview = NotificationServiceProcessor.sanitizePreviewText(payload)
+        #expect(preview == "Reacted \(emoji)")
+        #expect(preview == MessageInteractionCodec.formattedPreview(for: payload))
+    }
+
+    @Test(arguments: [
+        "[react:7831339C:FREE]",
+        "[react:7831339C:a]",
+        "[react:7831339C:1]",
+        "[react:7831339C:👍🔥]",
+        "[react:7831339C:]",
+        "[react::👍]",
+        "[react:7831339C-1111-2222:👍]",
+        "[react:7831339C:👍] hello",
+        "[react:]"
+    ])
+    func previewKeepsTextThatIsNotASingleEmojiReaction(text: String) {
+        #expect(NotificationServiceProcessor.sanitizePreviewText(text) == text)
+    }
+
     @Test func overwritesUntrustedGatewayAlertBannerOnMissingOrUndecryptablePayload() {
         let suiteName = "nse-phishing-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
