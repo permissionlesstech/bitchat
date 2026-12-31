@@ -43,6 +43,9 @@ final class LocalWebOfTrustService {
     /// feed views reading `blockedNostrPubkeys()` refresh automatically without
     /// per-view `NotificationCenter` subscriptions.
     private(set) var blockedNostrPubkeysRevision: UInt64 = 0
+    /// The same for `trust(forNostrPubkey:)`: bumped when a vouch arrives or a
+    /// verification changes.
+    private var trustRevision: UInt64 = 0
 
     @ObservationIgnored private var identityManager: SecureIdentityStateManagerProtocol?
     @ObservationIgnored private weak var nostrPeerRouteStore: NostrPeerRouteStore?
@@ -52,6 +55,7 @@ final class LocalWebOfTrustService {
     @ObservationIgnored private let validVoucherCountOverride: ((_ fingerprint: String) -> Int)?
     @ObservationIgnored private nonisolated let notificationCenter: NotificationCenter
     @ObservationIgnored private nonisolated(unsafe) var blockedUsersObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var peerStatusObserver: NSObjectProtocol?
     /// Memoized SHA-256 hex fingerprints for Noise keys so rendering feed cards
     /// does not re-hash the same 32-byte keys on every pass.
     @ObservationIgnored private var fingerprintByNoiseKey: [Data: String] = [:]
@@ -81,11 +85,23 @@ final class LocalWebOfTrustService {
                 self?.blockedNostrPubkeysRevision &+= 1
             }
         }
+        self.peerStatusObserver = notificationCenter.addObserver(
+            forName: .peerStatusUpdated,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.trustRevision &+= 1
+            }
+        }
     }
 
     deinit {
         if let blockedUsersObserver {
             notificationCenter.removeObserver(blockedUsersObserver)
+        }
+        if let peerStatusObserver {
+            notificationCenter.removeObserver(peerStatusObserver)
         }
     }
 
@@ -98,11 +114,13 @@ final class LocalWebOfTrustService {
             self.nostrPeerRouteStore = nostrPeerRouteStore
         }
         blockedNostrPubkeysRevision &+= 1
+        trustRevision &+= 1
     }
 
     func resetForPanic() {
         fingerprintByNoiseKey.removeAll(keepingCapacity: false)
         blockedNostrPubkeysRevision &+= 1
+        trustRevision &+= 1
     }
 
     private func resolveNoiseKey(forNostrPubkey nostrPubkeyHex: String) -> Data? {
@@ -126,6 +144,7 @@ final class LocalWebOfTrustService {
     }
 
     func trust(forNostrPubkey nostrPubkeyHex: String) -> FeedAuthorTrust {
+        _ = trustRevision
         guard let noiseKey = resolveNoiseKey(forNostrPubkey: nostrPubkeyHex.lowercased()) else {
             return .none
         }

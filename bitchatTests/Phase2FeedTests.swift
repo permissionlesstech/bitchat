@@ -14,6 +14,7 @@
 
 import Combine
 import Foundation
+import Observation
 import SwiftUI
 import Testing
 @testable import bitchat
@@ -490,6 +491,67 @@ struct Phase2StoresAndHomeFeedTests {
         #expect(feed.items.isEmpty)
         #expect(releasedCount >= 1)
         #expect(!unsubscribedIDs.isEmpty)
+    }
+
+    /// With no rows on screen, the filter is the only code that can see the
+    /// rebuild, so it must report the change itself.
+    @Test
+    func homeFeedManager_emptyVouchedFilterRefreshesWhenAReactionArrives() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let author = try NostrIdentity.generate()
+        var placeHandler: ((NostrEvent) -> Void)?
+
+        let feed = HomeFeedManager(dependencies: HomeFeedDependencies(
+            acquirePlaceManager: { gh in
+                LocationNotesManager(geohash: gh, dependencies: LocationNotesDependencies(
+                    relayLookup: { _, _ in ["wss://geo.relay"] },
+                    subscribe: { _, _, _, onEvent, _ in placeHandler = onEvent },
+                    unsubscribe: { _ in },
+                    sendEvent: { _, _ in },
+                    deriveIdentity: { _ in try NostrIdentity.generate() },
+                    now: { now }
+                ))
+            },
+            releasePlaceManager: { $0?.cancel() },
+            subscribeDefaultRelays: { _, _, _, _ in },
+            unsubscribe: { _ in },
+            sendDefaultRelays: { _ in },
+            publicIdentity: { nil },
+            ensureProfiles: { _ in },
+            now: { now }
+        ))
+        feed.activate(bookmarks: ["9q8yy"], followedPubkeys: [])
+        defer { feed.resetForPanic() }
+
+        let note = try NostrProtocol.createGeohashTextNote(
+            content: "hello",
+            geohash: "9q8yy",
+            senderIdentity: author,
+            nickname: "bob",
+            createdAt: now.addingTimeInterval(-60)
+        )
+        placeHandler?(note)
+        #expect(await TestHelpers.waitUntil { feed.items.count == 1 })
+        await TestHelpers.waitForMainQueueTurn()
+
+        let refreshes = ObservationCounter()
+        withObservationTracking {
+            #expect(feed.filteredItems(scope: .all, sort: .latest, filter: .vouched).isEmpty)
+        } onChange: {
+            refreshes.increment()
+        }
+
+        let reaction = try NostrProtocol.createGeohashReactionEvent(
+            emoji: "👍",
+            targetEventID: note.id,
+            targetAuthorPubkey: author.publicKeyHex,
+            geohash: "9q8yy",
+            senderIdentity: try NostrIdentity.generate(),
+            createdAt: now
+        )
+        placeHandler?(reaction)
+
+        #expect(await TestHelpers.waitUntil { refreshes.value == 1 })
     }
 
     @Test
