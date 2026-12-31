@@ -22,6 +22,9 @@ protocol VoiceCaptureSession: AnyObject {
     var isLive: Bool { get }
     /// Optional live normalized input level (`0...1`) callback for voice rings.
     var onAudioLevel: (@Sendable (Float) -> Void)? { get set }
+    /// Invoked on the main actor when an external audio-session interruption
+    /// stops hardware capture underneath an active hold.
+    var onInterrupted: (@MainActor () -> Void)? { get set }
     func requestPermission() async -> Bool
     func start() async throws
     /// Stops capture and returns the finalized voice-note file, or nil when
@@ -37,6 +40,11 @@ extension VoiceCaptureSession {
         get { nil }
         set { _ = newValue }
     }
+
+    var onInterrupted: (@MainActor () -> Void)? {
+        get { nil }
+        set { _ = newValue }
+    }
 }
 
 /// The classic record-then-send backend, wrapping the shared `VoiceRecorder`.
@@ -46,6 +54,7 @@ final class VoiceNoteCaptureSession: VoiceCaptureSession {
     private let owner = VoiceRecorder.RecordingOwner()
 
     var isLive: Bool { false }
+    var onInterrupted: (@MainActor () -> Void)?
 
     init(recorder: VoiceRecorder = .shared) {
         self.recorder = recorder
@@ -56,7 +65,11 @@ final class VoiceNoteCaptureSession: VoiceCaptureSession {
     }
 
     func start() async throws {
-        try await recorder.startRecording(owner: owner)
+        try await recorder.startRecording(owner: owner) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.onInterrupted?()
+            }
+        }
     }
 
     func finish() async -> URL? {
@@ -78,9 +91,17 @@ final class VoiceNoteCaptureSession: VoiceCaptureSession {
 @MainActor
 protocol PTTCapturing: AnyObject {
     var onFrames: (([Data]) -> Void)? { get set }
+    var onInterrupted: (@MainActor () -> Void)? { get set }
     func start(outputURL: URL) async throws
     func stop() -> (url: URL?, encodedFrames: Int)
     func cancel()
+}
+
+extension PTTCapturing {
+    var onInterrupted: (@MainActor () -> Void)? {
+        get { nil }
+        set { _ = newValue }
+    }
 }
 
 extension PTTCaptureEngine: PTTCapturing {}
@@ -116,6 +137,10 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
     var onAudioLevel: (@Sendable (Float) -> Void)? {
         get { (capture as? PTTCaptureEngine)?.onAudioLevel }
         set { (capture as? PTTCaptureEngine)?.onAudioLevel = newValue }
+    }
+    var onInterrupted: (@MainActor () -> Void)? {
+        get { capture.onInterrupted }
+        set { capture.onInterrupted = newValue }
     }
 
     /// - Parameter sendPacket: delivers one encoded `VoiceBurstPacket` to the
