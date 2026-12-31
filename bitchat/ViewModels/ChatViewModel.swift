@@ -221,7 +221,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     /// seed rebuilds on every row lookup.
     @ObservationIgnored private(set) var meshPeerMembershipRevision: UInt64 = 0
     /// Monotonic counter incremented when either peer-ID membership OR any
-    /// peer's display nickname changes, so sender-name lookup indexes stay fresh.
+    /// peer's display nickname or connection changes, so name indexes stay fresh.
     @ObservationIgnored private(set) var meshPeerDisplayNameRevision: UInt64 = 0
     /// Monotonic counter incremented on every `allPeers` write so observers
     /// still refresh when peer metadata (nickname, connectivity, favorite,
@@ -235,7 +235,9 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             if membershipChanged {
                 meshPeerMembershipRevision &+= 1
                 meshPeerDisplayNameRevision &+= 1
-            } else if zip(oldValue, allPeers).contains(where: { $0.nickname != $1.nickname }) {
+            } else if zip(oldValue, allPeers).contains(where: {
+                $0.nickname != $1.nickname || $0.isConnected != $1.isConnected
+            }) {
                 meshPeerDisplayNameRevision &+= 1
             }
         }
