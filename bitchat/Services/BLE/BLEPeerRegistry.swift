@@ -13,6 +13,8 @@ struct BLEPeerInfo: Equatable, Sendable {
     var capabilities: PeerCapabilities = []
     /// Rendezvous cell from the peer's announce when it advertises `.bridge`.
     var bridgeGeohash: String?
+    /// The peer's own timestamp on the announce that set the fields above.
+    var announceTimestamp: UInt64?
 }
 
 struct BLEPeerAnnounceUpdate: Equatable {
@@ -20,17 +22,22 @@ struct BLEPeerAnnounceUpdate: Equatable {
     let wasDisconnected: Bool
     let previousNickname: String?
     let didChangeObservableState: Bool
+    /// The peer sent this announce before the one already applied, so only
+    /// presence was updated.
+    let isOutdated: Bool
 
     init(
         isNewPeer: Bool,
         wasDisconnected: Bool,
         previousNickname: String?,
-        didChangeObservableState: Bool = true
+        didChangeObservableState: Bool = true,
+        isOutdated: Bool = false
     ) {
         self.isNewPeer = isNewPeer
         self.wasDisconnected = wasDisconnected
         self.previousNickname = previousNickname
         self.didChangeObservableState = didChangeObservableState
+        self.isOutdated = isOutdated
     }
 }
 
@@ -247,9 +254,14 @@ struct BLEPeerRegistry: Sendable {
     }
 
     /// Replaces the announcement signing key only after the surrounding Noise
-    /// session proved possession of this peer's static key.
+    /// session proved possession of this peer's static key. A different key
+    /// starts a new announce order: the applied timestamp belongs to an
+    /// announce that the old key signed.
     mutating func bindAuthenticatedSigningPublicKey(_ key: Data, for peerID: PeerID) {
         guard var peer = peers[peerID.toShort()] else { return }
+        if peer.signingPublicKey != key {
+            peer.announceTimestamp = nil
+        }
         peer.signingPublicKey = key
         peers[peer.peerID] = peer
     }
@@ -262,6 +274,13 @@ struct BLEPeerRegistry: Sendable {
     /// derived from the (public) noise key, so without pinning an attacker
     /// could replay a victim's noiseKey/peerID with their own signing key and
     /// silently take over the victim's mesh identity and nickname.
+    ///
+    /// Announces can arrive out of order, for example in a sync reply. One that
+    /// the peer sent before the announce already applied updates presence only
+    /// and keeps the newer nickname, capabilities and bridge cell. If a peer's
+    /// clock steps back, its announces look old until it passes the applied
+    /// timestamp. Ingress accepts at most `bleMaxTimestampSkewMs` of future skew,
+    /// so a clock set right catches up within that time.
     mutating func upsertVerifiedAnnounce(
         peerID: PeerID,
         nickname: String,
@@ -270,7 +289,8 @@ struct BLEPeerRegistry: Sendable {
         isConnected: Bool,
         now: Date,
         capabilities: PeerCapabilities? = nil,
-        bridgeGeohash: String? = nil
+        bridgeGeohash: String? = nil,
+        announceTimestamp: UInt64? = nil
     ) -> BLEPeerAnnounceUpdate? {
         let existing = peers[peerID]
 
@@ -280,9 +300,22 @@ struct BLEPeerRegistry: Sendable {
             return nil
         }
 
-        let normalizedNickname = nickname.normalizedNickname
+        var normalizedNickname = nickname.normalizedNickname
         let effectiveSigningKey = signingPublicKey ?? existing?.signingPublicKey
-        let effectiveCapabilities = capabilities ?? []
+        var effectiveCapabilities = capabilities ?? []
+        var bridgeGeohash = bridgeGeohash
+        var effectiveTimestamp = announceTimestamp ?? existing?.announceTimestamp
+        var isOutdated = false
+        if let existing,
+           let announceTimestamp,
+           let appliedTimestamp = existing.announceTimestamp,
+           announceTimestamp < appliedTimestamp {
+            isOutdated = true
+            normalizedNickname = existing.nickname
+            effectiveCapabilities = existing.capabilities
+            bridgeGeohash = existing.bridgeGeohash
+            effectiveTimestamp = appliedTimestamp
+        }
         let didChangeObservableState: Bool
         if let existing {
             didChangeObservableState = existing.nickname != normalizedNickname
@@ -300,7 +333,8 @@ struct BLEPeerRegistry: Sendable {
             isNewPeer: existing == nil,
             wasDisconnected: existing?.isConnected == false,
             previousNickname: existing?.nickname,
-            didChangeObservableState: didChangeObservableState
+            didChangeObservableState: didChangeObservableState,
+            isOutdated: isOutdated
         )
 
         setPeer(
@@ -314,7 +348,8 @@ struct BLEPeerRegistry: Sendable {
                 isVerifiedNickname: true,
                 lastSeen: now,
                 capabilities: effectiveCapabilities,
-                bridgeGeohash: bridgeGeohash
+                bridgeGeohash: bridgeGeohash,
+                announceTimestamp: effectiveTimestamp
             ),
             for: peerID,
             now: now
