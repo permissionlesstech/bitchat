@@ -19,7 +19,9 @@ import Foundation
 /// instead of burning a fresh one per courier.
 ///
 /// Only public key material lives here; it persists to disk so a sender can
-/// prekey-seal for recipients met long ago. Included in the panic wipe.
+/// prekey-seal for recipients met long ago. Stealth and RAM-only modes keep it
+/// in memory only, so a relaunch means static sealing until a bundle arrives
+/// again. Included in the panic wipe.
 final class PrekeyBundleStore: @unchecked Sendable {
     struct StoredBundle: Codable {
         // noiseKey is read in loadFromDisk (dictionary keying), but the
@@ -128,6 +130,8 @@ final class PrekeyBundleStore: @unchecked Sendable {
                 guard let self else { return }
                 let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: self.defaults)
                 if persistenceEnabled {
+                    // Panic wipe runs `resetForPanic` and `wipe()` in one main-actor
+                    // turn. This hop flushes after it, so old bundles never reach disk.
                     DispatchQueue.main.async { [weak self] in
                         self?.queue.async { [weak self] in
                             self?.handlePrivacyModeChangedLocked(persistenceEnabled: true)
@@ -259,11 +263,14 @@ final class PrekeyBundleStore: @unchecked Sendable {
 
     /// The prekey to seal a message with: the message's existing assignment if
     /// any (re-deposits reuse it), else the lowest unused ID, which is then
-    /// marked used. Nil when no fresh bundle is cached or all its prekeys are
-    /// spent — callers fall back to static sealing.
+    /// marked used. Nil when no fresh bundle is cached, all its prekeys are
+    /// spent, or the durable snapshot is still unreadable — callers fall back
+    /// to static sealing.
     func assignPrekey(messageID: String, recipientNoiseKey: Data) -> PrekeyBundle.Prekey? {
         queue.sync {
             resolveDeferredLoadAndFlushIfNeededLocked()
+            // The unread snapshot may mark IDs used that memory shows as unused.
+            guard !diskLoadDeferred else { return nil }
             guard var bundle = bundles[recipientNoiseKey], isFreshLocked(bundle) else { return nil }
 
             if let assigned = bundle.assignments[messageID],

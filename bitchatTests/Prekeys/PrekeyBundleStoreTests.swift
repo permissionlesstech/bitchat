@@ -433,6 +433,29 @@ struct PrekeyBundleStoreTests {
         #expect(h.reload().assignPrekey(messageID: "relaunch", recipientNoiseKey: peer)?.id == 3)
     }
 
+    @MainActor @Test func lockedBootNeverReassignsAPrekeyUsedBeforeTheWake() async throws {
+        let h = PrekeyStoreHarness()
+        defer { h.cleanup() }
+        let peer = h.key(0xD9), signing = h.key(0x73)
+        let bundle = h.bundle(peer, ids: [0, 1, 2])
+        let seeder = h.reload()
+        #expect(seeder.ingest(bundle, signingPublicKey: signing))
+        #expect(seeder.assignPrekey(messageID: "before-wake", recipientNoiseKey: peer)?.id == 0)
+        #expect(await h.waitForFile(exists: true))
+
+        // The re-broadcast bundle is cached, but the file that records ID 0 as
+        // used is unreadable: fall back to static sealing.
+        h.locked.withLock { $0 = true }
+        let store = h.makeStore(lockable: true)
+        #expect(store.ingest(bundle, signingPublicKey: signing))
+        #expect(store.assignPrekey(messageID: "while-locked", recipientNoiseKey: peer) == nil)
+
+        // The next call after the unlock reads the file, also without a notification.
+        h.locked.withLock { $0 = false }
+        #expect(store.assignPrekey(messageID: "after-unlock", recipientNoiseKey: peer)?.id == 1)
+        #expect(store.assignPrekey(messageID: "before-wake", recipientNoiseKey: peer)?.id == 0)
+    }
+
     @MainActor @Test func lockedBootEvictionsStayPurgedAndReingestPreservesUsedIDs() async throws {
         let h = PrekeyStoreHarness()
         defer { h.cleanup() }
