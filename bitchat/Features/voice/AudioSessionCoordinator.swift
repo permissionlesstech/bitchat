@@ -262,6 +262,9 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Calling `setActive(true)` in the background fails with `'!pri'` (561015905),
     /// and calling `setActive(false)` conflicts with PushToTalk's session lifecycle.
     private var externallyManaged = false
+    /// True after `prepareForExternalActivation` until PushToTalk activates or
+    /// cancels. Playback release in that window must not call `setActive(false)`.
+    private var pendingExternalActivation = false
     #endif
     /// Written once in init, read in deinit — never touched concurrently.
     private var observers: [NSObjectProtocol] = []
@@ -359,9 +362,19 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Returns callback tickets for pre-existing live holders whose engines
     /// must restart because this acquire escalated the category.
     private func activateOnQueue(_ use: Use, registering token: Token) throws -> [Token.CallbackTicket] {
-        let target: Category = (use == .capture || currentCategory == .playAndRecord) ? .playAndRecord : .playback
+        // A live holder, an active Push to Talk session, or a Talk request
+        // that has not activated yet may keep the capture category. Join-time
+        // prewarm leaves the pending latch unset, so later playback can still
+        // drop back to `.playback` when no transmission followed.
+        let captureInUse: Bool
+        #if os(iOS)
+        captureInUse = !holders.isEmpty || externallyManaged || pendingExternalActivation
+        #else
+        captureInUse = !holders.isEmpty
+        #endif
+        let keepsCapture = captureInUse && currentCategory == .playAndRecord
+        let target: Category = (use == .capture || keepsCapture) ? .playAndRecord : .playback
         let categoryChanged = target != currentCategory
-        let previousCategory = currentCategory
         if categoryChanged {
             try session.setCategory(target)
             currentCategory = target
@@ -372,11 +385,10 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             } catch {
                 // Activation failed (e.g. a phone call owns the hardware):
                 // with no holder registered, an escalated category recorded
-                // here would stick and pin later playback-only acquires to
-                // .playAndRecord. Existing holders keep the category the
-                // hardware really has.
+                // here would stick. Forget it, so the next acquire sets its own.
+                // Existing holders keep the category the hardware really has.
                 if categoryChanged, holders.isEmpty {
-                    currentCategory = previousCategory
+                    currentCategory = nil
                 }
                 throw error
             }
@@ -394,8 +406,10 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         guard holders.removeValue(forKey: id) != nil else { return }
         guard holders.isEmpty else { return }
         #if os(iOS)
-        if externallyManaged {
+        if externallyManaged || pendingExternalActivation {
             // iOS PushToTalk owns deactivation and will call didDeactivateAudioSession.
+            // `prepareForExternalActivation` runs before `didActivate`, so a
+            // playback holder that stops in that window must not deactivate.
             return
         }
         #endif
@@ -438,6 +452,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
             #if os(iOS)
             self.externallyManaged = false
+            self.pendingExternalActivation = false
             #endif
             self.sessionActive = false
             return self.holders.values.compactMap { $0.token?.record(.interrupted) }
@@ -451,7 +466,9 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// block on `queue.sync` behind in-flight CoreAudio work.
     func schedulePrepareForExternalActivation(_ use: Use) {
         queue.async { [weak self] in
-            self?.prepareForExternalActivationLocked(use)
+            // Join-time prewarm only sets the category. The pending latch is
+            // reserved for an actual Talk request.
+            _ = self?.prepareForExternalActivationLocked(use, marksPendingTransmission: false)
         }
     }
 
@@ -460,13 +477,22 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// Uses exclusive `.playAndRecord` (without `.mixWithOthers`) so iOS
     /// PushToTalk grants background transmission audio priority.
     func prepareForExternalActivation(_ use: Use) {
-        queue.sync {
-            prepareForExternalActivationLocked(use)
+        // A voice note may be playing when Talk is pressed. The transmission
+        // needs the exclusive category, so its player restarts against it.
+        let tickets = queue.sync {
+            prepareForExternalActivationLocked(use, overridingPlayback: true)
         }
+        guard !tickets.isEmpty else { return }
+        Task { @MainActor in await self.deliver(tickets) }
     }
 
-    private func prepareForExternalActivationLocked(_ use: Use) {
-        guard self.holders.isEmpty else { return }
+    private func prepareForExternalActivationLocked(
+        _ use: Use,
+        overridingPlayback: Bool = false,
+        marksPendingTransmission: Bool = true
+    ) -> [Token.CallbackTicket] {
+        let replacesPlayback = overridingPlayback && use == .capture && currentCategory == .playback
+        guard self.holders.isEmpty || replacesPlayback else { return [] }
         let target: Category = (use == .capture || self.currentCategory == .playAndRecord) ? .playAndRecord : .playback
         do {
             if target == .playAndRecord {
@@ -477,7 +503,14 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             self.currentCategory = target
         } catch {
             SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
+            return []
         }
+        if marksPendingTransmission {
+            self.pendingExternalActivation = true
+        }
+        return replacesPlayback
+            ? holders.values.compactMap { $0.token?.record(.categoryEscalated) }
+            : []
     }
 
     /// Records that iOS `PushToTalk` has activated `AVAudioSession` on our
@@ -485,6 +518,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// skips `setActive(false)` until `handleExternalDeactivation()` runs.
     func handleExternalActivation() {
         queue.sync {
+            self.pendingExternalActivation = false
             self.externallyManaged = true
             self.sessionActive = true
             if self.holders.isEmpty, self.currentCategory != .playAndRecord {
@@ -502,12 +536,51 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     /// external ownership and interrupts any remaining holders.
     func handleExternalDeactivation() async {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            self.pendingExternalActivation = false
             self.externallyManaged = false
             self.sessionActive = false
             self.currentCategory = nil
             return self.holders.values.compactMap { $0.token?.record(.interrupted) }
         }
         await deliver(tickets)
+    }
+
+    /// PushToTalk never activated after `prepareForExternalActivation`. Drop
+    /// the pending latch and deactivate if nothing else holds the session.
+    func cancelPendingExternalActivation() async {
+        await onQueue {
+            self.cancelPendingExternalActivationLocked()
+        }
+    }
+
+    /// Same cancel, run before return so a leave cannot race a replacement
+    /// channel's later Talk request.
+    func cancelPendingExternalActivationNow() {
+        queue.sync {
+            self.cancelPendingExternalActivationLocked()
+        }
+    }
+
+    /// Queues the cancel without waiting on CoreAudio. A later
+    /// `prepareForExternalActivation` still runs after this cancel because both
+    /// use the same session queue.
+    func scheduleCancelPendingExternalActivation() {
+        queue.async { [weak self] in
+            self?.cancelPendingExternalActivationLocked()
+        }
+    }
+
+    private func cancelPendingExternalActivationLocked() {
+        guard self.pendingExternalActivation, !self.externallyManaged else { return }
+        self.pendingExternalActivation = false
+        guard self.holders.isEmpty, self.sessionActive else { return }
+        self.currentCategory = nil
+        self.sessionActive = false
+        do {
+            try self.session.setActive(false, notifyOthersOnDeactivation: true)
+        } catch {
+            SecureLogger.error("AudioSession: deactivation failed: \(error)", category: .voice)
+        }
     }
     #endif
 
@@ -529,6 +602,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         let tickets = await onQueue { () -> [Token.CallbackTicket] in
             #if os(iOS)
             self.externallyManaged = false
+            self.pendingExternalActivation = false
             #endif
             self.sessionActive = false
             self.currentCategory = nil

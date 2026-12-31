@@ -509,6 +509,77 @@ struct AudioSessionCoordinatorTests {
     }
 
     #if os(iOS)
+    @Test func preparedCaptureCategoryDoesNotPinLaterPlayback() async throws {
+        let session = MockAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+
+        coordinator.schedulePrepareForExternalActivation(.capture)
+        await coordinator.drain()
+        let playback = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback])
+        coordinator.release(playback)
+        await coordinator.drain()
+
+        // Talk has started but Push to Talk has not activated yet. Playback
+        // must not drop the exclusive category in that window.
+        coordinator.prepareForExternalActivation(.capture)
+        let pendingTalk = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback, .playAndRecord])
+        coordinator.release(pendingTalk)
+        await coordinator.drain()
+
+        // An active Push to Talk session keeps the capture category.
+        coordinator.prepareForExternalActivation(.capture)
+        coordinator.handleExternalActivation()
+        let duringTalk = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls.last == .playAndRecord)
+        coordinator.release(duringTalk)
+        await coordinator.drain()
+    }
+
+    @Test func transmissionTakesTheCategoryBackFromAPlayingVoiceNote() async throws {
+        let session = MockAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        // Join-time prewarm sets the capture category without the pending Talk
+        // latch, so the voice note can still drop to playback before Talk.
+        coordinator.schedulePrepareForExternalActivation(.capture)
+        await coordinator.drain()
+        var escalations = 0
+        let playback = try await coordinator.acquire(.playback, onInterrupted: {}, onCategoryEscalated: { escalations += 1 })
+
+        // Talk is pressed while the voice note plays.
+        coordinator.prepareForExternalActivation(.capture)
+        #expect(session.categoryCalls == [.playAndRecord, .playback, .playAndRecord])
+        let restarted = await TestHelpers.waitUntil({ escalations == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(restarted)
+
+        coordinator.handleExternalActivation()
+        let capture = try await coordinator.acquire(.capture) {}
+        #expect(session.categoryCalls.count == 3)
+        coordinator.release(capture)
+        coordinator.release(playback)
+        await coordinator.drain()
+    }
+
+    @Test func cancelingPendingTalkLetsLaterPlaybackDropTheCaptureCategory() async throws {
+        let session = MockAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+
+        coordinator.prepareForExternalActivation(.capture)
+        let playback = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord])
+
+        coordinator.cancelPendingExternalActivationNow()
+        coordinator.release(playback)
+        await coordinator.drain()
+        #expect(session.activationCalls == [true, false])
+
+        let later = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback])
+        coordinator.release(later)
+        await coordinator.drain()
+    }
+
     @Test func externalActivationSkipsSetActiveOnAcquireAndRelease() async throws {
         let session = MockAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
