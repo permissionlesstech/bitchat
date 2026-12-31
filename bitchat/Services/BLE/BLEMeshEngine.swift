@@ -137,7 +137,14 @@ final class BLEMeshEngine: @unchecked Sendable {
         get { serviceRefsLock.withLock { _onNostrCarrierPacket } }
         set { setServiceRef(\._onNostrCarrierPacket, to: newValue) }
     }
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    var onOutboundMeshPacketForBridge: (
+        @MainActor @Sendable (
+            _ packet: BitchatPacket,
+            _ allowEviction: Bool,
+            _ isWithdrawn: (@MainActor @Sendable () -> Bool)?,
+            _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+        ) -> LoRaBridgeEnqueueResult
+    )?
     private var _onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)?
     var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? {
         get { serviceRefsLock.withLock { _onVerifiedPeerAnnounce } }

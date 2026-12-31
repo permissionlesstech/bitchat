@@ -322,6 +322,29 @@ extension BLEService {
         )
     }
 
+    @MainActor
+    @discardableResult
+    func bridgeCourierMessageOverExternalRadio(
+        _ content: String,
+        messageID: String,
+        recipientNoiseKey: Data,
+        isWithdrawn: @escaping @MainActor @Sendable () -> Bool,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Bool {
+        engine.bridgeCourierMessageOverExternalRadio(
+            content,
+            messageID: messageID,
+            recipientNoiseKey: recipientNoiseKey,
+            isWithdrawn: isWithdrawn,
+            onCompletion: onCompletion
+        )
+    }
+
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio() {
+        engine.flushCarriedCourierEnvelopesToExternalRadio()
+    }
+
     // MARK: MeshGroupMessaging
 
     func sendGroupInvite(_ statePayload: Data, to peerID: PeerID) {
@@ -502,7 +525,14 @@ extension BLEService {
         engine.injectExternalMeshPacket(packet)
     }
 
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? {
+    var onOutboundMeshPacketForBridge: (
+        @MainActor @Sendable (
+            _ packet: BitchatPacket,
+            _ allowEviction: Bool,
+            _ isWithdrawn: (@MainActor @Sendable () -> Bool)?,
+            _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+        ) -> LoRaBridgeEnqueueResult
+    )? {
         get { engine.onOutboundMeshPacketForBridge }
         set { engine.onOutboundMeshPacketForBridge = newValue }
     }

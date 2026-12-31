@@ -70,6 +70,9 @@ final class MessageRouter {
     func retryBridgeCourierDeposits() {
         let hasCourierTransports = routes.transports.contains { $0 is MeshCourierTransporting }
         guard bridgeCourierDeposit != nil || hasCourierTransports else { return }
+        for transport in routes.transports {
+            (transport as? MeshCourierTransporting)?.flushCarriedCourierEnvelopesToExternalRadio()
+        }
         let currentDate = now()
         var depositedAny = false
         for (peerID, queue) in outbox.snapshot {
@@ -310,32 +313,71 @@ final class MessageRouter {
     /// wins if the peer reappears first (receivers dedup by message ID).
     @discardableResult
     private func attemptCourierDeposit(messageID: String, for peerID: PeerID, persist: Bool = true) -> Bool {
-        guard let recipientKey = courierDirectory.noiseKey(peerID),
+        // Only a DM with an open relay answer can still be here after a block.
+        guard isRecipientBlocked?(peerID) != true,
+              let recipientKey = courierDirectory.noiseKey(peerID),
               let entry = outbox.message(messageID, for: peerID),
               PrivateMessagePacket.contentFitsOnWire(entry.content) else { return false }
         // The bridge drop needs no connected courier — only the recipient
         // key — so it runs before the courier-slot bookkeeping.
         requestBridgeCourierDeposit(entry, for: peerID, recipientKey: recipientKey)
         let remainingSlots = Self.maxCouriersPerMessage - entry.depositedCourierKeys.count
-        guard remainingSlots > 0 else { return false }
-
-        for transport in routes.transports {
-            guard let courierTransport = transport as? MeshCourierTransporting else { continue }
-            let couriers = courierDirectory.eligibleCouriers(
-                on: transport,
-                recipientKey: recipientKey,
-                excluding: entry.depositedCourierKeys,
-                limit: remainingSlots
-            )
-            guard !couriers.isEmpty else { continue }
-            if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
-                SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
-                recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey), persist: persist)
-                onMessageCarried?(messageID, peerID)
-                return true
+        var depositedToCourier = false
+        if remainingSlots > 0 {
+            for transport in routes.transports {
+                guard let courierTransport = transport as? MeshCourierTransporting else { continue }
+                let couriers = courierDirectory.eligibleCouriers(
+                    on: transport,
+                    recipientKey: recipientKey,
+                    excluding: entry.depositedCourierKeys,
+                    limit: remainingSlots
+                )
+                guard !couriers.isEmpty else { continue }
+                if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
+                    SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
+                    recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey), persist: persist)
+                    onMessageCarried?(messageID, peerID)
+                    depositedToCourier = true
+                    break
+                }
             }
         }
-        return false
+
+        let attemptKey = PeerMessageKey(peerID: peerID, messageID: messageID)
+        if let token = attempts[attemptKey, default: .init()].beginExternalRadioBridge() {
+            var acceptedByRadio = false
+            for transport in routes.transports {
+                guard let courierTransport = transport as? MeshCourierTransporting else { continue }
+                if courierTransport.bridgeCourierMessageOverExternalRadio(
+                    entry.content,
+                    messageID: messageID,
+                    recipientNoiseKey: recipientKey,
+                    // A delivery, a clear or a block ends the attempt.
+                    isWithdrawn: { [weak self] in
+                        self?.attempts[attemptKey]?.isWaitingForExternalRadio(token) != true
+                    },
+                    onCompletion: { [weak self] transmitted in
+                        guard let self,
+                              self.attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: transmitted) == true else {
+                            return
+                        }
+                        guard transmitted,
+                              let current = self.outbox.message(messageID, for: peerID),
+                              current.depositedCourierKeys.isEmpty else {
+                            return
+                        }
+                        self.onMessageCarried?(messageID, peerID)
+                    }
+                ) {
+                    acceptedByRadio = true
+                    break
+                }
+            }
+            if !acceptedByRadio {
+                _ = attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: false)
+            }
+        }
+        return depositedToCourier
     }
 
     /// A courier candidate just connected: hand them any queued mail they are
@@ -610,6 +652,7 @@ final class MessageRouter {
         for (peerID, queue) in outbox.snapshot where isRecipientBlocked(peerID) {
             let dropped = queue.filter { message in
                 let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                attempts[key]?.cancelExternalRadioBridge()
                 return cancelQueuedBridgeCopy(key) && attempts[key]?.isPublishing != true
             }
             markDelivered(dropped.map(\.messageID), for: [peerID])

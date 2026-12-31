@@ -10,11 +10,18 @@ struct PrivateDeliveryAttempt {
         case unconfirmed
     }
 
+    private enum ExternalRadioState: Equatable {
+        case idle
+        case queued(UUID)
+        case transmitted
+    }
+
     private var relay: RelayState = .idle
     private var bridgeToken: UUID?
     /// Set while a bridge deposit is open. Kept here because the recipient's
     /// key can no longer be looked up after a block.
     private(set) var bridgeRecipientKey: Data?
+    private var externalRadio: ExternalRadioState = .idle
 
     /// Only a router-owned secure transmission needs another attempt after
     /// authentication. BLE drains its own pre-handshake queue.
@@ -59,6 +66,28 @@ struct PrivateDeliveryAttempt {
     mutating func cancelBridgeDeposit() {
         bridgeToken = nil
         bridgeRecipientKey = nil
+    }
+
+    mutating func beginExternalRadioBridge() -> UUID? {
+        guard externalRadio == .idle else { return nil }
+        let token = UUID()
+        externalRadio = .queued(token)
+        return token
+    }
+
+    func isWaitingForExternalRadio(_ token: UUID) -> Bool {
+        externalRadio == .queued(token)
+    }
+
+    mutating func finishExternalRadioBridge(_ token: UUID, transmitted: Bool) -> Bool {
+        guard isWaitingForExternalRadio(token) else { return false }
+        externalRadio = transmitted ? .transmitted : .idle
+        return true
+    }
+
+    mutating func cancelExternalRadioBridge() {
+        guard case .queued = externalRadio else { return }
+        externalRadio = .idle
     }
 
     mutating func cancelFailover() {
