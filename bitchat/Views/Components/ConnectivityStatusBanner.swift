@@ -8,7 +8,6 @@
 
 import CoreBluetooth
 import SwiftUI
-import Tor
 
 /// Transient Tor bootstrap or recovery state surfaced as a subtle,
 /// self-dismissing banner on internet-dependent screens rather than
@@ -100,7 +99,7 @@ struct ConnectivityStatusBanner: View {
     /// horizontal padding (for example inside `PlacesTabView`'s padded scroll stack).
     var isInset: Bool = false
     var onRetryTor: (() -> Void)? = nil
-    @Environment(\.appViewServices) private var viewServices
+    @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
@@ -164,45 +163,42 @@ struct ConnectivityStatusBanner: View {
         }
     }
 
-    /// Bluetooth problems deep-link to where the fix actually lives —
-    /// powered-off goes to the radio controls, denied to the privacy
-    /// permission pane. A Tor stall lets the user retry bootstrap in place.
-    private var bannerAction: ConnectivityBannerAction {
-        ConnectivityBannerAction.resolve(for: issue)
-    }
-
     var body: some View {
+        let action = ConnectivityBannerAction.resolve(for: issue)
         Group {
-            switch bannerAction {
+            switch action {
             case .openSettings(let destination):
                 Button(action: { destination.open() }) {
-                    label
+                    tappableLabel(showsRetry: false)
                 }
                 .buttonStyle(.plain)
             case .retryTor:
-                Button(action: {
-                    if let onRetryTor {
-                        onRetryTor()
-                    } else {
-                        viewServices.torManager.retryBootstrap()
-                    }
-                }) {
-                    label
+                Button(action: { (onRetryTor ?? { appChromeModel?.retryTor() })() }) {
+                    tappableLabel(showsRetry: true)
                 }
                 .buttonStyle(.plain)
             case .none:
-                label
+                label(showsRetry: false)
             }
         }
     }
 
-    @ViewBuilder
-    private var label: some View {
+    /// Label of a tappable banner. The whole row takes the tap, margins
+    /// included, and it is at least 44 pt high on iOS.
+    private func tappableLabel(showsRetry: Bool) -> some View {
+        label(showsRetry: showsRetry)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .contentShape(Rectangle())
+    }
+
+    private func label(showsRetry: Bool) -> some View {
         Group {
             if issue.isTransient {
                 transientPill
             } else {
-                alertBanner
+                alertBanner(showsRetry: showsRetry)
             }
         }
         .padding(.horizontal, isInset ? 0 : 14)
@@ -229,21 +225,23 @@ struct ConnectivityStatusBanner: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var alertBanner: some View {
+    private func alertBanner(showsRetry: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
         return HStack(alignment: .center, spacing: 8) {
             if let iconName {
                 Image(systemName: iconName)
                     .bitchatFont(size: 13, weight: .semibold)
+                    .accessibilityHidden(true)
             }
             Text(message)
                 .bitchatFont(size: 12, weight: .medium)
                 .fixedSize(horizontal: false, vertical: true)
-            if bannerAction == .retryTor {
+            if showsRetry {
                 Spacer(minLength: 6)
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
                         .bitchatFont(size: 10, weight: .semibold)
+                        .accessibilityHidden(true)
                     Text(
                         String(
                             localized: "location_notes.action.retry",

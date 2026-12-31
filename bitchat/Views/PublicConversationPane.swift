@@ -174,7 +174,7 @@ struct PublicConversationPane: View {
                 ConnectivityStatusBanner(issue: .panicWipeBlocked)
             }
             if let issue {
-                ConnectivityStatusBanner(issue: issue)
+                ConnectivityStatusBanner(issue: issue, onRetryTor: appChromeModel.retryTor)
                     .transition(.opacity)
             }
         }

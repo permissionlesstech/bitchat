@@ -97,6 +97,7 @@ struct AppRuntimeDependencies {
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var torRetryBootstrap: () -> Void = { TorManager.shared.retryBootstrap() }
     var notificationCenter: NotificationCenter = .default
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
@@ -221,6 +222,7 @@ struct AppRuntimeDependencies {
             setTorAppForeground: { _ in },
             torGoDormantOnBackground: {},
             torEnsureRunningOnForeground: {},
+            torRetryBootstrap: {},
             torAwaitReady: { _ in false },
             isApplicationBackgrounded: { false },
             isPushWakeupEnabled: { false }
