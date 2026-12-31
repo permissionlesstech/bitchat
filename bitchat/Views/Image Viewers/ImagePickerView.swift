@@ -80,24 +80,25 @@ struct PhotoLibraryPickerView: View {
     @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
     @ThemedPalette private var palette
     @State private var loader = PickedPhotoLoader()
-    /// The system picker takes one pick, so another try needs a new picker.
-    @State private var attempt = 0
 
     var body: some View {
-        SystemPhotoPicker(onPick: load)
-            .id(attempt)
-            .ignoresSafeArea()
-            .accessibilityHidden(loader.phase != .picking)
-            .overlay {
-                if loader.phase != .picking {
-                    status
-                        // A photo that is on the device loads before this shows.
-                        .transition(.opacity.animation(.easeIn(duration: 0.2).delay(0.3)))
-                }
+        ZStack {
+            if loader.phase == .picking {
+                SystemPhotoPicker(onPick: load)
+                    .ignoresSafeArea()
+                    .transition(Self.fade)
+            } else {
+                status
+                    .transition(Self.fade)
             }
-            .interactiveDismissDisabled(loader.phase == .loading)
-            .onDisappear { loader.cancel() }
+        }
+        .interactiveDismissDisabled(loader.phase == .loading)
+        .onDisappear { loader.cancel() }
     }
+
+    /// Starts late, so that a photo that is on the device loads without a
+    /// flash of the status.
+    private static let fade = AnyTransition.opacity.animation(.easeIn(duration: 0.2).delay(0.3))
 
     private var status: some View {
         VStack(spacing: 20) {
@@ -113,8 +114,7 @@ struct PhotoLibraryPickerView: View {
                 .foregroundColor(palette.alertRed)
 
                 Button(String(localized: "content.accessibility.choose_photo")) {
-                    loader.cancel()
-                    attempt += 1
+                    loader.pickAgain()
                 }
                 .bitchatFont(size: 15, weight: .semibold)
                 .foregroundColor(palette.accent)
@@ -127,8 +127,12 @@ struct PhotoLibraryPickerView: View {
             .foregroundColor(palette.secondary)
         }
         .buttonStyle(.plain)
+        .padding(28)
+        .frame(minWidth: 240)
+        .background(palette.background, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        // The system gives the photo picker the whole window, and the picker
+        // draws its own card in it. So the status needs a card too.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ThemedRootBackground())
     }
 
     private func load(_ provider: NSItemProvider?) {
@@ -183,10 +187,16 @@ final class PickedPhotoLoader {
         }
     }
 
+    /// Stops the load. The phase stays, so that the picker does not come back
+    /// while the sheet closes.
     func cancel() {
         generation &+= 1
         progress?.cancel()
         progress = nil
+    }
+
+    func pickAgain() {
+        cancel()
         phase = .picking
     }
 }

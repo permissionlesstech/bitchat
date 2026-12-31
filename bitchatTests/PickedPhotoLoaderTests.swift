@@ -117,13 +117,13 @@ struct PickedPhotoLoaderTests {
         #expect(await waitUntil { photo.isRequested })
 
         loader.cancel()
-        #expect(loader.phase == .picking)
         #expect(await waitUntil { photo.progress.isCancelled })
 
         photo.finish(try png(width: 3))
         await settle()
         #expect(!didLoad)
-        #expect(loader.phase == .picking)
+        // The picker must not come back while its sheet closes.
+        #expect(loader.phase == .loading)
     }
 
     @Test("The last pick wins over an older one that loads late")
@@ -157,7 +157,7 @@ struct PickedPhotoLoaderTests {
         failing.finish(nil, error: CocoaError(.fileReadNoSuchFile))
         #expect(await waitUntil { loader.phase == .failed })
 
-        loader.cancel()
+        loader.pickAgain()
         #expect(loader.phase == .picking)
 
         let photo = SlowPhoto()
