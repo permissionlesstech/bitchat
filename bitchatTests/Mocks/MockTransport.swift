@@ -77,6 +77,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     var peerNicknames: [PeerID: String] = [:]
     var peerFingerprints: [PeerID: String] = [:]
     var peerNoiseStates: [PeerID: LazyHandshakeState] = [:]
+    var capabilitiesByPeerID: [PeerID: PeerCapabilities] = [:]
     var privateMediaPolicies: [PeerID: PrivateMediaSendPolicy] = [:]
     var privateMediaReceiptSessionGenerations: [PeerID: UUID] = [:]
     var persistDeletedPrivateMediaResult = true
@@ -143,6 +144,10 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func getNoiseSessionState(for peerID: PeerID) -> LazyHandshakeState {
         peerNoiseStates[peerID] ?? .none
+    }
+
+    func peerCapabilities(_ peerID: PeerID) -> PeerCapabilities {
+        capabilitiesByPeerID[peerID] ?? []
     }
 
     func triggerHandshake(with peerID: PeerID) {

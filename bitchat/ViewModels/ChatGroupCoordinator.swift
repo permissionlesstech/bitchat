@@ -360,6 +360,18 @@ final class ChatGroupCoordinator {
                 displayName
             ))
         }
+        // An app without private groups drops the invite, so the person would
+        // stay a member who cannot read. A connected person has announced
+        // their features, so an empty set is an older app. For someone who is
+        // reachable only over Nostr, it can also mean "unknown": invite them.
+        let capabilities = context.peerCapabilities(for: peerID)
+        guard capabilities.contains(.groups) || (capabilities.isEmpty && meshPeerID == nil) else {
+            return .error(message: String(
+                format: String(localized: "system.group.peer_unsupported", comment: "Error when the invitee's app has no private groups; placeholder is the nickname"),
+                locale: .current,
+                displayName
+            ))
+        }
         guard group.members.count < BitchatGroup.maxMembers else {
             return .error(message: String(
                 format: String(localized: "system.group.full", comment: "Error when the group is at the member cap; placeholder is the cap"),
