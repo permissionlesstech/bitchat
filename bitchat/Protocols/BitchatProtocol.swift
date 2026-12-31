@@ -38,9 +38,9 @@
 /// 7. **Decoding**: Binary data parsed back to message objects
 ///
 /// ## Security Considerations
-/// - Noise frames are padded (to 256/512/1024/2048-byte blocks) to obscure
-///   content length; other packet types are not padded, so their payload
-///   length is observable
+/// - Noise frames are padded (to the next 256-byte bucket, up to 2048 bytes)
+///   to obscure content length; other packet types are not padded, so their
+///   payload length is observable
 /// - Randomized relay jitter reduces the traffic-analysis signal; there is no
 ///   cover traffic or per-message timing obfuscation
 /// - Integration with Noise Protocol for E2E encryption
