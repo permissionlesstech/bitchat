@@ -139,13 +139,18 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertFalse(manager.locationLookupFailed)
         XCTAssertFalse(model.locationLookupFailed)
 
+        // The Places tab holds live updates while it shows the error card.
+        model.beginLiveRefresh(owner: "placesTab")
         manager.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
         let failedMirrored = await waitUntil { manager.locationLookupFailed && model.locationLookupFailed }
         XCTAssertTrue(failedMirrored)
 
-        manager.refreshChannels()
+        // Retry must restart them: requestLocation() does nothing while they run.
+        model.beginLiveRefresh(owner: "placesTab")
         let clearedOnRetry = await waitUntil { !manager.locationLookupFailed && !model.locationLookupFailed }
         XCTAssertTrue(clearedOnRetry)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 1)
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 2)
 
         manager.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
         let failedAgain = await waitUntil { manager.locationLookupFailed }
