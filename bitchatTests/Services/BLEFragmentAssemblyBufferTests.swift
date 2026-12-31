@@ -498,6 +498,63 @@ struct BLEFragmentAssemblyBufferTests {
         #expect(stalled.isEmpty)
     }
 
+    @Test
+    func stalledBroadcastResyncIncludesOnlyGossipServedPayloadTypes() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let t0 = Date(timeIntervalSince1970: 100)
+        let gossipServedTypes: [MessageType] = [
+            .announce, .message, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage
+        ]
+        let nonGossipTypes: [UInt8] = [
+            MessageType.leave.rawValue,
+            MessageType.requestSync.rawValue,
+            MessageType.noiseHandshake.rawValue,
+            MessageType.noiseEncrypted.rawValue,
+            MessageType.fragment.rawValue,
+            MessageType.courierEnvelope.rawValue,
+            MessageType.nostrCarrier.rawValue,
+            MessageType.voiceFrame.rawValue,
+            MessageType.ping.rawValue,
+            MessageType.pong.rawValue,
+            MessageType.announceV2.rawValue,
+            0xEE
+        ]
+
+        var expectedIDs: Set<Data> = []
+        for (idx, type) in gossipServedTypes.enumerated() {
+            let id = Data([0x40, 0, 0, 0, 0, 0, 0, UInt8(idx)])
+            expectedIDs.insert(id)
+            let header = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+                fragmentID: id,
+                index: 0,
+                total: 2,
+                originalType: type.rawValue,
+                fragmentData: Data([0x01])
+            )))
+            _ = buffer.append(header, maxInFlightAssemblies: 32, now: t0)
+        }
+
+        for (idx, rawType) in nonGossipTypes.enumerated() {
+            let id = Data([0x80, 0, 0, 0, 0, 0, 0, UInt8(idx)])
+            let header = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+                fragmentID: id,
+                index: 0,
+                total: 2,
+                originalType: rawType,
+                fragmentData: Data([0x01])
+            )))
+            _ = buffer.append(header, maxInFlightAssemblies: 32, now: t0)
+        }
+
+        let stalled = buffer.stalledBroadcastFragmentIDs(
+            stalledAfter: 5,
+            retryAfter: 10,
+            now: t0.addingTimeInterval(10)
+        )
+        #expect(stalled.count == expectedIDs.count)
+        #expect(Set(stalled) == expectedIDs)
+    }
+
     private func makePacket(payload: Data, timestamp: UInt64 = 0x0102030405) -> BitchatPacket {
         BitchatPacket(
             type: MessageType.message.rawValue,

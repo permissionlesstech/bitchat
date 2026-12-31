@@ -15,6 +15,8 @@ struct BLEFragmentHeader: Equatable {
     let isBroadcastFragment: Bool
     let isRSR: Bool
     let rsrResponders: [PeerID]
+    let rsrResponderAuthorized: Bool
+    let prevalidatedRSRResponders: [PeerID: Date]
     let assemblyStartedAt: Date?
 
     var rsrResponder: PeerID? {
@@ -57,6 +59,8 @@ struct BLEFragmentHeader: Equatable {
         isBroadcastFragment: Bool,
         isRSR: Bool = false,
         rsrResponders: [PeerID] = [],
+        rsrResponderAuthorized: Bool = false,
+        prevalidatedRSRResponders: [PeerID: Date] = [:],
         assemblyStartedAt: Date? = nil
     ) {
         self.key = key
@@ -66,11 +70,23 @@ struct BLEFragmentHeader: Equatable {
         self.fragmentData = fragmentData
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = isRSR
-        self.rsrResponders = isRSR ? rsrResponders : []
+        if isRSR {
+            self.rsrResponders = rsrResponders
+            self.rsrResponderAuthorized = !rsrResponders.isEmpty && rsrResponderAuthorized
+            self.prevalidatedRSRResponders = prevalidatedRSRResponders
+        } else {
+            self.rsrResponders = []
+            self.rsrResponderAuthorized = false
+            self.prevalidatedRSRResponders = [:]
+        }
         self.assemblyStartedAt = assemblyStartedAt
     }
 
-    init?(packet: BitchatPacket, rsrResponder: PeerID? = nil) {
+    init?(
+        packet: BitchatPacket,
+        rsrResponder: PeerID? = nil,
+        rsrResponderAuthorized: Bool = false
+    ) {
         // Minimum header: 8 bytes ID + 2 index + 2 total + 1 type.
         guard let key = Self.fragmentKey(for: packet),
               let originalType = Self.originalType(in: packet.payload) else { return nil }
@@ -105,6 +121,8 @@ struct BLEFragmentHeader: Equatable {
         self.isRSR = packet.isRSR
         let boundResponder = packet.isRSR ? rsrResponder : nil
         self.rsrResponders = boundResponder.map { [$0] } ?? []
+        self.rsrResponderAuthorized = boundResponder != nil && rsrResponderAuthorized
+        self.prevalidatedRSRResponders = [:]
         self.assemblyStartedAt = nil
     }
 }
@@ -125,6 +143,7 @@ struct BLEFragmentAssemblyBuffer {
         let data: Data
         var isRSR: Bool
         var rsrResponder: PeerID?
+        var rsrPrevalidatedAt: Date?
     }
 
     private struct Assembly {
@@ -227,14 +246,26 @@ struct BLEFragmentAssemblyBuffer {
                     limit: limit
                 )
             }
+            let canReplaceResponder = header.rsrResponder != nil
+                && existingChunk.rsrResponder != header.rsrResponder
+                && (existingChunk.rsrPrevalidatedAt == nil || header.rsrResponderAuthorized)
+            let canPrevalidateExistingResponder = existingChunk.rsrPrevalidatedAt == nil
+                && header.rsrResponderAuthorized
+                && existingChunk.rsrResponder == header.rsrResponder
             let canUpgradeRSR = header.isRSR && (
                 !existingChunk.isRSR
-                    || (header.rsrResponder != nil && existingChunk.rsrResponder != header.rsrResponder)
+                    || canReplaceResponder
+                    || canPrevalidateExistingResponder
             )
             if canUpgradeRSR, existingChunk.data == header.fragmentData {
                 existingChunk.isRSR = true
                 if let responder = header.rsrResponder {
-                    existingChunk.rsrResponder = responder
+                    if existingChunk.rsrResponder != responder {
+                        existingChunk.rsrResponder = responder
+                        existingChunk.rsrPrevalidatedAt = header.rsrResponderAuthorized ? now : nil
+                    } else if existingChunk.rsrPrevalidatedAt == nil, header.rsrResponderAuthorized {
+                        existingChunk.rsrPrevalidatedAt = now
+                    }
                 }
                 assembly.chunks[header.index] = existingChunk
                 if now > assembly.lastFragmentAt {
@@ -260,7 +291,8 @@ struct BLEFragmentAssemblyBuffer {
         assembly.chunks[header.index] = Chunk(
             data: header.fragmentData,
             isRSR: header.isRSR,
-            rsrResponder: header.rsrResponder
+            rsrResponder: header.rsrResponder,
+            rsrPrevalidatedAt: (header.isRSR && header.rsrResponder != nil && header.rsrResponderAuthorized) ? now : nil
         )
         assembly.totalBytes = projectedSize
 
@@ -287,6 +319,8 @@ struct BLEFragmentAssemblyBuffer {
         var allChunksBoundRSR = true
         var boundRSRResponders: [PeerID] = []
         var seenBoundResponders: Set<PeerID> = []
+        var earliestPrevalidatedByResponder: [PeerID: Date] = [:]
+        var unprevalidatedResponders: Set<PeerID> = []
         for index in 0..<assembly.total {
             guard let chunk = assembly.chunks[index] else {
                 storeIncomplete(
@@ -303,15 +337,34 @@ struct BLEFragmentAssemblyBuffer {
                 allChunksRSR = false
                 allChunksBoundRSR = false
             } else if let responder = chunk.rsrResponder {
-                if allChunksBoundRSR, seenBoundResponders.insert(responder).inserted {
-                    boundRSRResponders.append(responder)
+                if allChunksBoundRSR {
+                    if seenBoundResponders.insert(responder).inserted {
+                        boundRSRResponders.append(responder)
+                    }
+                    if let prevalidatedAt = chunk.rsrPrevalidatedAt {
+                        if let existingEarliest = earliestPrevalidatedByResponder[responder] {
+                            if prevalidatedAt < existingEarliest {
+                                earliestPrevalidatedByResponder[responder] = prevalidatedAt
+                            }
+                        } else {
+                            earliestPrevalidatedByResponder[responder] = prevalidatedAt
+                        }
+                    } else {
+                        unprevalidatedResponders.insert(responder)
+                    }
                 }
             } else {
                 allChunksBoundRSR = false
             }
         }
+        if allChunksBoundRSR {
+            for responder in unprevalidatedResponders {
+                earliestPrevalidatedByResponder.removeValue(forKey: responder)
+            }
+        }
 
         let completedResponders = allChunksBoundRSR ? boundRSRResponders : []
+        let completedPrevalidated = allChunksBoundRSR ? earliestPrevalidatedByResponder : [:]
         let completedHeader = BLEFragmentHeader(
             key: header.key,
             index: header.index,
@@ -321,6 +374,7 @@ struct BLEFragmentAssemblyBuffer {
             isBroadcastFragment: header.isBroadcastFragment,
             isRSR: allChunksRSR,
             rsrResponders: completedResponders,
+            prevalidatedRSRResponders: completedPrevalidated,
             assemblyStartedAt: assembly.timestamp
         )
 
@@ -370,7 +424,7 @@ struct BLEFragmentAssemblyBuffer {
         var candidates: [(key: BLEFragmentKey, lastFragmentAt: Date)] = []
         for (key, assembly) in assembliesByKey {
             guard assembly.isBroadcast,
-                  assembly.originalType != MessageType.requestSync.rawValue,
+                  SyncTypeFlags.isGossipServedPayloadType(assembly.originalType),
                   assembly.receivedCount < assembly.total,
                   now.timeIntervalSince(assembly.lastFragmentAt) >= stalledAfter else { continue }
             if let lastRequest = assembly.lastResyncRequestAt,

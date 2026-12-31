@@ -9,6 +9,8 @@ import Foundation
 /// in `BLEService.handleFragment`, the barrier inside the supplied closures —
 /// keeping the handler queue-agnostic and synchronously testable.
 struct BLEFragmentHandlerEnvironment {
+    static let defaultMaxSyncResponseLifetime: TimeInterval = 300.0
+
     /// Local peer identity at the time the fragment is handled.
     let localPeerID: () -> PeerID
     /// Tracks broadcast fragments for gossip sync.
@@ -20,7 +22,39 @@ struct BLEFragmentHandlerEnvironment {
     /// Re-enters the receive pipeline with the reassembled packet (TTL already zeroed).
     let processReassembledPacket: (_ packet: BitchatPacket, _ from: PeerID) -> Void
     /// Purges cached gossip fragments for a broadcast stream whose completed reassembly is corrupt or forged.
-    var purgeCorruptedBroadcastStream: (BLEFragmentKey) -> Void = { _ in }
+    let purgeCorruptedBroadcastStream: (BLEFragmentKey) -> Void
+    /// Clock used to bound cooperative multi-peer RSR responder prevalidation lifetimes.
+    let now: () -> Date
+    /// Maximum total lifetime of a solicited unicast sync response stream.
+    let maxSyncResponseLifetime: TimeInterval
+    /// Checks whether a bound RSR responder has an active sync window when its chunk arrives.
+    let isValidSyncResponder: ((PeerID) -> Bool)?
+    /// Validates a reassembled RSR inner packet whose bound responder was authorized on chunk arrival.
+    let isAcceptedPrevalidatedRSRPayload: ((_ packet: BitchatPacket, _ validationPeerID: PeerID) -> Bool)?
+
+    init(
+        localPeerID: @escaping () -> PeerID,
+        trackPacketSeen: @escaping (BitchatPacket) -> Void,
+        appendFragment: @escaping (BLEFragmentHeader) -> BLEFragmentAssemblyBuffer.AppendResult,
+        isAcceptedIngressPayload: @escaping (_ packet: BitchatPacket, _ validationPeerID: PeerID, _ assemblyStartedAt: Date?) -> Bool,
+        processReassembledPacket: @escaping (_ packet: BitchatPacket, _ from: PeerID) -> Void,
+        purgeCorruptedBroadcastStream: @escaping (BLEFragmentKey) -> Void = { _ in },
+        now: @escaping () -> Date = { Date() },
+        maxSyncResponseLifetime: TimeInterval = Self.defaultMaxSyncResponseLifetime,
+        isValidSyncResponder: ((PeerID) -> Bool)? = nil,
+        isAcceptedPrevalidatedRSRPayload: ((_ packet: BitchatPacket, _ validationPeerID: PeerID) -> Bool)? = nil
+    ) {
+        self.localPeerID = localPeerID
+        self.trackPacketSeen = trackPacketSeen
+        self.appendFragment = appendFragment
+        self.isAcceptedIngressPayload = isAcceptedIngressPayload
+        self.processReassembledPacket = processReassembledPacket
+        self.purgeCorruptedBroadcastStream = purgeCorruptedBroadcastStream
+        self.now = now
+        self.maxSyncResponseLifetime = maxSyncResponseLifetime
+        self.isValidSyncResponder = isValidSyncResponder
+        self.isAcceptedPrevalidatedRSRPayload = isAcceptedPrevalidatedRSRPayload
+    }
 }
 
 /// Orchestrates inbound fragments: self-fragment suppression, gossip tracking,
@@ -121,7 +155,26 @@ final class BLEFragmentHandler {
             env.trackPacketSeen(packet)
         }
 
-        let assemblyResult = env.appendFragment(header)
+        let headerToAppend: BLEFragmentHeader
+        if let responder = header.rsrResponder,
+           SyncTypeFlags.isGossipServedPayloadType(header.originalType),
+           let isValidSyncResponder = env.isValidSyncResponder {
+            headerToAppend = BLEFragmentHeader(
+                key: header.key,
+                index: header.index,
+                total: header.total,
+                originalType: header.originalType,
+                fragmentData: header.fragmentData,
+                isBroadcastFragment: header.isBroadcastFragment,
+                isRSR: header.isRSR,
+                rsrResponders: header.rsrResponders,
+                rsrResponderAuthorized: isValidSyncResponder(responder)
+            )
+        } else {
+            headerToAppend = header
+        }
+
+        let assemblyResult = env.appendFragment(headerToAppend)
 
         logFragmentAssemblyResult(assemblyResult)
 
@@ -201,11 +254,19 @@ final class BLEFragmentHandler {
             // mixed-origin trains fall back to `innerSender`, matching
             // single-frame ingress and never trusting the fragment
             // header's claimed sender.
-            let validationPeers: [PeerID] = (originalPacket.isRSR && !completedHeader.rsrResponders.isEmpty)
+            let usesBoundResponders = originalPacket.isRSR && !completedHeader.rsrResponders.isEmpty
+            let validationPeers: [PeerID] = usesBoundResponders
                 ? completedHeader.rsrResponders
                 : [innerSender]
-            guard validationPeers.allSatisfy({
-                env.isAcceptedIngressPayload(originalPacket, $0, completedHeader.assemblyStartedAt)
+            let completionNow = env.now()
+            guard validationPeers.allSatisfy({ responder in
+                if usesBoundResponders,
+                   let prevalidatedCheck = env.isAcceptedPrevalidatedRSRPayload,
+                   let prevalidatedAt = completedHeader.prevalidatedRSRResponders[responder],
+                   completionNow.timeIntervalSince(prevalidatedAt) <= env.maxSyncResponseLifetime {
+                    return prevalidatedCheck(originalPacket, responder)
+                }
+                return env.isAcceptedIngressPayload(originalPacket, responder, completedHeader.assemblyStartedAt)
             }) else {
                 return false
             }
