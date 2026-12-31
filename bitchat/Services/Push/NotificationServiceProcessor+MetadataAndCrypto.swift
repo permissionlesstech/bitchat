@@ -436,12 +436,15 @@ extension NotificationServiceProcessor {
         )
     }
 
+    /// Returns the ID of the stored handoff, or nil when it cannot be stored.
+    /// A handoff for the same rumor, sender and recipient is kept as it is, so
+    /// a repeated push gets the same ID and does not take a second slot.
     static func storeAuthenticatedHandoffLocked(
         _ handoff: PendingAuthenticatedHandoff,
         in sharedDefaults: UserDefaults,
         nostrPrivateKey: Data
-    ) -> Bool {
-        guard nostrPrivateKey.count == 32 else { return false }
+    ) -> String? {
+        guard nostrPrivateKey.count == 32 else { return nil }
         let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),
@@ -457,15 +460,23 @@ extension NotificationServiceProcessor {
             let age = nowSeconds - entry.storedAt
             return age > handoffTTLSeconds || age < -maxRumorClockSkewSeconds
         }
+        if let rumorID = handoff.rumorID,
+           let existing = handoffs.first(where: {
+               $0.rumorID == rumorID
+                   && $0.senderPubkeyHex == handoff.senderPubkeyHex
+                   && $0.recipientPubkeyHex == handoff.recipientPubkeyHex
+           }) {
+            return existing.id
+        }
         handoffs.append(handoff)
         if handoffs.count > maxPendingHandoffs {
             handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
         }
         guard let sealed = try? SealedEnvelopeCodec.sealJSON(handoffs, using: sealingKey) else {
-            return false
+            return nil
         }
         sharedDefaults.set(sealed, forKey: pendingHandoffsKey)
-        return true
+        return handoff.id
     }
 
     private static func classifyEmbeddedBitChat(

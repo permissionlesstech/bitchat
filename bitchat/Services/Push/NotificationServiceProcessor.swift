@@ -292,8 +292,18 @@ enum NotificationServiceProcessor {
         case committed(
             hidePreviews: Bool,
             metadata: SealedExtensionMetadata,
-            handoffID: String?
+            handoffID: String?,
+            isRepeat: Bool
         )
+    }
+
+    enum DeliveryDecision: Equatable {
+        case deliver
+        case suppress
+        /// The extension already showed an alert for this gift-wrap event, and
+        /// the app has not recorded it. The gateway sends the event ID as
+        /// `apns-collapse-id`, so this push replaces that alert.
+        case repeatOfDeliveredEvent
     }
 
     private static func applySuppressedContent(
@@ -322,19 +332,31 @@ enum NotificationServiceProcessor {
         mutable.relevanceScore = 0
     }
 
-    private static func shouldSuppressDelivery(
+    /// A second push for the same gift-wrap event replaces the first alert,
+    /// because both carry the same `apns-collapse-id`. It must show the same
+    /// message again, or empty content (the quiet card in builds without the
+    /// filtering entitlement) takes the place of the real alert. A new wrap of a
+    /// delivered rumor has its own alert, so it stays suppressed.
+    static func deliveryDecision(
         senderHex: String,
+        incomingEventID: String?,
         candidateIDs: [String],
         metadata: SealedExtensionMetadata,
         deliveredSet: Set<String>,
         seenSet: Set<String>
-    ) -> Bool {
+    ) -> DeliveryDecision {
         let blockedPubkeys = Set(metadata.blockedPubkeys.map { $0.lowercased() })
         let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
         if blockedPubkeys.contains(senderHex) || mutedPubkeys.contains(senderHex) {
-            return true
+            return .suppress
         }
-        return candidateIDs.contains { deliveredSet.contains($0) || seenSet.contains($0) }
+        if candidateIDs.contains(where: seenSet.contains) {
+            return .suppress
+        }
+        if let incomingEventID, !incomingEventID.isEmpty, deliveredSet.contains(incomingEventID) {
+            return .repeatOfDeliveredEvent
+        }
+        return candidateIDs.contains(where: deliveredSet.contains) ? .suppress : .deliver
     }
 
     /// Processes an incoming APNs notification content in-place.
@@ -472,13 +494,14 @@ enum NotificationServiceProcessor {
         let candidateIDs = [incomingEventID, decrypted.rumorID, decrypted.embeddedMessageID]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
-        if decrypted.isSilentControl || shouldSuppressDelivery(
+        if decrypted.isSilentControl || deliveryDecision(
             senderHex: senderHex,
+            incomingEventID: incomingEventID,
             candidateIDs: candidateIDs,
             metadata: initialMetadata,
             deliveredSet: initialDeliveredSet,
             seenSet: initialSeenSet
-        ) {
+        ) == .suppress {
             applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
             return decrypted
         }
@@ -524,13 +547,15 @@ enum NotificationServiceProcessor {
                 var delivered = sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? []
                 let liveSeen = sharedDefaults.stringArray(forKey: seenEventIDsKey) ?? []
 
-                if shouldSuppressDelivery(
+                let decision = deliveryDecision(
                     senderHex: senderHex,
+                    incomingEventID: incomingEventID,
                     candidateIDs: candidateIDs,
                     metadata: liveMetadata,
                     deliveredSet: Set(delivered),
                     seenSet: Set(liveSeen)
-                ) {
+                )
+                if decision == .suppress {
                     return .suppressed
                 }
 
@@ -555,7 +580,7 @@ enum NotificationServiceProcessor {
                     isLegacyV2: decrypted.isBitChatEmbedded ? decrypted.isLegacyV2 : nil,
                     isGroupMessage: decrypted.isGroupMessage ? true : nil
                 )
-                let storedHandoff = storeAuthenticatedHandoffLocked(
+                let storedHandoffID = storeAuthenticatedHandoffLocked(
                     handoff,
                     in: sharedDefaults,
                     nostrPrivateKey: recipientPrivateKey
@@ -583,7 +608,7 @@ enum NotificationServiceProcessor {
                     _ = sharedDefaults.synchronize()
                     return .fenced
                 }
-                var committedHandoffID = storedHandoff ? handoffID : nil
+                var committedHandoffID = storedHandoffID
                 let persistAfterWrite = (sharedDefaults.object(forKey: persistHistoryKey) as? Bool) ?? false
                 if livePersistHistory && !persistAfterWrite {
                     sharedDefaults.removeObject(forKey: pendingHandoffsKey)
@@ -595,7 +620,8 @@ enum NotificationServiceProcessor {
                 return .committed(
                     hidePreviews: liveHidePreviews || isEphemeralSender || hideAfterWrite,
                     metadata: liveMetadata,
-                    handoffID: committedHandoffID
+                    handoffID: committedHandoffID,
+                    isRepeat: decision == .repeatOfDeliveredEvent
                 )
             }
 
@@ -619,10 +645,15 @@ enum NotificationServiceProcessor {
             case .suppressed:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
                 return decrypted
-            case .committed(let liveHidePreviews, let liveMetadata, let handoffID):
+            case .committed(let liveHidePreviews, let liveMetadata, let handoffID, let isRepeat):
                 hidePreviews = liveHidePreviews
                 commitMetadata = liveMetadata
                 handoffIDToAttach = handoffID
+                if isRepeat {
+                    // The first push already alerted the user. Replace it without a second sound.
+                    mutable.sound = nil
+                    mutable.interruptionLevel = .passive
+                }
             }
         } else {
             hidePreviews = true
