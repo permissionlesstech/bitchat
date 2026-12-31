@@ -572,8 +572,7 @@ struct PrivateConversationModelTests {
             #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-keep-1"))
 
             let acksPublished = await TestHelpers.waitUntil(
-                { sentAckEvents.count == 2 },
-                timeout: TestConstants.longTimeout
+                { sentAckEvents.count == 2 }
             )
             #expect(acksPublished)
             #expect(conversations.conversationsByID[.directPeer(geoPeer)] == nil)
@@ -703,15 +702,10 @@ struct PrivateConversationModelTests {
             #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackPacerGenBefore)
             #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGenBefore)
 
-            let firstAckRan = await TestHelpers.waitUntil(
-                { ackFlags.hasFirst },
-                timeout: TestConstants.longTimeout
-            )
-            #expect(firstAckRan)
+            #expect(ackFlags.hasFirst)
 
             let secondAckRan = await TestHelpers.waitUntil(
-                { ackFlags.hasSecond },
-                timeout: TestConstants.longTimeout
+                { ackFlags.hasSecond }
             )
             #expect(secondAckRan)
             #expect(conversations.conversationsByID[.directPeer(PeerID(nostr_: peer.publicKeyHex))] == nil)
