@@ -20,7 +20,7 @@ extension BLEMeshEngine {
         let now = Date()
         authenticatedHandshakePacketOwners.set(peerID.toShort(), value: messageID, now: now)
         if let link = activePacketIngressLink, linkBindings.boundPeer(for: link) == peerID {
-            linkAuth.markAuthenticated(link, owner: peerID)
+            markLinkNoiseAuthenticated(link, owner: peerID)
             return
         }
         // A copy on the peer's own link can arrive before this step runs.
@@ -30,6 +30,44 @@ extension BLEMeshEngine {
         where linkBindings.boundPeer(for: link) == peerID {
             linkAuth.noteHandshakeCopy(on: link, from: peerID, now: now)
         }
+    }
+
+    /// Marks `link` Noise-authenticated for `peerID` and repairs
+    /// `preferredPeripheral` onto a live authenticated peripheral if needed.
+    /// Engine-confined.
+    func markLinkNoiseAuthenticated(_ link: BLEIngressLinkID, owner peerID: PeerID) {
+        linkAuth.markAuthenticated(link, owner: peerID)
+        promoteAuthenticatedPreferredPeripheralIfNeeded(for: peerID)
+    }
+
+    /// Ensures `preferredPeripheral` points to a connected Noise-authenticated
+    /// peripheral whenever `peerID` owns one. Closes the pre-handshake dual-bind
+    /// window where a second peripheral bound after the link completing Noise
+    /// (overwriting `preferredPeripheral`) would otherwise receive `0x21` and
+    /// queued encrypted DMs until a later announce consolidated links.
+    /// Engine-confined.
+    func promoteAuthenticatedPreferredPeripheralIfNeeded(for peerID: PeerID) {
+        let authenticatedPeripheralUUIDs = linkAuth.links(ownedBy: peerID).compactMap { link -> String? in
+            guard case .peripheral(let uuid) = link,
+                  linkBindings.peer(forPeripheralID: uuid) == peerID else {
+                return nil
+            }
+            return uuid
+        }
+        guard !authenticatedPeripheralUUIDs.isEmpty else { return }
+        let currentPreferred = linkBindings.preferredPeripheralUUID(for: peerID)
+        if let currentPreferred, authenticatedPeripheralUUIDs == [currentPreferred] {
+            return
+        }
+        let candidates = connectedPeripheralCandidates(
+            for: authenticatedPeripheralUUIDs,
+            peerID: peerID
+        )
+        guard let chosen = BLELinkBindings.choosePreferredCandidateUUID(from: candidates),
+              chosen != currentPreferred else {
+            return
+        }
+        linkBindings.setPreferredPeripheral(chosen, for: peerID)
     }
 
     func isNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) -> Bool {

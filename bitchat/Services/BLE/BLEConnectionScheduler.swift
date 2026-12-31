@@ -428,6 +428,12 @@ final class BLEConnectionScheduler<Peripheral> {
         return now < cooldownUntil
     }
 
+    func clearRedundantLinkCooldowns(for peripheralIDs: Set<String>) {
+        for id in peripheralIDs {
+            redundantLinkCooldownUntil.removeValue(forKey: id)
+        }
+    }
+
     func recordConnectionFailure(peripheralID: String, at now: Date = Date()) {
         failureCounts[peripheralID, default: 0] += 1
         lastFailureAt[peripheralID] = now

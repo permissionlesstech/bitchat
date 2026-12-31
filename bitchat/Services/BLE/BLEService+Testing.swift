@@ -61,6 +61,10 @@ extension BLEService {
         get { engine._test_beforeHandshakeRecoveryEnqueued }
         set { engine._test_beforeHandshakeRecoveryEnqueued = newValue }
     }
+    var _test_connectedPeripheralSnapshot: (@Sendable (String) -> (isWritable: Bool, lastConnectedAt: Date?)?)? {
+        get { linkLayer._test_connectedPeripheralSnapshot }
+        set { linkLayer._test_connectedPeripheralSnapshot = newValue }
+    }
 
     func onEngine<T>(_ body: () -> T) -> T {
         engine.onEngine(body)

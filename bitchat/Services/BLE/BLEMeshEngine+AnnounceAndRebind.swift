@@ -101,23 +101,38 @@ extension BLEMeshEngine {
     /// half-applied rotation. Only the physical connection cancels hop to
     /// bleQueue.
     /// Binds a previously unbound link only after the direct announce it
-    /// carried passed full signature and trust-policy verification. Refuses to
-    /// overwrite `preferredPeripheral` when `peerID` already owns a different
-    /// Noise-authenticated peripheral link. Engine-confined.
+    /// carried passed full signature and trust-policy verification. When
+    /// `peerID` already owns a different physically connected
+    /// Noise-authenticated peripheral link, refuses to overwrite
+    /// `preferredPeripheral` and cancels the redundant peripheral connection
+    /// with the redundant-link discovery cooldown so it cannot linger open and
+    /// unbound. Engine-confined.
     func bindUnboundLinkAfterVerifiedDirectAnnounce(_ link: BLEIngressLinkID, to peerID: PeerID) {
         switch link {
         case .peripheral(let peripheralUUID):
-            let hasOtherAuthenticatedPeripheral = linkAuth.links(ownedBy: peerID).contains { existingLink in
-                guard case .peripheral(let existingUUID) = existingLink, existingUUID != peripheralUUID else {
-                    return false
+            let otherAuthenticatedPeripheralUUIDs = linkAuth.links(ownedBy: peerID).compactMap { existingLink -> String? in
+                guard case .peripheral(let existingUUID) = existingLink,
+                      existingUUID != peripheralUUID,
+                      linkBindings.peer(forPeripheralID: existingUUID) == peerID else {
+                    return nil
                 }
-                return linkBindings.peer(forPeripheralID: existingUUID) == peerID
+                return existingUUID
             }
-            guard !hasOtherAuthenticatedPeripheral else {
+            let liveAuthenticatedPeripheralUUIDs = connectedPeripheralCandidates(
+                for: otherAuthenticatedPeripheralUUIDs,
+                peerID: peerID
+            ).map(\.uuid)
+            guard liveAuthenticatedPeripheralUUIDs.isEmpty else {
+                linkAuth.retireLink(.peripheral(peripheralUUID))
                 SecureLogger.warning(
-                    "🚫 Refusing unbound peripheral bind to \(peerID.id.prefix(8))…: peer already owns a Noise-authenticated peripheral link",
+                    "🚫 Refusing unbound peripheral bind to \(peerID.id.prefix(8))… and retiring duplicate link=p:\(peripheralUUID.prefix(8))…: peer already owns a Noise-authenticated peripheral link",
                     category: .security
                 )
+                recordRetiredDuplicatePeripheral(peripheralUUID, for: peerID)
+                emitEffect(.retireRedundantPeripheral(
+                    uuid: peripheralUUID,
+                    survivorUUIDs: liveAuthenticatedPeripheralUUIDs
+                ))
                 return
             }
             bindPeripheralLink(peripheralUUID, to: peerID)
@@ -327,12 +342,39 @@ extension BLEMeshEngine {
         )
         for uuid in retiring {
             retirePeripheralLinkIdentity(uuid)
+            recordRetiredDuplicatePeripheral(uuid, for: peerID)
             SecureLogger.info(
                 "🔗 Retiring redundant link \(uuid.prefix(8))… bound to \(peerID.id.prefix(8))…\(keptUUID.map { " (keeping \($0.prefix(8))…)" } ?? "")",
                 category: .ble
             )
             emitEffect(.retireRedundantPeripheral(uuid: uuid))
         }
+    }
+
+    func recordRetiredDuplicatePeripheral(_ peripheralUUID: String, for peerID: PeerID, now: Date = Date()) {
+        var existing = retiredDuplicatePeripheralsByPeer.value(for: peerID, now: now) ?? []
+        if existing.count >= 4, !existing.contains(peripheralUUID), let dropped = existing.first {
+            existing.remove(dropped)
+        }
+        existing.insert(peripheralUUID)
+        retiredDuplicatePeripheralsByPeer.set(peerID, value: existing, now: now)
+    }
+
+    /// Lifts redundant-link discovery cooldowns recorded for `peerID` once
+    /// `peerID` no longer holds any connected peripheral binding (for example
+    /// when a stale link hits BLE supervision timeout in a multi-peer mesh).
+    /// Engine-confined.
+    func clearRetiredDuplicatePeripheralCooldownsIfNoPeripheralRemains(for peerID: PeerID) {
+        let remainingPeripheralUUIDs = linkBindings.links(to: peerID).compactMap { link -> String? in
+            guard case .peripheral(let uuid) = link else { return nil }
+            return uuid
+        }
+        guard connectedPeripheralCandidates(for: remainingPeripheralUUIDs, peerID: peerID).isEmpty,
+              let retiredUUIDs = retiredDuplicatePeripheralsByPeer.remove(peerID),
+              !retiredUUIDs.isEmpty else {
+            return
+        }
+        emitEffect(.clearRedundantLinkCooldowns(peripheralIDs: retiredUUIDs))
     }
 
     /// Engine-confined: physical link rows joined with their engine-owned

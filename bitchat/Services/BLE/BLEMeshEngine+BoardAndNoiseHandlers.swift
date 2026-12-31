@@ -239,7 +239,11 @@ extension BLEMeshEngine {
 
     private func noteFreshMessage(on link: BLEIngressLinkID, from peerID: PeerID) {
         guard linkBindings.boundPeer(for: link) == peerID else { return }
+        let wasAuthenticated = linkAuth.isAuthenticated(link, for: peerID)
         linkAuth.noteFreshMessage(on: link, from: peerID)
+        if !wasAuthenticated, linkAuth.isAuthenticated(link, for: peerID) {
+            promoteAuthenticatedPreferredPeripheralIfNeeded(for: peerID)
+        }
     }
 
     /// Builds the Noise packet handler environment. All queue hops and

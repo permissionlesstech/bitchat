@@ -289,6 +289,14 @@ final class BLEMeshEngine: @unchecked Sendable {
     var authenticatedHandshakePacketOwners = BoundedCache<PeerID, String>(capacity: 128, ttl: 60)
     var pendingDirectedRelays = BLEDirectedRelaySpool()
     var reconnectLogDebouncer = BLEPeerEventDebouncer()
+    // Duplicate peripheral UUIDs retired for a peer within the redundant-link
+    // cooldown window so their suppression lifts immediately if the peer's
+    // last live peripheral link later drops (e.g. supervision timeout).
+    // Engine-confined.
+    var retiredDuplicatePeripheralsByPeer = BoundedCache<PeerID, Set<String>>(
+        capacity: 64,
+        ttl: TransportConfig.bleRedundantLinkCooldownSeconds
+    )
 
     lazy var announceHandler = BLEAnnounceHandler(environment: makeAnnounceHandlerEnvironment())
     lazy var publicMessageHandler = BLEPublicMessageHandler(environment: makePublicMessageHandlerEnvironment())
@@ -507,6 +515,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
+            retiredDuplicatePeripheralsByPeer.removeAll()
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
@@ -563,6 +572,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
+            retiredDuplicatePeripheralsByPeer.removeAll()
             pendingPrekeyBundles.removeAll()
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()

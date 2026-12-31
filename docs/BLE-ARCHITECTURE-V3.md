@@ -99,6 +99,38 @@ through `BLELinkLayerDelegate` into [BLEMeshEngine.emitLinkEvent](../bitchat/Ser
   outlive its physical link. Code that needs a live link reads the physical
   store via `readLinkState`.
 
+### Authenticated-link ownership
+
+An announce's Ed25519 signature proves identity, not directness (`TTL` is
+unsigned so relays can decrement it). Only a Noise `XX` handshake completed on a
+specific `BLEIngressLinkID` (`BLELinkAuthState`) proves physical link ownership:
+
+- **Unbound peripheral binds and rotated BLE addresses.** Once `peerID` holds a
+  physically connected Noise-authenticated peripheral link,
+  `bindUnboundLinkAfterVerifiedDirectAnnounce` refuses to bind another unbound
+  peripheral link to `peerID` and emits `BLELinkEffect.retireRedundantPeripheral`.
+  `BLELinkLayer` checks again for a live survivor on `bleQueue`, then cancels
+  that connection with the redundant-link discovery cooldown
+  (`recordRedundantLinkRetirement`). Disconnecting the rejected duplicate frees
+  the central slot and prevents `BLEFanoutSelector` from spraying uncollapsed
+  broadcasts over a second connection after BLE privacy-address rotation or an
+  announce replay, while `clearRetiredDuplicatePeripheralCooldownsIfNoPeripheralRemains`
+  lifts that per-peer cooldown early if the kept peripheral later drops.
+  Unbound central subscriptions still bind so broadcast fanout collapses and
+  gossip `RSR` attributes neighbor responses.
+- **Preferred outbound peripheral.** Recording a link proof
+  (`markNoiseAuthenticatedIngressLink`, `markLinkNoiseAuthenticated`) or
+  retiring a peripheral binding (`retirePeripheralLinkIdentity`) repairs
+  `preferredPeripheral` onto a connected Noise-authenticated peripheral link
+  (preferring writable and more recently connected links) so post-handshake
+  `0x21` peer state and queued encrypted messages do not route down an
+  unauthenticated pre-handshake duplicate.
+- **Consolidation and rotation.** `BLERedundantLinkPolicy` normally prefers
+  physical connect recency (`lastConnectedAt`) so privacy-rotated addresses
+  converge on the currently advertised address, while authenticated links take
+  priority over unauthenticated duplicates and block unauthenticated sibling
+  links from retiring a live identity during rotation.
+
 The feature handlers live in `BLEMeshEngine` extensions including
 `+Courier`, `+NoiseSession`, `+AnnounceAndRebind`, and `+Fragmentation`,
 keeping protocol state compile-time isolated from both `BLELinkLayer`
