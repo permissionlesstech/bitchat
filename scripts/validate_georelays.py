@@ -56,7 +56,9 @@ def _has_disallowed_control(value: str) -> bool:
 def _is_ipv4_literal(labels: list[str]) -> bool:
     """Whether a resolver reads the name as an IPv4 address: up to four parts,
     each a decimal, octal (leading 0) or hexadecimal (leading 0x) number, as
-    in 0x7f.1 for 127.0.0.1. Follows parseLegacyIPv4 in the client."""
+    in 0x7f.1 for 127.0.0.1. Follows parseLegacyIPv4 in the client, which
+    also takes a zero with a minus sign before it: it reads 0-0 as an octal
+    zero, and so 10.0-0.0.1 as 10.0.0.1."""
     if not 1 <= len(labels) <= 4:
         return False
     values = []
@@ -67,9 +69,15 @@ def _is_ipv4_literal(labels: list[str]) -> bool:
             digits, base = label[1:], 8
         else:
             digits, base = label, 10
+        negative = digits.startswith("-")
+        if negative:
+            digits = digits[1:]
         if not digits or any(character not in "0123456789abcdef"[:base] for character in digits):
             return False
-        values.append(int(digits, base))
+        value = int(digits, base)
+        if negative and value != 0:
+            return False
+        values.append(value)
     limits = {
         1: [0xFFFF_FFFF],
         2: [0xFF, 0xFF_FFFF],
@@ -162,6 +170,11 @@ def _validated_dataset(
         raise ValidationError("UTF-8 BOM is not allowed")
     if _has_disallowed_control(text):
         raise ValidationError("CSV contains disallowed control characters")
+    # The client ends a line at U+2028 and U+2029 too. Here they would pass as
+    # the space around a field, so one row for this validator could be two
+    # for the client.
+    if "\u2028" in text or "\u2029" in text:
+        raise ValidationError("CSV contains a Unicode line or paragraph separator")
     # Runtime intentionally implements the fixed three-field schema without
     # general CSV quoting. Reject quoted variants here so reviewed workflow
     # output and client-side validation cannot disagree.
@@ -181,7 +194,9 @@ def _validated_dataset(
     relays: dict[str, tuple[float, float]] = {}
     try:
         for row in reader:
-            if not row or all(not field.strip() for field in row):
+            # Only a line with nothing on it is skipped. The client reads a
+            # line of commas as a row with no address and refuses the list.
+            if not row or (len(row) == 1 and not row[0].strip()):
                 continue
             data_rows += 1
             if data_rows > maximum_rows:

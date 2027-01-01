@@ -91,6 +91,41 @@ class ValidateGeoRelaysTests(unittest.TestCase):
 
         self.assertEqual(summary.unique_relays, 6)
 
+    def test_rejects_rows_that_the_client_refuses(self) -> None:
+        # Next to a row that is in order, each of these used to pass.
+        bad_rows = [
+            ",,",
+            ",",
+            " , , ",
+            "relay.example.com\u2028,10,20",
+            "relay.example.com,\u202910,20",
+            "10.0-0.0.1,10,20",
+            "0x-0.1,10,20",
+        ]
+
+        for row in bad_rows:
+            with self.subTest(row=row):
+                with self.assertRaises(validator.ValidationError):
+                    validator.validate_bytes(
+                        csv_bytes(["good.example.com,1,1", row]),
+                        minimum_unique_relays=1,
+                    )
+
+    def test_skips_lines_with_nothing_on_them(self) -> None:
+        data = (
+            "Relay URL,Latitude,Longitude\n"
+            "\n"
+            "relay.example.com,10,20\n"
+            " \t\n"
+            "second.example.org,11,21\n"
+            "\n"
+        ).encode()
+
+        summary = validator.validate_bytes(data, minimum_unique_relays=2)
+
+        self.assertEqual(summary.data_rows, 2)
+        self.assertEqual(summary.unique_relays, 2)
+
     def test_rejects_malformed_rows_and_unsafe_coordinates(self) -> None:
         bad_rows = [
             "relay.example.com,10",
