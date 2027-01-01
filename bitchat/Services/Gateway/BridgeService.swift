@@ -280,10 +280,11 @@ final class BridgeService {
     @ObservationIgnored private var presenceTimerArmed = false
     @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var lastPresenceAt = Date.distantPast
-    /// Raised each time the bridge goes off: switched off, Stealth Mode, a
-    /// panic reset. An outgoing copy that still waits for its radio-copy tag
-    /// then stays unsent, also when the bridge is on again by the time the
-    /// tag arrives.
+    /// Raised each time the bridge goes off (switched off, Stealth Mode, a
+    /// panic reset) and each time it loses the cell of this device's own
+    /// location. An outgoing copy that still waits for its radio-copy tag
+    /// then stays unsent, also when the bridge or the location is back by the
+    /// time the tag arrives.
     @ObservationIgnored private var outgoingGeneration: UInt64 = 0
 
     /// pubkey -> (lastSeen, last known nickname).
