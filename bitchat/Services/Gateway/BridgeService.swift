@@ -447,6 +447,11 @@ final class BridgeService {
         let resolved = isEnabled ? resolveCell() : nil
         let cell = resolved?.cell
         let fromOwnLocation = resolved?.fromOwnLocation ?? false
+        // Location access ended, or the last fix is gone: a copy that still
+        // waits for its tag stays unsent, also when the location comes back.
+        if activeCellFromOwnLocation, !fromOwnLocation {
+            outgoingGeneration &+= 1
+        }
         // No cell yet: ask for a fix — the availableChannels change re-enters
         // here once it lands.
         if isEnabled, cell == nil {
@@ -566,8 +571,12 @@ final class BridgeService {
     func bridgeOutgoing(content: String, senderPeerID: PeerID, timestamp: Date) {
         guard isEnabled, !nearbyOnly, let cell = activeCell ?? resolveCell()?.cell else { return }
         guard content.utf8.count <= Limits.maxContentBytes else { return }
+        // Where the cell came from when the user sent the message. A nearby
+        // bridge can advertise the same cell, so that can change while the
+        // cell stays the same.
+        let cellFromOwnLocation = isCurrentCellFromOwnLocation
         guard let sentRadioCopyTag else {
-            publishOutgoing(content: content, cell: cell, radioCopyTag: nil)
+            publishOutgoing(content: content, cell: cell, cellFromOwnLocation: cellFromOwnLocation, radioCopyTag: nil)
             return
         }
         let radioMessageID = MeshMessageIdentity.stableID(
@@ -581,16 +590,24 @@ final class BridgeService {
         let generation = outgoingGeneration
         sentRadioCopyTag(radioMessageID) { [weak self] tag in
             guard let self, self.outgoingGeneration == generation else { return }
-            self.publishOutgoing(content: content, cell: cell, radioCopyTag: tag)
+            self.publishOutgoing(content: content, cell: cell, cellFromOwnLocation: cellFromOwnLocation, radioCopyTag: tag)
         }
     }
 
     /// Second half of `bridgeOutgoing`, once the radio packet's tag is known.
     /// The bridge can have been switched off, or have lost or changed its
     /// cell, while the transport signed the packet; the copy then stays
-    /// unsent.
-    private func publishOutgoing(content: String, cell: String, radioCopyTag tag: String?) {
+    /// unsent. So does a copy for the cell of this device's own location once
+    /// that location is no longer available, as after location access is
+    /// revoked, even when a nearby bridge advertises the same cell.
+    private func publishOutgoing(
+        content: String,
+        cell: String,
+        cellFromOwnLocation: Bool,
+        radioCopyTag tag: String?
+    ) {
         guard isEnabled, (activeCell ?? resolveCell()?.cell) == cell else { return }
+        guard !cellFromOwnLocation || resolveCell()?.fromOwnLocation == true else { return }
         guard let identity = try? deriveIdentity?(cell),
               let event = try? NostrProtocol.createBridgeMeshEvent(
                 content: content,
@@ -605,7 +622,7 @@ final class BridgeService {
         relayEngine.publishedEventIDs.insert(event.id)
         injectedMessageIDs.insert(event.id) // our own timeline already has it
         if relaysConnected?() ?? false {
-            publishToRelays?(event, cell, isCurrentCellFromOwnLocation)
+            publishToRelays?(event, cell, cellFromOwnLocation)
         } else if let carrier = NostrCarrierPacket(direction: .toBridge, geohash: cell, event: event),
                   let payload = carrier.encode(),
                   let gateway = availableBridgePeers?().first {

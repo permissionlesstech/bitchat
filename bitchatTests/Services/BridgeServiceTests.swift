@@ -723,6 +723,84 @@ struct BridgeServiceTests {
         #expect(deposited == (relaysConnected ? [] : ["after"]))
     }
 
+    /// How access to this device's location ends while a tag is awaited.
+    enum LocationLoss: CaseIterable {
+        case revoked
+        case revokedButNotHandledYet
+        case revokedAndGrantedAgain
+    }
+
+    @Test(arguments: LocationLoss.allCases, [true, false])
+    func copyForTheOwnLocationCellIsNotSentAfterLocationAccessEnds(
+        _ loss: LocationLoss,
+        relaysConnected: Bool
+    ) throws {
+        // A nearby bridge advertises the cell of this device's own location,
+        // so the cell stays the same when the user revokes location access.
+        let fixture = Fixture(enabled: true)
+        fixture.locationCell = Self.cell
+        fixture.meshAdvertisedCell = Self.cell
+        fixture.service.refreshRendezvous()
+        fixture.relaysConnected = relaysConnected
+        fixture.bridgePeers = [PeerID(str: "abcdef0123456789")]
+        var pending: [@MainActor @Sendable (String?) -> Void] = []
+        fixture.service.sentRadioCopyTag = { _, completion in pending.append(completion) }
+        let sender = PeerID(str: "0011223344556677")
+
+        fixture.service.bridgeOutgoing(content: "before", senderPeerID: sender, timestamp: Date())
+        fixture.locationCell = nil
+        if loss != .revokedButNotHandledYet {
+            fixture.service.refreshRendezvous()
+        }
+        if loss == .revokedAndGrantedAgain {
+            fixture.locationCell = Self.cell
+            fixture.service.refreshRendezvous()
+        }
+        #expect(fixture.service.activeCell == Self.cell)
+        try #require(pending.count == 1)
+        pending[0](try radioCopyTag(signatureByte: 0x52))
+        #expect(fixture.publishedMessages.isEmpty)
+        #expect(fixture.uplinkSends.isEmpty)
+
+        // What the user sends from now on goes out for the cell as it is.
+        fixture.service.refreshRendezvous()
+        fixture.service.bridgeOutgoing(content: "after", senderPeerID: sender, timestamp: Date())
+        try #require(pending.count == 2)
+        pending[1](try radioCopyTag(signatureByte: 0x53))
+
+        let published = fixture.publishedMessages
+        let deposited = try fixture.uplinkSends.map {
+            try #require(NostrCarrierPacket.decode($0.payload)?.event()).content
+        }
+        #expect(published.map(\.event.content) == (relaysConnected ? ["after"] : []))
+        #expect(deposited == (relaysConnected ? [] : ["after"]))
+        for item in published {
+            #expect(fixture.publishedFromOwnLocation[item.event.id] == (loss == .revokedAndGrantedAgain))
+        }
+    }
+
+    @Test func copyForAnAdvertisedCellStaysOneWhenTheOwnLocationArrives() throws {
+        // The user sent it for the cell that a nearby bridge advertised, so
+        // it needs no location access, also not once this device has a fix.
+        let fixture = Fixture(enabled: true)
+        fixture.locationCell = nil
+        fixture.meshAdvertisedCell = Self.cell
+        fixture.service.refreshRendezvous()
+        var pending: [@MainActor @Sendable (String?) -> Void] = []
+        fixture.service.sentRadioCopyTag = { _, completion in pending.append(completion) }
+
+        fixture.service.bridgeOutgoing(content: "hello hill", senderPeerID: PeerID(str: "0011223344556677"), timestamp: Date())
+        fixture.locationCell = Self.cell
+        fixture.service.refreshRendezvous()
+        #expect(fixture.service.isCurrentCellFromOwnLocation)
+        try #require(pending.count == 1)
+        pending[0](try radioCopyTag(signatureByte: 0x52))
+
+        let published = try #require(fixture.publishedMessages.last)
+        #expect(published.event.content == "hello hill")
+        #expect(fixture.publishedFromOwnLocation[published.event.id] == false)
+    }
+
     @Test func meshTagStaysPerMessageUniqueForOldParsers() throws {
         // v1.7.0 parsers take m[1] unconditionally as the dedup key whenever
         // the tag has >= 2 elements. A constant m[1] would make old receivers
