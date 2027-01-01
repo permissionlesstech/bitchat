@@ -587,6 +587,7 @@ final class GroupStore {
         shouldPersist: Bool
     ) -> Bool {
         guard key.count == BitchatGroup.keyLength,
+              key != GroupStatePayload.removalNoticeKey,
               Self.isWellFormed(group) else { return false }
         if loadUnavailable && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             removedGroupIDsWhileUnavailable.remove(group.groupID)
@@ -599,6 +600,13 @@ final class GroupStore {
             if !existing.hasSameCreator(as: group) {
                 SecureLogger.warning(
                     "Refusing group state: creator \(group.creatorFingerprint.prefix(8))… does not match stored creator \(existing.creatorFingerprint.prefix(8))…",
+                    category: .security
+                )
+                return false
+            }
+            if !existing.preservesExistingMemberSigningKeys(in: group) {
+                SecureLogger.warning(
+                    "Refusing group state for \(group.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
                     category: .security
                 )
                 return false

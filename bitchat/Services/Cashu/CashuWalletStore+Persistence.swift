@@ -61,6 +61,16 @@ extension CashuWalletStore {
             }
         }
 
+        var normalizedUnits: [String: [String: String]] = [:]
+        for (rawMint, unitMap) in raw.cachedKeysetUnits {
+            let canon = CashuProtocol.canonicalMintURL(rawMint)
+            for (ksID, rawUnit) in unitMap {
+                if let normalizedUnit = rawUnit.trimmedOrNilIfEmpty?.lowercased() {
+                    normalizedUnits[canon, default: [:]][ksID] = normalizedUnit
+                }
+            }
+        }
+
         var normalizedFees: [String: [String: Int]] = [:]
         for (rawMint, feeMap) in raw.cachedKeysetFees {
             let canon = CashuProtocol.canonicalMintURL(rawMint)
@@ -93,6 +103,7 @@ extension CashuWalletStore {
             version: raw.version,
             proofs: dedupedProofs,
             cachedKeysets: normalizedKeysets,
+            cachedKeysetUnits: normalizedUnits,
             cachedKeysetFees: normalizedFees,
             transactions: raw.transactions,
             pendingSwaps: raw.pendingSwaps,
@@ -164,6 +175,7 @@ extension CashuWalletStore {
             let persistMetadata = shouldPersistTransactionMetadata()
             self.proofs = snapshot.proofs
             self.cachedKeysets = snapshot.cachedKeysets
+            self.cachedKeysetUnits = snapshot.cachedKeysetUnits
             self.cachedKeysetFees = snapshot.cachedKeysetFees
             self.transactions = persistMetadata ? snapshot.transactions : []
             self.pendingSwaps = snapshot.pendingSwaps
@@ -201,6 +213,7 @@ extension CashuWalletStore {
         let snapshot = Snapshot(
             proofs: proofs,
             cachedKeysets: cachedKeysets,
+            cachedKeysetUnits: cachedKeysetUnits,
             cachedKeysetFees: cachedKeysetFees,
             transactions: persistedTransactions,
             pendingSwaps: pendingSwaps,
