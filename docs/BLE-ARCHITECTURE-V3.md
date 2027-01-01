@@ -24,7 +24,7 @@ directions in which queues can block one another.
 
 ## Concurrency contract
 
-Each piece of state belongs to one of three groups.
+Each piece of state belongs to one of four groups.
 
 - **Engine-confined** — mutated only on the serial engine queue
   (`mesh.message`). This includes `BLELinkAuthState` and `BLELinkBindings`.
@@ -34,6 +34,10 @@ Each piece of state belongs to one of three groups.
 - **Lock-backed store** — state with legitimate cross-domain readers
   (peer registry, local identity and capabilities, traffic monitor).
   Each store serializes updates under its own lock.
+- **Gossip sync-confined (`mesh.sync`)** — `GossipSyncManager` owns its
+  packet stores, `mySenderIDData`, 3-state archive access policy
+  (`enabled`, `disabled`, `unknown`), pending archive deletion flag,
+  and deferred-restore blocked-sender filter.
 
 Synchronous calls follow the order documented in `onEngine`.
 
@@ -43,6 +47,9 @@ main / test threads / mesh.sync ──▶ engine ──▶ bleQueue
 ```
 
 The radio and crypto queues dispatch back to the engine asynchronously.
+The engine also enqueues `mesh.sync` work asynchronously (never wait
+synchronously on `mesh.sync` from `messageQueue`, because gossip
+delegates enter `messageQueue` via `onEngine`).
 The transport also dispatches to the main queue asynchronously.
 
 - A closure running on a Noise queue while the engine waits for it must

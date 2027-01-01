@@ -395,7 +395,7 @@ final class PrivateConversationModel {
             _ = BoardStore.shared.wipe()
             _ = BlossomMediaService.shared.resetForPanic()
             BLEIncomingFileStore.activeForLifecycle?.clearAllMedia()
-            if !TestEnvironment.isRunningTests {
+            if !(chatViewModel.meshService is BLEService), !TestEnvironment.isRunningTests {
                 _ = GossipMessageArchive.wipeDefault()
             }
             CrewRadarStore.shared.wipe()
@@ -433,7 +433,7 @@ final class PrivateConversationModel {
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
-            ble.reloadIdentityFromKeychain()
+            ble.reloadIdentityFromKeychain(resetGossip: didIdentityChange)
         }
         if didIdentityChange {
             chatViewModel.unifiedPeerService.refreshPeers()

@@ -60,7 +60,8 @@ final class BLEService: NSObject, @unchecked Sendable {
             NoiseSecurityConstants.ordinaryHandshakeTimeout,
         noiseResponderHandshakeTimeout: TimeInterval =
             NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
-        engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
+        engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler(),
+        userDefaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         let recentTrafficTracker = BLERecentTrafficMonitor()
         let logRateLimiter = BLELogRateLimiter(defaultMinimumInterval: 5)
@@ -81,7 +82,8 @@ final class BLEService: NSObject, @unchecked Sendable {
             startSuspendedForPanicRecovery: startSuspendedForPanicRecovery,
             noiseHandshakeTimeout: noiseHandshakeTimeout,
             noiseResponderHandshakeTimeout: noiseResponderHandshakeTimeout,
-            engineScheduler: engineScheduler
+            engineScheduler: engineScheduler,
+            userDefaults: userDefaults
         )
         self.linkLayer = linkLayer
         self.engine = engine
@@ -256,7 +258,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         engine.hasEphemeralSigningKey
     }
 
-    func reloadIdentityFromKeychain() {
-        engine.reloadIdentityFromKeychain()
+    func reloadIdentityFromKeychain(resetGossip: Bool = false) {
+        engine.reloadIdentityFromKeychain(resetGossip: resetGossip)
     }
 }

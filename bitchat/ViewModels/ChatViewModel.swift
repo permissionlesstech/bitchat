@@ -732,7 +732,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            startSuspendedForPanicRecovery: startSuspendedForRecovery
+            startSuspendedForPanicRecovery: startSuspendedForRecovery,
+            userDefaults: userDefaults
         )
         self.init(
             keychain: keychain,

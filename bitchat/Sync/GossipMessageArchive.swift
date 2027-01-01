@@ -125,7 +125,7 @@ final class GossipMessageArchive {
                 return true
             }
             SecureLogger.error("Failed to wipe gossip archive: \(error)", category: .security)
-            return !FileManager.default.fileExists(atPath: fileURL.path)
+            return false
         }
     }
 
