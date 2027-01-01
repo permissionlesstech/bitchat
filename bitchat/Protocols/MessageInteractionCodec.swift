@@ -45,6 +45,9 @@ enum MessageInteractionCodec {
     static let quickReactionPalette: [String] = ["👍", "❤️", "😂", "😮", "😢", "🔥"]
     static let maxSnippetLength = 80
     static let reactionTargetPrefixLength = 8
+    static let maxReactionEmojiUTF8Bytes = 32
+    static let maxDistinctEmojisPerMessage = 32
+    static let maxActorsPerReaction = 500
 
     private enum PreviewStrings {
         static let reactedWithSender = String(
@@ -487,6 +490,9 @@ enum MessageInteractionCodec {
                 continue
             }
             consumedIDs.insert(message.id)
+            guard parsed.emoji.utf8.count <= Self.maxReactionEmojiUTF8Bytes else {
+                continue
+            }
 
             let isMe = isCurrentUser(message)
             let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
@@ -494,13 +500,29 @@ enum MessageInteractionCodec {
                 currentUserActorKeys.insert(actorKey)
             }
 
-            let wasPresent = actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].contains(actorKey)
-            if wasPresent {
-                actorsByTargetAndEmoji[targetMessageID]?[parsed.emoji]?.remove(actorKey)
+            let removedExisting = actorsByTargetAndEmoji[targetMessageID]?[parsed.emoji]?.remove(actorKey) != nil
+            if removedExisting {
                 if actorsByTargetAndEmoji[targetMessageID]?[parsed.emoji]?.isEmpty == true {
                     actorsByTargetAndEmoji[targetMessageID]?.removeValue(forKey: parsed.emoji)
+                    emojiOrderByTarget[targetMessageID]?.removeAll { $0 == parsed.emoji }
+                }
+                if actorsByTargetAndEmoji[targetMessageID]?.isEmpty == true {
+                    actorsByTargetAndEmoji.removeValue(forKey: targetMessageID)
+                    emojiOrderByTarget.removeValue(forKey: targetMessageID)
                 }
             } else {
+                let existingByEmoji = actorsByTargetAndEmoji[targetMessageID]
+                let existingActors = existingByEmoji?[parsed.emoji]
+                let isNewEmoji = existingActors == nil
+                if isNewEmoji, !isMe, (existingByEmoji?.count ?? 0) >= Self.maxDistinctEmojisPerMessage {
+                    continue
+                }
+                if !isMe,
+                   let existingActors,
+                   !existingActors.contains(actorKey),
+                   existingActors.count >= Self.maxActorsPerReaction {
+                    continue
+                }
                 actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].insert(actorKey)
                 if emojiOrderByTarget[targetMessageID]?.contains(parsed.emoji) != true {
                     emojiOrderByTarget[targetMessageID, default: []].append(parsed.emoji)

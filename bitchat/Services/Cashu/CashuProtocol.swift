@@ -97,6 +97,7 @@ struct CashuBlindedDraft: Sendable {
 enum CashuProtocolError: Error, Equatable, LocalizedError {
     case invalidToken
     case unsupportedTokenFormat
+    case unsupportedSpendingCondition
     case invalidProofData
     case cryptographicFailure
     case invalidAmount
@@ -106,6 +107,7 @@ enum CashuProtocolError: Error, Equatable, LocalizedError {
         switch self {
         case .invalidToken: return "Invalid Cashu token."
         case .unsupportedTokenFormat: return "Unsupported Cashu token format."
+        case .unsupportedSpendingCondition: return "Locked Cashu tokens (P2PK/HTLC) are not supported."
         case .invalidProofData: return "Malformed proof cryptographic fields."
         case .cryptographicFailure: return "Cashu cryptographic operation failed."
         case .invalidAmount: return "Amount must be greater than zero."
@@ -307,10 +309,28 @@ enum CashuProtocol {
     /// against the mint's cached public key `K` for `(proof.id, proof.amount)`:
     /// - `C' = C + r*K` (if `r` is included, or directly on `(Y, C)` if `r == nil`)
     /// - `R1 = s*G - e*K`
+    /// Returns `true` when `secret` is a Cashu NUT-10 structured spending-condition
+    /// secret (`["<kind>", { ... }]`, such as NUT-11 P2PK or NUT-14 HTLC).
+    /// BitChat only supports plain bearer proofs without witness signing/redemption.
+    static func isNUT10SpendingConditionSecret(_ secret: String) -> Bool {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.first == "[",
+              let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              json.count >= 2,
+              let kind = json[0] as? String,
+              !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              json[1] is [String: Any] else {
+            return false
+        }
+        return true
+    }
+
     /// - `R2 = s*Y - e*C`
     /// - `e == SHA256(hex(R1) || hex(R2) || hex(K) || hex(C))` (per NUT-12)
     static func verifyDLEQ(proof: CashuProof, mintPublicKey K: Data) -> Bool {
-        guard let dleq = proof.dleq,
+        guard !isNUT10SpendingConditionSecret(proof.secret),
+              let dleq = proof.dleq,
               let eData = Data(hexString: dleq.e), eData.count == 32,
               let sData = Data(hexString: dleq.s), sData.count == 32,
               let cData = Data(hexString: proof.C), cData.count == 33,
@@ -634,6 +654,10 @@ enum CashuProtocol {
                       let cHex = raw["C"] as? String, Data(hexString: cHex)?.count == 33 else {
                     throw CashuProtocolError.invalidProofData
                 }
+                if isNUT10SpendingConditionSecret(secret)
+                    || (raw["witness"] != nil && !(raw["witness"] is NSNull)) {
+                    throw CashuProtocolError.unsupportedSpendingCondition
+                }
                 let (nextTotal, overflow) = aggregateAmount.addingReportingOverflow(amount)
                 guard !overflow, nextTotal <= maxAggregateTokenAmount else {
                     throw CashuProtocolError.invalidToken
@@ -705,6 +729,7 @@ enum CashuProtocol {
                         var secret: String?
                         var cHex: String?
                         var dleq: CashuDLEQ?
+                        var hasWitness = false
                         for (pk, pv) in pPairs {
                             guard case .text(let pKey, _) = pk else { continue }
                             switch pKey {
@@ -715,6 +740,11 @@ enum CashuProtocol {
                             case "c":
                                 if case .bytes(let c) = pv, c.count == 33 { cHex = c.hexEncodedString() }
                                 else if case .text(let c, _) = pv, Data(hexString: c)?.count == 33 { cHex = c.lowercased() }
+                            case "w":
+                                if case .other = pv {
+                                    break
+                                }
+                                hasWitness = true
                             case "d":
                                 if case .map(let dPairs) = pv {
                                     var eHex: String?
@@ -749,6 +779,9 @@ enum CashuProtocol {
                         }
                         guard let amount, let secret, !secret.isEmpty, let cHex else {
                             throw CashuProtocolError.invalidProofData
+                        }
+                        if hasWitness || isNUT10SpendingConditionSecret(secret) {
+                            throw CashuProtocolError.unsupportedSpendingCondition
                         }
                         let (nextTotal, overflow) = aggregateAmount.addingReportingOverflow(amount)
                         guard !overflow, nextTotal <= maxAggregateTokenAmount else {

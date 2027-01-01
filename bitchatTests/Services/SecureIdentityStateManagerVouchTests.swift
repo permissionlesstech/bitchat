@@ -363,6 +363,38 @@ struct SecureIdentityStateManagerVouchTests {
         #expect(current.authenticatedSigningKeysByFingerprint == cache.authenticatedSigningKeysByFingerprint)
     }
 
+    @Test
+    func blockingPreviouslyVerifiedVoucher_revokesVouchAcceptanceValidityAndOutgoingCandidates() {
+        let keychain = MockKeychain()
+        let manager = SecureIdentityStateManager(keychain)
+        let vouchedKey = Data(repeating: 0x55, count: 32)
+        let otherVouchee = String(repeating: "0d", count: 32)
+
+        manager.setVerified(fingerprint: voucher, verified: true)
+        #expect(manager.recordVouchesAndBindSigningKeys(
+            [(voucheeFingerprint: vouchee, signingKey: vouchedKey, timestamp: Date())],
+            voucherFingerprint: voucher,
+            now: Date()
+        ) == 1)
+        #expect(manager.isVouched(fingerprint: vouchee))
+        #expect(manager.mostRecentlyVerifiedFingerprints(limit: 16, excluding: otherVouchee).contains(voucher))
+
+        // Block voucher (note: verifiedFingerprints retains voucher, matching production behavior).
+        manager.setBlocked(voucher, isBlocked: true)
+        #expect(manager.validVouchers(for: vouchee).isEmpty)
+        #expect(!manager.isVouched(fingerprint: vouchee))
+        #expect(!manager.mostRecentlyVerifiedFingerprints(limit: 16, excluding: otherVouchee).contains(voucher))
+
+        // Blocked voucher can no longer record new vouches or bind third-party signing keys.
+        #expect(!manager.recordVouch(voucheeFingerprint: otherVouchee, voucherFingerprint: voucher, timestamp: Date()))
+        #expect(manager.recordVouchesAndBindSigningKeys(
+            [(voucheeFingerprint: otherVouchee, signingKey: Data(repeating: 0x77, count: 32), timestamp: Date())],
+            voucherFingerprint: voucher,
+            now: Date()
+        ) == 0)
+        #expect(manager.authenticatedSigningPublicKey(forFingerprint: otherVouchee) == nil)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

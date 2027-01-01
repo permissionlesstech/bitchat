@@ -287,6 +287,20 @@ extension ChatViewModelBootstrapper {
         courier.refresh()
     }
 
+    static func isPeerAuthorizedForCrewRanging(
+        _ peerID: PeerID,
+        groupID: Data,
+        in viewModel: ChatViewModel
+    ) -> Bool {
+        guard let fp = viewModel.getFingerprint(for: peerID),
+              viewModel.groupStore.isLocallyParticipated(groupID: groupID),
+              let group = viewModel.groupStore.group(withID: groupID),
+              group.crewModeEnabled else {
+            return false
+        }
+        return group.members.contains { $0.fingerprint == fp }
+    }
+
     /// Wires the Tri-Band Radio Fabric (`UWBRangingService`, `WiFiBulkTransferService`,
     /// and `LoRaBridgeService`) onto the mesh transport's Noise control plane,
     /// capability announces, private media delivery, and LoRa packet injection.
@@ -301,13 +315,8 @@ extension ChatViewModelBootstrapper {
                 viewModel?.isPeerBlocked(peerID) ?? false
             },
             isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
-                guard let viewModel,
-                      let fp = viewModel.getFingerprint(for: peerID),
-                      let group = viewModel.groupStore.group(withID: groupID),
-                      group.crewModeEnabled else {
-                    return false
-                }
-                return group.members.contains { $0.fingerprint == fp }
+                guard let viewModel else { return false }
+                return Self.isPeerAuthorizedForCrewRanging(peerID, groupID: groupID, in: viewModel)
             },
             isPeerAuthorizedForWiFiBulk: { [weak viewModel] peerID in
                 guard let viewModel else { return false }

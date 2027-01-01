@@ -1133,6 +1133,95 @@ struct LocationNotesManagerTests {
         #expect(unsubscribed)
     }
 
+    @Test
+    func combiningMarkBombAndReactionCaps_preventMainThreadFreezeAndUnboundedGrowth() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let ownIdentity = try NostrIdentity.generate()
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in ownIdentity },
+            now: { now }
+        )
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let author = try NostrIdentity.generate()
+
+        // 1. Single-grapheme combining-mark bomb exceeding 16,000 UTF-8 bytes is rejected.
+        let bomb = "a" + String(repeating: "\u{0301}", count: 9_000)
+        #expect(bomb.count == 1)
+        let bombEvent = try NostrEvent(
+            pubkey: author.publicKeyHex,
+            createdAt: now,
+            kind: .textNote,
+            tags: [["g", "u4pruydq"]],
+            content: bomb
+        ).sign(with: author.schnorrSigningKey())
+        storedHandler?(bombEvent)
+        #expect(manager.notes.isEmpty)
+
+        // 2. Combining marks within 16,000 UTF-8 bytes are clamped per cluster.
+        let zalgo = "Z" + String(repeating: "\u{0301}", count: 200)
+        let noteEvent = try NostrEvent(
+            pubkey: author.publicKeyHex,
+            createdAt: now.addingTimeInterval(1),
+            kind: .textNote,
+            tags: [["g", "u4pruydq"]],
+            content: zalgo
+        ).sign(with: author.schnorrSigningKey())
+        storedHandler?(noteEvent)
+        let note = try #require(manager.notes.first)
+        #expect(note.content.unicodeScalars.count == 1 + String.maxCombiningMarksPerCluster)
+
+        // 3. Combining-mark-stuffed emoji reactions are rejected, while `❤️`, keycap `1️⃣`,
+        //    and multi-component ZWJ emoji like `🏳️‍⚧️` remain allowed.
+        #expect(NostrProtocol.normalizeReactionContent("❤️\u{0301}") == nil)
+        #expect(NostrProtocol.normalizeReactionContent("❤️\u{FE0F}") == nil)
+        #expect(NostrProtocol.normalizeReactionContent("❤️\u{200D}\u{FE0F}") == nil)
+        #expect(NostrProtocol.normalizeReactionContent("❤️\u{200D}") == nil)
+        #expect(NostrProtocol.normalizeReactionContent("❤️") == "❤️")
+        #expect(NostrProtocol.normalizeReactionContent("1️⃣") == "1️⃣")
+        #expect(NostrProtocol.normalizeReactionContent("🏳️‍⚧️") == "🏳️‍⚧️")
+        #expect(NostrProtocol.normalizeReactionContent("❤️‍🔥") == "❤️‍🔥")
+
+        // 4. applyReaction enforces per-note distinct-emoji and per-emoji actor caps.
+        let emojiScalars: [UInt32] = Array(0x1F600...(0x1F600 + 49))
+        for (i, codePoint) in emojiScalars.enumerated() {
+            let emoji = String(UnicodeScalar(codePoint)!)
+            manager.applyReaction(
+                targetID: note.id,
+                emoji: emoji,
+                actorPubkey: String(format: "%064x", i + 1),
+                eventID: "react-emoji-\(i)"
+            )
+        }
+        #expect(manager.reactions(forNoteID: note.id).count == LocationNotesManager.maxDistinctEmojisPerNote)
+
+        let cappedEmoji = String(UnicodeScalar(emojiScalars[0])!)
+        for actorIdx in 0..<(LocationNotesManager.maxActorsPerReaction + 50) {
+            manager.applyReaction(
+                targetID: note.id,
+                emoji: cappedEmoji,
+                actorPubkey: String(format: "%064x", 10_000 + actorIdx),
+                eventID: "react-actor-\(actorIdx)"
+            )
+        }
+        let firstCount = manager.reactions(forNoteID: note.id).first(where: { $0.emoji == cappedEmoji })?.count
+        #expect(firstCount == LocationNotesManager.maxActorsPerReaction)
+
+        // 5. React -> remove last actor -> re-add produces a single unique reaction entry (no duplicate ForEach IDs).
+        let toggleTarget = "toggle-note-\(UUID().uuidString.lowercased())"
+        let actorA = String(format: "%064x", 99_001)
+        manager.applyReaction(targetID: toggleTarget, emoji: "🔥", actorPubkey: actorA, eventID: "toggle-1")
+        manager.removeReaction(targetID: toggleTarget, emoji: "🔥", actorPubkey: actorA)
+        #expect(manager.reactions(forNoteID: toggleTarget).isEmpty)
+        manager.applyReaction(targetID: toggleTarget, emoji: "🔥", actorPubkey: actorA, eventID: "toggle-2")
+        let toggledReactions = manager.reactions(forNoteID: toggleTarget)
+        #expect(toggledReactions == [AggregatedReaction(emoji: "🔥", count: 1, includesCurrentUser: false)])
+    }
+
     private enum TestError: Error {
         case shouldNotDerive
     }

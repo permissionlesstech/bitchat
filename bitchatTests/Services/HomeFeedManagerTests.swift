@@ -533,4 +533,113 @@ struct HomeFeedManagerTests {
         let unsubscribed = await TestHelpers.waitUntil { !unsubscribedIDs.isEmpty }
         #expect(unsubscribed)
     }
+
+    @Test("Rogue geo relay canary pubkey is dropped and never queried on default relays, and combining-mark bombs are bounded")
+    func rogueGeoCanaryIsDroppedAndCombiningMarkBombsAreBounded() async throws {
+        let followed = try NostrIdentity.generate()
+        let canary = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var geoHandler: ((NostrEvent) -> Void)?
+        var requestedProfiles: [[String]] = []
+
+        let manager = HomeFeedManager(
+            dependencies: HomeFeedDependencies(
+                acquirePlaceManager: { LocationNotesManager(geohash: $0) },
+                releasePlaceManager: { _ in },
+                subscribeDefaultRelays: { _, _, _, onEOSE in onEOSE?() },
+                unsubscribe: { _ in },
+                sendDefaultRelays: { _ in },
+                publicIdentity: { nil },
+                ensureProfiles: { requestedProfiles.append($0) },
+                isNetworkActivationAllowed: { true },
+                now: { now },
+                geoRelayLookup: { _, _ in ["wss://geo.example.com"] },
+                subscribeGeoRelays: { _, _, _, _, handler, onEOSE in
+                    geoHandler = handler
+                    onEOSE?()
+                }
+            )
+        )
+
+        manager.activate(
+            bookmarks: [],
+            followedPubkeys: [followed.publicKeyHex],
+            followedPubkeysByGeohash: ["u4pru": [followed.publicKeyHex]]
+        )
+
+        // 1. Rogue geo relay injects a validly signed note from an unfollowed canary pubkey.
+        let canaryNote = try NostrProtocol.createPublicTextNote(
+            content: "canary probe",
+            senderIdentity: canary,
+            nickname: "canary",
+            createdAt: now
+        )
+        geoHandler?(canaryNote)
+        #expect(manager.items.isEmpty)
+        #expect(requestedProfiles.flatMap { $0 }.contains(canary.publicKeyHex.lowercased()) == false)
+
+        // 2. Inbound router also rejects off-filter authors and kinds before verification.
+        let router = InboundFrameRouter()
+        router.registerSubscriptionScope(
+            subscriptionID: "sub-geo",
+            contextKey: "nostr-geo:u4pru",
+            relayURLs: ["wss://geo.example.com"],
+            allowedAuthors: [followed.publicKeyHex.lowercased()],
+            allowedKinds: [1]
+        )
+        let canaryCheck = router.precheckInboundEvent(
+            subscriptionID: "sub-geo",
+            eventID: canaryNote.id,
+            relayUrl: "wss://geo.example.com",
+            isolationContextKey: "nostr-geo:u4pru",
+            expectedRelayURL: "wss://geo.example.com",
+            eventPubkey: canaryNote.pubkey,
+            eventKind: canaryNote.kind
+        )
+        if case .rejectedScopeMismatch = canaryCheck {
+            // Expected
+        } else {
+            Issue.record("Expected off-filter canary author to be rejected")
+        }
+
+        let wrongKindCheck = router.precheckInboundEvent(
+            subscriptionID: "sub-geo",
+            eventID: "evt-wrong-kind",
+            relayUrl: "wss://geo.example.com",
+            isolationContextKey: "nostr-geo:u4pru",
+            expectedRelayURL: "wss://geo.example.com",
+            eventPubkey: followed.publicKeyHex,
+            eventKind: 0
+        )
+        if case .rejectedScopeMismatch = wrongKindCheck {
+            // Expected
+        } else {
+            Issue.record("Expected off-filter event kind to be rejected")
+        }
+
+        // 3. Combining-mark bomb (>16,000 UTF-8 bytes despite grapheme count == 1) is dropped,
+        //    and a smaller combining-mark payload has stacked marks clamped per cluster.
+        let hugeCombiningBomb = "a" + String(repeating: "\u{0301}", count: 9_000) // 18,001 UTF-8 bytes, count == 1
+        #expect(hugeCombiningBomb.count == 1)
+        #expect(hugeCombiningBomb.utf8.count > String.maxFeedContentUTF8Bytes)
+        let bombNote = try NostrProtocol.createPublicTextNote(
+            content: hugeCombiningBomb,
+            senderIdentity: followed,
+            nickname: "followed",
+            createdAt: now.addingTimeInterval(1)
+        )
+        geoHandler?(bombNote)
+        #expect(manager.items.isEmpty)
+
+        let smallCombiningSpam = "x" + String(repeating: "\u{0301}", count: 500)
+        let clampedNote = try NostrProtocol.createPublicTextNote(
+            content: smallCombiningSpam,
+            senderIdentity: followed,
+            nickname: "followed",
+            createdAt: now.addingTimeInterval(2)
+        )
+        geoHandler?(clampedNote)
+        #expect(manager.items.count == 1)
+        #expect(manager.items[0].note.content.unicodeScalars.count == 1 + String.maxCombiningMarksPerCluster)
+    }
 }
