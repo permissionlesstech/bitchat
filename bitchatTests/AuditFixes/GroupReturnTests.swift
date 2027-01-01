@@ -199,8 +199,13 @@ struct GroupReturnTests {
 
     /// Ends the membership. The record of it holds through the returned epoch.
     @discardableResult
-    private func depart(_ departure: Departure, _ device: Device, _ coordinator: ChatGroupCoordinator) throws -> UInt32 {
-        var recordedEpoch = joinedEpoch
+    private func depart(
+        _ departure: Departure,
+        _ device: Device,
+        _ coordinator: ChatGroupCoordinator,
+        from epoch: UInt32? = nil
+    ) throws -> UInt32 {
+        var recordedEpoch = epoch ?? joinedEpoch
         switch departure {
         case .removedByAnAdmin, .removedByTheCreator:
             recordedEpoch += 1
@@ -368,6 +373,61 @@ struct GroupReturnTests {
             epoch: 1, creatorEntry: creator, admins: [admin], signedBy: creator
         ))
         #expect(creatorKey(on: device) == creator.publicSigningKey)
+    }
+
+    @Test("A group that the creator invited me to comes back with that creator entry, whatever key the device learned", arguments: Departure.allCases)
+    func learnedKeyDoesNotOutrankTheCreatorsOwnInvite(departure: Departure) throws {
+        let disk = try StoreOnDisk()
+        defer { disk.remove() }
+        func makeDeviceWithALearnedKey() -> (Device, ChatGroupCoordinator) {
+            let (device, coordinator) = makeDevice(groupStore: disk.open())
+            device.verifiedSigningKeys[creator.fingerprint] = otherCreatorEntry.publicSigningKey
+            return (device, coordinator)
+        }
+        var (device, coordinator) = makeDeviceWithALearnedKey()
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch, creatorEntry: creator, admins: [admin], signedBy: creator
+        ))
+        try #require(creatorKey(on: device) == creator.publicSigningKey)
+
+        // It holds the second time too, when the admin's invite was the last
+        // one, and after a restart with and without the group.
+        var epoch = joinedEpoch
+        for round in 1...2 {
+            AppSupportFileStore.drainPendingWrites()
+            (device, coordinator) = makeDeviceWithALearnedKey()
+            try #require(creatorKey(on: device) == creator.publicSigningKey, "round \(round)")
+            epoch = try depart(departure, device, coordinator, from: epoch)
+            AppSupportFileStore.drainPendingWrites()
+            (device, coordinator) = makeDeviceWithALearnedKey()
+
+            coordinator.handleGroupInvitePayload(from: admin.peerID, payload: try state(
+                epoch: epoch + 1, creatorEntry: otherCreatorEntry, admins: [admin], signedBy: admin
+            ))
+            #expect(device.groupStore.group(withID: groupID) == nil, "round \(round)")
+
+            epoch += 1
+            coordinator.handleGroupInvitePayload(from: admin.peerID, payload: try state(
+                epoch: epoch, creatorEntry: creator, admins: [admin], signedBy: admin
+            ))
+            #expect(creatorKey(on: device) == creator.publicSigningKey, "round \(round)")
+        }
+    }
+
+    @Test("A creator entry that somebody else gave does not outrank the key the device learned since")
+    func learnedKeyOutranksSomebodyElsesInvite() throws {
+        let (device, coordinator) = makeDevice()
+        coordinator.handleGroupInvitePayload(from: stranger.peerID, payload: try state(
+            epoch: joinedEpoch, creatorEntry: otherCreatorEntry, admins: [stranger], signedBy: stranger
+        ))
+        try #require(creatorKey(on: device) == otherCreatorEntry.publicSigningKey)
+        _ = coordinator.leaveGroup(peerID: PeerID(groupID: groupID))
+        device.verifiedSigningKeys[creator.fingerprint] = creator.publicSigningKey
+
+        coordinator.handleGroupInvitePayload(from: stranger.peerID, payload: try state(
+            epoch: joinedEpoch + 1, creatorEntry: otherCreatorEntry, admins: [stranger], signedBy: stranger
+        ))
+        #expect(device.groupStore.group(withID: groupID) == nil)
     }
 
     // MARK: - The epoch of a group that comes back

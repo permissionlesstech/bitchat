@@ -50,6 +50,8 @@ final class GroupStore {
         let epoch: UInt32
         /// The creator the group had.
         let creator: CreatorDigests?
+        /// Whether the creator's own invite gave this device that entry.
+        let isCreatorsOwnEntry: Bool?
         /// Whether the user created, managed, or sent messages in the group.
         let wasUsed: Bool?
     }
@@ -57,7 +59,7 @@ final class GroupStore {
     /// The creator entry of a group as digests that are bound to the group ID.
     /// They are enough to compare a creator with, and they do not list who
     /// created a group that the user is no longer in.
-    private struct CreatorDigests: Codable, Sendable {
+    private struct CreatorDigests: Codable, Equatable, Sendable {
         /// Who the creator is: the Noise fingerprint.
         let identity: Data
         let signingKey: Data
@@ -682,9 +684,13 @@ final class GroupStore {
                 return false
             }
         }
+        var sanitized = group
+        if returnsWithCreatorsOwnEntry(group)
+            || existingIndex.map({ groups[$0].returnedWithCreatorsOwnEntry }) == true {
+            sanitized.returnedWithCreatorsOwnEntry = true
+        }
         removedMemberships.removeAll { $0.groupID == group.groupID }
         keyCache[group.groupID] = key
-        var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
         reconcilePendingKeyDeliveries(for: sanitized)
         if let existingIndex {
@@ -853,6 +859,9 @@ final class GroupStore {
                 groupID: groupID,
                 epoch: epoch,
                 creator: removed.flatMap(CreatorDigests.init(of:)),
+                isCreatorsOwnEntry: removed.map {
+                    $0.returnedWithCreatorsOwnEntry || inviterFingerprintsByGroupID[groupID] == $0.creatorFingerprint
+                },
                 wasUsed: isLocallyParticipated(groupID: groupID)
             ))
         }
@@ -1075,6 +1084,17 @@ final class GroupStore {
             return false
         }
         return true
+    }
+
+    /// Whether this device left `group` or was removed from it, and `group`
+    /// names the creator with the entry that the creator's own invite gave.
+    /// That entry still outranks a key this device learned elsewhere, as it
+    /// did when the creator's invite arrived.
+    func returnsWithCreatorsOwnEntry(_ group: BitchatGroup) -> Bool {
+        guard let removal = removedMemberships.first(where: { $0.groupID == group.groupID }),
+              removal.isCreatorsOwnEntry == true,
+              let recorded = removal.creator else { return false }
+        return CreatorDigests(of: group) == recorded
     }
 
     private func rememberRemoval(_ removal: RemovedMembership) {
