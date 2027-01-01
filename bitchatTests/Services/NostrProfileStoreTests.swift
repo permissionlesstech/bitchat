@@ -244,4 +244,160 @@ struct NostrProfileStoreTests {
         #expect(!store.isPublicHandleEnabled)
         #expect(!unsubscribed.isEmpty)
     }
+
+    @Test("Decode failures block disablePublicHandle without retrying until explicit save or panic reset")
+    func decodeFailureBlocksDisableUntilExplicitSaveOrPanicReset() throws {
+        let identity = try NostrIdentity.generate()
+        let replacement = NostrProfileStore.OwnPublicProfile(
+            isEnabled: true, displayName: "New Name", about: "bio", nip05: "new@example.com"
+        )
+        var expectedDisabled = replacement
+        expectedDisabled.isEnabled = false
+        let payloads: [Data] = [
+            Data("not-json".utf8),
+            Data(),
+            Data("{\"isEnabled\":true,\"displayName\":\"MissingFields\"}".utf8)
+        ]
+
+        for payload in payloads {
+            let keychain = MockKeychain()
+            keychain.save(key: Self.profileStorageKey, data: payload, service: Self.profileServiceKey, accessible: nil)
+            var sentEvents: [NostrEvent] = []
+            let deps = Self.makeDeps(identity: identity, onSend: { sentEvents.append($0) })
+
+            let store = NostrProfileStore(keychain: keychain, dependencies: deps)
+            #expect(keychain.loadCallCount == 1)
+            #expect(!store.isPublicHandleEnabled)
+
+            // Read-modify-write disable must neither retry nor overwrite unreadable bytes.
+            store.disablePublicHandle()
+            #expect(keychain.loadCallCount == 1)
+            #expect(keychain.load(key: Self.profileStorageKey, service: Self.profileServiceKey) == payload)
+
+            // Explicit full-profile save heals decodeFailure -> loaded without an extra read.
+            let readsBeforeSave = keychain.loadCallCount
+            #expect(store.saveAndPublishOwnProfile(replacement))
+            #expect(keychain.loadCallCount == readsBeforeSave)
+            #expect(sentEvents.count == 1)
+            #expect(store.ownProfile == replacement)
+            #expect(NostrProfileStore(keychain: keychain, dependencies: deps).ownProfile == replacement)
+
+            // Subsequent disablePublicHandle now persists normally.
+            store.disablePublicHandle()
+            #expect(store.ownProfile == expectedDisabled)
+            #expect(NostrProfileStore(keychain: keychain, dependencies: deps).ownProfile == expectedDisabled)
+        }
+
+        // Panic reset clears decodeFailure back to loaded and removes unreadable bytes.
+        let panicKeychain = MockKeychain()
+        let broken = Data("broken".utf8)
+        panicKeychain.save(key: Self.profileStorageKey, data: broken, service: Self.profileServiceKey, accessible: nil)
+        let panicDeps = Self.makeDeps(identity: identity)
+        let panicStore = NostrProfileStore(keychain: panicKeychain, dependencies: panicDeps)
+        panicStore.disablePublicHandle()
+        #expect(panicKeychain.load(key: Self.profileStorageKey, service: Self.profileServiceKey) == broken)
+
+        panicStore.resetForPanic()
+        #expect(panicKeychain.load(key: Self.profileStorageKey, service: Self.profileServiceKey) == nil)
+        panicStore.disablePublicHandle()
+        #expect(panicKeychain.load(key: Self.profileStorageKey, service: Self.profileServiceKey) != nil)
+        #expect(panicStore.saveAndPublishOwnProfile(replacement))
+        #expect(NostrProfileStore(keychain: panicKeychain, dependencies: panicDeps).ownProfile == replacement)
+    }
+
+    @Test("Unavailable Keychain blocks saves until unlock or panic reset")
+    func unavailableKeychainBlocksSavesUntilUnlockOrPanicReset() throws {
+        let identity = try NostrIdentity.generate()
+        var sentEvents: [NostrEvent] = []
+        let deps = Self.makeDeps(identity: identity, onSend: { sentEvents.append($0) })
+        let saved = NostrProfileStore.OwnPublicProfile(
+            isEnabled: true, displayName: "Alice", about: "mesh", nip05: "alice@example.com"
+        )
+        let updated = NostrProfileStore.OwnPublicProfile(
+            isEnabled: true, displayName: "Alice Updated", about: "mesh v2", nip05: "alice2@example.com"
+        )
+
+        // Locked launch: enabled and disabled saves both return false with no mutation or publish.
+        let keychain = MockKeychain()
+        keychain.save(key: Self.profileStorageKey, data: try JSONEncoder().encode(saved), service: Self.profileServiceKey, accessible: nil)
+        keychain.simulatedGenericReadError = .deviceLocked
+        let store = NostrProfileStore(keychain: keychain, dependencies: deps)
+        #expect(!store.saveAndPublishOwnProfile(.init(isEnabled: true, displayName: "Replacement", about: "", nip05: "")))
+        #expect(!store.saveAndPublishOwnProfile(.init(isEnabled: false, displayName: "Updated", about: "", nip05: "")))
+        #expect(store.ownProfile == NostrProfileStore.OwnPublicProfile())
+        #expect(sentEvents.isEmpty)
+
+        // Unlock before saveAndPublishOwnProfile: stored profile survived locked writes, then update persists and publishes kind-0.
+        keychain.simulatedGenericReadError = nil
+        #expect(NostrProfileStore(keychain: keychain, dependencies: deps).ownProfile == saved)
+        #expect(store.saveAndPublishOwnProfile(updated))
+        #expect(sentEvents.count == 1)
+        #expect(store.ownProfile == updated)
+        #expect(NostrProfileStore(keychain: keychain, dependencies: deps).ownProfile == updated)
+
+        // Panic reset clears retryableFailure state without triggering a retry read on next save.
+        let panicKeychain = MockKeychain()
+        panicKeychain.simulatedGenericReadError = .deviceLocked
+        let panicStore = NostrProfileStore(keychain: panicKeychain, dependencies: Self.makeDeps(identity: identity))
+        #expect(!panicStore.saveAndPublishOwnProfile(saved))
+        #expect(panicKeychain.loadCallCount == 2)
+        panicStore.resetForPanic()
+        panicKeychain.simulatedGenericReadError = nil
+        #expect(panicStore.saveAndPublishOwnProfile(saved))
+        #expect(panicKeychain.loadCallCount == 2)
+        #expect(NostrProfileStore(keychain: panicKeychain, dependencies: Self.makeDeps(identity: identity)).ownProfile == saved)
+    }
+
+    @Test("disablePublicHandle retries after unlock and guards newly discovered corrupt data")
+    func disablePublicHandleRetriesAfterUnlockAndGuardsCorruptDiscovery() throws {
+        let identity = try NostrIdentity.generate()
+        let saved = NostrProfileStore.OwnPublicProfile(
+            isEnabled: true, displayName: "Alice", about: "mesh", nip05: "alice@example.com"
+        )
+
+        // Valid unlock: retries load, preserves displayName/about/nip05, persists isEnabled = false.
+        let validKeychain = MockKeychain()
+        validKeychain.save(key: Self.profileStorageKey, data: try JSONEncoder().encode(saved), service: Self.profileServiceKey, accessible: nil)
+        validKeychain.simulatedGenericReadError = .deviceLocked
+        let validStore = NostrProfileStore(keychain: validKeychain, dependencies: Self.makeDeps(identity: identity))
+
+        validKeychain.simulatedGenericReadError = nil
+        validStore.disablePublicHandle()
+        var expectedDisabled = saved
+        expectedDisabled.isEnabled = false
+        #expect(validStore.ownProfile == expectedDisabled)
+        #expect(NostrProfileStore(keychain: validKeychain, dependencies: Self.makeDeps(identity: identity)).ownProfile == expectedDisabled)
+
+        // Corrupt unlock: transitions retryableFailure -> decodeFailure and blocks disable without overwriting or retrying.
+        let corruptKeychain = MockKeychain()
+        let corruptData = Data("{corrupt".utf8)
+        corruptKeychain.save(key: Self.profileStorageKey, data: corruptData, service: Self.profileServiceKey, accessible: nil)
+        corruptKeychain.simulatedGenericReadError = .deviceLocked
+        let corruptStore = NostrProfileStore(keychain: corruptKeychain, dependencies: Self.makeDeps(identity: identity))
+        #expect(corruptKeychain.loadCallCount == 1)
+
+        corruptKeychain.simulatedGenericReadError = nil
+        corruptStore.disablePublicHandle()
+        #expect(corruptKeychain.loadCallCount == 2)
+        #expect(!corruptStore.isPublicHandleEnabled)
+        corruptStore.disablePublicHandle()
+        #expect(corruptKeychain.loadCallCount == 2)
+        #expect(corruptKeychain.load(key: Self.profileStorageKey, service: Self.profileServiceKey) == corruptData)
+    }
+
+    private static let profileStorageKey = "own-public-profile"
+    private static let profileServiceKey = "chat.bitchat.nostr.profile"
+
+    private static func makeDeps(
+        identity: NostrIdentity?,
+        onSend: @escaping @MainActor (NostrEvent) -> Void = { _ in }
+    ) -> NostrProfileStoreDependencies {
+        NostrProfileStoreDependencies(
+            subscribe: { _, _, _, _ in },
+            unsubscribe: { _ in },
+            sendEvent: onSend,
+            currentIdentity: { identity },
+            now: Date.init
+        )
+    }
 }
