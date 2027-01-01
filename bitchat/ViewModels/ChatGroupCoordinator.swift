@@ -774,7 +774,7 @@ private extension ChatGroupCoordinator {
             // Note that, so that an older state from the creator, which
             // arrives late, does not replace it.
             if isCreatorsState, storedStateStands {
-                context.groupStore.noteCreatorState(forGroupID: existing.groupID, atEpoch: state.epoch)
+                context.groupStore.noteCreatorState(state.asGroup)
             }
             // An admin's state that is older than the stored one is not
             // applied either, but it passed every check above, so it still
@@ -783,7 +783,7 @@ private extension ChatGroupCoordinator {
             // have arrived first. The same goes below for a state of the
             // stored epoch that the stored one stands against.
             if !isCreatorsState, state.epoch < existing.epoch {
-                context.groupStore.noteUnappliedState(state.asGroup, signedBy: state.signerFingerprint)
+                context.groupStore.noteUnappliedState(state.asGroup, key: state.key, signedBy: state.signerFingerprint)
             }
             // Never regress the epoch: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
@@ -806,7 +806,7 @@ private extension ChatGroupCoordinator {
                state.key != existingKey,
                !state.key.lexicographicallyPrecedes(existingKey) {
                 if !isCreatorsState {
-                    context.groupStore.noteUnappliedState(state.asGroup, signedBy: state.signerFingerprint)
+                    context.groupStore.noteUnappliedState(state.asGroup, key: state.key, signedBy: state.signerFingerprint)
                 }
                 SecureLogger.info(
                     "Dropping losing concurrent group rotation at epoch \(state.epoch) (deterministic tie-breaker)",
@@ -840,11 +840,15 @@ private extension ChatGroupCoordinator {
                     let storedStep = context.groupStore.stateLineage(forGroupID: existing.groupID)?.steps.last
                     let creatorSignedStoredState = storedStep
                         .map { $0.signer == nil && myFingerprint == existing.creatorFingerprint } ?? true
+                    // Several admins can have signed the stored state. Each
+                    // of them can have been the first this device heard, so
+                    // one that the incoming state names is enough.
+                    let storedSigners = storedStep.map(\.signers) ?? []
                     let namesStoredSigner = GroupStore.StateLineage.adminIDs(namedBy: incoming)
-                        .contains(storedStep?.signer ?? myAdminID)
+                        .contains { storedSigners.isEmpty ? $0 == myAdminID : storedSigners.contains($0) }
                     guard !creatorSignedStoredState,
                           !namesStoredSigner || said.lexicographicallyPrecedes(stored) else {
-                        context.groupStore.noteUnappliedState(incoming, signedBy: state.signerFingerprint)
+                        context.groupStore.noteUnappliedState(incoming, key: state.key, signedBy: state.signerFingerprint)
                         SecureLogger.info(
                             "Dropping group state that names other admins or members at the stored epoch \(state.epoch) and key: the stored state stands",
                             category: .security
@@ -885,11 +889,12 @@ private extension ChatGroupCoordinator {
         let storedKey = context.groupStore.key(forGroupID: state.groupID)
         let replacedConcurrentKey = (replacesFormerAdminState || existing?.epoch == state.epoch)
             && storedKey.map { $0 != state.key } == true
-        // An admin sends the stored state again on every new session. Such a
-        // repeat says nothing new about where the state comes from, unless
-        // the creator signs it. A state that names other admins or members
-        // at that epoch and key is not a repeat: it replaces the stored
-        // one, and its signer goes on record.
+        // An admin sends the stored state again on every new session, and
+        // who made the state does not show. So a repeat adds its signer to
+        // the record of the stored state, unless the creator signs it: then
+        // it is the creator's state. A state that names other admins or
+        // members at that epoch and key is not a repeat: it replaces the
+        // stored one.
         let repeatsStoredState = existing?.epoch == state.epoch && storedKey == state.key && saysWhatTheStoredStateSays
         var sanitizedGroup = state.asGroup
         sanitizedGroup.name = trimmedName
@@ -912,9 +917,12 @@ private extension ChatGroupCoordinator {
         if !repeatsStoredState || state.signerFingerprint == state.creatorFingerprint {
             context.groupStore.noteAppliedState(
                 of: sanitizedGroup,
+                key: state.key,
                 signedBy: state.signerFingerprint,
-                replacingEpoch: existing?.epoch
+                replacing: existing
             )
+        } else {
+            context.groupStore.noteUnappliedState(state.asGroup, key: state.key, signedBy: state.signerFingerprint)
         }
         if replacesFormerAdminState, let existing {
             SecureLogger.warning(
