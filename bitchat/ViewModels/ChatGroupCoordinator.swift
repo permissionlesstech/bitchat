@@ -713,16 +713,13 @@ private extension ChatGroupCoordinator {
                 category: .security
             )
             return
-        } else if senderFingerprint != state.creatorFingerprint,
+        } else if !context.groupStore.remembersCreator(ofGroupID: state.groupID),
+                  senderFingerprint != state.creatorFingerprint,
                   let knownCreatorKey = context.knownSigningKey(forFingerprint: state.creatorFingerprint),
-                  knownCreatorKey != state.asGroup.creator?.signingKey,
-                  !context.groupStore.returnsWithCreatorsOwnEntry(state.asGroup) {
-            // With no stored group, the inviter alone vouches for the creator
-            // entry. When another admin invites and this device knows the
-            // creator's signing key itself, the entry has to carry that key,
-            // unless the creator itself gave this device the entry before.
-            // `upsert` compares the creator of a group that comes back with
-            // the one it had.
+                  knownCreatorKey != state.asGroup.creator?.signingKey {
+            // For a group this device never had, the inviter alone vouches for
+            // the creator entry. When another admin invites and this device
+            // knows the creator's signing key itself, the entry has to carry it.
             SecureLogger.warning(
                 "Dropping group invite whose signing key for creator \(state.creatorFingerprint.prefix(8))… is not the one this device knows",
                 category: .security

@@ -73,10 +73,6 @@ struct BitchatGroup: Codable, Equatable {
     }
     /// Enables Offline Crew Mode affordances (encrypted location radar & check-ins).
     var crewModeEnabled: Bool
-    /// Whether this device came back into the group with the creator entry that
-    /// the creator's own invite had given it. Only `GroupStore` sets this, and
-    /// no group state carries it.
-    var returnedWithCreatorsOwnEntry = false
 
     init(
         groupID: Data,
@@ -104,7 +100,6 @@ struct BitchatGroup: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case groupID, name, epoch, members, creatorFingerprint, adminFingerprints, crewModeEnabled
-        case returnedWithCreatorsOwnEntry
     }
 
     init(from decoder: Decoder) throws {
@@ -125,9 +120,6 @@ struct BitchatGroup: Codable, Equatable {
             adminFingerprints: adminFingerprints,
             crewModeEnabled: crewModeEnabled
         )
-        returnedWithCreatorsOwnEntry = try container.decodeIfPresent(
-            Bool.self, forKey: .returnedWithCreatorsOwnEntry
-        ) ?? false
     }
 
     /// Virtual conversation ID this group's chat is keyed under.

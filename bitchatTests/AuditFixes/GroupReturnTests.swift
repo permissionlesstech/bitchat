@@ -321,6 +321,12 @@ struct GroupReturnTests {
 
         let (device, coordinator) = makeDevice(groupStore: disk.open())
         try #require(device.groupStore.hasCompleteRosterState)
+        // Without a creator on record, the key the device knows still counts.
+        device.verifiedSigningKeys[creator.fingerprint] = creator.publicSigningKey
+        coordinator.handleGroupInvitePayload(from: admin.peerID, payload: try state(
+            epoch: joinedEpoch + 1, creatorEntry: otherCreatorEntry, admins: [admin], signedBy: admin
+        ))
+        #expect(device.groupStore.group(withID: groupID) == nil)
         for epoch in [joinedEpoch, joinedEpoch + 1] {
             coordinator.handleGroupInvitePayload(from: admin.peerID, payload: try state(
                 epoch: epoch, creatorEntry: creator, admins: [admin], signedBy: admin
@@ -329,21 +335,24 @@ struct GroupReturnTests {
         }
     }
 
-    @Test("The creator's own invite brings the group back when the record has another signing key for it", arguments: [6, BitchatGroup.maxEpoch])
-    func creatorsOwnInviteOutranksARecordWithAnotherKey(otherEpoch: UInt32) throws {
-        // Without a record and without the creator's key, the device has
-        // nothing to compare the stranger's invite with.
+    @Test("The creator entry on record holds for the creator's own invite too, as it does in a stored group")
+    func recordHoldsForTheCreatorToo() throws {
+        // The device has nothing to compare the stranger's first invite with.
         let (device, coordinator) = makeDevice()
         coordinator.handleGroupInvitePayload(from: stranger.peerID, payload: try state(
-            epoch: otherEpoch, creatorEntry: otherCreatorEntry, admins: [stranger], signedBy: stranger
+            epoch: joinedEpoch, creatorEntry: otherCreatorEntry, admins: [stranger], signedBy: stranger
         ))
-        #expect(creatorKey(on: device) == otherCreatorEntry.publicSigningKey)
-        _ = coordinator.leaveGroup(peerID: PeerID(groupID: groupID))
+        try #require(creatorKey(on: device) == otherCreatorEntry.publicSigningKey)
 
-        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: try state(
-            epoch: joinedEpoch, creatorEntry: creator, admins: [admin], signedBy: creator
-        ))
-        #expect(creatorKey(on: device) == creator.publicSigningKey)
+        let creatorsInvite = try state(
+            epoch: joinedEpoch + 1, creatorEntry: creator, admins: [admin], signedBy: creator
+        )
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: creatorsInvite)
+        #expect(creatorKey(on: device) == otherCreatorEntry.publicSigningKey)
+
+        _ = coordinator.leaveGroup(peerID: PeerID(groupID: groupID))
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: creatorsInvite)
+        #expect(device.groupStore.group(withID: groupID) == nil)
     }
 
     // MARK: - The creator's signing key, when the device knows it
@@ -414,49 +423,46 @@ struct GroupReturnTests {
         }
     }
 
-    @Test("A creator entry that somebody else gave does not outrank the key the device learned since")
-    func learnedKeyOutranksSomebodyElsesInvite() throws {
-        let (device, coordinator) = makeDevice()
-        coordinator.handleGroupInvitePayload(from: stranger.peerID, payload: try state(
-            epoch: joinedEpoch, creatorEntry: otherCreatorEntry, admins: [stranger], signedBy: stranger
-        ))
-        try #require(creatorKey(on: device) == otherCreatorEntry.publicSigningKey)
-        _ = coordinator.leaveGroup(peerID: PeerID(groupID: groupID))
-        device.verifiedSigningKeys[creator.fingerprint] = creator.publicSigningKey
-
-        coordinator.handleGroupInvitePayload(from: stranger.peerID, payload: try state(
-            epoch: joinedEpoch + 1, creatorEntry: otherCreatorEntry, admins: [stranger], signedBy: stranger
-        ))
-        #expect(device.groupStore.group(withID: groupID) == nil)
-    }
-
     // MARK: - The epoch of a group that comes back
 
-    @Test("An admin's invite cannot skip further ahead than a state of a stored group, and the creator's can")
-    func adminsInviteStaysWithinTheEpochStep() throws {
-        let tooFar = joinedEpoch + 1 + BitchatGroup.maxEpochStep + 1
-        for (inviter, epoch, comesBack) in [
-            (admin, BitchatGroup.maxEpoch, false),
-            (admin, tooFar, false),
-            (admin, tooFar - 1, true),
-            (creator, tooFar, true)
-        ] {
-            let (device, coordinator) = try makeJoinedDevice()
-            try depart(.removedByAnAdmin, device, coordinator)
-            coordinator.handleGroupInvitePayload(from: inviter.peerID, payload: try state(
-                epoch: epoch, creatorEntry: creator, admins: [admin], signedBy: inviter
-            ))
-            #expect((device.groupStore.group(withID: groupID) != nil) == comesBack, "\(inviter.nickname) at \(epoch)")
+    @Test("An invite back cannot skip further ahead than a state of a stored group, whoever sends it")
+    func inviteBackStaysWithinTheEpochStep() throws {
+        let furthest = joinedEpoch + 1 + BitchatGroup.maxEpochStep
+        for inviter in [admin, creator] {
+            for epoch in [furthest, furthest + 1, BitchatGroup.maxEpoch] {
+                let (device, coordinator) = try makeJoinedDevice()
+                try depart(.removedByAnAdmin, device, coordinator)
+                coordinator.handleGroupInvitePayload(from: inviter.peerID, payload: try state(
+                    epoch: epoch, creatorEntry: creator, admins: [admin], signedBy: inviter
+                ))
+                let isBack = device.groupStore.group(withID: groupID) != nil
+                #expect(isBack == (epoch == furthest), "\(inviter.nickname) at \(epoch)")
+            }
         }
     }
 
     // MARK: - How long the record lasts
 
-    @Test("Groups the user never used do not push out the record of one the user did use")
-    func unusedGroupsDoNotPushOutTheRecord() throws {
+    enum Protection: CaseIterable, Sendable { case used, left, usedBeforeItCameBack }
+
+    @Test("Groups the user neither used nor left do not push out the record of one the user did", arguments: Protection.allCases)
+    func otherGroupsDoNotPushOutTheRecord(protection: Protection) throws {
         let (device, coordinator) = try makeJoinedDevice()
-        device.groupStore.markLocallyParticipated(groupID: groupID)
-        let recordedEpoch = try depart(.removedByAnAdmin, device, coordinator)
+        var recordedEpoch: UInt32
+        switch protection {
+        case .left:
+            recordedEpoch = try depart(.left, device, coordinator)
+        case .used, .usedBeforeItCameBack:
+            device.groupStore.markLocallyParticipated(groupID: groupID)
+            recordedEpoch = try depart(.removedByAnAdmin, device, coordinator)
+        }
+        if protection == .usedBeforeItCameBack {
+            coordinator.handleGroupInvitePayload(from: admin.peerID, payload: try state(
+                epoch: recordedEpoch + 1, creatorEntry: creator, admins: [admin], signedBy: admin
+            ))
+            try #require(device.groupStore.group(withID: groupID) != nil)
+            recordedEpoch = try depart(.removedByAnAdmin, device, coordinator, from: recordedEpoch + 1)
+        }
 
         // One more than the number of records a device keeps.
         for index in 0...(BitchatGroup.maxGroups * 2) {
