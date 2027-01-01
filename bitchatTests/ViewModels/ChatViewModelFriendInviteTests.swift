@@ -929,6 +929,10 @@ struct ChatViewModelFriendInviteTests {
             } else {
                 #expect(heldNoticeKeys(vm) == [bystander.noiseKey])
             }
+            // The notice was all that tied the two keys of this person
+            // together. Direct messages from the Nostr key are refused too.
+            #expect(identities.isNostrBlocked(pubkeyHexLowercased: nostrKey))
+            #expect(!identities.isNostrBlocked(pubkeyHexLowercased: bystanderNostr.publicKeyHex))
 
             switch action {
             case .meshPeer:
@@ -958,6 +962,33 @@ struct ChatViewModelFriendInviteTests {
             #expect(bystanderContact.isMutual)
             #expect(bystanderContact.peerNostrPublicKey == bystanderNostr.npub)
             #expect(heldNoticeKeys(vm).isEmpty)
+        }
+    }
+
+    @Test("A block does not take along the Nostr key in a held notice when another contact uses that key")
+    func blockLeavesTheNostrKeyOfAnotherContactAlone() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let sender = Device(nickname: "Sender", mode: .everyday)
+            let contact = Device(nickname: "Contact", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer {
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: sender.noiseKey)
+                favorites.clearFavoriteRelationship(peerNoisePublicKey: contact.noiseKey)
+            }
+            let (vm, identities) = launch(device)
+            #expect(await vm.waitForNostrBindingStores())
+            let sharedNostr = try await receiveFavoriteNotice(
+                from: sender, on: device, vm: vm, identities: identities, overMesh: true
+            )
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey])
+            // The same person's other device, which the user keeps.
+            addAsACrewLinkDoes(contact, nostr: sharedNostr)
+
+            vm.blockMeshPeer(peerID: PeerID(hexData: sender.noiseKey), displayName: sender.nickname)
+            #expect(vm.isPeerBlocked(PeerID(hexData: sender.noiseKey)))
+            #expect(heldNoticeKeys(vm).isEmpty)
+            #expect(!identities.isNostrBlocked(pubkeyHexLowercased: sharedNostr.publicKeyHex))
         }
     }
 

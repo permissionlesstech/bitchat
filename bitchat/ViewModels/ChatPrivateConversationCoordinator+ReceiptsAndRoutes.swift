@@ -714,12 +714,23 @@ extension ChatPrivateConversationCoordinator {
 
     /// Drops the held notices of everyone who is blocked now. A block ends
     /// what a person said before it, also if the user unblocks them later.
+    /// A held notice can be all that ties a person's Nostr key to them, so a
+    /// block of the person takes that key along, as it does for a contact.
     func discardHeldFavoriteNoticesOfBlockedPeers() {
         guard !heldFavoriteNotices.isEmpty, let context else { return }
-        heldFavoriteNotices.removeAll { notice in
+        let held = heldFavoriteNotices
+        heldFavoriteNotices.removeAll()
+        for notice in held {
             let nostrKeys = [notice.senderNostrPubkeyHex, notice.signedNostrPubkeyHex].compactMap { $0 }
-            return context.isPeerBlocked(PeerID(hexData: notice.noiseKey))
-                || nostrKeys.contains { context.isNostrBlocked(pubkeyHexLowercased: $0) }
+            if context.isPeerBlocked(PeerID(hexData: notice.noiseKey)) {
+                // A key that another contact uses stays with that contact.
+                for key in nostrKeys
+                where (context.favoriteNoiseKey(forNostrPubkey: key) ?? notice.noiseKey) == notice.noiseKey {
+                    context.blockNostrKey(key, ofBlockedNoiseKey: notice.noiseKey)
+                }
+            } else if !nostrKeys.contains(where: { context.isNostrBlocked(pubkeyHexLowercased: $0) }) {
+                heldFavoriteNotices.append(notice)
+            }
         }
     }
 

@@ -125,6 +125,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
 
     // MARK: Nostr identity
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
+    /// Blocks a Nostr key of a person whose Noise key the user blocked. It
+    /// ends with the block of that Noise key.
+    func blockNostrKey(_ pubkeyHex: String, ofBlockedNoiseKey noiseKey: Data)
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
     func currentNostrIdentity() -> NostrIdentity?
@@ -301,6 +304,7 @@ extension ChatPrivateConversationContext {
     }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
+    func blockNostrKey(_ pubkeyHex: String, ofBlockedNoiseKey noiseKey: Data) {}
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
@@ -378,6 +382,13 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+    }
+
+    func blockNostrKey(_ pubkeyHex: String, ofBlockedNoiseKey noiseKey: Data) {
+        identityManager.setAssociatedNostrBlock(
+            forFingerprint: noiseKey.sha256Fingerprint(),
+            nostrPubkeyHex: pubkeyHex
+        )
     }
 
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool {
