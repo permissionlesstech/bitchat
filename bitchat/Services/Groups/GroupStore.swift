@@ -68,6 +68,13 @@ final class GroupStore {
                 epoch == other.epoch && keyTag == other.keyTag && Set(admins) == Set(other.admins)
             }
 
+            /// The same step as a run keeps it.
+            func withoutAdmins() -> Step {
+                var step = Step(epoch: epoch, signer: signer, admins: [], keyTag: keyTag)
+                step.otherSigners = otherSigners
+                return step
+            }
+
             /// Adds the signers of `other`, which is the same state. This
             /// device knows which changes it made itself, so the others who
             /// sign one of those only send it on.
@@ -83,35 +90,15 @@ final class GroupStore {
             }
         }
 
-        /// What stays of consecutive steps that left `steps`. Each step of a
-        /// run names every admin that the previous step names. Either it names
-        /// no one else, or the previous step names all of its signers. When
-        /// one step of such a run counts, the later ones add nothing but the
-        /// admins that the last one names. So `stands` reads a run as it reads
-        /// its steps.
+        /// What stays of consecutive steps that left `steps` and that all name
+        /// the same admins. One of them that counts gives these the role, and
+        /// another one adds nothing to that.
         struct Run: Codable, Equatable, Sendable {
-            /// Everyone who signed one step of the run, and the epoch of that
-            /// step. Later steps of the same signers take its place.
-            struct Signers: Codable, Equatable, Sendable {
-                /// One of them, or nil when this device made the change.
-                let admin: String?
-                let lastEpoch: UInt32
-                /// The others, or nil when there are none.
-                let otherAdmins: [String]?
-
-                init(of step: Step) {
-                    admin = step.signer
-                    lastEpoch = step.epoch
-                    otherAdmins = step.otherSigners
-                }
-
-                var all: [String] { [admin].compactMap { $0 } + (otherAdmins ?? []) }
-            }
-
-            /// The signers of the run, in the order of their last steps.
-            var signers: [Signers]
-            /// The admins that the last step of the run names.
-            var admins: [String]
+            /// The steps, in the order of their epochs, without the admins
+            /// they name. One that adds nothing to a later one is left out.
+            var steps: [Step]
+            /// The admins that each step of the run names.
+            let admins: [String]
             /// The epoch of the first step of the run, or nil in a record
             /// that was stored before runs kept it.
             var firstEpoch: UInt32?
@@ -120,17 +107,13 @@ final class GroupStore {
             /// the run. A run that does not know its first step answers for
             /// every epoch up to its last one.
             func covers(_ epoch: UInt32) -> Bool {
-                guard let lastEpoch = signers.last?.lastEpoch else { return false }
+                guard let lastEpoch = steps.last?.epoch else { return false }
                 return (firstEpoch ?? 0) <= epoch && epoch <= lastEpoch
             }
 
-            /// Whether `step`, the one after this run, belongs to it. A step
-            /// of this device has no signer on record, so it belongs only
-            /// when it names the same admins.
-            func continues(with step: Step) -> Bool {
-                let named = Set(step.admins)
-                guard named.isSuperset(of: admins) else { return false }
-                return named == Set(admins) || (step.signer != nil && step.signers.allSatisfy(admins.contains))
+            /// Where the run lists the state of `step`, if it still does.
+            func index(of step: Step) -> Int? {
+                steps.firstIndex { $0.epoch == step.epoch && $0.keyTag == step.keyTag }
             }
         }
 
@@ -252,10 +235,13 @@ final class GroupStore {
         /// Notes who was an admin by the epoch of `step`. An admin that only
         /// this state names got the role with it. An admin that another state
         /// of the same epoch names too, or that signed this one and is not
-        /// named by it, can have held the role before it.
+        /// named by it, can have held the role before it. An earlier run does
+        /// not show who its state of that epoch names, so there any of them
+        /// can, unless it is this state.
         private mutating func noteAdmins(of step: Step) {
             let others = (steps + (unappliedSteps ?? [])).filter { $0.epoch == step.epoch && !$0.isSameState(as: step) }
-            let earlierAdmins = step.admins.filter { admin in others.contains { $0.admins.contains(admin) } }
+            let isNextToARun = (earlierRuns ?? []).contains { $0.covers(step.epoch) && $0.index(of: step) == nil }
+            let earlierAdmins = step.admins.filter { admin in isNextToARun || others.contains { $0.admins.contains(admin) } }
                 + step.signers.filter { !step.admins.contains($0) }
             note(step.admins, asAdminsSince: step.epoch)
             note(earlierAdmins, asAdminsSince: max(step.epoch, 1) - 1)
@@ -265,9 +251,9 @@ final class GroupStore {
             (adminSinceEpochs?[admin] ?? 0) < epoch
         }
 
-        /// Who can have made the state of `epoch` that `signers` signed, as
-        /// groups of them. The state counts when everyone in one of the groups
-        /// holds the role. An empty group is this device.
+        /// Who can have made `step`, as groups of its signers. The step counts
+        /// when everyone in one of the groups holds the role. An empty group
+        /// is this device.
         ///
         /// One signer made the state and the others sent it on. An admin that
         /// got the role with this state did not make it. Any of the others can
@@ -276,9 +262,10 @@ final class GroupStore {
         /// then a group of its own: one that holds the role is the author. A
         /// state keeps no more signers than a group has members. With that
         /// many, one of them may be missing, so this takes no one for new.
-        private func possibleAuthors(among signers: [String], atEpoch epoch: UInt32) -> [[String]] {
+        private func possibleAuthors(of step: Step) -> [[String]] {
+            let signers = step.signers
             guard signers.count > 1, signers.count < BitchatGroup.maxMembers else { return [signers] }
-            let earlierAdmins = signers.filter { isAdmin($0, before: epoch) }
+            let earlierAdmins = signers.filter { isAdmin($0, before: step.epoch) }
             return earlierAdmins.isEmpty ? signers.map { [$0] } : [earlierAdmins]
         }
 
@@ -334,8 +321,8 @@ final class GroupStore {
             steps.removeAll { $0.epoch < epoch }
             let runs = (earlierRuns ?? []).compactMap { run -> Run? in
                 var run = run
-                run.signers.removeAll { $0.lastEpoch < epoch }
-                return run.signers.isEmpty ? nil : run
+                run.steps.removeAll { $0.epoch < epoch }
+                return run.steps.isEmpty ? nil : run
             }
             earlierRuns = runs.isEmpty ? nil : runs
             if let incomplete = incompleteBelowEpoch, incomplete <= epoch {
@@ -356,15 +343,22 @@ final class GroupStore {
         /// it stays open, and the signature that arrived first does not
         /// count for more than the others.
         ///
-        /// There is no place for a state at or below the floor, within an
-        /// earlier run, or below the epoch from which the record is complete.
-        /// And there is none when the record is full of such states of higher
-        /// epochs. So a signature that arrives after the state moved to an
-        /// earlier run no longer counts.
+        /// The same goes for a state that an earlier run still lists. Where a
+        /// later step took its place there, the signature changes nothing: the
+        /// run does not rest on that state. Another state has no place within
+        /// an earlier run, at or below the floor, or below the epoch from
+        /// which the record is complete. And it has none when the record is
+        /// full of such states of higher epochs.
         @discardableResult
         mutating func recordUnapplied(_ step: Step) -> Bool {
             guard step.signer != nil, step.epoch <= currentEpoch else { return false }
             noteAdmins(of: step)
+            for run in (earlierRuns ?? []).indices {
+                if let index = earlierRuns?[run].index(of: step) {
+                    earlierRuns?[run].steps[index].addSigners(of: step)
+                    return true
+                }
+            }
             guard step.epoch > floorEpoch,
                   step.epoch > incompleteBelowEpoch ?? 0,
                   !(earlierRuns ?? []).contains(where: { $0.covers(step.epoch) }) else {
@@ -416,8 +410,8 @@ final class GroupStore {
             unappliedSteps = kept.isEmpty ? nil : kept
         }
 
-        /// Moves the oldest step from `steps` to `earlierRuns`: into the
-        /// last run when it belongs there, otherwise into a new one. The
+        /// Moves the oldest step from `steps` to `earlierRuns`: into the last
+        /// run when it names the same admins, otherwise into a new one. The
         /// last step never moves, because another state can still replace
         /// it at its epoch. A step also starts a new run when an unapplied
         /// state lies between it and the last run, so that this state
@@ -429,29 +423,27 @@ final class GroupStore {
         /// to where.
         private mutating func moveToEarlierRuns(_ step: Step) {
             var runs = earlierRuns ?? []
-            let signers = Run.Signers(of: step)
-            let lastFoldedEpoch = runs.last?.signers.last?.lastEpoch ?? 0
+            let lastFoldedEpoch = runs.last?.steps.last?.epoch ?? 0
             let unappliedBetween = (unappliedSteps ?? []).contains { $0.epoch >= lastFoldedEpoch && $0.epoch <= step.epoch }
-            if let last = runs.indices.last, !unappliedBetween, runs[last].continues(with: step) {
+            if let last = runs.indices.last, !unappliedBetween, Set(runs[last].admins) == Set(step.admins) {
                 // An earlier step of the run adds nothing when this one counts
                 // whenever that one does: everyone who signed this one signed
                 // that one too, and can have made it.
-                runs[last].signers.removeAll { earlier in
-                    earlier.all.isEmpty == signers.all.isEmpty && signers.all.allSatisfy {
-                        earlier.all.contains($0) && isAdmin($0, before: earlier.lastEpoch)
+                runs[last].steps.removeAll { earlier in
+                    earlier.signers.isEmpty == step.signers.isEmpty && step.signers.allSatisfy {
+                        earlier.signers.contains($0) && isAdmin($0, before: earlier.epoch)
                     }
                 }
-                runs[last].signers.append(signers)
-                runs[last].admins = step.admins
+                runs[last].steps.append(step.withoutAdmins())
             } else {
-                runs.append(Run(signers: [signers], admins: step.admins, firstEpoch: step.epoch))
+                runs.append(Run(steps: [step.withoutAdmins()], admins: step.admins, firstEpoch: step.epoch))
             }
             func size(of run: Run) -> Int {
-                run.signers.reduce(run.admins.count) { $0 + max($1.all.count, 1) }
+                run.steps.reduce(run.admins.count) { $0 + max($1.signers.count, 1) }
             }
             while runs.reduce(0, { $0 + size(of: $1) }) > Self.maxEarlierAdmins {
-                if let lastSigner = runs.removeFirst().signers.last {
-                    incompleteBelowEpoch = lastSigner.lastEpoch
+                if let lastStep = runs.removeFirst().steps.last {
+                    incompleteBelowEpoch = lastStep.epoch
                 }
             }
             earlierRuns = runs.isEmpty ? nil : runs
@@ -494,15 +486,11 @@ final class GroupStore {
             localSigner: String
         ) -> Bool {
             guard epoch > floorEpoch, epoch <= currentEpoch else { return true }
-            /// Whether `holders` has everyone who can have made the state of
-            /// `stateEpoch` that `signers` signed.
-            func isMade(by signers: [String], atEpoch stateEpoch: UInt32, among holders: Set<String>) -> Bool {
-                possibleAuthors(among: signers, atEpoch: stateEpoch).contains { group in
+            /// Whether `holders` has everyone who can have made `step`.
+            func isMade(_ step: Step, among holders: Set<String>) -> Bool {
+                possibleAuthors(of: step).contains { group in
                     group.isEmpty ? holders.contains(localSigner) : group.allSatisfy(holders.contains)
                 }
-            }
-            func isMade(_ step: Step, among holders: Set<String>) -> Bool {
-                isMade(by: step.signers, atEpoch: step.epoch, among: holders)
             }
             // Everyone who holds the role by the creator's word.
             var authorized = Set(admins)
@@ -532,14 +520,11 @@ final class GroupStore {
                 // No unapplied state lies between the steps of a run.
                 readUnapplied(below: run.firstEpoch ?? 0)
                 let holders = authorized
-                let counts = run.signers.contains {
-                    $0.lastEpoch > epoch && isMade(by: $0.all, atEpoch: $0.lastEpoch, among: holders)
-                }
-                if counts {
+                if run.steps.contains(where: { $0.epoch > epoch && isMade($0, among: holders) }) {
                     authorized.formUnion(run.admins)
                 }
                 // A run of one step can have unapplied states of its epoch.
-                if let firstEpoch = run.firstEpoch, run.signers.last?.lastEpoch == firstEpoch {
+                if let firstEpoch = run.firstEpoch, run.steps.last?.epoch == firstEpoch {
                     readUnapplied(atEpoch: firstEpoch, heldBy: holders)
                 }
             }
