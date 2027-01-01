@@ -162,6 +162,35 @@ struct CommandProcessorTests {
     }
 
     @MainActor
+    @Test func clearInPrivateChatReturnsErrorWhenRefused() async {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let activePeer = PeerID(str: "active")
+        context.selectedPrivateChatPeer = activePeer
+        context.clearPrivateChatResult = false
+        context.privateChats = [
+            activePeer: [makeMessage(sender: "alice", content: "keep")]
+        ]
+        let processor = CommandProcessor(contextProvider: context, meshService: nil, identityManager: identityManager)
+
+        let result = await withSelectedChannel(.mesh, context: context) {
+            processor.process("/clear")
+        }
+
+        let expectedMessage = String(
+            localized: "content.clear.history_unavailable",
+            defaultValue: "Cannot clear chat while saved history is loading or unavailable."
+        )
+        if case .error(let message) = result {
+            #expect(message == expectedMessage)
+        } else {
+            Issue.record("Expected error result when clearPrivateChat refuses")
+        }
+        #expect(context.clearedPrivateChats == [activePeer])
+        #expect(context.privateChats[activePeer]?.count == 1)
+    }
+
+    @MainActor
     @Test func clearInPublicChatClearsTimeline() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
@@ -1634,10 +1663,14 @@ private final class MockCommandContextProvider: CommandContextProvider {
         clearCurrentPublicTimelineCallCount += 1
     }
 
+    var clearPrivateChatResult = true
     private(set) var clearedPrivateChats: [PeerID] = []
-    func clearPrivateChat(_ peerID: PeerID) {
+    @discardableResult
+    func clearPrivateChat(_ peerID: PeerID) -> Bool {
         clearedPrivateChats.append(peerID)
+        guard clearPrivateChatResult else { return false }
         privateChats[peerID] = []
+        return true
     }
 
     func sendPublicRaw(_ content: String) {

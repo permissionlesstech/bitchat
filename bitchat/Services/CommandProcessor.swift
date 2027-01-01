@@ -80,7 +80,9 @@ protocol CommandContextProvider: AnyObject {
     func resolveGroupMemberNickname(_ nickname: String, in groupPeerID: PeerID) -> String?
     func clearCurrentPublicTimeline()
     /// Empties the peer's chat (single-writer store intent for `/clear`).
-    func clearPrivateChat(_ peerID: PeerID)
+    /// Returns `false` when saved history is still loading or unavailable.
+    @discardableResult
+    func clearPrivateChat(_ peerID: PeerID) -> Bool
     func sendPublicRaw(_ content: String)
     /// Sends a normal public message (with local echo) to the active channel.
     func sendPublicMessage(_ content: String)
@@ -339,10 +341,17 @@ final class CommandProcessor {
     }
     
     private func handleClear() -> CommandResult {
-        if let peerID = contextProvider?.selectedPrivateChatPeer {
-            contextProvider?.clearPrivateChat(peerID)
+        guard let contextProvider else { return .handled }
+        if let peerID = contextProvider.selectedPrivateChatPeer {
+            guard contextProvider.clearPrivateChat(peerID) else {
+                return .error(message: String(
+                    localized: "content.clear.history_unavailable",
+                    defaultValue: "Cannot clear chat while saved history is loading or unavailable.",
+                    comment: "Error shown when /clear cannot run because saved encrypted history is still loading or unavailable"
+                ))
+            }
         } else {
-            contextProvider?.clearCurrentPublicTimeline()
+            contextProvider.clearCurrentPublicTimeline()
         }
         return .handled
     }

@@ -109,8 +109,9 @@ extension ChatViewModel {
 
     /// Empties the peer's chat but keeps the conversation alive (`/clear`).
     @MainActor
-    func clearPrivateChat(_ peerID: PeerID) {
-        _ = clearPrivateChat(peerID, flushSynchronously: false)
+    @discardableResult
+    func clearPrivateChat(_ peerID: PeerID) -> Bool {
+        clearPrivateChat(peerID, flushSynchronously: false)
     }
 
     @MainActor

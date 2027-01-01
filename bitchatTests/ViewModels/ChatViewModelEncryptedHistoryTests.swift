@@ -2401,6 +2401,11 @@ struct ChatViewModelEncryptedHistoryTests {
                 )
                 let (keychain, historyURL, now) = (MockKeychain(), root.appendingPathComponent("history.enc"), Date())
 
+                let expectedRefusal = String(
+                    localized: "content.clear.history_unavailable",
+                    defaultValue: "Cannot clear chat while saved history is loading or unavailable."
+                )
+
                 // 1. In-flight load blocks both Contact Info and /clear without mutating rows, then recovers.
                 let releaseLoad = DispatchSemaphore(value: 0)
                 let loadingStore = makeFailingHistoryStore(in: root, name: "loading.enc") { _ in releaseLoad.wait(); throw CocoaError(.fileReadNoSuchFile) }
@@ -2411,7 +2416,9 @@ struct ChatViewModelEncryptedHistoryTests {
                 let loadingModel = PrivateConversationModel(chatViewModel: loadingVM, conversations: loadingVM.conversations)
                 #expect(loadingStore.isLoadInFlight && !loadingModel.canClearHistory && !loadingModel.clearHistory(for: peer))
                 loadingVM.handleCommand("/clear")
-                #expect(loadingVM.privateMessages(for: peer).map(\.id) == ["live-0"])
+                let loadingMessages = loadingVM.privateMessages(for: peer)
+                #expect(loadingMessages.count == 2 && loadingMessages.first?.id == "live-0")
+                #expect(loadingMessages.last?.sender == "system" && loadingMessages.last?.content == expectedRefusal)
                 releaseLoad.signal()
                 #expect(await TestHelpers.waitUntil({ !loadingStore.isLoadInFlight }, timeout: TestConstants.settleTimeout))
                 #expect(loadingModel.canClearHistory)
@@ -2426,7 +2433,9 @@ struct ChatViewModelEncryptedHistoryTests {
                 let unavailableModel = PrivateConversationModel(chatViewModel: unavailableVM, conversations: unavailableVM.conversations)
                 #expect(unavailableStore.isLoadUnavailable && !unavailableModel.canClearHistory && !unavailableModel.clearHistory(for: peer))
                 unavailableVM.handleCommand("/clear")
-                #expect(unavailableVM.privateMessages(for: peer).map(\.id) == ["disk-0"])
+                let unavailableMessages = unavailableVM.privateMessages(for: peer)
+                #expect(unavailableMessages.count == 2 && unavailableMessages.first?.id == "disk-0")
+                #expect(unavailableMessages.last?.sender == "system" && unavailableMessages.last?.content == expectedRefusal)
 
                 let (ramImage, ramPlaintext) = try makeRemoteDescriptor(filename: "ram-only.jpg")
                 let ramStore = EncryptedHistoryStore(keychain: MockKeychain(), persistsToDisk: false, fileURL: nil, persistenceEnabledProvider: { false })
