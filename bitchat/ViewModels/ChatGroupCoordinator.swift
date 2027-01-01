@@ -592,12 +592,20 @@ private extension ChatGroupCoordinator {
         }
         let existing = context.groupStore.group(withID: state.groupID)
         // Resolve the authenticated sender's Noise fingerprint over BLE or Nostr.
+        // The stored roster is weak proof: any admin can write its Nostr keys.
+        var senderIsKnownFromStoredRosterOnly = false
         let senderFingerprint: String? = {
             if let direct = context.meshFingerprint(for: peerID) {
                 return direct
             }
             if let existing,
                let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased() {
+                // A signer names its own Nostr key in the state it signs, so
+                // only that key can have sent it. The signature is checked below.
+                if let named = state.members.first(where: { $0.fingerprint == state.signerFingerprint })?.nostrPubkeyHex {
+                    return named.lowercased() == senderNostrHex ? state.signerFingerprint : nil
+                }
+                senderIsKnownFromStoredRosterOnly = true
                 if let matchedAdmin = existing.members.first(where: {
                     existing.isAdmin(fingerprint: $0.fingerprint)
                         && $0.nostrPubkeyHex?.lowercased() == senderNostrHex
@@ -649,6 +657,8 @@ private extension ChatGroupCoordinator {
         }
 
         let myFingerprint = context.myNoiseFingerprint()
+        let isCreatorsState = state.signerFingerprint == state.creatorFingerprint
+        var overrulesStoredState = false
 
         if let existing {
             // A group keeps the creator it was created with. The checks above
@@ -667,36 +677,41 @@ private extension ChatGroupCoordinator {
             // Pin every existing member's Ed25519 signing key across updates so a
             // rogue co-admin cannot replace another member's or co-admin's signing
             // key to forge messages/SOS pins or retain admin control after removal.
-            guard existing.preservesExistingMemberSigningKeys(in: state.asGroup) else {
+            // The creator can correct a key that such an admin changed.
+            guard isCreatorsState || existing.preservesExistingMemberSigningKeys(in: state.asGroup) else {
                 SecureLogger.warning(
                     "Dropping group state for \(state.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
                     category: .security
                 )
                 return
             }
-            // Never regress the epoch: state travels over live Noise sessions,
+            // A removal notice for someone else says nothing about this group.
+            let isRemovalNotice = state.key == GroupStatePayload.removalNoticeKey
+            guard !isRemovalNotice || !state.members.contains(where: { $0.fingerprint == myFingerprint }) else {
+                SecureLogger.warning(
+                    "Dropping removal-notice group state for \(state.groupID.hexEncodedString().prefix(8))…: local member is still in roster",
+                    category: .security
+                )
+                return
+            }
+            if isCreatorsState, !senderIsKnownFromStoredRosterOnly {
+                overrulesStoredState = existing.givesWay(toCreatorState: state.asGroup, localFingerprint: myFingerprint)
+                if !overrulesStoredState {
+                    context.groupStore.noteCreatorState(atEpoch: state.epoch, forGroupID: state.groupID)
+                }
+            }
+            // Never regress the epoch, except to a state from the creator that
+            // overrules the stored one: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
             // later re-invite.
-            guard state.epoch >= existing.epoch,
+            guard overrulesStoredState || state.epoch >= existing.epoch,
                   state.epoch <= BitchatGroup.maxEpoch,
-                  state.epoch - existing.epoch <= BitchatGroup.maxEpochStep else {
+                  overrulesStoredState || state.epoch - existing.epoch <= BitchatGroup.maxEpochStep else {
                 SecureLogger.warning("Dropping out-of-range group state (epoch \(state.epoch), current \(existing.epoch))", category: .security)
                 return
             }
-            // A removal-notice payload (`removalNoticeKey`) is only valid for a
-            // member removed from `state.members`; never let it participate in
-            // equal-epoch tie-breaking or overwrite a live group key.
-            let includesMe = state.members.contains(where: { $0.fingerprint == myFingerprint })
-            if state.key == GroupStatePayload.removalNoticeKey {
-                if includesMe {
-                    SecureLogger.warning(
-                        "Dropping removal-notice group state for \(state.groupID.hexEncodedString().prefix(8))…: local member is still in roster",
-                        category: .security
-                    )
-                    return
-                }
-            } else if state.epoch == existing.epoch,
+            if !overrulesStoredState, !isRemovalNotice, state.epoch == existing.epoch,
                let existingKey = context.groupStore.key(forGroupID: existing.groupID),
                state.key != existingKey,
                !state.key.lexicographicallyPrecedes(existingKey) {
@@ -735,8 +750,9 @@ private extension ChatGroupCoordinator {
         }
 
         let isNewMembership = existing == nil
-        let replacedConcurrentKey = existing?.epoch == state.epoch
-            && context.groupStore.key(forGroupID: state.groupID).map { $0 != state.key } == true
+        let storedKey = context.groupStore.key(forGroupID: state.groupID)
+        let replacedConcurrentKey = (overrulesStoredState || existing?.epoch == state.epoch)
+            && storedKey.map { $0 != state.key } == true
         var sanitizedGroup = state.asGroup
         sanitizedGroup.name = trimmedName
         sanitizedGroup.members = enrichedRoutingMembers(
@@ -744,10 +760,18 @@ private extension ChatGroupCoordinator {
             preserving: existing?.members ?? [],
             forGroupID: state.groupID
         )
+        // Admins send the state they hold under their own signature. Such a copy
+        // does not change who made it, unless the creator signs it.
+        let isCopy = existing.map {
+            $0.epoch == state.epoch && storedKey == state.key && $0.hasSameRoster(as: sanitizedGroup)
+        } ?? false
+        sanitizedGroup.stateSigner = isCopy && !isCreatorsState ? existing?.stateSigner : state.signerFingerprint
+        sanitizedGroup.lastCreatorEpoch = isCreatorsState ? state.epoch : existing?.lastCreatorEpoch ?? existing?.epoch ?? state.epoch
         let isUnsolicitedInvite = isNewMembership && senderFingerprint != myFingerprint
         guard context.groupStore.upsert(
             sanitizedGroup,
             key: state.key,
+            signedByCreator: isCreatorsState,
             isUnsolicitedInvite: isUnsolicitedInvite,
             inviterFingerprint: senderFingerprint
         ) else {
@@ -759,7 +783,10 @@ private extension ChatGroupCoordinator {
             messages.discardSupersededMessages(forGroupID: state.groupID)
         }
 
-        if !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
+        // Deliveries owed for an overruled state carry a higher epoch than the
+        // group has now, so they would never complete. The creator sends its
+        // own state to everyone.
+        if overrulesStoredState || !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
             context.groupStore.clearAllPendingKeyDeliveries(forGroupID: state.groupID)
         } else {
             keyDelivery.clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)

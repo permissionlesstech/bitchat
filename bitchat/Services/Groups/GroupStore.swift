@@ -566,12 +566,14 @@ final class GroupStore {
     func upsert(
         _ group: BitchatGroup,
         key: Data,
+        signedByCreator: Bool = false,
         isUnsolicitedInvite: Bool = false,
         inviterFingerprint: String? = nil
     ) -> Bool {
         upsert(
             group,
             key: key,
+            signedByCreator: signedByCreator,
             isUnsolicitedInvite: isUnsolicitedInvite,
             inviterFingerprint: inviterFingerprint,
             shouldPersist: true
@@ -582,6 +584,7 @@ final class GroupStore {
     private func upsert(
         _ group: BitchatGroup,
         key: Data,
+        signedByCreator: Bool = false,
         isUnsolicitedInvite: Bool = false,
         inviterFingerprint: String? = nil,
         shouldPersist: Bool
@@ -604,7 +607,7 @@ final class GroupStore {
                 )
                 return false
             }
-            if !existing.preservesExistingMemberSigningKeys(in: group) {
+            if !signedByCreator, !existing.preservesExistingMemberSigningKeys(in: group) {
                 SecureLogger.warning(
                     "Refusing group state for \(group.groupID.hexEncodedString().prefix(8))…: existing member signing key changed",
                     category: .security
@@ -686,6 +689,16 @@ final class GroupStore {
         groups[index] = updated
         persist()
         return updated
+    }
+
+    /// Remembers the epoch of a state from the creator that did not replace the
+    /// stored one, so that an older one cannot replace it later either.
+    func noteCreatorState(atEpoch epoch: UInt32, forGroupID groupID: Data) {
+        guard let index = groups.firstIndex(where: { $0.groupID == groupID }),
+              epoch <= groups[index].epoch,
+              epoch > groups[index].lastCreatorEpoch ?? groups[index].epoch else { return }
+        groups[index].lastCreatorEpoch = epoch
+        persist()
     }
 
     /// Records a member's cryptographically proven x-only Nostr public key (verified
@@ -807,6 +820,8 @@ final class GroupStore {
         if let crewModeEnabled {
             rotated.crewModeEnabled = crewModeEnabled
         }
+        rotated.stateSigner = nil
+        rotated.lastCreatorEpoch = existing.lastCreatorEpoch ?? existing.epoch
         guard upsert(rotated, key: newKey) else { return nil }
         return (rotated, newKey)
     }

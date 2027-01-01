@@ -73,6 +73,12 @@ struct BitchatGroup: Codable, Equatable {
     }
     /// Enables Offline Crew Mode affordances (encrypted location radar & check-ins).
     var crewModeEnabled: Bool
+    /// Fingerprint of the admin who signed this state, or nil when this device
+    /// made it. Local bookkeeping, never sent.
+    var stateSigner: String?
+    /// Epoch of the newest state seen from the creator. Nil stands for `epoch`.
+    /// Local bookkeeping, never sent.
+    var lastCreatorEpoch: UInt32?
 
     init(
         groupID: Data,
@@ -100,6 +106,7 @@ struct BitchatGroup: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case groupID, name, epoch, members, creatorFingerprint, adminFingerprints, crewModeEnabled
+        case stateSigner, lastCreatorEpoch
     }
 
     init(from decoder: Decoder) throws {
@@ -120,6 +127,8 @@ struct BitchatGroup: Codable, Equatable {
             adminFingerprints: adminFingerprints,
             crewModeEnabled: crewModeEnabled
         )
+        stateSigner = try container.decodeIfPresent(String.self, forKey: .stateSigner)
+        lastCreatorEpoch = try container.decodeIfPresent(UInt32.self, forKey: .lastCreatorEpoch)
     }
 
     /// Virtual conversation ID this group's chat is keyed under.
@@ -166,6 +175,28 @@ struct BitchatGroup: Codable, Equatable {
             }
         }
         return true
+    }
+
+    /// Whether `state`, the newest one seen from the creator, replaces this one
+    /// although its epoch is not higher: it does not name the admin who signed
+    /// this one, under the same signing key. So an admin the creator removed
+    /// cannot keep members on a state of its own by picking a higher epoch or a
+    /// smaller key.
+    func givesWay(toCreatorState state: BitchatGroup, localFingerprint: String) -> Bool {
+        guard state.epoch <= epoch, state.epoch > lastCreatorEpoch ?? epoch else { return false }
+        let signer = stateSigner ?? localFingerprint
+        func signingKey(in group: BitchatGroup) -> Data? {
+            group.members.first { $0.fingerprint == signer }?.signingKey
+        }
+        return !state.isAdmin(fingerprint: signer) || signingKey(in: state) != signingKey(in: self)
+    }
+
+    /// Whether `other` names the same admins and members as this group.
+    func hasSameRoster(as other: BitchatGroup) -> Bool {
+        func identities(_ group: BitchatGroup) -> Set<[String]> {
+            Set(group.members.map { [$0.fingerprint, $0.signingKey.hexEncodedString()] })
+        }
+        return Set(adminFingerprints) == Set(other.adminFingerprints) && identities(self) == identities(other)
     }
 }
 

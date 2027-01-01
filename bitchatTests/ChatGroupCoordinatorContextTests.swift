@@ -1845,3 +1845,320 @@ struct ChatGroupCoordinatorContextTests {
         #expect(!ctx.groupStore.upsert(tamperedGroup, key: rotatedKey))
     }
 }
+
+// MARK: - The creator takes the admin role away
+
+/// An admin that the creator removes may not have told everyone its own states
+/// yet, or may sign new ones. Members must end on the creator's state.
+@MainActor
+extension ChatGroupCoordinatorContextTests {
+    private var coAdmin: TestIdentity { TestIdentity.coAdmin }
+    /// Loses to every other key in the order of concurrent changes.
+    private var largestKey: Data { Data(repeating: 0xFE, count: 32) }
+
+    private func state(
+        epoch: UInt32,
+        key: Data,
+        members: [GroupMember],
+        admins: [TestIdentity],
+        signedBy signer: TestIdentity
+    ) throws -> Data {
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "trail crew",
+            epoch: epoch,
+            members: members,
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: admins.map(\.fingerprint)
+        )
+        let payload = GroupStatePayload.makeSigned(
+            group: group, key: key, signerFingerprint: signer.fingerprint, sign: signer.sign
+        )
+        return try #require(payload?.encode())
+    }
+
+    /// Everyone but `removed`, with `coAdmin` as the only other admin.
+    private func removal(of removed: TestIdentity, epoch: UInt32) throws -> Data {
+        let members = [creator, member, coAdmin, me].filter { $0.fingerprint != removed.fingerprint }.map(\.member)
+        return try state(epoch: epoch, key: largestKey, members: members, admins: [creator, coAdmin], signedBy: creator)
+    }
+
+    private func memberState(epoch: UInt32, key: Data, signedBy signer: TestIdentity? = nil) throws -> Data {
+        try state(
+            epoch: epoch,
+            key: key,
+            members: [creator, member, coAdmin, me].map(\.member),
+            admins: [creator, member, coAdmin],
+            signedBy: signer ?? member
+        )
+    }
+
+    /// A group that I joined with `member` and `coAdmin` as admins.
+    private func makeGroupWithAdmins(
+        members: [GroupMember]? = nil,
+        alsoAdmin: [TestIdentity] = []
+    ) throws -> (MockChatGroupContext, ChatGroupCoordinator) {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        for peer in [creator, member, coAdmin, attacker] {
+            context.fingerprintsByPeerID[peer.peerID] = peer.fingerprint
+        }
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch,
+            key: groupKey,
+            members: members ?? [creator, member, coAdmin, me].map(\.member),
+            admins: [creator, member, coAdmin] + alsoAdmin,
+            signedBy: creator
+        ))
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch)
+        return (context, coordinator)
+    }
+
+    private func expectCreatorsState(_ context: MockChatGroupContext, epoch: UInt32) {
+        #expect(context.groupStore.group(withID: groupID)?.epoch == epoch)
+        #expect(context.groupStore.key(forGroupID: groupID) == largestKey)
+    }
+
+    @Test("The creator's removal of an admin wins over that admin's states, in either order", arguments: [1, 2, BitchatGroup.maxEpochStep], [true, false])
+    func removalWinsOverTheRemovedAdmin(ahead: UInt32, removalFirst: Bool) throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        let own = try memberState(epoch: joinedEpoch + ahead, key: Data(count: 32))
+        let removal = try removal(of: member, epoch: joinedEpoch + 1)
+        if removalFirst {
+            coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+            coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: own)
+        } else {
+            coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: own)
+            #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + ahead)
+            coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+        }
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+        #expect(context.groupStore.group(withID: groupID)?.isMember(fingerprint: member.fingerprint) == false)
+    }
+
+    @Test("It also wins over an admin that the removed one named")
+    func removalWinsOverAnAdminNamedByTheRemovedOne() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        let members = [creator, member, coAdmin, me, attacker].map(\.member)
+        for (ahead, signer) in [(UInt32(5), member), (6, attacker)] {
+            coordinator.handleGroupKeyUpdatePayload(from: signer.peerID, payload: try state(
+                epoch: joinedEpoch + ahead, key: Data(count: 32), members: members,
+                admins: [creator, coAdmin, attacker], signedBy: signer
+            ))
+        }
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 6)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(of: member, epoch: joinedEpoch + 1))
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+    }
+
+    @Test("Another admin's copy does not hide who made a state")
+    func copyKeepsTheSignerOfTheState() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        let key = Data(count: 32)
+        for signer in [member, coAdmin] {
+            coordinator.handleGroupKeyUpdatePayload(
+                from: signer.peerID, payload: try memberState(epoch: joinedEpoch + 5, key: key, signedBy: signer)
+            )
+        }
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(of: member, epoch: joinedEpoch + 1))
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+    }
+
+    @Test("A co-admin's newer state stands when the creator keeps that admin")
+    func keptAdminsStateStands() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        let key = Data(repeating: 0x33, count: 32)
+        coordinator.handleGroupKeyUpdatePayload(
+            from: coAdmin.peerID, payload: try memberState(epoch: joinedEpoch + 5, key: key, signedBy: coAdmin)
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(of: member, epoch: joinedEpoch + 1))
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 5)
+        #expect(context.groupStore.key(forGroupID: groupID) == key)
+    }
+
+    @Test("An older state from the creator that arrives late changes nothing")
+    func olderCreatorStateChangesNothing() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        // The creator removes the admin and then takes them back.
+        coordinator.handleGroupKeyUpdatePayload(
+            from: member.peerID, payload: try memberState(epoch: joinedEpoch + 5, key: groupKey)
+        )
+        coordinator.handleGroupKeyUpdatePayload(
+            from: creator.peerID, payload: try memberState(epoch: joinedEpoch + 2, key: largestKey, signedBy: creator)
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(of: member, epoch: joinedEpoch + 1))
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 5)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
+    @Test("An admin's own device follows the creator who takes the role away")
+    func demotedDeviceFollowsTheCreator() throws {
+        let (context, coordinator) = try makeGroupWithAdmins(alsoAdmin: [me])
+        let peerID = PeerID(groupID: groupID)
+        #expect(coordinator.demoteCoAdmin(fingerprint: member.fingerprint, in: peerID))
+        #expect(coordinator.promoteCoAdmin(fingerprint: member.fingerprint, in: peerID))
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 2)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch + 1, key: largestKey, members: [creator, member, coAdmin, me].map(\.member),
+            admins: [creator, coAdmin], signedBy: creator
+        ))
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+    }
+
+    @Test("An admin drops the key deliveries it owed for a state that the creator overrules")
+    func overruledStateLeavesNoPendingDeliveries() throws {
+        let (context, coordinator) = try makeGroupWithAdmins(alsoAdmin: [me])
+        context.dmRelayConnected = false
+        let peerID = PeerID(groupID: groupID)
+        #expect(coordinator.demoteCoAdmin(fingerprint: coAdmin.fingerprint, in: peerID))
+        #expect(coordinator.promoteCoAdmin(fingerprint: coAdmin.fingerprint, in: peerID))
+        func isOwed() -> Bool {
+            context.groupStore.pendingKeyDelivery(groupID: groupID, memberFingerprint: coAdmin.fingerprint) != nil
+        }
+        coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: try state(
+            epoch: joinedEpoch + 3, key: groupKey, members: [creator, member, coAdmin, me].map(\.member),
+            admins: [creator, member, coAdmin, me], signedBy: member
+        ))
+        #expect(isOwed())
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch + 1, key: largestKey, members: [creator, coAdmin, me].map(\.member),
+            admins: [creator, coAdmin, me], signedBy: creator
+        ))
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+        #expect(!isOwed())
+    }
+
+    @Test("A member that goes back behind a promotion catches up from the admin who made it")
+    func memberBehindAPromotionCatchesUp() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        // The creator's change arrives after the co-admin promoted someone and
+        // that admin changed the group too.
+        let members = [creator, member, coAdmin, me, attacker].map(\.member)
+        func change(ahead: UInt32, key: Data, promoted: Bool, signedBy signer: TestIdentity) throws {
+            coordinator.handleGroupKeyUpdatePayload(from: signer.peerID, payload: try state(
+                epoch: joinedEpoch + ahead, key: key, members: members,
+                admins: [creator, member, coAdmin] + (promoted ? [attacker] : []), signedBy: signer
+            ))
+        }
+        try change(ahead: 2, key: groupKey, promoted: true, signedBy: coAdmin)
+        try change(ahead: 3, key: groupKey, promoted: true, signedBy: attacker)
+        try change(ahead: 1, key: largestKey, promoted: false, signedBy: creator)
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+
+        try change(ahead: 3, key: groupKey, promoted: true, signedBy: coAdmin)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
+    @Test("A removal that takes me out too drops the group, and the creator can invite me again")
+    func removalOfBothLetsTheCreatorInviteAgain() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        coordinator.handleGroupKeyUpdatePayload(
+            from: member.peerID, payload: try memberState(epoch: joinedEpoch + 50, key: Data(count: 32))
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch + 1, key: largestKey, members: [creator, coAdmin].map(\.member),
+            admins: [creator, coAdmin], signedBy: creator
+        ))
+        #expect(context.groupStore.group(withID: groupID) == nil)
+
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: try removal(of: member, epoch: joinedEpoch + 2))
+        expectCreatorsState(context, epoch: joinedEpoch + 2)
+    }
+
+    @Test("Over Nostr, only the key that the creator's state names for the creator can send it")
+    func creatorStateOverNostrComesFromTheCreatorsKey() throws {
+        func named(_ identity: TestIdentity, _ nostrKey: String) -> GroupMember {
+            var entry = identity.member
+            entry.nostrPubkeyHex = nostrKey
+            return entry
+        }
+        let creatorKey = String(repeating: "c1", count: 32)
+        let memberKey = String(repeating: "a2", count: 32)
+        let (context, coordinator) = try makeGroupWithAdmins()
+        // The admin writes its own Nostr key into the creator's roster entry.
+        coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: try state(
+            epoch: joinedEpoch + 5, key: Data(count: 32),
+            members: [named(creator, memberKey), member.member, coAdmin.member, me.member],
+            admins: [creator, member, coAdmin], signedBy: member
+        ))
+        let relayPeer = PeerID(str: "nostr_relay_peer")
+        let others = [coAdmin.member, me.member]
+        let unnamed = try removal(of: member, epoch: joinedEpoch + 1)
+        let removal = try state(
+            epoch: joinedEpoch + 1, key: largestKey, members: [named(creator, creatorKey)] + others,
+            admins: [creator, coAdmin], signedBy: creator
+        )
+
+        context.senderNostrPubkeysByPeerID[relayPeer] = memberKey
+        for payload in [removal, unnamed] {
+            coordinator.handleGroupKeyUpdatePayload(from: relayPeer, payload: payload)
+            #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 5)
+        }
+        context.senderNostrPubkeysByPeerID[relayPeer] = creatorKey
+        coordinator.handleGroupKeyUpdatePayload(from: relayPeer, payload: removal)
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+    }
+
+    @Test("The creator's state wins over a co-admin's fingerprint under a key that the removed admin gave it")
+    func creatorStateCorrectsASigningKey() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        let forged = coAdmin.impersonated(by: attacker)
+        let others = [creator, member, me].map(\.member)
+        // Taken out and put back with another signing key, then used to sign.
+        coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: try state(
+            epoch: joinedEpoch + 1, key: groupKey, members: others, admins: [creator, member], signedBy: member
+        ))
+        coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: try state(
+            epoch: joinedEpoch + 2, key: groupKey, members: others + [forged], admins: [creator, member, coAdmin], signedBy: member
+        ))
+        let group = BitchatGroup(
+            groupID: groupID, name: "trail crew", epoch: joinedEpoch + 3, members: others + [forged],
+            creatorFingerprint: creator.fingerprint, adminFingerprints: [creator, member, coAdmin].map(\.fingerprint)
+        )
+        let signed = GroupStatePayload.makeSigned(
+            group: group, key: groupKey, signerFingerprint: coAdmin.fingerprint, sign: attacker.sign
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: try #require(signed?.encode()))
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(of: member, epoch: joinedEpoch + 1))
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+        #expect(context.groupStore.group(withID: groupID)?.members.contains(coAdmin.member) == true)
+    }
+
+    @Test("A stored group keeps its signer, and one stored before this rule gives way to nothing")
+    func storedGroupKeepsItsSigner() throws {
+        var held = BitchatGroup(
+            groupID: groupID, name: "trail crew", epoch: joinedEpoch + 5, members: [creator, member, coAdmin, me].map(\.member),
+            creatorFingerprint: creator.fingerprint, adminFingerprints: [creator, member, coAdmin].map(\.fingerprint)
+        )
+        var creators = held
+        creators.adminFingerprints = [creator, coAdmin].map(\.fingerprint)
+        func givesWay(atEpoch epoch: UInt32) throws -> Bool {
+            creators.epoch = epoch
+            let stored = try JSONDecoder().decode(BitchatGroup.self, from: JSONEncoder().encode(held))
+            return stored.givesWay(toCreatorState: creators, localFingerprint: me.fingerprint)
+        }
+        #expect(try !givesWay(atEpoch: joinedEpoch + 1))
+
+        held.stateSigner = member.fingerprint
+        held.lastCreatorEpoch = joinedEpoch
+        #expect(try !givesWay(atEpoch: joinedEpoch))
+        #expect(try givesWay(atEpoch: joinedEpoch + 1))
+        #expect(try givesWay(atEpoch: joinedEpoch + 5))
+        // A higher epoch is an ordinary update.
+        #expect(try !givesWay(atEpoch: joinedEpoch + 6))
+
+        // The creator keeps this admin.
+        held.stateSigner = coAdmin.fingerprint
+        #expect(try !givesWay(atEpoch: joinedEpoch + 1))
+    }
+}
+
+private extension TestIdentity {
+    static let coAdmin = TestIdentity(seed: 0xB3, nickname: "co-admin")
+}
