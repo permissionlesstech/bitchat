@@ -749,10 +749,13 @@ struct BridgeServiceTests {
 
         fixture.service.bridgeOutgoing(content: "before", senderPeerID: sender, timestamp: Date())
         fixture.locationCell = nil
-        if loss != .revokedButNotHandledYet {
+        switch loss {
+        case .revoked:
             fixture.service.refreshRendezvous()
-        }
-        if loss == .revokedAndGrantedAgain {
+        case .revokedButNotHandledYet:
+            break
+        case .revokedAndGrantedAgain:
+            fixture.service.refreshRendezvous()
             fixture.locationCell = Self.cell
             fixture.service.refreshRendezvous()
         }
