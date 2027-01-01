@@ -506,7 +506,8 @@ final class ChatGroupCoordinator {
     /// Accepts creator-signed group state arriving as an invite. The Noise
     /// session peer must BE the creator, the signature must verify against
     /// the creator key pinned in the roster, and we must be in the roster.
-    /// For a group we already hold, the creator must be the stored one.
+    /// For a group we already hold, the creator must be the stored one. A
+    /// group we left or were removed from comes back with the creator it had.
     func handleGroupInvitePayload(from peerID: PeerID, payload: Data) {
         handleGroupStatePayload(from: peerID, payload: payload, isInvite: true)
     }
@@ -709,6 +710,18 @@ private extension ChatGroupCoordinator {
         } else if state.key == GroupStatePayload.removalNoticeKey {
             SecureLogger.warning(
                 "Dropping removal-notice group state for unknown group \(state.groupID.hexEncodedString().prefix(8))…",
+                category: .security
+            )
+            return
+        } else if !context.groupStore.remembersCreator(ofGroupID: state.groupID),
+                  senderFingerprint != state.creatorFingerprint,
+                  let knownCreatorKey = context.knownSigningKey(forFingerprint: state.creatorFingerprint),
+                  knownCreatorKey != state.asGroup.creator?.signingKey {
+            // For a group this device never had, the inviter alone vouches for
+            // the creator entry. When another admin invites and this device
+            // knows the creator's signing key itself, the entry has to carry it.
+            SecureLogger.warning(
+                "Dropping group invite whose signing key for creator \(state.creatorFingerprint.prefix(8))… is not the one this device knows",
                 category: .security
             )
             return
