@@ -50,6 +50,82 @@ class ValidateGeoRelaysTests(unittest.TestCase):
                         minimum_unique_relays=1,
                     )
 
+    def test_rejects_addresses_that_the_client_refuses(self) -> None:
+        # GeoRelayDirectory takes the list whole or not at all: one address it
+        # refuses and every client keeps its old list.
+        bad_addresses = [
+            "rel\tay.example.com",
+            "relay.example.com:",
+            "wss://relay.example.com:/",
+            "home.arpa",
+            "router.home.arpa",
+            "abcdefghijklmnop.onion",
+            "0x7f.1",
+            "0x7f.0.0.1",
+            "10.0.0.0x1",
+            "0xc0.0xa8.1.1",
+        ]
+
+        for address in bad_addresses:
+            with self.subTest(address=address):
+                with self.assertRaises(validator.ValidationError):
+                    validator.validate_bytes(
+                        csv_bytes([f"{address},10,20"]),
+                        minimum_unique_relays=1,
+                    )
+
+    def test_accepts_names_that_only_resemble_refused_ones(self) -> None:
+        summary = validator.validate_bytes(
+            csv_bytes(
+                [
+                    "0x7f.example.com,1,1",
+                    "1.2.3.example.com,2,2",
+                    "onion.example.com,3,3",
+                    "home.arpa.example.com,4,4",
+                    "relay.example.com:8443,5,5",
+                    "\trelay.example.org\t,6,6",
+                ]
+            ),
+            minimum_unique_relays=6,
+        )
+
+        self.assertEqual(summary.unique_relays, 6)
+
+    def test_rejects_rows_that_the_client_refuses(self) -> None:
+        # Next to a row that is in order, each of these used to pass.
+        bad_rows = [
+            ",,",
+            ",",
+            " , , ",
+            "relay.example.com\u2028,10,20",
+            "relay.example.com,\u202910,20",
+            "10.0-0.0.1,10,20",
+            "0x-0.1,10,20",
+        ]
+
+        for row in bad_rows:
+            with self.subTest(row=row):
+                with self.assertRaises(validator.ValidationError):
+                    validator.validate_bytes(
+                        csv_bytes(["good.example.com,1,1", row]),
+                        minimum_unique_relays=1,
+                    )
+
+    def test_skips_lines_with_nothing_on_them(self) -> None:
+        data = (
+            "Relay URL,Latitude,Longitude\n"
+            "\n"
+            "relay.example.com,10,20\n"
+            " \t\n"
+            "second.example.org,11,21\n"
+            "\n"
+        ).encode()
+
+        summary = validator.validate_bytes(data, minimum_unique_relays=2)
+
+        self.assertEqual(summary.data_rows, 2)
+        self.assertEqual(summary.unique_relays, 2)
+
     def test_rejects_malformed_rows_and_unsafe_coordinates(self) -> None:
         bad_rows = [
             "relay.example.com,10",
