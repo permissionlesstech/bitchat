@@ -700,8 +700,14 @@ final class NoiseSessionManager: @unchecked Sendable {
 
             if isFreshInitiation {
                 if let cooldownUntil = slots[peerID]?.quarantineRollbackCooldownUntil {
+                    // Trade-off: keeping the cooldown active while a quarantined transport is held
+                    // also drops a real message 1 if a session-less lower peer starts simultaneously.
+                    // Both sides ignore each other until the higher peer's delayed recovery retry
+                    // (`ordinaryHandshakeTimeout` + `ordinaryReconnectRollbackCooldown`, ~70 s by
+                    // default), unless the lower peer initiates again after the rollback cooldown ends.
                     if cooldownUntil > Date(),
-                       slots[peerID]?.session?.isEstablished() == true {
+                       existingAtIngress?.isEstablished() == true
+                        || slots[peerID]?.quarantinedTransport != nil {
                         SecureLogger.debug(
                             "Ignoring unauthenticated reconnect initiation during rollback cooldown for \(peerID)",
                             category: .session

@@ -873,6 +873,159 @@ struct NoiseEncryptionServiceTests {
         #expect(recovery.errorCount == 0)
     }
 
+    @Test(
+        "Rollback cooldown protects recovery initiator and survives establishment",
+        arguments: [true, false]
+    )
+    func rollbackCooldownProtectsRecoveryInitiator(targetIsHigher: Bool) async throws {
+        let (lower, lowerPeerID, higher, higherPeerID) = orderedServices()
+        try establishSessions(alice: higher, bob: lower)
+        let (target, targetPeerID, peer, peerID) = targetIsHigher
+            ? (higher, higherPeerID, lower, lowerPeerID)
+            : (lower, lowerPeerID, higher, higherPeerID)
+        let recovery = HandshakeStartRecorder()
+        target.onHandshakeRecoveryRequired = { recovery.record(request: $0) }
+
+        let spoofedMessage1 = try makeNoiseService().initiateHandshake(with: targetPeerID)
+        _ = try #require(try target.processHandshakeMessage(from: peerID, message: spoofedMessage1))
+        #expect(target._test_fireOrdinaryResponderTimeout(for: peerID))
+        try #require(
+            await TestHelpers.waitUntil(
+                { recovery.requests.count == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+        )
+        let request = try #require(recovery.requests.first)
+        #expect(try target.processHandshakeMessage(from: peerID, message: spoofedMessage1) == nil)
+        let retryMessage1 = try #require(try claimPreparedRecoveryPayload(target, request: request))
+
+        // Spoofed message 1 during recovery must neither clear cooldown nor yield the higher peer.
+        #expect(try target.processHandshakeMessage(from: peerID, message: spoofedMessage1) == nil)
+
+        let msg2 = try #require(try peer.processHandshakeMessage(from: targetPeerID, message: retryMessage1))
+        let msg3 = try #require(try target.processHandshakeMessage(from: peerID, message: msg2))
+        _ = try peer.processHandshakeMessage(from: targetPeerID, message: msg3)
+
+        let ciphertext = try peer.encrypt(Data("recovery survived".utf8), for: targetPeerID)
+        #expect(try target.decrypt(ciphertext, from: peerID) == Data("recovery survived".utf8))
+
+        // The original rollback cooldown must still drop fresh spoofed initiations
+        // without arming deferred completion-grace recovery on the lower peer.
+        #expect(try target.processHandshakeMessage(from: peerID, message: spoofedMessage1) == nil)
+        target._test_fireSuppressedInitiationRecovery(for: peerID)
+        #expect(!target._test_hasPendingHandshakeRecovery(for: peerID))
+        #expect(target.hasEstablishedSession(with: peerID))
+    }
+
+    @Test("Simultaneous start by a session-less lower peer during recovery waits for the delayed retry")
+    func simultaneousSessionlessLowerPeerStartDuringRecoveryConvergesOnRetry() async throws {
+        let (lower, lowerPeerID, higher, higherPeerID) = orderedServices()
+        try establishSessions(alice: higher, bob: lower)
+        let recovery = HandshakeStartRecorder()
+        let lowerRecovery = HandshakeStartRecorder()
+        higher.onHandshakeRecoveryRequired = { recovery.record(request: $0) }
+        lower.onHandshakeRecoveryRequired = { lowerRecovery.record(request: $0) }
+
+        let spoofedMessage1 = try makeNoiseService().initiateHandshake(with: higherPeerID)
+        _ = try #require(try higher.processHandshakeMessage(from: lowerPeerID, message: spoofedMessage1))
+        #expect(higher._test_fireOrdinaryResponderTimeout(for: lowerPeerID))
+        try #require(
+            await TestHelpers.waitUntil(
+                { recovery.requests.count == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+        )
+        let firstRequest = try #require(recovery.requests.first)
+        let higherMessage1 = try #require(try claimPreparedRecoveryPayload(higher, request: firstRequest))
+        #expect(!higher.hasEstablishedSession(with: lowerPeerID))
+
+        // Session-less lower peer starts via the BLE retryOnTimeout path: both drop each other's message 1.
+        lower.clearSession(for: higherPeerID)
+        let lowerAttempt = try #require(try lower.initiateHandshakeIfNeeded(with: higherPeerID, retryOnTimeout: true))
+        let lowerMessage1 = try #require(lower.claimHandshakeInitiation(lowerAttempt, for: higherPeerID))
+        #expect(try lower.processHandshakeMessage(from: higherPeerID, message: higherMessage1) == nil)
+        #expect(try higher.processHandshakeMessage(from: lowerPeerID, message: lowerMessage1) == nil)
+
+        // Both initiators time out (~10 s): higher restores its quarantined session and queues the delayed
+        // retry, while lower's automatic retry is also dropped during cooldown and leaves lower idle (~20 s).
+        #expect(higher._test_fireOrdinaryInitiatorTimeout(for: lowerPeerID))
+        #expect(higher.hasEstablishedSession(with: lowerPeerID))
+        #expect(recovery.requests.count == 1)
+        #expect(higher._test_hasPendingHandshakeRecovery(for: lowerPeerID))
+
+        #expect(lower._test_fireOrdinaryInitiatorTimeout(for: higherPeerID))
+        try #require(
+            await TestHelpers.waitUntil(
+                { lowerRecovery.requests.count == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+        )
+        let lowerRetryMessage1 = try #require(try claimPreparedRecoveryPayload(lower, request: lowerRecovery.requests[0]))
+        #expect(try higher.processHandshakeMessage(from: lowerPeerID, message: lowerRetryMessage1) == nil)
+        #expect(lower._test_fireOrdinaryInitiatorTimeout(for: higherPeerID))
+        #expect(!lower.hasSession(with: higherPeerID))
+        #expect(!lower._test_hasPendingHandshakeRecovery(for: higherPeerID))
+
+        // Delayed recovery retry (~70 s) establishes a fresh session once lower is idle.
+        #expect(higher._test_fireDelayedHandshakeRecovery(for: lowerPeerID))
+        try #require(
+            await TestHelpers.waitUntil(
+                { recovery.requests.count == 2 },
+                timeout: TestConstants.settleTimeout
+            )
+        )
+        let retryMessage1 = try #require(try claimPreparedRecoveryPayload(higher, request: recovery.requests[1]))
+        let msg2 = try #require(try lower.processHandshakeMessage(from: higherPeerID, message: retryMessage1))
+        let msg3 = try #require(try higher.processHandshakeMessage(from: lowerPeerID, message: msg2))
+        _ = try lower.processHandshakeMessage(from: higherPeerID, message: msg3)
+
+        let payload = Data("delayed retry converged".utf8)
+        let ciphertext = try higher.encrypt(payload, for: lowerPeerID)
+        #expect(try lower.decrypt(ciphertext, from: higherPeerID) == payload)
+        #expect(!higher._test_hasPendingHandshakeRecovery(for: lowerPeerID))
+    }
+
+    @Test("Simultaneous non-quarantined reconnect during rollback cooldown still converges")
+    func simultaneousReconnectDuringRollbackCooldownConverges() throws {
+        let (lower, lowerPeerID, higher, higherPeerID) = orderedServices()
+        try establishSessions(alice: higher, bob: lower)
+        let spoofedMessage1 = try makeNoiseService().initiateHandshake(with: higherPeerID)
+        _ = try #require(try higher.processHandshakeMessage(from: lowerPeerID, message: spoofedMessage1))
+        #expect(higher._test_fireOrdinaryResponderTimeout(for: lowerPeerID))
+
+        let higherAttempt = try higher.initiateReconnectHandshake(with: lowerPeerID, retryOnTimeout: true)
+        let lowerAttempt = try lower.initiateReconnectHandshake(with: higherPeerID, retryOnTimeout: true)
+        let higherMessage1 = try #require(higher.claimHandshakeInitiation(higherAttempt, for: lowerPeerID))
+        let lowerMessage1 = try #require(lower.claimHandshakeInitiation(lowerAttempt, for: higherPeerID))
+
+        #expect(try lower.processHandshakeMessage(from: higherPeerID, message: higherMessage1) == nil)
+        let msg2 = try #require(try higher.processHandshakeMessage(from: lowerPeerID, message: lowerMessage1))
+        let msg3 = try #require(try lower.processHandshakeMessage(from: higherPeerID, message: msg2))
+        _ = try higher.processHandshakeMessage(from: lowerPeerID, message: msg3)
+
+        let payload = Data("simultaneous reconnect".utf8)
+        let ciphertext = try lower.encrypt(payload, for: higherPeerID)
+        #expect(try higher.decrypt(ciphertext, from: lowerPeerID) == payload)
+    }
+
+    @Test("Timed-out reconnect with pending recovery lets a restarted peer initiate immediately")
+    func timedOutReconnectWithPendingRecoveryAllowsFreshInitiation() throws {
+        let (lower, lowerPeerID, higher, higherPeerID) = orderedServices()
+        try establishSessions(alice: higher, bob: lower)
+        let spoofedMessage1 = try makeNoiseService().initiateHandshake(with: higherPeerID)
+        _ = try #require(try higher.processHandshakeMessage(from: lowerPeerID, message: spoofedMessage1))
+        #expect(higher._test_fireOrdinaryResponderTimeout(for: lowerPeerID))
+
+        _ = try higher.initiateReconnectHandshake(with: lowerPeerID, retryOnTimeout: true)
+        #expect(higher._test_fireOrdinaryInitiatorTimeout(for: lowerPeerID))
+        #expect(!higher.hasSession(with: lowerPeerID))
+        #expect(higher._test_hasPendingHandshakeRecovery(for: lowerPeerID))
+
+        lower.clearSession(for: higherPeerID)
+        let restartedMessage1 = try lower.initiateHandshake(with: higherPeerID)
+        #expect(try higher.processHandshakeMessage(from: lowerPeerID, message: restartedMessage1) != nil)
+    }
+
     @Test("Deterministic responder recovers once from an always-yield peer")
     func yieldedResponderRecoversFromLegacyDoubleYield() async throws {
         let endpoints = orderedServices()
