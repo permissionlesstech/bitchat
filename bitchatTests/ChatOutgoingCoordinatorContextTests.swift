@@ -218,6 +218,26 @@ struct ChatOutgoingCoordinatorContextTests {
         #expect(context.sentGeohashContexts.count == 1)
     }
 
+    /// Receivers drop a geohash message over the byte limit, so the send must
+    /// fail visibly rather than echo a message that nobody else gets.
+    @Test @MainActor
+    func sendMessage_onLocationChannel_refusesContentOverTheByteLimit() async {
+        let context = MockChatOutgoingContext()
+        let coordinator = ChatOutgoingCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruydq"))
+
+        let atLimit = String(repeating: "x", count: String.maxFeedContentUTF8Bytes)
+        // 5,334 characters, but 16,002 bytes.
+        let overLimit = String(repeating: "漢", count: 5_334)
+        #expect(!coordinator.sendMessage(overLimit))
+        #expect(coordinator.sendMessage(atLimit))
+        await drainMainActorTasks()
+
+        #expect(context.systemMessages.count == 1)
+        #expect(context.appendedPublicMessages.map(\.message.content) == [atLimit])
+        #expect(context.sentGeohashContexts.map(\.event.content) == [atLimit])
+    }
+
     @Test("A failed Places send preserves the original reply until a successful retry")
     @MainActor
     func locationDraftSurvivesPreparationFailure() async {
