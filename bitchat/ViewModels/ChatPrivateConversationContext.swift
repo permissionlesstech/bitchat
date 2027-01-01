@@ -170,6 +170,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool)
     /// True when this device already stores a verified Nostr route for `noiseKey`.
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool
+    /// True while a person who scanned the user's invite code can still answer.
+    var hasRecentlyShownOwnInvite: Bool { get }
     /// True when this device stores a Nostr pubkey for `noiseKey` (favorite,
     /// Nostr route or verified group binding) that differs from `nostrPubkey`.
     func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool
@@ -299,6 +301,7 @@ extension ChatPrivateConversationContext {
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }
+    var hasRecentlyShownOwnInvite: Bool { false }
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
     func isDeletedPrivateMessage(

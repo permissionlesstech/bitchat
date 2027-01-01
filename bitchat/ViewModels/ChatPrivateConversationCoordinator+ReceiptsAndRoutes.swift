@@ -295,11 +295,7 @@ extension ChatPrivateConversationCoordinator {
 
         // Reject unsolicited BLE strangers so zero-interaction passersby cannot
         // plant persistent route state or trigger hybrid Nostr/Tor activation.
-        guard hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
-                || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true
-                || context.hasStoredNostrPeerRoute(forNoiseKey: peerNoiseKey) else {
-            return
-        }
+        guard hasNostrRouteConsent(for: peerID, peerNoiseKey: peerNoiseKey) else { return }
 
         let senderNickname = context.peerNickname(for: peerID) ?? ""
         guard let verified = FriendInvite.parseFavoriteAcceptancePayload(
@@ -401,6 +397,14 @@ extension ChatPrivateConversationCoordinator {
             return true
         }
         return false
+    }
+
+    /// The user wrote to this person, favorited them, or has their route already.
+    private func hasNostrRouteConsent(for peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        guard let context else { return false }
+        return hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
+            || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true
+            || context.hasStoredNostrPeerRoute(forNoiseKey: peerNoiseKey)
     }
 
     private func hasSentDMMessage(to peerID: PeerID, peerNoiseKey: Data) -> Bool {
@@ -619,7 +623,12 @@ extension ChatPrivateConversationCoordinator {
             nostrPublicKey: nostrPubkey
         )
 
-        if isFavorite, let nostrPubkey {
+        // Over the mesh, a stranger's favorite must not start Nostr. A person who
+        // scanned the user's invite code looks the same, so showing it is consent.
+        if isFavorite, let nostrPubkey,
+           isAuthenticatedNostrSender
+            || hasNostrRouteConsent(for: peerID, peerNoiseKey: finalNoiseKey)
+            || context.hasRecentlyShownOwnInvite {
             context.storeNostrPeerRoute(
                 noiseKey: finalNoiseKey,
                 nostrPubkey: nostrPubkey,

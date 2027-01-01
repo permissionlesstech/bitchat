@@ -215,6 +215,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
     var isStealthMode = false
+    var hasRecentlyShownOwnInvite = false
     private(set) var currentNostrIdentityCallCount = 0
 
     var isNostrRelayConnected: Bool { nostrRelayConnected }
@@ -1735,15 +1736,14 @@ struct ChatPrivateConversationCoordinatorContextTests {
         ))
         let signedPayload = signedInvite.favoriteAcceptancePayload()
 
-        // First signed mesh [FAVORITED] silently flips theyFavoritedUs, binds the
-        // verified npub, and stores the contact route without noisy chat banners.
+        // First signed mesh [FAVORITED] silently flips theyFavoritedUs and binds the
+        // verified npub without noisy chat banners. A stranger gets no route.
         coordinator.handleFavoriteNotification(signedPayload, from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.count == 1)
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
         #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
         #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == aliceIdentity.npub)
-        #expect(context.storedNostrPeerRoutes.count == 1)
-        #expect(context.storedNostrPeerRoutes.first?.nostrPubkey == aliceIdentity.npub)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
 
         // Repeat state and [UNFAVORITED] update silently without system message spam.
         context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
@@ -1755,6 +1755,52 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         coordinator.handleFavoriteNotification("[UNFAVORITED]", from: peerID, senderNickname: "alice")
         #expect(context.peerFavoritedUsUpdates.last?.favorited == false)
+    }
+
+    enum MeshFavoriteConsent: CaseIterable {
+        case wroteToThem, favoritedThem, hasTheirRoute, showedInvite
+    }
+
+    @Test(arguments: MeshFavoriteConsent.allCases) @MainActor
+    func handleFavoriteNotification_storesRouteOverMeshWithConsent(_ consent: MeshFavoriteConsent) async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0xAB, count: 32)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        context.noiseKeysByPeerID[shortPeerID] = noiseKey
+        let aliceIdentity = try NostrIdentity.generate()
+        let signedPayload = try #require(FriendInvite.makeSigned(
+            nickname: "alice",
+            noisePublicKey: noiseKey,
+            signingPublicKey: Data(repeating: 0xBC, count: 32),
+            nostrIdentity: aliceIdentity
+        )).favoriteAcceptancePayload()
+
+        switch consent {
+        case .wroteToThem:
+            coordinator.sendPrivateMessage("hey", to: shortPeerID)
+        case .favoritedThem:
+            context.favoriteRelationshipsByNoiseKey[noiseKey] = .init(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nil,
+                peerNickname: "alice",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+        case .hasTheirRoute:
+            let oldIdentity = try NostrIdentity.generate()
+            context.storeNostrPeerRoute(
+                noiseKey: noiseKey, nostrPubkey: oldIdentity.npub, nickname: "alice", authenticatedOverNoise: true
+            )
+        case .showedInvite:
+            context.hasRecentlyShownOwnInvite = true
+        }
+
+        coordinator.handleFavoriteNotification(signedPayload, from: shortPeerID, senderNickname: "alice")
+        #expect(context.storedNostrPeerRoutes.last?.noiseKey == noiseKey)
+        #expect(context.storedNostrPeerRoutes.last?.nostrPubkey == aliceIdentity.npub)
     }
 
     @Test @MainActor

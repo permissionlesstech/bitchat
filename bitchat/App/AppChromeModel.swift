@@ -236,6 +236,10 @@ final class AppChromeModel {
         chatViewModel.buildMyFriendInvite()
     }
 
+    func noteOwnInviteShown() {
+        chatViewModel.noteOwnInviteShown()
+    }
+
     func acceptFriendInvite(from rawText: String) -> Result<PeerID, FriendInviteError> {
         if let invite = FriendInvite.parse(from: rawText) {
             return chatViewModel.acceptFriendInvite(invite)

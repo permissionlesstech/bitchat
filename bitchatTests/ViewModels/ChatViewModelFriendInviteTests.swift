@@ -43,6 +43,56 @@ struct ChatViewModelFriendInviteTests {
         return (vm, identityManager)
     }
 
+    /// A person who scanned the code and a stranger send the same message, so
+    /// only the time since the code was on screen tells them apart.
+    @Test("A favorite over the mesh from an unknown person starts Nostr only as an answer to a shown invite", arguments: [
+        (secondsSinceInviteShown: TimeInterval?.none, startsNostr: false),
+        (secondsSinceInviteShown: 60, startsNostr: true),
+        (secondsSinceInviteShown: TransportConfig.ownInviteAnswerWindowSeconds + 1, startsNostr: false)
+    ])
+    func meshFavoriteFromUnknownPerson(secondsSinceInviteShown: TimeInterval?, startsNostr: Bool) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let transport = MockTransport()
+            let (vm, _) = makeViewModel(transport: transport)
+            let bobNoise = NoiseEncryptionService(keychain: MockKeychain())
+            let bobNostr = try NostrIdentity.generate()
+            let bobNoiseKey = bobNoise.getStaticPublicKeyData()
+            let bobID = PeerID(publicKey: bobNoiseKey)
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoiseKey)
+            }
+
+            if let secondsSinceInviteShown {
+                vm.noteOwnInviteShown(at: Date().addingTimeInterval(-secondsSinceInviteShown))
+            }
+
+            // Bob starts the Noise session. The user does nothing.
+            let myNoise = transport.mockNoiseService
+            let myID = PeerID(publicKey: myNoise.getStaticPublicKeyData())
+            let first = try bobNoise.initiateHandshake(with: myID)
+            let second = try #require(try myNoise.processHandshakeMessage(from: bobID, message: first))
+            let third = try #require(try bobNoise.processHandshakeMessage(from: myID, message: second))
+            _ = try myNoise.processHandshakeMessage(from: bobID, message: third)
+
+            let favorite = try #require(FriendInvite.makeSigned(
+                nickname: "Bob",
+                noisePublicKey: bobNoiseKey,
+                signingPublicKey: bobNoise.getSigningPublicKeyData(),
+                nostrIdentity: bobNostr
+            )).favoriteAcceptancePayload(includeEd25519Binding: false)
+            let message = try #require(PrivateMessagePacket(messageID: UUID().uuidString, content: favorite).encode())
+            vm.didReceiveTransportEvent(.noisePayloadReceived(
+                peerID: bobID, type: .privateMessage, payload: message, timestamp: Date()
+            ))
+
+            let record = FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoiseKey)
+            #expect(record?.theyFavoritedUs == true)
+            #expect(record?.peerNostrPublicKey == bobNostr.npub)
+            #expect((vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoiseKey) != nil) == startsNostr)
+            #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()) == startsNostr)
+        }
+    }
+
     @Test("buildMyFriendInvite, acceptFriendInvite, and registerVerifiedFriendInviteIdentity enforce identity guards and pin keys")
     func friendInviteBuildAcceptAndRegister() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
