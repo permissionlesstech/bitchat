@@ -115,6 +115,7 @@ extension ChatViewModel {
         privateChatClearGeneration &+= 1
         uncommittedPrivateMediaDeletionIDs.removeAll(keepingCapacity: false)
         cachedMyFriendInvite = nil
+        ownInviteShownAt = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
 

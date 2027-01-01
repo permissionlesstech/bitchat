@@ -462,6 +462,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     /// Received-media message IDs whose deletion a cleanup could not commit.
     /// The next cleanup sends them again. In memory only.
     @ObservationIgnored @MainActor var uncommittedPrivateMediaDeletionIDs: Set<String> = []
+    /// When the user's own invite code was last on screen. In memory only.
+    @ObservationIgnored @MainActor var ownInviteShownAt: Date?
     @ObservationIgnored @MainActor var cachedMyFriendInvite: (
         nickname: String,
         noisePublicKey: Data,

@@ -569,6 +569,18 @@ extension ChatViewModel {
 
     // MARK: - Friend Invites
 
+    /// The screen with the user's own code appeared or disappeared.
+    @MainActor
+    func noteOwnInviteShown(at date: Date = Date()) {
+        ownInviteShownAt = date
+    }
+
+    @MainActor
+    var hasRecentlyShownOwnInvite: Bool {
+        guard let ownInviteShownAt else { return false }
+        return abs(Date().timeIntervalSince(ownInviteShownAt)) < TransportConfig.ownInviteAnswerWindowSeconds
+    }
+
     @MainActor
     func buildMyFriendInvite() -> FriendInvite? {
         let noisePubKey = meshService.noiseStaticPublicKeyData()

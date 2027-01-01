@@ -3108,6 +3108,8 @@ struct ChatViewModelPanicTests {
                 )
             ], for: PeerID(str: "PEER1"))
             viewModel.markPrivateChatUnread(PeerID(str: "PEER1"))
+            viewModel.noteOwnInviteShown()
+            #expect(viewModel.hasRecentlyShownOwnInvite)
 
             viewModel.panicClearAllData()
 
@@ -3119,6 +3121,7 @@ struct ChatViewModelPanicTests {
             #expect(viewModel.privateChats.isEmpty)
             #expect(viewModel.unreadPrivateMessages.isEmpty)
             #expect(viewModel.selectedPrivateChatPeer == nil)
+            #expect(!viewModel.hasRecentlyShownOwnInvite)
         }
     }
 

@@ -169,6 +169,8 @@ struct AddFriendSheet: View {
             }
         }
         .padding(16)
+        .onAppear { appChromeModel.noteOwnInviteShown() }
+        .onDisappear { appChromeModel.noteOwnInviteShown() }
     }
 
     private var addFriendContent: some View {
