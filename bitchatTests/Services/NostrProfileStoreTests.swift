@@ -274,7 +274,7 @@ struct NostrProfileStoreTests {
             #expect(keychain.loadCallCount == 1)
             #expect(keychain.load(key: Self.profileStorageKey, service: Self.profileServiceKey) == payload)
 
-            // Explicit full-profile save heals decodeFailed -> loaded without an extra read.
+            // Explicit full-profile save heals decodeFailure -> loaded without an extra read.
             let readsBeforeSave = keychain.loadCallCount
             #expect(store.saveAndPublishOwnProfile(replacement))
             #expect(keychain.loadCallCount == readsBeforeSave)
@@ -288,7 +288,7 @@ struct NostrProfileStoreTests {
             #expect(NostrProfileStore(keychain: keychain, dependencies: deps).ownProfile == expectedDisabled)
         }
 
-        // Panic reset clears decodeFailed back to loaded and removes unreadable bytes.
+        // Panic reset clears decodeFailure back to loaded and removes unreadable bytes.
         let panicKeychain = MockKeychain()
         let broken = Data("broken".utf8)
         panicKeychain.save(key: Self.profileStorageKey, data: broken, service: Self.profileServiceKey, accessible: nil)
@@ -335,7 +335,7 @@ struct NostrProfileStoreTests {
         #expect(store.ownProfile == updated)
         #expect(NostrProfileStore(keychain: keychain, dependencies: deps).ownProfile == updated)
 
-        // Panic reset clears unavailable state without triggering a retry read on next save.
+        // Panic reset clears retryableFailure state without triggering a retry read on next save.
         let panicKeychain = MockKeychain()
         panicKeychain.simulatedGenericReadError = .deviceLocked
         let panicStore = NostrProfileStore(keychain: panicKeychain, dependencies: Self.makeDeps(identity: identity))
@@ -368,7 +368,7 @@ struct NostrProfileStoreTests {
         #expect(validStore.ownProfile == expectedDisabled)
         #expect(NostrProfileStore(keychain: validKeychain, dependencies: Self.makeDeps(identity: identity)).ownProfile == expectedDisabled)
 
-        // Corrupt unlock: transitions unavailable -> decodeFailed and blocks disable without overwriting or retrying.
+        // Corrupt unlock: transitions retryableFailure -> decodeFailure and blocks disable without overwriting or retrying.
         let corruptKeychain = MockKeychain()
         let corruptData = Data("{corrupt".utf8)
         corruptKeychain.save(key: Self.profileStorageKey, data: corruptData, service: Self.profileServiceKey, accessible: nil)

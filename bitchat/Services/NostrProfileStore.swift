@@ -128,8 +128,8 @@ final class NostrProfileStore {
     @ObservationIgnored private nonisolated(unsafe) var connectivityCancellable: AnyCancellable?
     private enum LoadState {
         case loaded
-        case unavailable
-        case decodeFailed
+        case retryableFailure
+        case decodeFailure
     }
 
     @ObservationIgnored private var loadState: LoadState = .loaded
@@ -176,7 +176,7 @@ final class NostrProfileStore {
     }
 
     private func retryDeferredLoad() {
-        guard loadState == .unavailable else { return }
+        guard loadState == .retryableFailure else { return }
         loadOwnProfile()
     }
 
@@ -199,7 +199,7 @@ final class NostrProfileStore {
     @discardableResult
     func saveAndPublishOwnProfile(_ updated: OwnPublicProfile) -> Bool {
         retryDeferredLoad()
-        guard loadState != .unavailable else {
+        guard loadState != .retryableFailure else {
             SecureLogger.warning("NostrProfileStore: skipping profile update while stored profile is unavailable", category: .security)
             return false
         }
@@ -231,14 +231,11 @@ final class NostrProfileStore {
 
     func disablePublicHandle() {
         retryDeferredLoad()
-        guard loadState == .loaded else {
-            let reason = loadState == .decodeFailed ? "unreadable" : "unavailable"
-            SecureLogger.warning("NostrProfileStore: skipping public handle disable while stored profile is \(reason)", category: .security)
-            return
+        if ownProfile.isEnabled {
+            var updated = ownProfile
+            updated.isEnabled = false
+            ownProfile = updated
         }
-        var updated = ownProfile
-        updated.isEnabled = false
-        ownProfile = updated
         saveOwnProfile()
     }
 
@@ -417,7 +414,7 @@ final class NostrProfileStore {
             loadState = .loaded
             return
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadState = .unavailable
+            loadState = .retryableFailure
             SecureLogger.warning("NostrProfileStore: keychain read unavailable at launch; deferring writes to prevent overwrite", category: .security)
             return
         }
@@ -426,12 +423,17 @@ final class NostrProfileStore {
             loadState = .loaded
             ownProfile = decoded
         } catch {
-            loadState = .decodeFailed
+            loadState = .decodeFailure
             SecureLogger.error("NostrProfileStore: failed to decode own profile; skipping partial overwrites until saved or reset: \(type(of: error))", category: .nostr)
         }
     }
 
     private func saveOwnProfile() {
+        guard loadState == .loaded else {
+            let reason = loadState == .decodeFailure ? "unreadable" : "unavailable"
+            SecureLogger.warning("NostrProfileStore: skipping keychain save while stored profile is \(reason)", category: .security)
+            return
+        }
         do {
             let data = try JSONEncoder().encode(ownProfile)
             keychain.save(
