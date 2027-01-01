@@ -66,8 +66,10 @@ struct DeliveredAlertRemovalTests {
     ///     it is told about. A verified group member is checked against them.
     ///   - seedHistory: Writes the history file of an earlier session before
     ///     the view model launches over it.
+    ///   - routeStore: The learned routes, for a test that loads them itself.
     private func makeHarness(
         keepsIdentities: Bool = false,
+        routeStore: NostrPeerRouteStore? = nil,
         seedHistory: (EncryptedHistoryStore) -> Void = { _ in }
     ) -> Harness {
         let removals = Removals()
@@ -99,6 +101,7 @@ struct DeliveredAlertRemovalTests {
                 fileURL: historyURL,
                 persistenceEnabledProvider: { true }
             ),
+            nostrPeerRouteStore: routeStore,
             notificationService: removals.makeService()
         )
         return Harness(viewModel: viewModel, removals: removals, transport: transport) {
@@ -303,6 +306,71 @@ struct DeliveredAlertRemovalTests {
         #expect(harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
     }
 
+    /// The IDs that chats of one contact can have.
+    enum ContactChatID: Sendable {
+        case shortID, fullNoiseKey, nostrAccount
+    }
+
+    /// One contact can have messages under two IDs, for example until the next
+    /// message moves one chat into the other. Their alerts share threads, so
+    /// the alert of a message that is still there must not go with the chat
+    /// that the timer emptied.
+    @Test(
+        "A chat emptied under one ID of a contact keeps the alerts while another has messages",
+        arguments: [
+            (ContactChatID.fullNoiseKey, ContactChatID.shortID),
+            (.shortID, .fullNoiseKey),
+            (.fullNoiseKey, .nostrAccount),
+            (.nostrAccount, .fullNoiseKey)
+        ]
+    )
+    func chatEmptiedUnderOneIDKeepsAlertsWhileAnotherHasMessages(emptied: ContactChatID, remaining: ContactChatID) async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeHarness()
+            defer { harness.cleanUp() }
+            let viewModel = harness.viewModel
+            let removals = harness.removals
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrKey,
+                peerNickname: "Alice"
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+            func chat(_ id: ContactChatID) -> PeerID {
+                switch id {
+                case .shortID: PeerID(publicKey: noiseKey)
+                case .fullNoiseKey: PeerID(hexData: noiseKey)
+                case .nostrAccount: PeerID(nostr_: nostrKey)
+                }
+            }
+            viewModel.registerNostrKeyMapping(nostrKey, for: chat(.nostrAccount), syncRoutes: false)
+            let now = Date()
+            let sent = [(emptied, "old", now.addingTimeInterval(-25 * 3_600)), (remaining, "fresh", now.addingTimeInterval(-60))]
+            for (id, messageID, timestamp) in sent {
+                _ = viewModel.conversations.append(message(messageID, from: chat(id), at: timestamp), to: .directPeer(chat(id)))
+                viewModel.encryptedHistoryStore.setTimer(.hours24, for: chat(id))
+            }
+            // The chat of someone else keeps no alert of this contact.
+            let stranger = PeerID(publicKey: TestHelpers.generateRandomData(length: 32))
+            _ = viewModel.conversations.append(message("other", from: stranger, at: now), to: .directPeer(stranger))
+            let freshAlert = NotificationService.directThreadID(for: chat(remaining).id)
+            removals.threads.removeAll()
+
+            viewModel.pruneAllExpiredPrivateMessages(now: now)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(chat(emptied))]?.messages.isEmpty ?? true)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(chat(remaining))]?.messages.map(\.id) == ["fresh"])
+            #expect(!removals.removedThreads.contains(freshAlert))
+            // The old alert still goes once it is older than the timer.
+            #expect(removals.latestPastTimerThreads.contains(NotificationService.directThreadID(for: chat(emptied).id)))
+
+            viewModel.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
+            #expect(removals.removedThreads.contains(freshAlert))
+            #expect(!removals.removedThreads.contains(NotificationService.directThreadID(for: stranger.id)))
+        }
+    }
+
     @Test("Hiding message previews removes every delivered and pending alert")
     func hidingPreviewsRemovesEveryDeliveredAndPendingAlert() {
         let suiteName = "delivered-alerts-previews-\(UUID().uuidString)"
@@ -422,6 +490,101 @@ struct DeliveredAlertRemovalTests {
         #expect(restored)
         let cutoff = harness.removals.latestCutoffs(for: peer).first
         #expect(cutoff.map { $0 >= beforeLaunch.addingTimeInterval(-24 * 3_600) && $0 <= Date().addingTimeInterval(-24 * 3_600) } == true)
+    }
+
+    /// The saved key mapping of a chat goes with the chat's last message, and
+    /// for a contact that the app knows from nowhere else it is the only link
+    /// to the thread of the push alerts. The thread of a location chat's
+    /// sender holds the alerts of the account chat, which is another one.
+    @Test(
+        "A launch that drops the last messages of a chat still finds its push alerts",
+        arguments: [false, true]
+    )
+    func launchFindsPushAlertsOfChatItLeavesEmpty(isLocationChat: Bool) async {
+        let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+        let geohash = "u4pruydq"
+        let peer = isLocationChat
+            ? PeerID(nostr_: nostrKey, geohash: geohash)
+            : PeerID(hexData: TestHelpers.generateRandomData(length: 32))
+        let closedAt = Date().addingTimeInterval(-25 * 3_600)
+        let harness = makeHarness { earlierSession in
+            let conversations = ConversationStore()
+            _ = conversations.append(message("expired", from: peer, at: closedAt), to: .directPeer(peer))
+            earlierSession.setTimer(.hours24, for: peer)
+            earlierSession.save(
+                from: conversations,
+                nostrKeyMapping: [peer: nostrKey],
+                geoDMGeohashByPeerID: isLocationChat ? [peer: geohash] : [:],
+                now: closedAt,
+                synchronous: true
+            )
+        }
+        defer { harness.cleanUp() }
+
+        let swept = await TestHelpers.waitUntil(
+            { !harness.removals.latestCutoffs(for: peer).isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+
+        #expect(swept)
+        #expect(harness.viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.isEmpty ?? true)
+        // The chat is gone, so its key is used for the alerts only.
+        #expect(harness.viewModel.nostrKeyMapping[peer] == nil)
+        let pushThread = NotificationService.pushThreadID(forNostrPubkey: nostrKey)
+        #expect(harness.removals.latestPastTimerThreads.contains(pushThread) != isLocationChat)
+    }
+
+    /// The learned routes are read from their own file, which can take longer
+    /// than the history. Without them the first pass does not know the thread
+    /// of the contact's push alerts.
+    @Test("A launch looks for expired alerts again once the learned routes are loaded")
+    func launchPassRunsAgainOnceRoutesAreLoaded() async throws {
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+        let peer = PeerID(hexData: noiseKey)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("delivered-alerts-routes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let routesURL = directory.appendingPathComponent("peer_routes.sealed")
+        let keychain = MockKeychain()
+        let earlierRoutes = NostrPeerRouteStore(
+            keychain: keychain, fileURL: routesURL, loadSynchronously: true, persistenceEnabledProvider: { true }
+        )
+        #expect(earlierRoutes.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrKey, nickname: "Alice"))
+        AppSupportFileStore.drainPendingWrites()
+        let savedRoutes = try Data(contentsOf: routesURL)
+        var finishRouteRead: NostrPeerRouteStore.RouteReadCompletion?
+        let routeStore = NostrPeerRouteStore(
+            keychain: keychain,
+            fileURL: routesURL,
+            loadSynchronously: false,
+            readRoutesAsync: { finishRouteRead = $0 },
+            persistenceEnabledProvider: { true }
+        )
+        let harness = makeHarness(routeStore: routeStore) { earlierSession in
+            earlierSession.setTimer(.hours24, for: peer)
+            earlierSession.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+        }
+        defer { harness.cleanUp() }
+        let removals = harness.removals
+        let pushThread = NotificationService.pushThreadID(forNostrPubkey: nostrKey)
+
+        let swept = await TestHelpers.waitUntil(
+            { !removals.latestCutoffs(for: peer).isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(swept)
+        #expect(!removals.latestPastTimerThreads.contains(pushThread))
+
+        let finishRead = try #require(finishRouteRead)
+        finishRead(.success(savedRoutes))
+
+        let sweptAgain = await TestHelpers.waitUntil(
+            { removals.latestPastTimerThreads.contains(pushThread) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(sweptAgain)
     }
 
     @Test("An alert is past its timer only in the chat's own threads and only before the cutoff")

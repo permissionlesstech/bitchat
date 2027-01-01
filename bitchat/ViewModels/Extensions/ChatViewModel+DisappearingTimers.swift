@@ -449,6 +449,7 @@ extension ChatViewModel {
                 // and a push alert with hidden previews resolves to that thread.
                 let nostrKeys = [
                     nostrKeyMapping[peerID],
+                    encryptedHistoryStore.nostrKeysDroppedAtLoad[peerID.id],
                     favorite?.peerNostrPublicKey,
                     nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex,
                     // An account message of a verified group member is filed
@@ -485,12 +486,25 @@ extension ChatViewModel {
     func removeDeliveredNotificationsPastTimers(now: Date, emptied: Set<PeerID> = []) {
         // A timer covers messages; a verification alert is not one and stays.
         if !emptied.isEmpty {
-            notificationService.removeDeliveredNotifications(
-                forThreadIdentifiers: notificationThreadIdentifiers(
-                    forConversations: emptied,
-                    includingVerification: false
-                )
+            // One contact can have messages under more than one ID. An alert
+            // does not say which message it shows, so all of them stay while
+            // a chat that shares a thread with the emptied one has messages.
+            let chatsWithMessages = conversations.conversationsByID.compactMap { id, conversation -> PeerID? in
+                guard case .direct(let handle) = id, !conversation.messages.isEmpty else { return nil }
+                return handle.routingPeerID
+            }
+            let threadsInUse = notificationThreadIdentifiers(
+                forConversations: chatsWithMessages,
+                includingVerification: false
             )
+            let emptiedThreads = emptied
+                .map { notificationThreadIdentifiers(forConversations: [$0], includingVerification: false) }
+                .filter { $0.isDisjoint(with: threadsInUse) }
+            if !emptiedThreads.isEmpty {
+                notificationService.removeDeliveredNotifications(
+                    forThreadIdentifiers: emptiedThreads.reduce(into: []) { $0.formUnion($1) }
+                )
+            }
         }
         var expiries: [NotificationService.DeliveredAlertExpiry] = []
         for (peerID, timer) in encryptedHistoryStore.timers {
@@ -504,6 +518,20 @@ extension ChatViewModel {
             ))
         }
         notificationService.removeDeliveredNotifications(pastTimers: expiries)
+    }
+
+    /// Removes the alerts whose messages expired while the app was not running.
+    /// Learned routes and group members give the Nostr keys that push alerts
+    /// are found by. They can load after the history, so the pass then runs
+    /// once more.
+    func removeDeliveredNotificationsExpiredBeforeLaunch(now: Date) {
+        removeDeliveredNotificationsPastTimers(now: now)
+        guard !nostrBindingStoresLoaded else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.waitForNostrBindingStores()
+            self.removeDeliveredNotificationsPastTimers(now: Date())
+        }
     }
 
     func pruneAllExpiredPrivateMessages(now: Date = Date()) {
