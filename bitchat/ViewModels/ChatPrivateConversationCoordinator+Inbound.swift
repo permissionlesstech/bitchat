@@ -23,28 +23,28 @@ extension ChatPrivateConversationCoordinator {
         giftWrapID: String? = nil
     ) {
         guard let context else { return }
-        if !isSelfCopy {
-            if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
-                || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
-                return
-            }
+        if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+            return
         }
 
         guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else { return }
 
-        let accountPubkey = isSelfCopy ? context.nostrKeyMapping[convKey] : senderPubkey
-        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: accountPubkey)
-        if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: accountPubkey) {
+        let aliases = accountConversationAliases(for: convKey, accountPubkey: senderPubkey)
+        if context.privateChatsContainMessage(withID: messageID, inAnyOf: aliases) {
             return
         }
-        if context.isDeletedPrivateMessage(
-            messageID: messageID,
-            peerID: conversationPeerID,
-            senderPubkey: senderPubkey,
-            timestamp: messageTimestamp
-        ) {
+        if aliases.contains(where: { alias in
+            context.isDeletedPrivateMessage(
+                messageID: messageID,
+                peerID: alias,
+                senderPubkey: senderPubkey,
+                timestamp: messageTimestamp
+            )
+        }) {
             return
         }
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
         if isSelfCopy {
             let peerNickname = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: conversationPeerID)
@@ -59,7 +59,9 @@ extension ChatPrivateConversationCoordinator {
                 senderPeerID: context.myPeerID,
                 deliveryStatus: .sent
             )
-            context.appendPrivateMessage(message, to: conversationPeerID)
+            if context.appendPrivateMessage(message, to: conversationPeerID) {
+                context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: senderPubkey)
+            }
             return
         }
 
@@ -80,11 +82,14 @@ extension ChatPrivateConversationCoordinator {
 
         let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
         if context.absorbFinalizedPrivateVoiceNote(message) {
+            context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: senderPubkey)
             PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
             return
         }
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
+        if context.appendPrivateMessage(message, to: conversationPeerID) {
+            context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: senderPubkey)
+        }
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
@@ -158,18 +163,22 @@ extension ChatPrivateConversationCoordinator {
             return
         }
 
-        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
+        let aliases = accountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
-        if context.isDeletedPrivateMessage(
-            messageID: messageId,
-            peerID: conversationPeerID,
-            senderPubkey: senderPubkey,
-            timestamp: messageTimestamp
-        ) {
+        if aliases.contains(where: { alias in
+            context.isDeletedPrivateMessage(
+                messageID: messageId,
+                peerID: alias,
+                senderPubkey: senderPubkey,
+                timestamp: messageTimestamp
+            )
+        }) {
             return
         }
 
-        if peerThreadsContainMessage(messageId, in: conversationPeerID, aliasesOf: convKey, accountPubkey: senderPubkey) {
+        if let conversationPeerID = aliases.first(where: {
+            context.privateChatsContainMessage(withID: messageId, inAnyOf: [$0])
+        }) {
             // Only emit a DELIVERED ACK when this message was pre-inserted via
             // NSE push handoff (which could not send wire ACKs before relays
             // reconnected) or when an earlier gated delivery withheld its ACK;
@@ -213,10 +222,10 @@ extension ChatPrivateConversationCoordinator {
             // user is actively viewing the chat, still emit or withhold READ
             // now that the live relay delivery arrived.
             let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
-            let aliases = Set(accountConversationAliases(for: convKey, accountPubkey: senderPubkey))
+            let aliasSet = Set(aliases)
             if isViewing,
                context.networkActivationAllowed,
-               !context.isOutgoingPrivateMessage(messageId, toAny: aliases),
+               !context.isOutgoingPrivateMessage(messageId, toAny: aliasSet),
                !context.hasHandledRead(messageId, in: conversationPeerID) {
                 if context.sendReadReceiptsEnabled {
                     sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
@@ -228,6 +237,8 @@ extension ChatPrivateConversationCoordinator {
         }
 
         guard isFirstSeen else { return }
+
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
         // Ack only once block, control, deletion, and duplicate checks pass.
         // Outbox retries of a message we've already acked are dropped by the
@@ -257,11 +268,16 @@ extension ChatPrivateConversationCoordinator {
 
         let pushCandidateIDs = [pm.messageID, giftWrapID].compactMap { $0 }
         if context.absorbFinalizedPrivateVoiceNote(message) {
+            if !isGeohashDM {
+                context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: senderPubkey)
+            }
             PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
             return
         }
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
+        if context.appendPrivateMessage(message, to: conversationPeerID), !isGeohashDM {
+            context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: senderPubkey)
+        }
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
@@ -331,18 +347,23 @@ extension ChatPrivateConversationCoordinator {
             return (convKey, false)
         }
 
+        let aliases = accountConversationAliases(for: convKey, accountPubkey: normalizedSender)
+        if let existingPeerID = aliases.first(where: {
+            context.privateChatsContainMessage(withID: messageID, inAnyOf: [$0])
+        }) {
+            return (existingPeerID, false)
+        }
+        if aliases.contains(where: { alias in
+            context.isDeletedPrivateMessage(
+                messageID: messageID,
+                peerID: alias,
+                senderPubkey: normalizedSender,
+                timestamp: messageTimestamp
+            )
+        }) {
+            return (convKey, false)
+        }
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: normalizedSender)
-        if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: normalizedSender) {
-            return (conversationPeerID, false)
-        }
-        if context.isDeletedPrivateMessage(
-            messageID: messageID,
-            peerID: conversationPeerID,
-            senderPubkey: normalizedSender,
-            timestamp: messageTimestamp
-        ) {
-            return (conversationPeerID, false)
-        }
 
         let senderName = resolvedNostrSenderName(senderPubkey: normalizedSender, convKey: conversationPeerID)
         let message = processActionMessage(
@@ -360,6 +381,7 @@ extension ChatPrivateConversationCoordinator {
         )
 
         if context.absorbFinalizedPrivateVoiceNote(message) {
+            context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: normalizedSender)
             PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
             return (conversationPeerID, false)
         }
@@ -367,6 +389,7 @@ extension ChatPrivateConversationCoordinator {
         guard context.appendPrivateMessage(message, to: conversationPeerID) else {
             return (conversationPeerID, false)
         }
+        context.recordAcceptedDirectNostrNoisePeer(convKey, pubkey: normalizedSender)
         context.recordPendingPushHandoffAck(messageID)
         PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
         return (conversationPeerID, true)
@@ -488,7 +511,8 @@ extension ChatPrivateConversationCoordinator {
     /// account thread whose key is now bound to the peer's Noise key.
     func isDuplicateMessage(_ messageId: String, targetPeerID: PeerID) -> Bool {
         guard let context else { return false }
-        return peerThreadsContainMessage(messageId, in: targetPeerID, aliasesOf: targetPeerID)
+        let threads = accountConversationAliases(for: targetPeerID)
+        return context.privateChatsContainMessage(withID: messageId, inAnyOf: threads)
             || context.privateChatsContainMessage(withID: messageId, inAnyOf: boundNostrThreads(of: targetPeerID))
     }
 
@@ -500,25 +524,6 @@ extension ChatPrivateConversationCoordinator {
     private func boundNostrThreads(of peerID: PeerID) -> [PeerID] {
         guard let context, let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID) else { return [] }
         return context.boundAccountNostrThreads(forNoiseKey: noiseKey)
-    }
-
-    /// Whether this peer's own threads (`conversationPeerID` and the
-    /// authenticated aliases of `peerID`) already hold `messageID`. Dedup
-    /// never looks at other peers' threads: there the same ID is another
-    /// message. Hiding that copy would mean its READ never goes out, which
-    /// shows the sender that both threads reach one person.
-    private func peerThreadsContainMessage(
-        _ messageID: String,
-        in conversationPeerID: PeerID,
-        aliasesOf peerID: PeerID,
-        accountPubkey: String? = nil
-    ) -> Bool {
-        guard let context else { return false }
-        var threads = accountConversationAliases(for: peerID, accountPubkey: accountPubkey)
-        if !threads.contains(conversationPeerID) {
-            threads.append(conversationPeerID)
-        }
-        return context.privateChatsContainMessage(withID: messageID, inAnyOf: threads)
     }
 
     func addMessageToPrivateChatsIfNeeded(_ message: BitchatMessage, targetPeerID: PeerID) {

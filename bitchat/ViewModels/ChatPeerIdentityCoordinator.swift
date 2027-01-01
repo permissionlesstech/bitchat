@@ -95,8 +95,6 @@ protocol ChatPeerIdentityContext: AnyObject {
     func accountDMNoiseKey(for peerID: PeerID) -> Data?
     /// Verified 64-hex Nostr pubkey bound to `noiseKey` via a group member's `SignedNostrBinding`.
     func verifiedGroupMemberNostrPubkeyHex(forNoiseKey noiseKey: Data) -> String?
-    /// True when `peerID` has an active direct 1:1 Nostr route.
-    func hasActiveDirectNostrRoute(for peerID: PeerID) -> Bool
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID)
 }
@@ -119,16 +117,34 @@ extension ChatViewModel: ChatPeerIdentityContext {
 
     @discardableResult
     func consolidatePrivateMessages(for peerID: PeerID) -> Bool {
+        let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
         // A folded `nostr_` account alias keeps its reads in its own thread records.
-        let aliasThreadID = peerIdentityCoordinator.accountNostrPeerID(for: peerID)
-            .flatMap(ScopedReadReceipt.threadID(for:))
+        let aliasThreadID = aliases.nostrPeerID.flatMap(ScopedReadReceipt.threadID(for:))
         let aliasReads = scopedReadReceipts.lazy
             .filter { $0.threadID == aliasThreadID }
             .map(\.messageID)
-        return privateChatManager.consolidateMessages(
+        var accountCarry: (source: PeerID, noisePeerID: PeerID, pubkey: String)?
+        if let source = aliases.nostrPeerID,
+           source.isGeoDM,
+           source != peerID,
+           let noisePeerID = aliases.noiseKeyPeerID,
+           geoDMGeohashByPeerID[source] == nil,
+           let pubkey = nostrKeyMapping[source],
+           NostrPeerInteropStore.shared.accountDMMode(for: source, mappedPubkey: pubkey, geohash: nil) != nil,
+           privateMessages(for: source).contains(where: {
+               $0.senderPeerID == source
+                   || ($0.senderPeerID == myPeerID && $0.sender != "system")
+           }) {
+            accountCarry = (source, noisePeerID, pubkey)
+        }
+        let hasUnread = privateChatManager.consolidateMessages(
             for: peerID,
             persistedReadReceipts: sentReadReceipts.union(aliasReads)
         )
+        if let accountCarry, conversations.conversationsByID[.directPeer(accountCarry.source)] == nil {
+            recordAcceptedDirectNostrNoisePeer(accountCarry.noisePeerID, pubkey: accountCarry.pubkey)
+        }
+        return hasUnread
     }
 
     func beginPrivateChatSession(with peerID: PeerID) {
@@ -259,10 +275,6 @@ extension ChatViewModel: ChatPeerIdentityContext {
         }
         return nil
     }
-
-    func hasActiveDirectNostrRoute(for peerID: PeerID) -> Bool {
-        hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: nil)
-    }
 }
 
 @MainActor
@@ -380,17 +392,7 @@ final class ChatPeerIdentityCoordinator {
         if peerID.isGeoDM,
            let boundNoiseKey = validNoiseKey(context.accountDMNoiseKey(for: peerID)) {
             let candidateTarget = PeerID(hexData: boundNoiseKey)
-            let shortTarget = candidateTarget.toShort()
-            let hasMutualFavoriteNostr = context.favoriteRelationship(forNoiseKey: boundNoiseKey).map {
-                $0.isMutual && $0.hasValidNostrPublicKey
-            } ?? false
-            let hasLiveRoute = hasMutualFavoriteNostr
-                || context.hasActiveDirectNostrRoute(for: candidateTarget)
-                || context.isPeerConnected(candidateTarget)
-                || context.isPeerReachable(candidateTarget)
-                || context.isPeerConnected(shortTarget)
-                || context.isPeerReachable(shortTarget)
-            targetPeerID = (accountNostrPeerID(for: candidateTarget) == peerID && hasLiveRoute) ? candidateTarget : peerID
+            targetPeerID = accountNostrPeerID(for: candidateTarget) == peerID ? candidateTarget : peerID
         } else {
             targetPeerID = peerID
         }

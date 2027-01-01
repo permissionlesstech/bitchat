@@ -751,17 +751,21 @@ struct ChatViewModelEncryptedHistoryTests {
 
         let alice = try NostrIdentity.generate()
         let bob = try NostrIdentity.generate()
+        let carol = try NostrIdentity.generate()
         let alicePeer = PeerID(nostr_: alice.publicKeyHex)
         let bobPeer = PeerID(nostr_: bob.publicKeyHex)
+        let carolNoise = Data(repeating: 0x39, count: 32)
+        let carolPeer = PeerID(hexData: carolNoise)
         let aliceConv = ConversationID.directPeer(alicePeer)
         let bobConv = ConversationID.directPeer(bobPeer)
         let baseTime = Date()
 
-        // Seed durable history with both Alice and Bob.
+        // Seed durable history with Alice, Bob, and an accepted Noise peer (Carol).
         let (seeder, _, _, d0, s0) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d0.removePersistentDomain(forName: s0) }
         seeder.registerNostrKeyMapping(alice.publicKeyHex, for: alicePeer)
         seeder.registerNostrKeyMapping(bob.publicKeyHex, for: bobPeer)
+        seeder.recordAcceptedDirectNostrNoisePeer(carolPeer, pubkey: carol.publicKeyHex)
         _ = seeder.conversations.append(
             BitchatMessage(id: "alice-disk-1", sender: "Alice", content: "from yesterday", timestamp: baseTime.addingTimeInterval(-60), isRelay: false, isPrivate: true, senderPeerID: alicePeer),
             to: aliceConv
@@ -770,14 +774,19 @@ struct ChatViewModelEncryptedHistoryTests {
             BitchatMessage(id: "bob-disk-1", sender: "Bob", content: "delete me", timestamp: baseTime.addingTimeInterval(-30), isRelay: false, isPrivate: true, senderPeerID: bobPeer),
             to: bobConv
         )
+        _ = seeder.conversations.append(
+            BitchatMessage(id: "carol-disk-1", sender: "Carol", content: "block me cold", timestamp: baseTime.addingTimeInterval(-20), isRelay: false, isPrivate: true, senderPeerID: carolPeer),
+            to: .directPeer(carolPeer)
+        )
         seeder.flushPersistedPrivateHistorySynchronously()
         #expect(FileManager.default.fileExists(atPath: url.path))
 
         // Cold-launch a new ViewModel (`loadAsync` still in flight), append a live message
-        // to Alice, delete Bob's conversation, and flush synchronously before `loadAsync` settles.
+        // to Alice, delete Bob's conversation, block Carol, and flush synchronously before `loadAsync` settles.
         let (coldVM, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d1.removePersistentDomain(forName: s1) }
         #expect(coldVM.isInitialPrivateHistoryRestorePending)
+        coldVM.identityManager.setBlocked(carolNoise.sha256Fingerprint(), isBlocked: true)
         _ = coldVM.conversations.append(
             BitchatMessage(id: "alice-live-2", sender: "Alice", content: "arrived cold", timestamp: baseTime, isRelay: false, isPrivate: true, senderPeerID: alicePeer),
             to: aliceConv
@@ -797,6 +806,9 @@ struct ChatViewModelEncryptedHistoryTests {
         let onDisk = try #require(verifier.load())
         #expect(onDisk.messagesByPeerID[alicePeer.id]?.map(\.id) == ["alice-disk-1", "alice-live-2"])
         #expect(onDisk.messagesByPeerID[bobPeer.id] == nil)
+        #expect(!coldVM.acceptedDirectNostrNoisePeerIDs.contains(carolPeer))
+        coldVM.identityManager.setBlocked(carolNoise.sha256Fingerprint(), isBlocked: false)
+        #expect(coldVM.computedDirectNostrRoutes()[carolPeer] == nil)
 
         // Let the superseded off-main `loadAsync` callback hop back to @MainActor and verify
         // it neither resurrects Bob nor duplicates Alice.
@@ -813,7 +825,9 @@ struct ChatViewModelEncryptedHistoryTests {
             .appendingPathComponent("history.enc")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
-        let peer = PeerID(str: "0123456789abcdef")
+        let fullPeer = PeerID(hexData: Data(repeating: 0x42, count: 32))
+        let peer = fullPeer.toShort()
+        let peerPubkey = String(repeating: "c", count: 64)
         let conv = ConversationID.directPeer(peer)
         let removedThread = PeerID(nostr_: String(repeating: "a", count: 64))
         let keptThread = PeerID(nostr_: String(repeating: "b", count: 64))
@@ -839,7 +853,12 @@ struct ChatViewModelEncryptedHistoryTests {
             fileURL: url,
             persistenceEnabledProvider: { true }
         )
-        writer.save(from: seededConversations, nostrKeyMapping: [:], synchronous: true)
+        writer.save(
+            from: seededConversations,
+            nostrKeyMapping: [fullPeer: peerPubkey],
+            acceptedDirectNostrNoisePeerIDs: [fullPeer],
+            synchronous: true
+        )
 
         let reader = EncryptedHistoryStore(
             keychain: keychain,
@@ -875,6 +894,14 @@ struct ChatViewModelEncryptedHistoryTests {
         )
         let merged = try #require(verifier.load())
         #expect(merged.messagesByPeerID[peer.id]?.map(\.id) == ["disk-1", "live-2"])
+        #expect(merged.nostrKeyMapping[fullPeer.id] == peerPubkey)
+        #expect(merged.acceptedDirectNostrNoisePeerIDs == [fullPeer.id])
+        // Conflicting pubkey in live snapshot drops the stale disk acceptance marker.
+        var reboundLive = merged
+        reboundLive.nostrKeyMapping[fullPeer.id] = String(repeating: "d", count: 64)
+        reboundLive.acceptedDirectNostrNoisePeerIDs = []
+        let conflictMerged = EncryptedHistoryStore.mergeSnapshots(disk: merged, live: reboundLive, timers: [:], now: t0)
+        #expect(conflictMerged.acceptedDirectNostrNoisePeerIDs.isEmpty)
 
         #expect(merged.messagesByPeerID[removedThread.id] == nil)
         #expect(merged.messagesByPeerID[keptThread.id]?.map(\.id) == [sharedID])
@@ -1806,9 +1833,11 @@ struct ChatViewModelEncryptedHistoryTests {
 
         let sender = try NostrIdentity.generate()
         let ephemeralSender = try NostrIdentity.generate()
+        let noiseSender = try NostrIdentity.generate()
         let recipientIdentity = try NostrIdentity.generate()
         let peerID = PeerID(nostr_: sender.publicKeyHex)
         let ephemeralPeerID = PeerID(nostr_: ephemeralSender.publicKeyHex)
+        let acceptedNoisePeerID = PeerID(hexData: Data(repeating: 0x51, count: 32))
         let now = Date()
 
         // Ephemeral chat must never leak pending push-handoff ACK IDs to disk.
@@ -1822,7 +1851,7 @@ struct ChatViewModelEncryptedHistoryTests {
             isLegacyV2: false,
             markAsRead: false
         )
-        // Normal persisted chat pre-inserts a push-decrypted message before relays connect.
+        // Normal persisted chats pre-insert push-decrypted messages before relays connect.
         _ = vm1.ingestPushDecryptedBitChatMessage(
             messageID: "push-restart-1",
             content: "arrived via push",
@@ -1832,21 +1861,33 @@ struct ChatViewModelEncryptedHistoryTests {
             isLegacyV2: false,
             markAsRead: false
         )
+        vm1.ingestPushDecryptedStandardNIP17Message(
+            messageID: "push-noise-1",
+            content: "arrived on noise",
+            senderPubkeyHex: noiseSender.publicKeyHex,
+            peerID: acceptedNoisePeerID,
+            recipientPubkeyHex: recipientIdentity.publicKeyHex,
+            timestamp: now,
+            markAsRead: false
+        )
         #expect(vm1.pendingPushHandoffAckIDs == ["push-ephemeral-1", "push-restart-1"])
 
         // App exits before Nostr relays reconnect.
         vm1.flushPersistedPrivateHistorySynchronously()
         let sealed = try #require(vm1.encryptedHistoryStore.load())
         #expect(sealed.pendingPushHandoffAckIDs == ["push-restart-1"])
+        #expect(sealed.acceptedDirectNostrNoisePeerIDs == [acceptedNoisePeerID.id])
 
-        // Legacy v1 snapshots without `pendingPushHandoffAckIDs` decode cleanly as empty.
+        // Legacy v1 snapshots without newer optional fields decode cleanly as empty.
         var jsonObject = try #require(
             JSONSerialization.jsonObject(with: try JSONEncoder().encode(sealed)) as? [String: Any]
         )
         jsonObject.removeValue(forKey: "pendingPushHandoffAckIDs")
+        jsonObject.removeValue(forKey: "acceptedDirectNostrNoisePeerIDs")
         let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
         let decodedLegacy = try JSONDecoder().decode(EncryptedHistoryStore.Snapshot.self, from: legacyData)
         #expect(decodedLegacy.pendingPushHandoffAckIDs.isEmpty)
+        #expect(decodedLegacy.acceptedDirectNostrNoisePeerIDs.isEmpty)
 
         // Cold restart: vm2 restores both the message and its pending DELIVERED ACK marker.
         let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
@@ -1861,6 +1902,8 @@ struct ChatViewModelEncryptedHistoryTests {
         )
         #expect(vm2Restored)
         #expect(vm2.pendingPushHandoffAckIDs == ["push-restart-1"])
+        #expect(vm2.acceptedDirectNostrNoisePeerIDs == [acceptedNoisePeerID])
+        #expect(vm2.computedDirectNostrRoutes()[acceptedNoisePeerID] == noiseSender.publicKeyHex.lowercased())
         // Periodic plain-thread read-receipt pruning must NOT drop live `nostr_` pending push ACKs.
         _ = vm2.pruneSentReadReceipts(keeping: vm2.conversations.directMessageIDs())
         #expect(vm2.pendingPushHandoffAckIDs == ["push-restart-1"])

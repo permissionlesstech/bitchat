@@ -190,6 +190,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String?
     /// True when `peerID` has any 1:1 Nostr route (favorite, mutual DM, or shared group).
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool
+    /// Marks a canonical full 64-hex Noise peer as having accepted a real 1:1
+    /// account Nostr DM and refreshes direct Nostr routes.
+    func recordAcceptedDirectNostrNoisePeer(_ peerID: PeerID, pubkey: String)
 
     // MARK: System messages
     /// Appends a local-only system line into a specific private thread —
@@ -301,6 +304,7 @@ extension ChatPrivateConversationContext {
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
+    func recordAcceptedDirectNostrNoisePeer(_ peerID: PeerID, pubkey: String) {}
     func isDeletedPrivateMessage(
         messageID: String,
         peerID: PeerID,

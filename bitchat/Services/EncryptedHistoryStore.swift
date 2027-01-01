@@ -668,6 +668,7 @@ final class EncryptedHistoryStore {
     func save(
         from store: ConversationStore,
         nostrKeyMapping: [PeerID: String],
+        acceptedDirectNostrNoisePeerIDs: Set<PeerID> = [],
         geoDMGeohashByPeerID: [PeerID: String] = [:],
         nostrWireModesByPubkey: [String: String] = [:],
         sentReadReceipts: Set<String> = [],
@@ -689,6 +690,7 @@ final class EncryptedHistoryStore {
                 pendingUnavailableSnapshot = buildSnapshot(
                     from: store,
                     nostrKeyMapping: nostrKeyMapping,
+                    acceptedDirectNostrNoisePeerIDs: acceptedDirectNostrNoisePeerIDs,
                     geoDMGeohashByPeerID: geoDMGeohashByPeerID,
                     nostrWireModesByPubkey: nostrWireModesByPubkey,
                     sentReadReceipts: sentReadReceipts,
@@ -716,6 +718,7 @@ final class EncryptedHistoryStore {
                     pendingUnavailableSnapshot = buildSnapshot(
                         from: store,
                         nostrKeyMapping: nostrKeyMapping,
+                        acceptedDirectNostrNoisePeerIDs: acceptedDirectNostrNoisePeerIDs,
                         geoDMGeohashByPeerID: geoDMGeohashByPeerID,
                         nostrWireModesByPubkey: nostrWireModesByPubkey,
                         sentReadReceipts: sentReadReceipts,
@@ -734,6 +737,7 @@ final class EncryptedHistoryStore {
             let liveSnapshot = buildSnapshot(
                 from: store,
                 nostrKeyMapping: nostrKeyMapping,
+                acceptedDirectNostrNoisePeerIDs: acceptedDirectNostrNoisePeerIDs,
                 geoDMGeohashByPeerID: geoDMGeohashByPeerID,
                 nostrWireModesByPubkey: nostrWireModesByPubkey,
                 sentReadReceipts: sentReadReceipts,
@@ -753,6 +757,7 @@ final class EncryptedHistoryStore {
         let snapshot = buildSnapshot(
             from: store,
             nostrKeyMapping: nostrKeyMapping,
+            acceptedDirectNostrNoisePeerIDs: acceptedDirectNostrNoisePeerIDs,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: nostrWireModesByPubkey,
             sentReadReceipts: sentReadReceipts,

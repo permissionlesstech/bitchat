@@ -93,6 +93,7 @@ extension EncryptedHistoryStore {
         var unreadPeerIDs: [String]
         var firstUnreadMessageIDByPeerID: [String: String]
         var nostrKeyMapping: [String: String]
+        var acceptedDirectNostrNoisePeerIDs: [String]
         var geoDMGeohashByPeerID: [String: String]
         var nostrWireModesByPubkey: [String: String]
         var sentReadReceipts: [String]
@@ -118,6 +119,7 @@ extension EncryptedHistoryStore {
             unreadPeerIDs: [String] = [],
             firstUnreadMessageIDByPeerID: [String: String] = [:],
             nostrKeyMapping: [String: String] = [:],
+            acceptedDirectNostrNoisePeerIDs: [String] = [],
             geoDMGeohashByPeerID: [String: String] = [:],
             nostrWireModesByPubkey: [String: String] = [:],
             sentReadReceipts: [String] = [],
@@ -135,6 +137,7 @@ extension EncryptedHistoryStore {
             self.unreadPeerIDs = unreadPeerIDs
             self.firstUnreadMessageIDByPeerID = firstUnreadMessageIDByPeerID
             self.nostrKeyMapping = nostrKeyMapping
+            self.acceptedDirectNostrNoisePeerIDs = acceptedDirectNostrNoisePeerIDs
             self.geoDMGeohashByPeerID = geoDMGeohashByPeerID
             self.nostrWireModesByPubkey = nostrWireModesByPubkey
             self.sentReadReceipts = sentReadReceipts
@@ -154,6 +157,7 @@ extension EncryptedHistoryStore {
             case unreadPeerIDs
             case firstUnreadMessageIDByPeerID
             case nostrKeyMapping
+            case acceptedDirectNostrNoisePeerIDs
             case geoDMGeohashByPeerID
             case nostrWireModesByPubkey
             case sentReadReceipts
@@ -174,6 +178,9 @@ extension EncryptedHistoryStore {
             self.unreadPeerIDs = try container.decode([String].self, forKey: .unreadPeerIDs)
             self.firstUnreadMessageIDByPeerID = try container.decodeIfPresent([String: String].self, forKey: .firstUnreadMessageIDByPeerID) ?? [:]
             self.nostrKeyMapping = try container.decode([String: String].self, forKey: .nostrKeyMapping)
+            self.acceptedDirectNostrNoisePeerIDs = try container.decodeIfPresent(
+                [String].self, forKey: .acceptedDirectNostrNoisePeerIDs
+            ) ?? []
             self.geoDMGeohashByPeerID = try container.decodeIfPresent([String: String].self, forKey: .geoDMGeohashByPeerID) ?? [:]
             self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
             self.sentReadReceipts = try container.decodeIfPresent([String].self, forKey: .sentReadReceipts) ?? []

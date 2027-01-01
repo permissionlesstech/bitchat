@@ -645,6 +645,9 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     /// Reverse index (`lowercasedPubkeyHex -> peerIDs`) kept in sync with
     /// `nostrKeyMapping` for O(1) lookup and removal without scanning geohash speakers.
     @ObservationIgnored var nostrPeerIDsByLowercasedPubkey: [String: Set<PeerID>] = [:]
+    /// Full 64-hex Noise peer IDs that have accepted a real 1:1 account Nostr DM
+    /// (excluding control frames, receipts, and metadata-only handoffs).
+    @ObservationIgnored var acceptedDirectNostrNoisePeerIDs: Set<PeerID> = []
 
     // Track originating geohash per GeoDM conversation so replies and read
     // receipts sign with the thread's own per-geohash identity even if the user

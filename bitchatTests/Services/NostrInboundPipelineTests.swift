@@ -44,7 +44,7 @@ struct NostrInboundPipelineTests {
         #expect(!delivered.isSelfCopy)
         #expect(delivered.giftWrapID == giftWrap.id)
         #expect(delivered.messageID.count == 64)
-        #expect(ctx.keyMappings[hybridPeerID] == sender.publicKeyHex)
+        #expect(ctx.keyMappings[hybridPeerID] == nil)
         #expect(interopStore.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
 
         // Duplicate delivery of the same gift-wrap ID is ignored.

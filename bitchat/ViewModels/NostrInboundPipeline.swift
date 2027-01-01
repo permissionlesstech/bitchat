@@ -249,6 +249,16 @@ extension ChatViewModel {
                 return PeerID(hexData: verified.noisePublicKey)
             }
         }
+        if !identityManager.isNostrBlocked(pubkeyHexLowercased: normalized) {
+            let acceptedMatches = mappedPeerIDs(forNostrPubkeyHexLowercased: normalized).filter { peerID in
+                acceptedDirectNostrNoisePeerIDs.contains(peerID)
+                    && peerID.prefix == .empty
+                    && peerID.noiseKey.map { !identityManager.isBlocked(fingerprint: $0.sha256Fingerprint()) } == true
+            }
+            if acceptedMatches.count == 1, let acceptedPeerID = acceptedMatches.first {
+                return acceptedPeerID
+            }
+        }
         return nil
     }
 
@@ -690,11 +700,13 @@ final class NostrInboundPipeline: @unchecked Sendable {
                         self.peerInteropStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerPubkey)
                     }
                     let convKey = context.accountDMConversationKey(for: peerPubkey)
-                    context.registerNostrKeyMapping(peerPubkey, for: convKey)
+                    if convKey.noiseKey == nil {
+                        context.registerNostrKeyMapping(peerPubkey, for: convKey)
+                    }
                     context.handleStandardNIP17Message(
                         messageID: messageID,
                         content: content,
-                        senderPubkey: senderPubkey,
+                        senderPubkey: peerPubkey,
                         convKey: convKey,
                         id: recipientIdentity,
                         messageTimestamp: messageTimestamp,
@@ -769,7 +781,9 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 self.peerInteropStore.recordMode(mode, forPubkeyHex: senderPubkey)
                 convKey = context.accountDMConversationKey(for: senderPubkey)
             }
-            context.registerNostrKeyMapping(senderPubkey, for: convKey)
+            if convKey.noiseKey == nil {
+                context.registerNostrKeyMapping(senderPubkey, for: convKey)
+            }
 
             switch payload.type {
             case .privateMessage:

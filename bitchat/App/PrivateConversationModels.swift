@@ -817,7 +817,6 @@ final class PrivateConversationModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.settingsRevision &+= 1
-                self?.refreshSelectedConversation()
             }
             .store(in: &cancellables)
 

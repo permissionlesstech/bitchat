@@ -230,6 +230,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+            removeAcceptedDirectNostrNoisePeers(forFingerprint: fingerprint)
             handleTriBandPeerBlocked(peerID)
         }
         syncDirectNostrRoutes()
@@ -330,6 +331,19 @@ extension ChatViewModel {
 
     @MainActor
     func handleFavoriteStatusChanged() {
+        if !acceptedDirectNostrNoisePeerIDs.isEmpty {
+            let beforeCount = acceptedDirectNostrNoisePeerIDs.count
+            acceptedDirectNostrNoisePeerIDs = acceptedDirectNostrNoisePeerIDs.filter { peerID in
+                guard let noiseKey = peerID.noiseKey,
+                      let rel = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) else {
+                    return true
+                }
+                return !(rel.isMutual && rel.hasValidNostrPublicKey)
+            }
+            if acceptedDirectNostrNoisePeerIDs.count != beforeCount {
+                schedulePersistPrivateHistory()
+            }
+        }
         peerIdentityCoordinator.handleFavoriteStatusChanged()
         groupCoordinator.refreshMemberNostrRoutingFromFavorites()
         syncDirectNostrRoutes()
@@ -376,8 +390,8 @@ extension ChatViewModel {
     func computedDirectNostrRoutes() -> [PeerID: String] {
         var routes: [PeerID: String] = [:]
 
+        // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
         if !isStealthMode {
-            // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
             for (noiseKey, route) in nostrPeerRouteStore.routes {
                 let fingerprint = noiseKey.sha256Fingerprint()
                 guard !identityManager.isBlocked(fingerprint: fingerprint),
@@ -385,27 +399,28 @@ extension ChatViewModel {
                 routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
                 routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
             }
+        }
 
-            // 2. Shared encrypted private-group members whose Nostr pubkeys were
-            //    cryptographically proven by the member itself (`SignedNostrBinding`).
-            for group in groupStore.groups where groupStore.isLocallyParticipated(groupID: group.groupID) {
-                for member in group.members {
-                    guard let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group) else {
-                        continue
-                    }
-                    let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
-                    if routes[shortID] == nil {
-                        routes[shortID] = verified.pubkeyHex
-                    }
-                    let fullID = PeerID(hexData: verified.noisePublicKey)
-                    if routes[fullID] == nil {
-                        routes[fullID] = verified.pubkeyHex
-                    }
+        // 2. Shared encrypted private-group members whose Nostr pubkeys were
+        //    cryptographically proven by the member itself (`SignedNostrBinding`).
+        for group in groupStore.groups where groupStore.isLocallyParticipated(groupID: group.groupID) {
+            for member in group.members {
+                guard let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group) else {
+                    continue
+                }
+                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                if routes[shortID] == nil {
+                    routes[shortID] = verified.pubkeyHex
+                }
+                let fullID = PeerID(hexData: verified.noisePublicKey)
+                if routes[fullID] == nil {
+                    routes[fullID] = verified.pubkeyHex
                 }
             }
         }
 
-        // 3. Peers known through the account mailbox without a Noise identity.
+        // 3. Peers known through the account mailbox: `nostr_` aliases and
+        //    Noise-key peers that have accepted a real 1:1 account DM.
         // Iterate only interop-tracked pubkeys instead of scanning the full
         // `nostrKeyMapping` dictionary (which also holds ephemeral geohash speakers).
         for (rawPubkey, _) in NostrPeerInteropStore.shared.allModes() {
@@ -421,6 +436,33 @@ extension ChatViewModel {
             }
             if routes[peerID] == nil {
                 routes[peerID] = pubkeyHex
+            }
+        }
+
+        for candidate in acceptedDirectNostrNoisePeerIDs {
+            guard candidate.prefix == .empty,
+                  let noiseKey = candidate.noiseKey,
+                  let mappedRaw = nostrKeyMapping[candidate],
+                  let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: mappedRaw),
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex),
+                  !identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()),
+                  nostrPeerRouteStore.routes[noiseKey] == nil else {
+                continue
+            }
+            if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),
+               favoriteOwner != noiseKey {
+                continue
+            }
+            if let routeOwner = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: pubkeyHex),
+               routeOwner != noiseKey {
+                continue
+            }
+            if routes[candidate] == nil {
+                routes[candidate] = pubkeyHex
+            }
+            let shortID = candidate.toShort()
+            if routes[shortID] == nil {
+                routes[shortID] = pubkeyHex
             }
         }
 
@@ -472,7 +514,6 @@ extension ChatViewModel {
     /// Precomputes the set of 16-hex short peer IDs reachable via member-proven
     /// shared encrypted group bindings so list rebuilds don't scan every group per row.
     func groupNostrShortPeerIDs() -> Set<String> {
-        guard !isStealthMode else { return [] }
         var shortIDs: Set<String> = []
         for group in groupStore.groups where groupStore.isLocallyParticipated(groupID: group.groupID) {
             for member in group.members {
@@ -485,14 +526,15 @@ extension ChatViewModel {
         return shortIDs
     }
 
-    /// True when `peerID` has a known 1:1 Nostr route via mutual favorite,
-    /// mutual-DM Noise exchange, or member-proven shared encrypted group binding.
-    func hasDirectNostrRoute(for peerID: PeerID, precomputedGroupShortIDs: Set<String>? = nil) -> Bool {
+    func hasDirectNostrRoute(for peerID: PeerID) -> Bool {
+        hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: nil)
+    }
+
+    func hasDirectNostrRoute(for peerID: PeerID, precomputedGroupShortIDs: Set<String>?) -> Bool {
         if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
             return true
         }
-        guard !isStealthMode else { return false }
-        if nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
+        if !isStealthMode, nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
             return true
         }
         let short = peerID.toShort()

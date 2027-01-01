@@ -325,7 +325,12 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
 
     // Favorites & notifications
+    var directNostrRoutePeers: Set<PeerID> = []
     var favoriteRelationshipsByNoiseKey: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
+
+    func hasDirectNostrRoute(for peerID: PeerID) -> Bool {
+        directNostrRoutePeers.contains(peerID)
+    }
     var favoriteNoiseKeysByNostrKey: [String: Data] = [:]
     var myNoiseKey = Data(repeating: 0x01, count: 32)
     private(set) var registeredFriendInvites: [FriendInvite] = []
@@ -971,7 +976,20 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.geoPrivateMessages.isEmpty)
         context.queuedMessageIDsByPeerID[accountID] = [reply.messageID]
 
+        // Without a direct Nostr route, even transient BLE connectivity must not fold `nostr_`.
         context.connectedPeers = [shortID]
+        coordinator.handleDelivered(
+            NoisePayload(type: .delivered, data: Data(reply.messageID.utf8)),
+            senderPubkey: pubkey, convKey: stableID
+        )
+        #expect(context.selectedPrivateChatPeer == accountID)
+        #expect(context.privateChats[shortID] == nil)
+        #expect(context.privateChats[accountID]?.count == 1)
+        if case .delivered = context.privateChats[accountID]?.first?.deliveryStatus {} else {
+            Issue.record("Expected in-place delivered status on account thread")
+        }
+
+        context.directNostrRoutePeers = [stableID]
         coordinator.handleReadReceipt(
             NoisePayload(type: .readReceipt, data: Data(reply.messageID.utf8)),
             senderPubkey: pubkey, convKey: stableID
@@ -1944,6 +1962,9 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let noiseKey = Data(repeating: 0xEE, count: 32)
         // The inbound pipeline resolves known favorites to their noise-key ID.
         let convKey = PeerID(hexData: noiseKey)
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+            noiseKey: noiseKey, nickname: "alice", isFavorite: true
+        )
         let aliceIdentity = try NostrIdentity.generate()
         let senderPubkey = aliceIdentity.publicKeyHex
         context.displayNamesByPubkey[senderPubkey] = "alice#1234"

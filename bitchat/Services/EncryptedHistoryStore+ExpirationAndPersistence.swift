@@ -15,9 +15,20 @@ import Foundation
 
 extension EncryptedHistoryStore {
 
+    /// Maps each unambiguous 16-hex short peer ID to its sole canonical 64-hex
+    /// Noise peer ID among `candidates`. Colliding short IDs are omitted.
+    nonisolated static func uniqueNoisePeerByShortID(
+        from candidates: some Sequence<PeerID>
+    ) -> [String: PeerID] {
+        let noisePeers = Set(candidates.filter { $0.prefix == .empty && $0.isNoiseKeyHex })
+        return Dictionary(grouping: noisePeers, by: { $0.toShort().id })
+            .compactMapValues { $0.count == 1 ? $0[0] : nil }
+    }
+
     func buildSnapshot(
         from store: ConversationStore,
         nostrKeyMapping: [PeerID: String],
+        acceptedDirectNostrNoisePeerIDs: Set<PeerID> = [],
         geoDMGeohashByPeerID: [PeerID: String],
         nostrWireModesByPubkey: [String: String],
         sentReadReceipts: Set<String>,
@@ -125,6 +136,24 @@ extension EncryptedHistoryStore {
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
         let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
+        if !acceptedDirectNostrNoisePeerIDs.isEmpty,
+           messagesByPeerID.keys.contains(where: { $0.utf8.count == 16 }) {
+            let uniqueNoiseByShort = Self.uniqueNoisePeerByShortID(
+                from: Array(nostrKeyMapping.keys) + messagesByPeerID.keys.map { PeerID(str: $0) }
+            )
+            for rawPeerID in messagesByPeerID.keys where rawPeerID.utf8.count == 16 {
+                guard let fullPeerID = uniqueNoiseByShort[PeerID(str: rawPeerID).id],
+                      acceptedDirectNostrNoisePeerIDs.contains(fullPeerID),
+                      mappedKeys[fullPeerID.id] == nil,
+                      (effectiveTimer?(fullPeerID) ?? timer(for: fullPeerID)) != .ephemeral,
+                      let nostrKey = nostrKeyMapping[fullPeerID] else { continue }
+                mappedKeys[fullPeerID.id] = nostrKey
+            }
+        }
+        let retainedAcceptedNoisePeerIDs = acceptedDirectNostrNoisePeerIDs
+            .filter { $0.prefix == .empty && $0.isNoiseKeyHex && mappedKeys[$0.id] != nil }
+            .map(\.id)
+            .sorted()
         let retainedPubkeys = Set(mappedKeys.values.map { $0.lowercased() })
         let keptWireModes = nostrWireModesByPubkey.filter { retainedPubkeys.contains($0.key.lowercased()) }
 
@@ -134,6 +163,7 @@ extension EncryptedHistoryStore {
             unreadPeerIDs: unreadPeerIDs,
             firstUnreadMessageIDByPeerID: firstUnreadMessageIDByPeerID,
             nostrKeyMapping: mappedKeys,
+            acceptedDirectNostrNoisePeerIDs: retainedAcceptedNoisePeerIDs,
             geoDMGeohashByPeerID: mappedGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: retainedReadReceipts,
@@ -238,7 +268,34 @@ extension EncryptedHistoryStore {
         }
 
         let activeTimers = snapshot.timersByPeerID.filter { $0.value != .off }
-        let keptKeys = snapshot.nostrKeyMapping.filter { prunedMessages[$0.key] != nil }
+        let snapshotAccepted = Set(snapshot.acceptedDirectNostrNoisePeerIDs.map { PeerID(str: $0) })
+        var keptFullNoiseIDs = Set<String>()
+        if !snapshotAccepted.isEmpty,
+           prunedMessages.keys.contains(where: { $0.utf8.count == 16 }) {
+            let uniqueNoiseByShort = uniqueNoisePeerByShortID(
+                from: snapshot.nostrKeyMapping.keys.map { PeerID(str: $0) }
+                    + prunedMessages.keys.map { PeerID(str: $0) }
+            )
+            for rawPeerID in prunedMessages.keys where rawPeerID.utf8.count == 16 {
+                if let fullPeerID = uniqueNoiseByShort[PeerID(str: rawPeerID).id],
+                   snapshotAccepted.contains(fullPeerID),
+                   snapshot.timersByPeerID[fullPeerID.id] != .ephemeral {
+                    keptFullNoiseIDs.insert(fullPeerID.id)
+                }
+            }
+        }
+        let keptKeys = snapshot.nostrKeyMapping.filter { rawPeerID, _ in
+            prunedMessages[rawPeerID] != nil || keptFullNoiseIDs.contains(PeerID(str: rawPeerID).id)
+        }
+        let keptKeyPeerIDs = Set(keptKeys.keys.map { PeerID(str: $0).id })
+        let keptAcceptedNoisePeerIDs = snapshotAccepted.compactMap { peerID -> String? in
+            guard peerID.prefix == .empty,
+                  peerID.isNoiseKeyHex,
+                  snapshot.timersByPeerID[peerID.id] != .ephemeral,
+                  snapshot.timersByPeerID[peerID.toShort().id] != .ephemeral,
+                  keptKeyPeerIDs.contains(peerID.id) else { return nil }
+            return peerID.id
+        }.sorted()
         let keptGeohashes = snapshot.geoDMGeohashByPeerID.filter { prunedMessages[$0.key] != nil }
         let keptPubkeys = Set(keptKeys.values.map { $0.lowercased() })
         let keptWireModes = snapshot.nostrWireModesByPubkey.filter { keptPubkeys.contains($0.key.lowercased()) }
@@ -273,6 +330,7 @@ extension EncryptedHistoryStore {
             unreadPeerIDs: validUnread,
             firstUnreadMessageIDByPeerID: validFirstUnread,
             nostrKeyMapping: keptKeys,
+            acceptedDirectNostrNoisePeerIDs: keptAcceptedNoisePeerIDs,
             geoDMGeohashByPeerID: keptGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: keptReadReceipts,
@@ -307,6 +365,16 @@ extension EncryptedHistoryStore {
 
         var mergedKeys = disk.nostrKeyMapping
         for (k, v) in live.nostrKeyMapping { mergedKeys[k] = v }
+        var mergedAccepted = Set(live.acceptedDirectNostrNoisePeerIDs.map { PeerID(str: $0).id })
+        for rawID in disk.acceptedDirectNostrNoisePeerIDs {
+            let normalizedID = PeerID(str: rawID).id
+            if let livePubkey = (live.nostrKeyMapping[rawID] ?? live.nostrKeyMapping[normalizedID])?.lowercased(),
+               let diskPubkey = (disk.nostrKeyMapping[rawID] ?? disk.nostrKeyMapping[normalizedID])?.lowercased(),
+               livePubkey != diskPubkey {
+                continue
+            }
+            mergedAccepted.insert(normalizedID)
+        }
         var mergedGeo = disk.geoDMGeohashByPeerID
         for (k, v) in live.geoDMGeohashByPeerID { mergedGeo[k] = v }
         var mergedModes = disk.nostrWireModesByPubkey
@@ -327,11 +395,15 @@ extension EncryptedHistoryStore {
             .filter { seenThreadTombstones.insert($0).inserted }
 
         let allPeerIDs = Set(disk.messagesByPeerID.keys).union(live.messagesByPeerID.keys)
+        let uniqueNoiseByShort: [String: PeerID] = allPeerIDs.contains(where: { $0.utf8.count == 16 })
+            ? uniqueNoisePeerByShortID(from: mergedKeys.keys.map { PeerID(str: $0) } + allPeerIDs.map { PeerID(str: $0) })
+            : [:]
         var mergedMessages: [String: [BitchatMessage]] = [:]
         for rawID in allPeerIDs {
             let threadID = ScopedReadReceipt.threadID(for: PeerID(str: rawID))
             let peerCutoff = mergedDeletedBefore[rawID.lowercased()]
-            let pubkeyCutoff = mergedKeys[rawID].flatMap { mergedDeletedBefore[$0.lowercased()] }
+            let pubkeyCutoff = (mergedKeys[rawID] ?? uniqueNoiseByShort[rawID.lowercased()].flatMap { mergedKeys[$0.id] })
+                .flatMap { mergedDeletedBefore[$0.lowercased()] }
             var byID: [String: BitchatMessage] = [:]
             var ordered: [BitchatMessage] = []
             for msg in (disk.messagesByPeerID[rawID] ?? []) + (live.messagesByPeerID[rawID] ?? []) {
@@ -395,6 +467,7 @@ extension EncryptedHistoryStore {
                 unreadPeerIDs: mergedUnread,
                 firstUnreadMessageIDByPeerID: mergedFirstUnread,
                 nostrKeyMapping: mergedKeys,
+                acceptedDirectNostrNoisePeerIDs: Array(mergedAccepted),
                 geoDMGeohashByPeerID: mergedGeo,
                 nostrWireModesByPubkey: mergedModes,
                 sentReadReceipts: mergedReceipts,

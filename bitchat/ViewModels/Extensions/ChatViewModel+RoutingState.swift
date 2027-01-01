@@ -21,6 +21,7 @@ extension ChatViewModel {
     @MainActor
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID, syncRoutes: Bool) {
         let lowercased = pubkey.lowercased()
+        var invalidatedAcceptedNoisePeer = false
         if let previous = nostrKeyMapping[peerID] {
             let previousLower = previous.lowercased()
             if previousLower != lowercased {
@@ -28,16 +29,89 @@ extension ChatViewModel {
                 if nostrPeerIDsByLowercasedPubkey[previousLower]?.isEmpty == true {
                     nostrPeerIDsByLowercasedPubkey.removeValue(forKey: previousLower)
                 }
+                invalidatedAcceptedNoisePeer = acceptedDirectNostrNoisePeerIDs.remove(peerID) != nil
             }
         }
         nostrKeyMapping[peerID] = pubkey
         nostrPeerIDsByLowercasedPubkey[lowercased, default: []].insert(peerID)
+        if invalidatedAcceptedNoisePeer {
+            schedulePersistPrivateHistory()
+        }
         if syncRoutes,
-           NostrPeerInteropStore.shared.accountDMMode(
-               for: peerID, mappedPubkey: pubkey, geohash: geoDMGeohashByPeerID[peerID]
-           ) != nil {
+           invalidatedAcceptedNoisePeer
+               || NostrPeerInteropStore.shared.accountDMMode(
+                   for: peerID, mappedPubkey: pubkey, geohash: geoDMGeohashByPeerID[peerID]
+               ) != nil {
             syncDirectNostrRoutes()
         }
+    }
+
+    /// Marks a canonical full 64-hex Noise peer as having accepted a real 1:1
+    /// account Nostr DM and refreshes direct Nostr routes.
+    @MainActor
+    func recordAcceptedDirectNostrNoisePeer(_ peerID: PeerID, pubkey: String) {
+        guard peerID.prefix == .empty,
+              let noiseKey = peerID.noiseKey,
+              let normalizedPubkey = FavoritesPersistenceService.nostrPubkeyHex(from: pubkey),
+              !identityManager.isNostrBlocked(pubkeyHexLowercased: normalizedPubkey),
+              !identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()) else {
+            return
+        }
+        let favorite = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
+        let isMutualFavorite = favorite.map { $0.isMutual && $0.hasValidNostrPublicKey } ?? false
+        let storedRoute = nostrPeerRouteStore.routes[noiseKey]
+        if let favPubkey = FavoritesPersistenceService.nostrPubkeyHex(from: favorite?.peerNostrPublicKey),
+           favPubkey != normalizedPubkey {
+            return
+        }
+        if let storedRoute,
+           FavoritesPersistenceService.nostrPubkeyHex(from: storedRoute.nostrPubkeyHex) != normalizedPubkey {
+            return
+        }
+        if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: normalizedPubkey),
+           favoriteOwner != noiseKey {
+            return
+        }
+        if let routeOwner = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: normalizedPubkey),
+           routeOwner != noiseKey {
+            return
+        }
+        let previousPubkey = nostrKeyMapping[peerID]?.lowercased()
+        let mappingChanged = previousPubkey != normalizedPubkey
+        if mappingChanged {
+            registerNostrKeyMapping(normalizedPubkey, for: peerID, syncRoutes: false)
+        }
+        // Mutual favorites and learned routes own their own revocation
+        // lifecycle (unfavorite / Stealth Mode / block) and must not be shadowed.
+        guard !isMutualFavorite, storedRoute == nil else {
+            if mappingChanged && previousPubkey != nil {
+                syncDirectNostrRoutes()
+            }
+            return
+        }
+        if acceptedDirectNostrNoisePeerIDs.insert(peerID).inserted || mappingChanged {
+            syncDirectNostrRoutes()
+        }
+    }
+
+    /// Associates mapped Nostr pubkeys with a blocked fingerprint and removes
+    /// matching accepted direct-Nostr Noise peers.
+    @MainActor
+    func removeAcceptedDirectNostrNoisePeers(forFingerprint fingerprint: String) {
+        let lower = fingerprint.lowercased()
+        let matched = acceptedDirectNostrNoisePeerIDs.filter {
+            $0.noiseKey?.sha256Fingerprint().lowercased() == lower
+        }
+        guard !matched.isEmpty else { return }
+        for peerID in matched {
+            if let mapped = nostrKeyMapping[peerID],
+               let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
+                identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+            }
+        }
+        acceptedDirectNostrNoisePeerIDs.subtract(matched)
+        dropQueuedDMsToBlockedPeers()
+        schedulePersistPrivateHistory()
     }
 
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
@@ -78,6 +152,10 @@ extension ChatViewModel {
                 nostrPeerIDsByLowercasedPubkey.removeValue(forKey: lower)
             }
         }
+        if acceptedDirectNostrNoisePeerIDs.remove(peerID) != nil {
+            syncDirectNostrRoutes()
+            schedulePersistPrivateHistory()
+        }
     }
 
     @MainActor
@@ -85,6 +163,7 @@ extension ChatViewModel {
         nostrKeyMapping.removeAll()
         nostrPeerIDsByLowercasedPubkey.removeAll()
         geoDMGeohashByPeerID.removeAll()
+        acceptedDirectNostrNoisePeerIDs.removeAll()
     }
 
     /// Drops every key mapping that resolves to the given (lowercased) Nostr pubkey.
@@ -96,6 +175,11 @@ extension ChatViewModel {
         for key in matchedPeerIDs {
             nostrKeyMapping.removeValue(forKey: key)
             geoDMGeohashByPeerID.removeValue(forKey: key)
+        }
+        if !acceptedDirectNostrNoisePeerIDs.isDisjoint(with: matchedPeerIDs) {
+            acceptedDirectNostrNoisePeerIDs.subtract(matchedPeerIDs)
+            syncDirectNostrRoutes()
+            schedulePersistPrivateHistory()
         }
     }
 

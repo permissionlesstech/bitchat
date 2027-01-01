@@ -973,6 +973,23 @@ struct PushWakeupServiceTests {
         let geoID = PeerID(nostr_: meshContact.publicKeyHex)
         runtime.chatViewModel.registerGeoDMGeohash("u4pruy", for: geoID)
         runtime.chatViewModel.registerNostrKeyMapping(meshContact.publicKeyHex, for: geoID)
+        // A metadata-only handoff targeting a Noise ID must never plant a Noise key mapping or route.
+        let metadataOnlyHandoff = PushAuthenticatedHandoff(
+            id: "metadata-only-noise", recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: meshContact.publicKeyHex, peerID: stableID.id,
+            rumorID: "metadata-only-rumor", rumorTimestamp: nowSec,
+            decryptedContent: nil, storedAt: nowSec
+        )
+        let sealedMetadata = try #require(PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+            [metadataOnlyHandoff], nostrPrivateKey: localIdentity.privateKey
+        ))
+        defaults.set(sealedMetadata, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString, userInfo: ["bitchat_handoff_id": "metadata-only-noise"]
+        )
+        #expect(runtime.chatViewModel.nostrKeyMapping[stableID] == nil)
+        #expect(runtime.chatViewModel.acceptedDirectNostrNoisePeerIDs.isEmpty)
+        #expect(runtime.chatViewModel.computedDirectNostrRoutes()[stableID] == nil)
         runtime.chatViewModel.nostrPeerRouteStore.upsert(
             noisePublicKey: noiseKey, nostrPubkey: meshContact.publicKeyHex, nickname: "mesh contact"
         )

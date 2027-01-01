@@ -150,6 +150,34 @@ extension ChatViewModel {
            let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
             knownNostrPubkeyHexes.insert(nostrHex)
         }
+        var matchedAccepted: Set<PeerID> = []
+        if !isLocationThread, !acceptedDirectNostrNoisePeerIDs.isEmpty {
+            if let targetFingerprint {
+                matchedAccepted = acceptedDirectNostrNoisePeerIDs.filter {
+                    $0.noiseKey?.sha256Fingerprint() == targetFingerprint
+                }
+            } else if !knownNostrPubkeyHexes.isEmpty {
+                for nostrHex in knownNostrPubkeyHexes {
+                    matchedAccepted.formUnion(
+                        mappedPeerIDs(forNostrPubkeyHexLowercased: nostrHex)
+                            .intersection(acceptedDirectNostrNoisePeerIDs)
+                    )
+                }
+            } else if peerID.prefix == .empty, peerID.isShort {
+                let shortMatches = acceptedDirectNostrNoisePeerIDs.filter { $0.toShort() == peerID }
+                if shortMatches.count == 1 {
+                    matchedAccepted = shortMatches
+                }
+            }
+            for acceptedPeerID in matchedAccepted {
+                if let noiseKey = acceptedPeerID.noiseKey { matchingNoiseKeys.insert(noiseKey) }
+                if let mapped = nostrKeyMapping[acceptedPeerID],
+                   let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
+                    knownNostrPubkeyHexes.insert(nostrHex)
+                }
+            }
+            acceptedDirectNostrNoisePeerIDs.subtract(matchedAccepted)
+        }
 
         var peerIDsToRemove: Set<PeerID> = [peerID]
         for noiseKey in matchingNoiseKeys {
@@ -274,7 +302,7 @@ extension ChatViewModel {
         if let targetFingerprint {
             nostrPeerRouteStore.removeRoute(forFingerprint: targetFingerprint)
         }
-        if hadNostrRoute || !matchingFavorites.isEmpty || peerIDsToRemove.contains(where: \.isGeoDM) {
+        if hadNostrRoute || !matchingFavorites.isEmpty || !matchedAccepted.isEmpty || peerIDsToRemove.contains(where: \.isGeoDM) {
             syncDirectNostrRoutes()
             unifiedPeerService.refreshPeers()
         }
@@ -299,7 +327,9 @@ extension ChatViewModel {
     ) {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
-        registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        if peerID.noiseKey == nil {
+            registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        }
         let wasAlreadyPresent = conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) ?? false
         privateConversationCoordinator.handleStandardNIP17Message(
             messageID: messageID,
@@ -340,7 +370,9 @@ extension ChatViewModel {
             isLegacyV2 ? .bitchatLegacyV2 : .bitchatNIP44v2,
             forPubkeyHex: normalizedPubkey
         )
-        registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        if peerID.noiseKey == nil {
+            registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        }
         let result = privateConversationCoordinator.ingestPushDecryptedBitChatMessage(
             messageID: messageID,
             content: content,

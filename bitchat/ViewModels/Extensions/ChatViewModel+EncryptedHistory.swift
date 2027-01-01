@@ -23,6 +23,7 @@ extension ChatViewModel {
         encryptedHistoryStore.save(
             from: conversations,
             nostrKeyMapping: nostrKeyMapping,
+            acceptedDirectNostrNoisePeerIDs: acceptedDirectNostrNoisePeerIDs,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: persistedSentReadReceipts,
@@ -60,6 +61,7 @@ extension ChatViewModel {
                 learnedRouteNoiseKeys: Array(nostrPeerRouteStore.routes.keys)
             )
             nostrPeerRouteStore.wipe()
+            acceptedDirectNostrNoisePeerIDs.removeAll()
             syncDirectNostrRoutes()
         } else {
             nostrPeerRouteStore.clearPersistedData()
@@ -201,14 +203,16 @@ extension ChatViewModel {
                 needsDirectRouteSync = true
             }
         }
-        if needsDirectRouteSync {
-            syncDirectNostrRoutes()
-        }
         if !snapshot.sentReadReceipts.isEmpty {
             sentReadReceipts.formUnion(snapshot.sentReadReceipts)
         }
         restoreWithheldReadReceipts(snapshot.withheldReadReceipts)
         restoreScopedReadReceipts(snapshot.scopedReadReceipts, withheld: snapshot.scopedWithheldReadReceipts)
+        let snapshotAccepted = Set(snapshot.acceptedDirectNostrNoisePeerIDs.map { PeerID(str: $0) })
+        let uniqueNoiseByShort: [String: PeerID] = snapshotAccepted.isEmpty ? [:] : EncryptedHistoryStore.uniqueNoisePeerByShortID(
+            from: snapshot.nostrKeyMapping.keys.map { PeerID(str: $0) }
+                + snapshot.messagesByPeerID.keys.map { PeerID(str: $0) }
+        )
         var restoredUnreadPeers = Set<PeerID>()
         var restoredFirstUnreadByPeer: [PeerID: String] = [:]
         let unreadSet = Set(snapshot.unreadPeerIDs)
@@ -216,7 +220,10 @@ extension ChatViewModel {
             let peerID = PeerID(str: rawPeerID)
             let currentTimer = effectiveDisappearingTimer(for: peerID)
             guard currentTimer != .ephemeral else { continue }
-            let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
+            let canonicalPeerID = uniqueNoiseByShort[peerID.id] ?? peerID
+            let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID]
+                ?? nostrKeyMapping[peerID]
+                ?? (canonicalPeerID != peerID ? (snapshot.nostrKeyMapping[canonicalPeerID.id] ?? nostrKeyMapping[canonicalPeerID]) : nil)
             let retained = EncryptedHistoryStore.filterMessages(messages, timer: currentTimer, now: now)
                 .filter { message in
                     !encryptedHistoryStore.isDeletedPrivateMessage(
@@ -235,6 +242,25 @@ extension ChatViewModel {
                     restoredFirstUnreadByPeer[peerID] = firstUnreadID
                 }
             }
+            if snapshotAccepted.contains(canonicalPeerID),
+               effectiveDisappearingTimer(for: canonicalPeerID) != .ephemeral,
+               let noiseKey = canonicalPeerID.noiseKey,
+               let snapshotPubkey = snapshot.nostrKeyMapping[canonicalPeerID.id]
+                   .flatMap(FavoritesPersistenceService.nostrPubkeyHex(from:)),
+               let activePubkey = nostrKeyMapping[canonicalPeerID]
+                   .flatMap(FavoritesPersistenceService.nostrPubkeyHex(from:)),
+               activePubkey == snapshotPubkey,
+               !identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()),
+               !identityManager.isNostrBlocked(pubkeyHexLowercased: activePubkey),
+               !(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey).map { $0.isMutual && $0.hasValidNostrPublicKey } ?? false),
+               nostrPeerRouteStore.routes[noiseKey] == nil {
+                if acceptedDirectNostrNoisePeerIDs.insert(canonicalPeerID).inserted {
+                    needsDirectRouteSync = true
+                }
+            }
+        }
+        if needsDirectRouteSync {
+            syncDirectNostrRoutes()
         }
         if !snapshot.pendingPushHandoffAckIDs.isEmpty {
             restorePendingPushHandoffAcks(snapshot.pendingPushHandoffAckIDs) { id in
@@ -288,6 +314,7 @@ extension ChatViewModel {
         encryptedHistoryStore.save(
             from: conversations,
             nostrKeyMapping: nostrKeyMapping,
+            acceptedDirectNostrNoisePeerIDs: acceptedDirectNostrNoisePeerIDs,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: persistedSentReadReceipts,
@@ -312,6 +339,7 @@ extension ChatViewModel {
             self.encryptedHistoryStore.save(
                 from: self.conversations,
                 nostrKeyMapping: self.nostrKeyMapping,
+                acceptedDirectNostrNoisePeerIDs: self.acceptedDirectNostrNoisePeerIDs,
                 geoDMGeohashByPeerID: self.geoDMGeohashByPeerID,
                 nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
                 sentReadReceipts: self.persistedSentReadReceipts,

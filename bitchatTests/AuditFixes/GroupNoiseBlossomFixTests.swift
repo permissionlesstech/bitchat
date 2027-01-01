@@ -59,22 +59,64 @@ struct GroupNoiseBlossomFixTests {
     }
 
     @MainActor
-    private func makeIsolatedChatViewModel() -> (ChatViewModel, SecureIdentityStateManager, MockTransport, UserDefaults, String) {
-        let keychain = MockKeychain()
+    private func makeIsolatedChatViewModel(
+        keychain: MockKeychain = MockKeychain(),
+        historyURL: URL? = nil
+    ) -> (ChatViewModel, SecureIdentityStateManager, MockTransport, UserDefaults, String) {
         let identityManager = SecureIdentityStateManager(keychain)
         let transport = MockTransport()
         let suiteName = "audit-group-sec-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
+        let historyStore = historyURL.map {
+            EncryptedHistoryStore(keychain: keychain, fileURL: $0, persistenceEnabledProvider: { true })
+        }
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: identityManager,
             transport: transport,
             locationManager: LocationChannelManager(storage: defaults),
-            userDefaults: defaults
+            userDefaults: defaults,
+            encryptedHistoryStore: historyStore
         )
         return (vm, identityManager, transport, defaults, suiteName)
+    }
+
+    @MainActor
+    private func seedUnjoinedGroupMembers(
+        _ peers: [(member: MemberFixture, nostr: NostrIdentity)],
+        in vm: ChatViewModel,
+        identityManager: SecureIdentityStateManager,
+        transport: MockTransport
+    ) -> Data {
+        let creator = MemberFixture(nickname: "stranger")
+        let me = GroupMember(
+            fingerprint: vm.myNoiseFingerprint(), signingKey: transport.noiseSigningPublicKeyData(), nickname: "me"
+        )
+        var members = [creator.makeGroupMember(), me]
+        for (peer, _) in peers {
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: peer.fingerprint, noisePublicKey: peer.noisePublicKey,
+                signingPublicKey: peer.signingPublicKey, claimedNickname: peer.nickname
+            )
+            members.append(peer.makeGroupMember())
+        }
+        let groupID = Data((40..<56).map(UInt8.init))
+        let group = BitchatGroup(
+            groupID: groupID, name: "unjoined", epoch: 1, members: members, creatorFingerprint: creator.fingerprint
+        )
+        #expect(vm.groupStore.upsert(
+            group, key: Data(repeating: 0x33, count: BitchatGroup.keyLength),
+            isUnsolicitedInvite: true, inviterFingerprint: creator.fingerprint
+        ))
+        for (peer, nostr) in peers {
+            #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID, memberFingerprint: peer.fingerprint,
+                signingKey: peer.signingPublicKey, nostrPubkeyHex: nostr.publicKeyHex
+            ))
+        }
+        return groupID
     }
 
     // MARK: - H1 (#27-C-H1): GroupStatePayload TLV 0x08 & 1:1 Nostr Hijack Lockdown
@@ -322,6 +364,13 @@ struct GroupNoiseBlossomFixTests {
         #expect(victimVM.hasDirectNostrRoute(for: alice.fullPeerID))
         #expect(victimVM.hasDirectNostrRoute(for: alice.shortPeerID))
         #expect(victimVM.shouldActivateHybridNostr(forRoutes: verifiedRoutes))
+
+        // Stealth Mode still keeps direct Nostr routes for locally participated group members.
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        defaults.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
+        #expect(victimVM.computedDirectNostrRoutes()[alice.fullPeerID] == realAliceNostr.publicKeyHex.lowercased())
+        #expect(victimVM.groupNostrShortPeerIDs() == [String(alice.fingerprint.prefix(16))])
+        #expect(victimVM.hasDirectNostrRoute(for: alice.fullPeerID))
     }
 
     @Test("Media auto-load and Nostr start trust the sender of a group invite, not the creator it names")
@@ -343,8 +392,7 @@ struct GroupNoiseBlossomFixTests {
             // receiver as the creator.
             @MainActor func receiveInvite(
                 from sender: MemberFixture,
-                namingCreator creator: MemberFixture?,
-                withThirdParty thirdParty: MemberFixture? = nil
+                namingCreator creator: MemberFixture?
             ) throws -> (loadsMedia: Bool, startsNostr: Bool) {
                 let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel()
                 defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -366,15 +414,6 @@ struct GroupNoiseBlossomFixTests {
                 if let creator, creator.fingerprint != sender.fingerprint {
                     members.append(creator.makeGroupMember())
                 }
-                if let thirdParty {
-                    identityManager.upsertCryptographicIdentity(
-                        fingerprint: thirdParty.fingerprint,
-                        noisePublicKey: thirdParty.noisePublicKey,
-                        signingPublicKey: thirdParty.signingPublicKey,
-                        claimedNickname: thirdParty.nickname
-                    )
-                    members.append(thirdParty.makeGroupMember())
-                }
                 let group = BitchatGroup(
                     groupID: Data(repeating: 0x5D, count: BitchatGroup.groupIDLength),
                     name: "invite",
@@ -393,18 +432,20 @@ struct GroupNoiseBlossomFixTests {
                 let stored = try #require(vm.groupStore.group(withID: group.groupID))
                 #expect(stored.creatorFingerprint == creatorFingerprint)
                 let startsNostr = vm.shouldActivateHybridNostr(forRoutes: [:])
-                if let thirdParty {
-                    let nostr = try NostrIdentity.generate()
+                if sender.fingerprint == favorite.fingerprint, let creator, creator.fingerprint == stranger.fingerprint {
+                    identityManager.upsertCryptographicIdentity(
+                        fingerprint: stranger.fingerprint, noisePublicKey: stranger.noisePublicKey,
+                        signingPublicKey: stranger.signingPublicKey, claimedNickname: stranger.nickname
+                    )
+                    let strangerNostr = try NostrIdentity.generate()
                     #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
-                        groupID: group.groupID,
-                        memberFingerprint: thirdParty.fingerprint,
-                        signingKey: thirdParty.signingPublicKey,
-                        nostrPubkeyHex: nostr.publicKeyHex
+                        groupID: group.groupID, memberFingerprint: stranger.fingerprint,
+                        signingKey: stranger.signingPublicKey, nostrPubkeyHex: strangerNostr.publicKeyHex
                     ))
                     #expect(!vm.groupStore.isLocallyParticipated(groupID: group.groupID))
-                    #expect(vm.computedDirectNostrRoutes()[thirdParty.fullPeerID] == nil)
+                    #expect(vm.computedDirectNostrRoutes()[stranger.fullPeerID] == nil)
                     #expect(vm.groupNostrShortPeerIDs().isEmpty)
-                    #expect(!vm.hasDirectNostrRoute(for: thirdParty.fullPeerID))
+                    #expect(!vm.hasDirectNostrRoute(for: stranger.fullPeerID))
                 }
                 return (vm.isTrustedRemoteMediaPeer(stored.peerID), startsNostr)
             }
@@ -428,9 +469,278 @@ struct GroupNoiseBlossomFixTests {
 
             // A blocked creator still stops the Nostr start.
             #expect(try !receiveInvite(from: favorite, namingCreator: blocked).startsNostr)
+        }
+    }
 
-            // A favorite-invited group starts Nostr while withholding third-party direct routes until local use.
-            #expect(try receiveInvite(from: favorite, namingCreator: favorite, withThirdParty: MemberFixture(nickname: "bob")).startsNostr)
+    @Test("Inbound 1:1 account DM from an unjoined group member creates an account DM route that survives relaunch and respects revocation")
+    @MainActor
+    func unjoinedGroupMemberAccountDMCreatesAccountDMRouteAndSurvivesRelaunch() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            NostrPeerInteropStore.shared.resetForPanic()
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("account-dm-relaunch-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let historyURL = tempDir.appendingPathComponent("private-chats.sealed")
+            let keychain = MockKeychain()
+
+            let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel(
+                keychain: keychain, historyURL: historyURL
+            )
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let alice = MemberFixture(nickname: "Alice")
+            let bob = MemberFixture(nickname: "Bob")
+            let aliceNostr = try NostrIdentity.generate()
+            let bobNostr = try NostrIdentity.generate()
+
+            _ = seedUnjoinedGroupMembers(
+                [(alice, aliceNostr), (bob, bobNostr)],
+                in: vm, identityManager: identityManager, transport: transport
+            )
+            #expect(vm.computedDirectNostrRoutes().isEmpty)
+
+            let me = try #require(vm.currentNostrIdentity())
+            // Plaintext NIP-17 DM (Alice), embedded BitChat DM (Bob), and untagged NIP-17 self-copy (Alice).
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createNIP17PrivateMessage(
+                content: "hello via nip17", recipientPubkey: me.publicKeyHex, senderIdentity: aliceNostr
+            ))
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createNIP17SelfCopy(
+                content: "sent from sibling", peerRecipientPubkey: aliceNostr.publicKeyHex,
+                senderIdentity: me, originalMessageID: "alice-self-1", peerWireMode: nil
+            ))
+            let bobContent = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: "hello via bitchat", messageID: "bob-dm-1"
+            ))
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                content: bobContent, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+            ))
+            let routes = vm.computedDirectNostrRoutes()
+            #expect(routes[alice.fullPeerID] == aliceNostr.publicKeyHex.lowercased())
+            #expect(routes[alice.shortPeerID] == aliceNostr.publicKeyHex.lowercased())
+            #expect(routes[bob.fullPeerID] == bobNostr.publicKeyHex.lowercased())
+            #expect(vm.hasDirectNostrRoute(for: alice.fullPeerID))
+            #expect(vm.messageRouter.nostrTransport?.isPeerReachable(alice.fullPeerID) == true)
+
+            // Migrate Bob to short ID and verify relaunch preserves short-ID routes and reverse attribution without the invite.
+            vm.conversations.migrateConversation(from: .directPeer(bob.fullPeerID), to: .directPeer(bob.shortPeerID))
+            vm.flushPersistedPrivateHistorySynchronously()
+            NostrPeerInteropStore.shared.resetForPanic()
+
+            let (restarted, _, _, d2, s2) = makeIsolatedChatViewModel(keychain: keychain, historyURL: historyURL)
+            defer { d2.removePersistentDomain(forName: s2) }
+            restarted.restorePersistedPrivateHistoryIfEnabled()
+            restarted.completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
+
+            let restoredRoutes = restarted.computedDirectNostrRoutes()
+            #expect(restoredRoutes[alice.fullPeerID] == aliceNostr.publicKeyHex.lowercased())
+            #expect(restoredRoutes[bob.fullPeerID] == bobNostr.publicKeyHex.lowercased())
+            #expect(restoredRoutes[bob.shortPeerID] == bobNostr.publicKeyHex.lowercased())
+            #expect(restarted.hasDirectNostrRoute(for: bob.shortPeerID))
+            #expect(restarted.hybridAccountDMConversationKey(forNostrPubkey: aliceNostr.publicKeyHex) == alice.fullPeerID)
+
+            // Deleting Bob's short-ID chat and blocking+unblocking Alice revoke routes and associate Alice's Nostr block.
+            restarted.deleteInboxConversation(peerID: bob.shortPeerID, pinKey: bob.fingerprint, isGroup: false)
+            #expect(restarted.computedDirectNostrRoutes()[bob.fullPeerID] == nil)
+            #expect(restarted.nostrKeyMapping[bob.fullPeerID] == nil)
+
+            restarted.blockMeshPeer(peerID: alice.fullPeerID, displayName: "Alice")
+            #expect(restarted.identityManager.isNostrBlocked(pubkeyHexLowercased: aliceNostr.publicKeyHex.lowercased()))
+            restarted.unblockMeshPeer(peerID: alice.fullPeerID, displayName: "Alice")
+            #expect(restarted.computedDirectNostrRoutes()[alice.fullPeerID] == nil)
+
+            // Re-accept Bob, then verify Stealth wipe clears accepted Noise DM routes.
+            restarted.recordAcceptedDirectNostrNoisePeer(bob.fullPeerID, pubkey: bobNostr.publicKeyHex)
+            #expect(restarted.computedDirectNostrRoutes()[bob.fullPeerID] == bobNostr.publicKeyHex.lowercased())
+            d2.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            d2.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
+            restarted.clearPersistedPrivateHistory()
+            #expect(restarted.acceptedDirectNostrNoisePeerIDs.isEmpty)
+            #expect(restarted.computedDirectNostrRoutes()[bob.fullPeerID] == nil)
+        }
+    }
+
+    @Test("Control frames, deleted sibling self-copies, and deleted DMs do not create account DM routes or Noise mappings")
+    @MainActor
+    func nonAccountDMFramesAndDeletedSelfCopiesDoNotCreateAccountDMRoutes() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            NostrPeerInteropStore.shared.resetForPanic()
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let bob = MemberFixture(nickname: "Bob")
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bob.noisePublicKey) }
+            let bobNostr = try NostrIdentity.generate()
+            _ = seedUnjoinedGroupMembers([(bob, bobNostr)], in: vm, identityManager: identityManager, transport: transport)
+            let me = try #require(vm.currentNostrIdentity())
+            // Even with prior outgoing BLE chat history, receipts and bare [FAVORITED]/[UNFAVORITED] must not seed routes.
+            let meshOutgoing = BitchatMessage(
+                id: "ble-ping-1", sender: vm.nickname, content: "ble hi", timestamp: Date(),
+                isRelay: false, isPrivate: true, recipientNickname: "Bob", senderPeerID: vm.myPeerID
+            )
+            _ = vm.conversations.append(meshOutgoing, to: .directPeer(bob.shortPeerID))
+            let controlPayloads: [String] = try [
+                #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: "ack-1")),
+                #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: "ack-2")),
+                #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "[FAVORITED]", messageID: "fav-bare")),
+                #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "[FAVORITED]:\(bobNostr.npub)", messageID: "fav-1")),
+                #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "[UNFAVORITED]:\(bobNostr.npub)", messageID: "fav-2"))
+            ]
+            for payload in controlPayloads {
+                await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                    content: payload, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+                ))
+                #expect(vm.nostrKeyMapping[bob.fullPeerID] == nil)
+                #expect(vm.nostrPeerRouteStore.routes[bob.noisePublicKey] == nil)
+                #expect(vm.acceptedDirectNostrNoisePeerIDs.isEmpty)
+                #expect(vm.computedDirectNostrRoutes()[bob.fullPeerID] == nil)
+            }
+            _ = vm.conversations.removeMessage(withID: "ble-ping-1", from: .directPeer(bob.shortPeerID))
+
+            // Deleted sibling self-copy and deleted embedded DM must neither register nostrKeyMapping nor create a route.
+            vm.encryptedHistoryStore.recordDeletedPrivateMessages(
+                messageIDs: ["deleted-self-copy-1", "deleted-pm-1"],
+                keys: [bob.fullPeerID.id, bobNostr.publicKeyHex.lowercased()],
+                deletedAt: Date().addingTimeInterval(60)
+            )
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createNIP17SelfCopy(
+                content: "deleted on this phone", peerRecipientPubkey: bobNostr.publicKeyHex,
+                senderIdentity: me, originalMessageID: "deleted-self-copy-1", peerWireMode: .bitchatNIP44v2
+            ))
+            let deletedPM = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: "deleted embedded dm", messageID: "deleted-pm-1"
+            ))
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                content: deletedPM, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+            ))
+            #expect(vm.nostrKeyMapping[bob.fullPeerID] == nil)
+            #expect(vm.acceptedDirectNostrNoisePeerIDs.isEmpty)
+            #expect(vm.computedDirectNostrRoutes()[bob.fullPeerID] == nil)
+
+            // Legacy single-signed FriendInvite acceptance is rejected for a resolved group peer,
+            // while a dual-signed acceptance from a Noise-authenticated peer persists a learned route.
+            let singleSignedInvite = try #require(FriendInvite.makeSigned(
+                nickname: "Bob", noisePublicKey: bob.noisePublicKey,
+                signingPublicKey: bob.signingPublicKey, nostrIdentity: bobNostr
+            ))
+            let singleSignedAcceptance = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: singleSignedInvite.favoriteAcceptancePayload(), messageID: "signed-invite-legacy"
+            ))
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                content: singleSignedAcceptance, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+            ))
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bob.noisePublicKey) == nil)
+
+            identityManager.applyAuthenticatedPeerState(
+                fingerprint: bob.fingerprint, noisePublicKey: bob.noisePublicKey,
+                signingPublicKey: bob.signingPublicKey, markPrivateMediaCapable: false
+            )
+            let dualSignedInvite = try #require(FriendInvite.makeSigned(
+                nickname: "Bob", noisePublicKey: bob.noisePublicKey,
+                signingPublicKey: bob.signingPublicKey, nostrIdentity: bobNostr,
+                signWithEd25519: bob.sign
+            ))
+            let inviteAcceptance = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: dualSignedInvite.favoriteAcceptancePayload(), messageID: "signed-invite-dual"
+            ))
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                content: inviteAcceptance, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+            ))
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bob.noisePublicKey) == bobNostr.publicKeyHex.lowercased())
+            #expect(vm.acceptedDirectNostrNoisePeerIDs.isEmpty)
+        }
+    }
+
+    @Test("Late receipts and duplicate replays keep nostr_ threads intact while opening a real chat carries account DM routing")
+    @MainActor
+    func lateReceiptOnAccountNostrAliasDoesNotFoldIntoUnroutableNoiseThread() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            NostrPeerInteropStore.shared.resetForPanic()
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let bob = MemberFixture(nickname: "Bob")
+            let carol = MemberFixture(nickname: "Carol")
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bob.noisePublicKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: carol.noisePublicKey)
+            }
+            let bobNostr = try NostrIdentity.generate()
+            let carolNostr = try NostrIdentity.generate()
+            let bobPubkey = bobNostr.publicKeyHex.lowercased()
+            let carolPubkey = carolNostr.publicKeyHex.lowercased()
+            let nostrAlias = PeerID(nostr_: bobPubkey)
+            let carolAlias = PeerID(nostr_: carolPubkey)
+
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: bobPubkey)
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: carolPubkey)
+            vm.registerNostrKeyMapping(bobPubkey, for: nostrAlias)
+            vm.registerNostrKeyMapping(carolPubkey, for: carolAlias)
+            _ = seedUnjoinedGroupMembers(
+                [(bob, bobNostr), (carol, carolNostr)],
+                in: vm, identityManager: identityManager, transport: transport
+            )
+
+            // Opening an empty `nostr_` thread must not manufacture account DM acceptance.
+            vm.startPrivateChat(with: nostrAlias)
+            #expect(vm.acceptedDirectNostrNoisePeerIDs.isEmpty)
+            #expect(!vm.hasDirectNostrRoute(for: bob.fullPeerID))
+
+            // Existing outgoing DM on `nostr_` alias with transient BLE reachability must stay unfolded on late receipts and duplicates.
+            let outgoing = BitchatMessage(
+                id: "out-nostr-1", sender: vm.nickname, content: "ping", timestamp: Date(),
+                isRelay: false, isPrivate: true, recipientNickname: "Bob",
+                senderPeerID: vm.myPeerID, deliveryStatus: .sent
+            )
+            _ = vm.conversations.append(outgoing, to: .directPeer(nostrAlias))
+            transport.reachablePeers = [bob.shortPeerID]
+
+            let me = try #require(vm.currentNostrIdentity())
+            for ackType: NoisePayloadType in [.delivered, .readReceipt] {
+                let encoded = try #require(NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(
+                    type: ackType, messageID: "out-nostr-1"
+                ))
+                await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                    content: encoded, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+                ))
+            }
+            let duplicateEncoded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: "ping", messageID: "out-nostr-1"
+            ))
+            await vm.nostrCoordinator.inbound.processNostrMessage(try NostrProtocol.createPrivateMessage(
+                content: duplicateEncoded, recipientPubkey: me.publicKeyHex, senderIdentity: bobNostr
+            ))
+            #expect(vm.privateMessages(for: bob.fullPeerID).isEmpty)
+            let kept = try #require(vm.privateMessages(for: nostrAlias).first)
+            if case .read = kept.deliveryStatus {} else {
+                Issue.record("Expected read status in place on nostr_ thread, got \(String(describing: kept.deliveryStatus))")
+            }
+            #expect(vm.computedDirectNostrRoutes()[nostrAlias] == bobPubkey)
+            #expect(vm.computedDirectNostrRoutes()[bob.fullPeerID] == nil)
+
+            // Opening the real `nostr_` thread consolidates it into `bob.fullPeerID` and carries account DM routing.
+            transport.reachablePeers = []
+            vm.startPrivateChat(with: nostrAlias)
+            #expect(vm.privateMessages(for: nostrAlias).isEmpty)
+            #expect(vm.privateMessages(for: bob.fullPeerID).map(\.id) == ["out-nostr-1"])
+            #expect(vm.hasDirectNostrRoute(for: bob.fullPeerID))
+            #expect(vm.computedDirectNostrRoutes()[bob.fullPeerID] == bobPubkey)
+
+            // Opening an account thread holding only a received action ("system" sender with peer's senderPeerID) also carries routing.
+            let actionMsg = BitchatMessage(
+                id: "carol-hug-1", sender: "system", content: "🫂 Carol hugs you", timestamp: Date(),
+                isRelay: false, isPrivate: true, senderPeerID: carolAlias
+            )
+            _ = vm.conversations.append(actionMsg, to: .directPeer(carolAlias))
+            vm.startPrivateChat(with: carolAlias)
+            #expect(vm.privateMessages(for: carol.fullPeerID).map(\.id) == ["carol-hug-1"])
+            #expect(vm.computedDirectNostrRoutes()[carol.fullPeerID] == carolPubkey)
         }
     }
 
