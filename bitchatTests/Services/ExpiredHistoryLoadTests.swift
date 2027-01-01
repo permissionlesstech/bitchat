@@ -52,14 +52,19 @@ struct ExpiredHistoryLoadTests {
     }
 
     /// Writes a conversation with a 24-hour timer as it stood at `sealedAt`.
-    private func sealConversation(_ messages: [BitchatMessage], keychain: MockKeychain, url: URL) {
+    private func sealConversation(
+        _ messages: [BitchatMessage],
+        nostrKeys: [PeerID: String] = [:],
+        keychain: MockKeychain,
+        url: URL
+    ) {
         let conversations = ConversationStore()
         for message in messages {
             _ = conversations.append(message, to: .directPeer(peer))
         }
         let writer = makeStore(keychain, url)
         writer.setTimer(.hours24, for: peer)
-        writer.save(from: conversations, nostrKeyMapping: [:], now: sealedAt, synchronous: true)
+        writer.save(from: conversations, nostrKeyMapping: nostrKeys, now: sealedAt, synchronous: true)
     }
 
     /// What the file holds. It is read as of `sealedAt`, so this read drops
@@ -108,6 +113,31 @@ struct ExpiredHistoryLoadTests {
         let onDisk = try #require(snapshotOnDisk(keychain: keychain, url: url))
         #expect(onDisk.messagesByPeerID.isEmpty)
         #expect(onDisk.timersByPeerID[peer.id] == .hours24)
+    }
+
+    /// The alerts of a chat are found by its Nostr key, also after its last
+    /// message expired. The key must not stay in the file for that.
+    @Test(
+        "The Nostr key of a conversation whose messages all expired leaves the file and stays in memory",
+        arguments: [false, true]
+    )
+    func nostrKeyOfFullyExpiredConversationStaysInMemoryOnly(loadsSynchronously: Bool) async throws {
+        let keychain = MockKeychain()
+        let url = makeHistoryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let nostrKey = String(repeating: "ab", count: 32)
+        sealConversation([message("expired", at: sealedAt)], nostrKeys: [peer: nostrKey], keychain: keychain, url: url)
+        #expect(snapshotOnDisk(keychain: keychain, url: url)?.nostrKeyMapping == [peer.id: nostrKey])
+        let store = makeStore(keychain, url)
+
+        let restored = loadsSynchronously ? store.load(now: now) : await loadAsync(store)
+
+        #expect(restored?.nostrKeyMapping.isEmpty == true)
+        #expect(store.nostrKeysDroppedAtLoad == [peer.id: nostrKey])
+        #expect(try #require(snapshotOnDisk(keychain: keychain, url: url)).nostrKeyMapping.isEmpty)
+
+        store.clearPersistedHistory()
+        #expect(store.nostrKeysDroppedAtLoad.isEmpty)
     }
 
     @Test("A synchronous load writes the file back without the expired messages")

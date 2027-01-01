@@ -199,6 +199,14 @@ extension ChatViewModel {
             forKeys: Array(keysToClearPrefs) + [autoListenPolicyKey(for: peerID)] + autoListenPolicyFallbackKeys(for: peerID)
         )
 
+        // The chat's delivered alerts go with it. Their threads are resolved
+        // here, while the keys this contact is known by can still be looked up.
+        var alertThreads = notificationThreadIdentifiers(forConversations: peerIDsToRemove)
+        for key in keysToClearPrefs {
+            alertThreads.insert(NotificationService.directThreadID(for: key))
+        }
+        notificationService.removeDeliveredNotifications(forThreadIdentifiers: alertThreads)
+
         if let selected = selectedPrivateChatPeer, peerIDsToRemove.contains(selected) {
             endPrivateChat()
         }

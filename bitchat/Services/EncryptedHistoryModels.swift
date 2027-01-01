@@ -247,6 +247,15 @@ extension EncryptedHistoryStore {
 }
 
 extension EncryptedHistoryStore.Snapshot {
+    /// The Nostr keys of account chats that `pruned` no longer has. The key of
+    /// a location chat is left out: with its geohash gone, it would name the
+    /// sender's account chat, which is another conversation.
+    func accountNostrKeys(missingFrom pruned: Self) -> [String: String] {
+        nostrKeyMapping.filter {
+            pruned.nostrKeyMapping[$0.key] == nil && geoDMGeohashByPeerID[$0.key] == nil
+        }
+    }
+
     /// Older builds stored a location DM thread under `PeerID(nostr_: pubkey)`,
     /// the key that an account DM thread with the same pubkey also uses. Moves
     /// each such thread (it has a geohash binding) to its geohash key, so the

@@ -89,6 +89,8 @@ enum NotificationServiceProcessor {
     static let maxEventTagValues = 16
     static let maxEventTagValueBytes = 1024
 
+    /// `gw` is not stripped. The app opens it to learn which conversation a
+    /// delivered alert belongs to when the alert itself names no one.
     static let strippedUntrustedUserInfoKeys: [String] = [
         "senderNostrPubkey",
         "rumorID",

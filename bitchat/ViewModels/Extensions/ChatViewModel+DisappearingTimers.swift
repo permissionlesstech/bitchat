@@ -157,6 +157,7 @@ extension ChatViewModel {
                 let existing = conversations.conversationsByID[.directPeer(alias)]?.messages ?? []
                 cleanupLocalBLEMedia(in: existing, forceUnlinkEvenIfInMemory: true)
             }
+            removeDeliveredNotifications(forConversations: linkedAliases)
         }
         messageRouter.refreshOutboxPersistence()
         groupOutboxStore?.refreshPersistence()
@@ -412,6 +413,111 @@ extension ChatViewModel {
         )
     }
 
+    /// The notification threads that can hold delivered alerts of these
+    /// conversations. A redacted alert is matched through its routing peer ID,
+    /// and a redacted push alert through the Nostr key of its sender.
+    func notificationThreadIdentifiers(
+        forConversations peerIDs: some Sequence<PeerID>,
+        includingVerification: Bool = true
+    ) -> Set<String> {
+        var threads = Set<String>()
+        // An alert keeps the ID that its chat had when it was posted. Since
+        // then the chat can have moved to another ID of the same contact: the
+        // short ID, the full Noise key or the account's Nostr ID. These are
+        // the IDs that share the chat's timer.
+        for peerID in Set(peerIDs.flatMap { linkedDisappearingTimerAliases(for: $0) }) {
+            threads.insert(NotificationService.directThreadID(for: peerID.id))
+            if includingVerification {
+                threads.insert(NotificationService.verificationThreadID(for: peerID))
+            }
+            if peerID.isGroup {
+                threads.insert(NotificationService.groupThreadID(for: peerID))
+            } else {
+                threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: peerID)))
+                // A location chat has no other thread. The threads below are
+                // those of an account chat, which is another conversation even
+                // with the same sender, and every push alert is an account chat's.
+                if peerID.isGeoDM, geoDMGeohashByPeerID[peerID] != nil { continue }
+                // The push extension groups a favorite's alerts under the full Noise key.
+                // A chat can have that key as its ID; favorites are found by the short one.
+                let favorite = favoriteRelationship(forPeerID: peerID.toShort())
+                if let favorite {
+                    let fullPeerID = PeerID(hexData: favorite.peerNoisePublicKey)
+                    threads.insert(NotificationService.directThreadID(for: fullPeerID.id))
+                }
+                // It groups a sender it has no peer ID for under the Nostr key,
+                // and a push alert with hidden previews resolves to that thread.
+                let nostrKeys = [
+                    nostrKeyMapping[peerID],
+                    encryptedHistoryStore.nostrKeysDroppedAtLoad[peerID.id],
+                    favorite?.peerNostrPublicKey,
+                    nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex,
+                    // An account message of a verified group member is filed
+                    // under the member's Noise key, which finds the binding.
+                    // A short ID does not hold that key. Its full-key alias
+                    // does, and so does a favorite.
+                    (peerID.noiseKey ?? favorite?.peerNoisePublicKey).flatMap {
+                        verifiedGroupMemberNostrPubkeyHex(forNoiseKey: $0)
+                    }
+                ]
+                for nostrKey in nostrKeys {
+                    if let pubkey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrKey) {
+                        threads.insert(NotificationService.pushThreadID(forNostrPubkey: pubkey))
+                    }
+                }
+            }
+        }
+        return threads
+    }
+
+    /// Removes the delivered alerts of conversations that were deleted or set
+    /// to RAM-only, so their names and message text leave the lock screen too.
+    func removeDeliveredNotifications(forConversations peerIDs: some Sequence<PeerID>) {
+        notificationService.removeDeliveredNotifications(
+            forThreadIdentifiers: notificationThreadIdentifiers(forConversations: peerIDs)
+        )
+    }
+
+    /// An alert is delivered a little later than its message was sent, and the
+    /// pass that removes the message has to remove the alert too.
+    static let alertDeliveryDelay: TimeInterval = 5 * 60
+
+    /// Keeps delivered alerts within the disappearing timers. An alert does
+    /// not name the message it shows, so the two cannot be removed together.
+    /// Instead each pass removes the alerts of every timer chat that have been
+    /// on screen for the length of its timer, less the delivery delay. A newer
+    /// alert stays even if the chat is empty now: it can be for a message that
+    /// the app has not read yet.
+    func removeDeliveredNotificationsPastTimers(now: Date) {
+        var expiries: [NotificationService.DeliveredAlertExpiry] = []
+        for (peerID, timer) in encryptedHistoryStore.timers {
+            guard let duration = timer.duration, duration > 0 else { continue }
+            expiries.append(NotificationService.DeliveredAlertExpiry(
+                // A timer covers messages; a verification alert is not one and stays.
+                threadIdentifiers: notificationThreadIdentifiers(
+                    forConversations: [peerID],
+                    includingVerification: false
+                ),
+                deliveredBefore: now.addingTimeInterval(Self.alertDeliveryDelay - duration)
+            ))
+        }
+        notificationService.removeDeliveredNotifications(pastTimers: expiries)
+    }
+
+    /// Removes the alerts whose messages expired while the app was not running.
+    /// Learned routes and group members give the Nostr keys that push alerts
+    /// are found by. They can load after the history, so the pass then runs
+    /// once more.
+    func removeDeliveredNotificationsExpiredBeforeLaunch(now: Date) {
+        removeDeliveredNotificationsPastTimers(now: now)
+        guard !nostrBindingStoresLoaded else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.waitForNostrBindingStores()
+            self.removeDeliveredNotificationsPastTimers(now: Date())
+        }
+    }
+
     func pruneAllExpiredPrivateMessages(now: Date = Date()) {
         guard encryptedHistoryStore.activePositiveTimerCount > 0 else {
             scheduleNextExpirationSweep(now: now)
@@ -436,6 +542,7 @@ extension ChatViewModel {
             cleanupLocalBLEMedia(in: allExpired)
             schedulePersistPrivateHistory()
         }
+        removeDeliveredNotificationsPastTimers(now: now)
         scheduleNextExpirationSweep(now: now)
     }
 
@@ -454,6 +561,7 @@ extension ChatViewModel {
         conversations.removeMessages(from: .directPeer(peerID)) { $0.timestamp < cutoff }
         invalidateEncryptedRemoteMedia(in: expired)
         cleanupLocalBLEMedia(in: expired)
+        removeDeliveredNotificationsPastTimers(now: now)
     }
 
     func pruneExpiredIfIncomingDirectChange(_ change: ConversationChange, now: Date = Date()) {
@@ -479,6 +587,7 @@ extension ChatViewModel {
         conversations.removeMessages(from: targetID) { $0.timestamp < cutoff }
         invalidateEncryptedRemoteMedia(in: expired)
         cleanupLocalBLEMedia(in: expired)
+        removeDeliveredNotificationsPastTimers(now: now)
     }
 
     func scheduleNextExpirationSweep(now: Date = Date()) {

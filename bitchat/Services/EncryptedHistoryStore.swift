@@ -116,6 +116,10 @@ final class EncryptedHistoryStore {
     /// file. The store cannot delete those files itself; the owner takes the
     /// messages with `consumeMessagesDroppedAtLoad()` and deletes them.
     @ObservationIgnored private var messagesDroppedAtLoad: [BitchatMessage] = []
+    /// The Nostr keys of chats that a load left without messages, by raw peer
+    /// ID. They are no longer in the file. They stay in memory so that the
+    /// alerts of such a chat can still be found.
+    @ObservationIgnored private(set) var nostrKeysDroppedAtLoad: [String: String] = [:]
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
     @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
@@ -417,7 +421,7 @@ final class EncryptedHistoryStore {
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
                 case empty
-                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], [BitchatMessage], SymmetricKey)
+                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], [BitchatMessage], [String: String], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
                 case keyLost
@@ -447,7 +451,10 @@ final class EncryptedHistoryStore {
                         let decoded = try sealed.openJSON(Snapshot.self, from: sealedBytes, using: key)
                             .movingLocationThreadsToGeohashKeys()
                         let (pruned, orphanedMedia, dropped) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
-                        return .loaded(pruned, orphanedMedia, dropped, key)
+                        return .loaded(
+                            pruned, orphanedMedia, dropped,
+                            decoded.accountNostrKeys(missingFrom: pruned), key
+                        )
                     } catch {
                         SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
                         return .failed
@@ -466,7 +473,7 @@ final class EncryptedHistoryStore {
                     return
                 }
                 guard self.loadGate.matches(loadGeneration) else {
-                    if case .loaded(let pruned, _, _, _) = outcome {
+                    if case .loaded(let pruned, _, _, _, _) = outcome {
                         completion(pruned, false)
                     } else {
                         completion(nil, false)
@@ -496,7 +503,7 @@ final class EncryptedHistoryStore {
                     runWithTestCacheScope {
                         completion(nil, true)
                     }
-                case .loaded(let pruned, let orphanedMedia, let dropped, let key):
+                case .loaded(let pruned, let orphanedMedia, let dropped, let droppedKeys, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
                     self.applyLoadedTimers(pruned.timersByPeerID)
@@ -507,6 +514,7 @@ final class EncryptedHistoryStore {
                     )
                     // Publish readiness only after installing persisted timers.
                     self.isLoadInFlight = false
+                    self.nostrKeysDroppedAtLoad.merge(droppedKeys) { _, new in new }
                     self.rewriteFileAfterLoadDropped(dropped, keeping: pruned)
                     runWithTestCacheScope {
                         for descriptor in orphanedMedia {
@@ -615,6 +623,7 @@ final class EncryptedHistoryStore {
                 threadMessages: pruned.deletedThreadMessages,
                 beforeByKey: pruned.deletedBeforeByKey
             )
+            nostrKeysDroppedAtLoad.merge(decoded.accountNostrKeys(missingFrom: pruned)) { _, new in new }
             rewriteFileAfterLoadDropped(dropped, keeping: pruned)
             return pruned
         } catch {
@@ -791,6 +800,7 @@ final class EncryptedHistoryStore {
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
         messagesDroppedAtLoad = []
+        nostrKeysDroppedAtLoad = [:]
         loadUnavailable = false
         cachedKey = nil
         deletedMessageIDs.removeAll()
@@ -811,6 +821,7 @@ final class EncryptedHistoryStore {
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
         messagesDroppedAtLoad = []
+        nostrKeysDroppedAtLoad = [:]
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()

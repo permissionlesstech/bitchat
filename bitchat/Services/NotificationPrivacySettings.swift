@@ -23,7 +23,9 @@ enum NotificationPrivacySettings {
 
     static var hideMessagePreviews: Bool {
         get { hideMessagePreviews(in: TestEnvironment.appUserDefaults) }
-        set { setHideMessagePreviews(newValue, in: TestEnvironment.appUserDefaults) }
+        set {
+            setHideMessagePreviews(newValue, in: TestEnvironment.appUserDefaults, notificationService: .shared)
+        }
     }
 
     /// Store-injecting forms, so tests can assert the default and both settings
@@ -38,8 +40,23 @@ enum NotificationPrivacySettings {
         return defaults.object(forKey: hidePreviewsKey) as? Bool ?? true
     }
 
+    /// Stores the preference only. Delivered alerts stay as they are.
     static func setHideMessagePreviews(_ hide: Bool, in defaults: UserDefaults) {
         defaults.set(hide, forKey: hidePreviewsKey)
+    }
+
+    /// The Settings switch. An alert delivered while previews were shown keeps
+    /// its name and text on the lock screen, so hiding previews also removes
+    /// the alerts that are already there.
+    static func setHideMessagePreviews(
+        _ hide: Bool,
+        in defaults: UserDefaults,
+        notificationService: NotificationService
+    ) {
+        setHideMessagePreviews(hide, in: defaults)
+        if hide {
+            notificationService.clearAllNotificationsForPrivacyChange()
+        }
     }
 
     /// Panic-wipe hook. Removing the key restores the hidden default, so a

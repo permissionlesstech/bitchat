@@ -26,8 +26,8 @@ protocol NotificationCenterPosting: Sendable {
 
 extension UNUserNotificationCenter: NotificationCenterPosting {}
 
-/// Counts panic wipes so a notification post still on its way to the center
-/// can detect when a wipe overtook it.
+/// Counts panic wipes and privacy clears so a notification post still on its
+/// way to the center can detect when one overtook it.
 final class NotificationPostGeneration: Sendable {
     private let value = Mutex<UInt>(0)
 
@@ -41,6 +41,148 @@ final class NotificationPostGeneration: Sendable {
 
     func isCurrent(_ generation: UInt) -> Bool {
         value.withLock { $0 == generation }
+    }
+}
+
+/// One removal of delivered alerts. The center lists its alerts with a delay
+/// and removes them by request identifier, so this keeps the identifiers under
+/// which it got a newer alert since the removal began.
+final class DeliveredAlertRemoval: Sendable {
+    private let replacedIdentifiers = Mutex<Set<String>>([])
+
+    fileprivate func noteReplaced(_ identifier: String) {
+        replacedIdentifiers.withLock { _ = $0.insert(identifier) }
+    }
+
+    fileprivate func isReplaced(_ identifier: String) -> Bool {
+        replacedIdentifiers.withLock { $0.contains(identifier) }
+    }
+}
+
+/// The posts on their way to the center. Clearing a conversation takes its
+/// posts out, so a post that is not delivered yet can detect the clear.
+final class NotificationPostsInFlight: Sendable {
+    private struct WeakRemoval {
+        weak var removal: DeliveredAlertRemoval?
+    }
+
+    private struct State {
+        var posts: [UUID: UNNotificationContent] = [:]
+        /// The removals that still run. Each one is held by its own task.
+        var removals: [WeakRemoval] = []
+
+        mutating func beginRemoval() -> DeliveredAlertRemoval {
+            let removal = DeliveredAlertRemoval()
+            removals.removeAll { $0.removal == nil }
+            removals.append(WeakRemoval(removal: removal))
+            return removal
+        }
+    }
+
+    private let state = Mutex(State())
+    /// The deliveries, and the removals, that wait for a running delivery with
+    /// their request identifier. An identifier has an entry while one of its
+    /// deliveries runs.
+    private let waitingDeliveries = Mutex<[String: [@Sendable () async -> Void]]>([:])
+
+    func begin(_ content: UNNotificationContent) -> UUID {
+        let id = UUID()
+        state.withLock { $0.posts[id] = content }
+        return id
+    }
+
+    func contains(_ id: UUID) -> Bool {
+        state.withLock { $0.posts[id] != nil }
+    }
+
+    func end(_ id: UUID) {
+        state.withLock { $0.posts[id] = nil }
+    }
+
+    /// Takes the posts of these conversations out and begins the removal of
+    /// their delivered alerts. Both happen at once: a post counts either as
+    /// one from before the clear or as one from after it.
+    @discardableResult
+    func clear(threadIdentifiers: Set<String>) -> DeliveredAlertRemoval {
+        state.withLock { state in
+            state.posts = state.posts.filter {
+                !NotificationService.matchesClearedThreads(content: $0.value, threadIdentifiers: threadIdentifiers)
+            }
+            return state.beginRemoval()
+        }
+    }
+
+    /// Begins a removal of delivered alerts that takes no post out. Call it
+    /// before the center lists its alerts.
+    func beginRemoval() -> DeliveredAlertRemoval {
+        state.withLock { $0.beginRemoval() }
+    }
+
+    /// Notes that the center has taken the post, which ends the alert it had
+    /// under this identifier. Returns false when a clear took the post out.
+    fileprivate func noteDelivered(_ id: UUID, identifier: String) -> Bool {
+        state.withLock { state in
+            guard state.posts[id] != nil else { return false }
+            for entry in state.removals {
+                entry.removal?.noteReplaced(identifier)
+            }
+            return true
+        }
+    }
+
+    /// Removes the alerts that `removal` found in the center's list, except
+    /// where a newer alert has taken the identifier since. An identifier whose
+    /// delivery still runs has to wait for it: only then is it known whether
+    /// that delivery left its alert. All others go at once, and no delivery
+    /// of theirs can begin in between.
+    func removeDelivered(
+        _ identifiers: [String],
+        of removal: DeliveredAlertRemoval,
+        from center: NotificationCenterPosting
+    ) {
+        waitingDeliveries.withLock { waiting in
+            let idle = identifiers.filter { identifier in
+                guard waiting[identifier] != nil else { return !removal.isReplaced(identifier) }
+                waiting[identifier]?.append {
+                    guard !removal.isReplaced(identifier) else { return }
+                    center.removeDeliveredNotifications(withIdentifiers: [identifier])
+                }
+                return false
+            }
+            if !idle.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: idle)
+            }
+        }
+    }
+
+    /// Runs the deliveries of one request identifier one after another, in
+    /// the order they arrive. A delivery that takes its alert back removes it
+    /// by that identifier, so it has to end before a later post adds its own
+    /// alert, or it would remove that one. A delivery that arrives while
+    /// another one runs is left to the running one, and this call returns.
+    func deliverInTurn(identifier: String, _ delivery: @escaping @Sendable () async -> Void) async {
+        let runsNow = waitingDeliveries.withLock { waiting -> Bool in
+            guard waiting[identifier] == nil else {
+                waiting[identifier]?.append(delivery)
+                return false
+            }
+            waiting[identifier] = []
+            return true
+        }
+        guard runsNow else { return }
+        var next: (@Sendable () async -> Void)? = delivery
+        while let current = next {
+            await current()
+            next = waitingDeliveries.withLock { waiting -> (@Sendable () async -> Void)? in
+                guard var queued = waiting[identifier], !queued.isEmpty else {
+                    waiting[identifier] = nil
+                    return nil
+                }
+                let first = queued.removeFirst()
+                waiting[identifier] = queued
+                return first
+            }
+        }
     }
 }
 
@@ -122,6 +264,7 @@ final class NotificationService: @unchecked Sendable {
         var removeAllPending: () -> Void
         var removeDeliveredForThreads: (Set<String>) -> Void
         var removeNotificationsByIDs: ([String]) -> Void
+        var removeDeliveredPastTimers: ([DeliveredAlertExpiry]) -> Void = { _ in }
 
         static let noop = Dependencies(
             requestAuthorization: { _, completion in completion(false, nil) },
@@ -136,7 +279,11 @@ final class NotificationService: @unchecked Sendable {
         static func system(
             center: UNUserNotificationCenter = .current(),
             generation: NotificationPostGeneration = NotificationPostGeneration(),
-            nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration()
+            nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration(),
+            postsInFlight: NotificationPostsInFlight = NotificationPostsInFlight(),
+            pushRecipientKey: @escaping @Sendable () -> Data? = {
+                try? NostrIdentityBridge.shared.getCurrentNostrIdentity()?.privateKey
+            }
         ) -> Dependencies {
             Dependencies(
                 requestAuthorization: { options, completion in
@@ -146,6 +293,7 @@ final class NotificationService: @unchecked Sendable {
                     let postedIn = generation.current
                     let isNearby = request.identifier == NotificationService.nearbyNotificationID
                     let nearbyPostedIn = isNearby ? nearbyGeneration.current : nil
+                    let post = postsInFlight.begin(request.content)
                     #if os(iOS)
                     let lease = NotificationBackgroundTaskLease()
                     Task {
@@ -156,7 +304,9 @@ final class NotificationService: @unchecked Sendable {
                             to: center,
                             generation: generation,
                             nearbyPostedIn: nearbyPostedIn,
-                            nearbyGeneration: isNearby ? nearbyGeneration : nil
+                            nearbyGeneration: isNearby ? nearbyGeneration : nil,
+                            post: post,
+                            postsInFlight: postsInFlight
                         )
                     }
                     #else
@@ -167,7 +317,9 @@ final class NotificationService: @unchecked Sendable {
                             to: center,
                             generation: generation,
                             nearbyPostedIn: nearbyPostedIn,
-                            nearbyGeneration: isNearby ? nearbyGeneration : nil
+                            nearbyGeneration: isNearby ? nearbyGeneration : nil,
+                            post: post,
+                            postsInFlight: postsInFlight
                         )
                     }
                     #endif
@@ -183,13 +335,20 @@ final class NotificationService: @unchecked Sendable {
                 },
                 removeDeliveredForThreads: { threadIdentifiers in
                     guard !threadIdentifiers.isEmpty else { return }
+                    // Clear first: a post that ends before this line is in the list read below.
+                    let removal = postsInFlight.clear(threadIdentifiers: threadIdentifiers)
                     Task {
-                        let delivered = await center.deliveredNotifications()
-                        let matchingIDs = delivered
-                            .filter { NotificationService.matchesClearedThreads(content: $0.request.content, threadIdentifiers: threadIdentifiers) }
-                            .map(\.request.identifier)
-                        if !matchingIDs.isEmpty {
-                            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+                        await NotificationService.removeDelivered(
+                            removal,
+                            from: center,
+                            postsInFlight: postsInFlight,
+                            pushRecipientKey: pushRecipientKey
+                        ) { notification, pushSenderThread in
+                            NotificationService.matchesClearedThreads(
+                                content: notification.request.content,
+                                threadIdentifiers: threadIdentifiers,
+                                pushSenderThread: pushSenderThread
+                            )
                         }
                     }
                 },
@@ -197,33 +356,142 @@ final class NotificationService: @unchecked Sendable {
                     guard !identifiers.isEmpty else { return }
                     center.removePendingNotificationRequests(withIdentifiers: identifiers)
                     center.removeDeliveredNotifications(withIdentifiers: identifiers)
+                },
+                removeDeliveredPastTimers: { expiries in
+                    guard !expiries.isEmpty else { return }
+                    let removal = postsInFlight.beginRemoval()
+                    Task {
+                        await NotificationService.removeDelivered(
+                            removal,
+                            from: center,
+                            postsInFlight: postsInFlight,
+                            pushRecipientKey: pushRecipientKey
+                        ) { notification, pushSenderThread in
+                            NotificationService.isPastTimer(
+                                content: notification.request.content,
+                                deliveredAt: notification.date,
+                                expiries: expiries,
+                                pushSenderThread: pushSenderThread
+                            )
+                        }
+                    }
                 }
             )
         }
     }
 
+    /// Removes the delivered alerts that `isCleared` selects. The alerts that
+    /// can be told by their thread or routing peer ID go first. Opening a
+    /// redacted push alert to learn its sender takes time, so those go second.
+    /// An alert that is posted meanwhile stays, also when it has the identifier
+    /// of a selected one, see `NotificationPostsInFlight.removeDelivered`.
+    private static func removeDelivered(
+        _ removal: DeliveredAlertRemoval,
+        from center: UNUserNotificationCenter,
+        postsInFlight: NotificationPostsInFlight,
+        pushRecipientKey: @Sendable () -> Data?,
+        where isCleared: (_ notification: UNNotification, _ pushSenderThread: String?) -> Bool
+    ) async {
+        let delivered = await center.deliveredNotifications()
+        let matchingIDs = delivered
+            .filter { isCleared($0, nil) }
+            .map(\.request.identifier)
+        if !matchingIDs.isEmpty {
+            postsInFlight.removeDelivered(matchingIDs, of: removal, from: center)
+        }
+        let pushIDs = delivered
+            .filter { notification in
+                guard let senderThread = pushSenderThread(
+                    of: notification.request.content,
+                    recipientPrivateKey: pushRecipientKey()
+                ) else {
+                    return false
+                }
+                return isCleared(notification, senderThread)
+            }
+            .map(\.request.identifier)
+        if !pushIDs.isEmpty {
+            postsInFlight.removeDelivered(pushIDs, of: removal, from: center)
+        }
+    }
+
     /// Delivers a notification request while fencing against concurrent panic wipes
-    /// (and, for nearby-peer alerts, concurrent Stealth Mode activation): drops
-    /// the post if invalidated before `add`, and immediately removes it from
-    /// delivered/pending queues if invalidated while `add` was in flight.
+    /// (and, for nearby-peer alerts, concurrent Stealth Mode activation) and
+    /// against a clear of its own conversation: drops the post if invalidated
+    /// before `add`, and immediately removes it from delivered/pending queues if
+    /// invalidated while `add` was in flight. That removal is by request
+    /// identifier, so posts that share one reach the center one at a time: a
+    /// post made after the clear is added only when the earlier one is done.
     static func deliver(
         _ request: UNNotificationRequest,
         postedIn: UInt,
         to center: NotificationCenterPosting,
         generation: NotificationPostGeneration,
         nearbyPostedIn: UInt? = nil,
-        nearbyGeneration: NotificationPostGeneration? = nil
+        nearbyGeneration: NotificationPostGeneration? = nil,
+        post: UUID? = nil,
+        postsInFlight: NotificationPostsInFlight? = nil
     ) async {
+        guard let postsInFlight else {
+            await deliverNow(
+                request,
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration,
+                post: post,
+                postsInFlight: nil
+            )
+            return
+        }
+        await postsInFlight.deliverInTurn(identifier: request.identifier) {
+            await deliverNow(
+                request,
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration,
+                post: post,
+                postsInFlight: postsInFlight
+            )
+        }
+    }
+
+    private static func deliverNow(
+        _ request: UNNotificationRequest,
+        postedIn: UInt,
+        to center: NotificationCenterPosting,
+        generation: NotificationPostGeneration,
+        nearbyPostedIn: UInt?,
+        nearbyGeneration: NotificationPostGeneration?,
+        post: UUID?,
+        postsInFlight: NotificationPostsInFlight?
+    ) async {
+        defer {
+            if let post { postsInFlight?.end(post) }
+        }
         let isStillValid: () -> Bool = {
             guard generation.isCurrent(postedIn) else { return false }
+            if let post, let postsInFlight, !postsInFlight.contains(post) { return false }
             if let nearbyPostedIn, let nearbyGeneration {
                 return nearbyGeneration.isCurrent(nearbyPostedIn)
             }
             return true
         }
         guard isStillValid() else { return }
-        try? await center.add(request)
-        guard !isStillValid() else { return }
+        let isAdded: Bool
+        do {
+            try await center.add(request)
+            isAdded = true
+        } catch {
+            isAdded = false
+        }
+        if isStillValid() {
+            guard isAdded, let post, let postsInFlight else { return }
+            guard !postsInFlight.noteDelivered(post, identifier: request.identifier) else { return }
+        }
         center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
         center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
     }
@@ -246,26 +514,38 @@ final class NotificationService: @unchecked Sendable {
     static let redactedGeohashThreadID = "bitchat-geohash"
     static let meshMentionsThreadID = "mesh-mentions"
     static let nearbyThreadID = "mesh-nearby"
+    /// Marks a verification alert in `userInfo`. A redacted one has the same
+    /// thread and routing peer ID as a direct message alert of that peer.
+    private static let verificationAlertKey = "verification"
     private static let maxTrackedSoundThreads = 256
 
     /// Matches both canonical per-conversation thread identifiers and redacted
     /// generic thread identifiers (via their routing `userInfo`) so opening a
     /// chat or geohash channel clears its delivered alerts even when previews
-    /// and thread grouping are hidden.
+    /// and thread grouping are hidden. A redacted push alert has no routing
+    /// `userInfo`; it matches through `pushSenderThread`, when that is known.
     static func matchesClearedThreads(
         content: UNNotificationContent,
-        threadIdentifiers: Set<String>
+        threadIdentifiers: Set<String>,
+        pushSenderThread: String? = nil
     ) -> Bool {
         if threadIdentifiers.contains(content.threadIdentifier) {
+            return true
+        }
+        if content.threadIdentifier == redactedPrivateThreadID,
+           let pushSenderThread,
+           threadIdentifiers.contains(pushSenderThread) {
             return true
         }
         if content.threadIdentifier == redactedPrivateThreadID,
            let peerID = content.userInfo["peerID"] as? String,
            !peerID.isEmpty {
             let parsedPeerID = PeerID(str: peerID)
+            if content.userInfo[verificationAlertKey] != nil {
+                return threadIdentifiers.contains(verificationThreadID(for: parsedPeerID))
+            }
             if threadIdentifiers.contains(directThreadID(for: peerID))
-                || threadIdentifiers.contains(groupThreadID(for: parsedPeerID))
-                || threadIdentifiers.contains(verificationThreadID(for: parsedPeerID)) {
+                || threadIdentifiers.contains(groupThreadID(for: parsedPeerID)) {
                 return true
             }
         }
@@ -280,6 +560,62 @@ final class NotificationService: @unchecked Sendable {
             }
         }
         return false
+    }
+
+    /// The thread that holds the push alerts of a sender whom the notification
+    /// extension has no peer ID for.
+    static func pushThreadID(forNostrPubkey pubkey: String) -> String {
+        directThreadID(for: PeerID(nostr_: pubkey).id)
+    }
+
+    /// The thread of the sender of a push alert that the notification
+    /// extension left in the generic thread, with no name and no peer ID
+    /// (previews hidden). Nothing in the alert tells them apart for a reader,
+    /// but the alert still holds the sealed message. Only the Nostr key of the
+    /// account opens it, and opening it proves who sent it.
+    static func pushSenderThread(
+        of content: UNNotificationContent,
+        recipientPrivateKey: @autoclosure () -> Data?
+    ) -> String? {
+        guard content.threadIdentifier == redactedPrivateThreadID,
+              content.userInfo["peerID"] == nil,
+              let giftWrap = content.userInfo["gw"] as? [String: Any],
+              let ephemeralPubkey = giftWrap["p"] as? String,
+              let ciphertext = giftWrap["c"] as? String,
+              let accountKey = recipientPrivateKey(),
+              let message = NotificationServiceProcessor.decryptGiftWrap(
+                  ephemeralPubkeyHex: ephemeralPubkey,
+                  ciphertext: ciphertext,
+                  recipientPrivateKey: accountKey
+              ) else {
+            return nil
+        }
+        return pushThreadID(forNostrPubkey: message.senderPubkeyHex)
+    }
+
+    /// The notification threads of one conversation with a disappearing timer,
+    /// and the time before which an alert delivered into them is past that timer.
+    struct DeliveredAlertExpiry: Equatable, Sendable {
+        let threadIdentifiers: Set<String>
+        let deliveredBefore: Date
+    }
+
+    /// Whether a delivered alert has been on screen longer than the timer of
+    /// its conversation allows.
+    static func isPastTimer(
+        content: UNNotificationContent,
+        deliveredAt: Date,
+        expiries: [DeliveredAlertExpiry],
+        pushSenderThread: String? = nil
+    ) -> Bool {
+        expiries.contains { expiry in
+            deliveredAt < expiry.deliveredBefore
+                && matchesClearedThreads(
+                    content: content,
+                    threadIdentifiers: expiry.threadIdentifiers,
+                    pushSenderThread: pushSenderThread
+                )
+        }
     }
 
     /// Minimum interval between alert chimes on the same notification thread,
@@ -405,9 +741,24 @@ final class NotificationService: @unchecked Sendable {
         dependencies.removeNotificationsByIDs([Self.nearbyNotificationID])
     }
 
+    /// Privacy-switch hook (Stealth Mode on, previews hidden, local history
+    /// off). Alerts delivered before the switch can show names and message
+    /// text that the new setting hides, so all of them go, and a post still on
+    /// its way takes itself back out. Removal, not erasure, as for a panic wipe.
+    func clearAllNotificationsForPrivacyChange() {
+        clearAllNotificationsForPanic()
+    }
+
     func removeDeliveredNotifications(forThreadIdentifiers threadIdentifiers: Set<String>) {
         guard !isRunningTests, !threadIdentifiers.isEmpty else { return }
         dependencies.removeDeliveredForThreads(threadIdentifiers)
+    }
+
+    /// Removes the delivered alerts that are past the disappearing timer of
+    /// their conversation.
+    func removeDeliveredNotifications(pastTimers expiries: [DeliveredAlertExpiry]) {
+        guard !isRunningTests, !expiries.isEmpty else { return }
+        dependencies.removeDeliveredPastTimers(expiries)
     }
 
     func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
@@ -657,7 +1008,7 @@ final class NotificationService: @unchecked Sendable {
     ) {
         let resolvedTitle = hidePreviews ? Redacted.verificationTitle : title
         let resolvedBody = hidePreviews ? Redacted.body : body
-        let userInfo: [String: Any]? = peerID.map { ["peerID": $0.id] }
+        let userInfo: [String: Any]? = peerID.map { ["peerID": $0.id, Self.verificationAlertKey: true] }
         let threadIdentifier: String? = peerID.map {
             hidePreviews ? Self.redactedPrivateThreadID : Self.verificationThreadID(for: $0)
         }

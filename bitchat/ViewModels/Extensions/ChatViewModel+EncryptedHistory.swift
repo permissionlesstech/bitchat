@@ -166,6 +166,7 @@ extension ChatViewModel {
         defer {
             isRestoringPersistedHistory = false
             scheduleNextExpirationSweep(now: now)
+            removeDeliveredNotificationsExpiredBeforeLaunch(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
             } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer || didApplyDeferredReceipts) {
