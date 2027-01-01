@@ -478,43 +478,27 @@ extension ChatViewModel {
         )
     }
 
+    /// An alert is delivered a little later than its message was sent, and the
+    /// pass that removes the message has to remove the alert too.
+    static let alertDeliveryDelay: TimeInterval = 5 * 60
+
     /// Keeps delivered alerts within the disappearing timers. An alert does
     /// not name the message it shows, so the two cannot be removed together.
     /// Instead each pass removes the alerts of every timer chat that have been
-    /// on screen for the length of its timer, and every alert of a chat that
-    /// the pass emptied.
-    func removeDeliveredNotificationsPastTimers(now: Date, emptied: Set<PeerID> = []) {
-        // A timer covers messages; a verification alert is not one and stays.
-        if !emptied.isEmpty {
-            // One contact can have messages under more than one ID. An alert
-            // does not say which message it shows, so all of them stay while
-            // a chat that shares a thread with the emptied one has messages.
-            let chatsWithMessages = conversations.conversationsByID.compactMap { id, conversation -> PeerID? in
-                guard case .direct(let handle) = id, !conversation.messages.isEmpty else { return nil }
-                return handle.routingPeerID
-            }
-            let threadsInUse = notificationThreadIdentifiers(
-                forConversations: chatsWithMessages,
-                includingVerification: false
-            )
-            let emptiedThreads = emptied
-                .map { notificationThreadIdentifiers(forConversations: [$0], includingVerification: false) }
-                .filter { $0.isDisjoint(with: threadsInUse) }
-            if !emptiedThreads.isEmpty {
-                notificationService.removeDeliveredNotifications(
-                    forThreadIdentifiers: emptiedThreads.reduce(into: []) { $0.formUnion($1) }
-                )
-            }
-        }
+    /// on screen for the length of its timer, less the delivery delay. A newer
+    /// alert stays even if the chat is empty now: it can be for a message that
+    /// the app has not read yet.
+    func removeDeliveredNotificationsPastTimers(now: Date) {
         var expiries: [NotificationService.DeliveredAlertExpiry] = []
         for (peerID, timer) in encryptedHistoryStore.timers {
             guard let duration = timer.duration, duration > 0 else { continue }
             expiries.append(NotificationService.DeliveredAlertExpiry(
+                // A timer covers messages; a verification alert is not one and stays.
                 threadIdentifiers: notificationThreadIdentifiers(
                     forConversations: [peerID],
                     includingVerification: false
                 ),
-                deliveredBefore: now.addingTimeInterval(-duration)
+                deliveredBefore: now.addingTimeInterval(Self.alertDeliveryDelay - duration)
             ))
         }
         notificationService.removeDeliveredNotifications(pastTimers: expiries)
@@ -540,7 +524,6 @@ extension ChatViewModel {
             return
         }
         var allExpired: [BitchatMessage] = []
-        var emptied: Set<PeerID> = []
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
@@ -550,9 +533,6 @@ extension ChatViewModel {
             guard let oldest = conversation.messages.first, oldest.timestamp < cutoff else { continue }
             let expired = conversation.messages.filter { $0.timestamp < cutoff }
             if !expired.isEmpty {
-                if expired.count == conversation.messages.count {
-                    emptied.insert(peerID)
-                }
                 conversations.removeMessages(from: id) { $0.timestamp < cutoff }
                 allExpired.append(contentsOf: expired)
             }
@@ -562,7 +542,7 @@ extension ChatViewModel {
             cleanupLocalBLEMedia(in: allExpired)
             schedulePersistPrivateHistory()
         }
-        removeDeliveredNotificationsPastTimers(now: now, emptied: emptied)
+        removeDeliveredNotificationsPastTimers(now: now)
         scheduleNextExpirationSweep(now: now)
     }
 
@@ -581,7 +561,7 @@ extension ChatViewModel {
         conversations.removeMessages(from: .directPeer(peerID)) { $0.timestamp < cutoff }
         invalidateEncryptedRemoteMedia(in: expired)
         cleanupLocalBLEMedia(in: expired)
-        removeDeliveredNotificationsPastTimers(now: now, emptied: expired.count == existing.count ? [peerID] : [])
+        removeDeliveredNotificationsPastTimers(now: now)
     }
 
     func pruneExpiredIfIncomingDirectChange(_ change: ConversationChange, now: Date = Date()) {
@@ -604,11 +584,10 @@ extension ChatViewModel {
         }
         let expired = conversation.messages.filter { $0.timestamp < cutoff }
         guard !expired.isEmpty else { return }
-        let emptied: Set<PeerID> = expired.count == conversation.messages.count ? [peerID] : []
         conversations.removeMessages(from: targetID) { $0.timestamp < cutoff }
         invalidateEncryptedRemoteMedia(in: expired)
         cleanupLocalBLEMedia(in: expired)
-        removeDeliveredNotificationsPastTimers(now: now, emptied: emptied)
+        removeDeliveredNotificationsPastTimers(now: now)
     }
 
     func scheduleNextExpirationSweep(now: Date = Date()) {

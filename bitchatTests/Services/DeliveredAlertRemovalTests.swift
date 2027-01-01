@@ -16,6 +16,9 @@ import UserNotifications
 @Suite("Delivered alerts follow the privacy switches")
 @MainActor
 struct DeliveredAlertRemovalTests {
+    /// How long an alert of a chat with a 24-hour timer stays.
+    private static let alertLifetime = 24 * 3_600 - ChatViewModel.alertDeliveryDelay
+
     /// Records what the app asks the system notification center to remove.
     private final class Removals {
         var allDelivered = 0
@@ -262,14 +265,12 @@ struct DeliveredAlertRemovalTests {
         #expect(viewModel.encryptedHistoryStore.timers == [chat: .hours24])
         removals.threads.removeAll()
 
-        // Every way to clear the chat. A timer covers messages, so the two
-        // timer clears leave a verification alert.
+        // Every way to clear the chat. A timer covers messages, so the timer
+        // pass leaves a verification alert.
         var cleared = [(clear: "open", threads: viewModel.notificationThreadIdentifiers(forConversations: [chat]), isTimer: false)]
         viewModel.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
         #expect(viewModel.conversations.conversationsByID[.directPeer(chat)]?.messages.isEmpty ?? true)
         cleared.append(("timer pass", removals.latestPastTimerThreads, true))
-        cleared.append(("emptied by its timer", removals.removedThreads, true))
-        removals.threads.removeAll()
         viewModel.setDisappearingTimer(.ephemeral, for: chat)
         cleared.append(("RAM-only", removals.removedThreads, false))
         removals.threads.removeAll()
@@ -287,88 +288,47 @@ struct DeliveredAlertRemovalTests {
         }
     }
 
-    @Test("A timer that expires the last message of a conversation removes its delivered alerts")
-    func timerThatEmptiesConversationRemovesItsDeliveredAlerts() {
+    /// The passes that remove expired messages.
+    enum ExpiryPass: CaseIterable, Sendable {
+        case allChats, openedChat, incomingMessage
+    }
+
+    /// An alert is delivered a little after its message was sent. The pass
+    /// that expires the message also removes the alert. A newer alert can be
+    /// for a message that the push extension handed over and the app has not
+    /// read yet, so it stays, also when the pass leaves the chat empty.
+    @Test(
+        "A pass that empties a chat removes the alerts of its messages and keeps a newer one",
+        arguments: ExpiryPass.allCases
+    )
+    func passThatEmptiesChatKeepsNewerAlert(pass: ExpiryPass) throws {
         let harness = makeHarness()
         defer { harness.cleanUp() }
         let viewModel = harness.viewModel
         let peer = PeerID(str: "aabbccddeeff0044")
+        let chat = ConversationID.directPeer(peer)
         let now = Date()
-        _ = viewModel.conversations.append(
-            message("old", from: peer, at: now.addingTimeInterval(-25 * 3_600)),
-            to: .directPeer(peer)
-        )
+        let sent = now.addingTimeInterval(-24 * 3_600 - 1)
+        let expired = message("old", from: peer, at: sent)
+        _ = viewModel.conversations.append(expired, to: chat)
         viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
 
-        viewModel.pruneAllExpiredPrivateMessages(now: now)
-
-        #expect(viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.isEmpty ?? true)
-        #expect(harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
-    }
-
-    /// The IDs that chats of one contact can have.
-    enum ContactChatID: Sendable {
-        case shortID, fullNoiseKey, nostrAccount
-    }
-
-    /// One contact can have messages under two IDs, for example until the next
-    /// message moves one chat into the other. Their alerts share threads, so
-    /// the alert of a message that is still there must not go with the chat
-    /// that the timer emptied.
-    @Test(
-        "A chat emptied under one ID of a contact keeps the alerts while another has messages",
-        arguments: [
-            (ContactChatID.fullNoiseKey, ContactChatID.shortID),
-            (.shortID, .fullNoiseKey),
-            (.fullNoiseKey, .nostrAccount),
-            (.nostrAccount, .fullNoiseKey)
-        ]
-    )
-    func chatEmptiedUnderOneIDKeepsAlertsWhileAnotherHasMessages(emptied: ContactChatID, remaining: ContactChatID) async {
-        await SharedStateTestGate.shared.withSharedAccess {
-            let harness = makeHarness()
-            defer { harness.cleanUp() }
-            let viewModel = harness.viewModel
-            let removals = harness.removals
-            let noiseKey = TestHelpers.generateRandomData(length: 32)
-            let nostrKey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
-            FavoritesPersistenceService.shared.addFavorite(
-                peerNoisePublicKey: noiseKey,
-                peerNostrPublicKey: nostrKey,
-                peerNickname: "Alice"
-            )
-            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
-            func chat(_ id: ContactChatID) -> PeerID {
-                switch id {
-                case .shortID: PeerID(publicKey: noiseKey)
-                case .fullNoiseKey: PeerID(hexData: noiseKey)
-                case .nostrAccount: PeerID(nostr_: nostrKey)
-                }
-            }
-            viewModel.registerNostrKeyMapping(nostrKey, for: chat(.nostrAccount), syncRoutes: false)
-            let now = Date()
-            let sent = [(emptied, "old", now.addingTimeInterval(-25 * 3_600)), (remaining, "fresh", now.addingTimeInterval(-60))]
-            for (id, messageID, timestamp) in sent {
-                _ = viewModel.conversations.append(message(messageID, from: chat(id), at: timestamp), to: .directPeer(chat(id)))
-                viewModel.encryptedHistoryStore.setTimer(.hours24, for: chat(id))
-            }
-            // The chat of someone else keeps no alert of this contact.
-            let stranger = PeerID(publicKey: TestHelpers.generateRandomData(length: 32))
-            _ = viewModel.conversations.append(message("other", from: stranger, at: now), to: .directPeer(stranger))
-            let freshAlert = NotificationService.directThreadID(for: chat(remaining).id)
-            removals.threads.removeAll()
-
-            viewModel.pruneAllExpiredPrivateMessages(now: now)
-            #expect(viewModel.conversations.conversationsByID[.directPeer(chat(emptied))]?.messages.isEmpty ?? true)
-            #expect(viewModel.conversations.conversationsByID[.directPeer(chat(remaining))]?.messages.map(\.id) == ["fresh"])
-            #expect(!removals.removedThreads.contains(freshAlert))
-            // The old alert still goes once it is older than the timer.
-            #expect(removals.latestPastTimerThreads.contains(NotificationService.directThreadID(for: chat(emptied).id)))
-
-            viewModel.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
-            #expect(removals.removedThreads.contains(freshAlert))
-            #expect(!removals.removedThreads.contains(NotificationService.directThreadID(for: stranger.id)))
+        switch pass {
+        case .allChats: viewModel.pruneAllExpiredPrivateMessages(now: now)
+        case .openedChat: viewModel.pruneExpiredPrivateMessages(for: peer, now: now)
+        case .incomingMessage: viewModel.pruneExpiredIfIncomingDirectChange(.appended(chat, expired), now: now)
         }
+
+        #expect(viewModel.conversations.conversationsByID[chat]?.messages.isEmpty ?? true)
+        #expect(harness.removals.threads.isEmpty)
+        let alert = try Self.hiddenPreviewAlerts(forChat: peer).message
+        let expiries = try #require(harness.removals.pastTimers.last)
+        func removesAlert(deliveredAt date: Date) -> Bool {
+            Self.timerRemoves(alert, deliveredAt: date, expiries: expiries, accountKey: nil)
+        }
+        #expect(removesAlert(deliveredAt: sent.addingTimeInterval(30)))
+        #expect(!removesAlert(deliveredAt: now.addingTimeInterval(-60)))
+        #expect(!removesAlert(deliveredAt: now.addingTimeInterval(-23 * 3_600)))
     }
 
     @Test("Hiding message previews removes every delivered and pending alert")
@@ -451,16 +411,15 @@ struct DeliveredAlertRemovalTests {
         viewModel.pruneAllExpiredPrivateMessages(now: now)
 
         #expect(viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.map(\.id) == ["fresh"])
-        #expect(harness.removals.latestCutoffs(for: peer) == [now.addingTimeInterval(-24 * 3_600)])
+        #expect(harness.removals.latestCutoffs(for: peer) == [now.addingTimeInterval(-Self.alertLifetime)])
         #expect(harness.removals.latestCutoffs(for: untimed).isEmpty)
-        // The chat still has a message, so its newer alerts stay.
-        #expect(!harness.removals.removedThreads.contains(NotificationService.directThreadID(for: peer.id)))
+        #expect(harness.removals.threads.isEmpty)
 
         // A later pass that expires no message still removes alerts that have
         // meanwhile been on screen for the length of the timer.
         let later = now.addingTimeInterval(3_600)
         viewModel.pruneAllExpiredPrivateMessages(now: later)
-        #expect(harness.removals.latestCutoffs(for: peer) == [later.addingTimeInterval(-24 * 3_600)])
+        #expect(harness.removals.latestCutoffs(for: peer) == [later.addingTimeInterval(-Self.alertLifetime)])
     }
 
     @Test("A launch removes the alerts of a timer chat that expired while the app was closed")
@@ -489,7 +448,7 @@ struct DeliveredAlertRemovalTests {
 
         #expect(restored)
         let cutoff = harness.removals.latestCutoffs(for: peer).first
-        #expect(cutoff.map { $0 >= beforeLaunch.addingTimeInterval(-24 * 3_600) && $0 <= Date().addingTimeInterval(-24 * 3_600) } == true)
+        #expect(cutoff.map { $0 >= beforeLaunch.addingTimeInterval(-Self.alertLifetime) && $0 <= Date().addingTimeInterval(-Self.alertLifetime) } == true)
     }
 
     /// The saved key mapping of a chat goes with the chat's last message, and
@@ -717,8 +676,6 @@ struct DeliveredAlertRemovalTests {
             viewModel.pruneAllExpiredPrivateMessages(now: now.addingTimeInterval(25 * 3_600))
             #expect(viewModel.conversations.conversationsByID[.directPeer(peer)]?.messages.isEmpty ?? true)
             cleared.append(("timer pass", removals.latestPastTimerThreads))
-            cleared.append(("emptied by its timer", removals.removedThreads))
-            removals.threads.removeAll()
             viewModel.setDisappearingTimer(.ephemeral, for: peer)
             cleared.append(("RAM-only", removals.removedThreads))
             removals.threads.removeAll()
