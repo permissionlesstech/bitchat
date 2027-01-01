@@ -712,6 +712,80 @@ struct DeliveredAlertRemovalTests {
         #expect(center.deliveredBody(for: Self.catchUpIdentifier(thread: thread)) == "newer")
     }
 
+    /// What removes delivered alerts while the app posts new ones.
+    enum Removal: CaseIterable, Sendable {
+        case timerPass, clearedConversation
+    }
+
+    @Test(
+        "An alert that takes the place of an older one stays when a removal had listed the older one",
+        arguments: Removal.allCases, [true, false]
+    )
+    func removalLeavesTheAlertThatReplacedTheListedOne(removal: Removal, newerAlertIsStillOnItsWay: Bool) async {
+        let thread = NotificationService.directThreadID(for: "aabbccddeeff00aa")
+        let identifier = Self.catchUpIdentifier(thread: thread)
+        let center = OneAlertPerIdentifierCenter(delivered: [identifier: "older"])
+        let generation = NotificationPostGeneration()
+        let postsInFlight = NotificationPostsInFlight()
+
+        // The removal begins, and the center lists the older alert.
+        let running = switch removal {
+        case .timerPass: postsInFlight.beginRemoval()
+        case .clearedConversation: postsInFlight.clear(threadIdentifiers: [thread])
+        }
+
+        // A newer message of the conversation takes the older alert's place.
+        let post = postsInFlight.begin(Self.catchUpRequest(body: "newer", thread: thread).content)
+        let delivery = Task {
+            await NotificationService.deliver(
+                Self.catchUpRequest(body: "newer", thread: thread),
+                postedIn: generation.current,
+                to: center,
+                generation: generation,
+                post: post,
+                postsInFlight: postsInFlight
+            )
+        }
+        await center.firstAddIsHeld()
+        if !newerAlertIsStillOnItsWay {
+            center.releaseFirstAdd()
+            await delivery.value
+        }
+        postsInFlight.removeDelivered([identifier], of: running, from: center)
+        center.releaseFirstAdd()
+        await delivery.value
+
+        #expect(center.deliveredBody(for: identifier) == "newer")
+
+        // The next removal that lists it does remove it.
+        postsInFlight.removeDelivered([identifier], of: postsInFlight.beginRemoval(), from: center)
+        #expect(center.deliveredBody(for: identifier) == nil)
+    }
+
+    @Test("A cleared conversation loses its older alert also when a post from before the clear never reaches the center")
+    func clearRemovesTheOlderAlertOfAPostItTookBack() async {
+        let thread = NotificationService.directThreadID(for: "aabbccddeeff00aa")
+        let identifier = Self.catchUpIdentifier(thread: thread)
+        let center = OneAlertPerIdentifierCenter(delivered: [identifier: "older"])
+        let generation = NotificationPostGeneration()
+        let postsInFlight = NotificationPostsInFlight()
+
+        let post = postsInFlight.begin(Self.catchUpRequest(body: "newer", thread: thread).content)
+        let running = postsInFlight.clear(threadIdentifiers: [thread])
+        await NotificationService.deliver(
+            Self.catchUpRequest(body: "newer", thread: thread),
+            postedIn: generation.current,
+            to: center,
+            generation: generation,
+            post: post,
+            postsInFlight: postsInFlight
+        )
+        #expect(center.deliveredBody(for: identifier) == "older")
+        postsInFlight.removeDelivered([identifier], of: running, from: center)
+
+        #expect(center.deliveredBody(for: identifier) == nil)
+    }
+
     /// Makes the owner of `noiseKey` a member of a group that has verified the
     /// member's Nostr key. The member is no favorite and has sent no route.
     private func addVerifiedGroupMember(noiseKey: Data, nostrKey: String, to viewModel: ChatViewModel) throws {
@@ -847,6 +921,10 @@ struct DeliveredAlertRemovalTests {
         private var isHolding = false
         private var holdWaiter: CheckedContinuation<Void, Never>?
         private var heldAdd: CheckedContinuation<Void, Never>?
+
+        init(delivered: [String: String] = [:]) {
+            bodies = delivered
+        }
 
         func deliveredBody(for identifier: String) -> String? {
             lock.withLock { bodies[identifier] }
