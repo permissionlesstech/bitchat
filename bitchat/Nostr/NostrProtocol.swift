@@ -514,6 +514,8 @@ struct NostrProtocol {
     #endif
 
     /// Create a geohash-scoped ephemeral public message (kind 20000).
+    /// Throws for content that receivers drop as too large, so the sender
+    /// sees the failure instead of a message that nobody else gets.
     static func createEphemeralGeohashEvent(
         content: String,
         geohash: String,
@@ -521,6 +523,9 @@ struct NostrProtocol {
         nickname: String? = nil,
         teleported: Bool = false
     ) throws -> NostrEvent {
+        guard content.utf8.count <= String.maxFeedContentUTF8Bytes else {
+            throw NostrError.invalidEvent
+        }
         let event = NostrEvent(
             pubkey: senderIdentity.publicKeyHex,
             createdAt: Date(),

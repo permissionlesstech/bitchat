@@ -434,8 +434,12 @@ final class NostrInboundPipeline: @unchecked Sendable {
             return
         }
 
+        // Same bounds as the sampled preview path, applied before any other
+        // work on the text. A character count cannot bound the size: one
+        // character can hold thousands of combining marks.
+        guard event.content.utf8.count <= String.maxFeedContentUTF8Bytes else { return }
+        let content = event.content.clampedCombiningMarks
         let senderName = context.displayNameForNostrPubkey(event.pubkey)
-        let content = event.content
 
         if hasTeleportTag, content.trimmed.isEmpty {
             return

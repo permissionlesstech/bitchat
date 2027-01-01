@@ -272,6 +272,19 @@ private func teleportedGeohashEvent(from sender: NostrIdentity, sentAt: Date) th
     ).sign(with: sender.schnorrSigningKey())
 }
 
+/// A signed geohash message with any content: the `NostrProtocol` builder
+/// refuses what this app would not send, but other clients can still sign it.
+private func geohashEvent(content: String) throws -> NostrEvent {
+    let sender = try NostrIdentity.generate()
+    return try NostrEvent(
+        pubkey: sender.publicKeyHex,
+        createdAt: Date(),
+        kind: .ephemeralEvent,
+        tags: [["g", "u4pruyd"]],
+        content: content
+    ).sign(with: sender.schnorrSigningKey())
+}
+
 // MARK: - Coordinator Tests Against Mock Context
 
 /// Exercises `ChatNostrCoordinator` against `MockChatNostrContext` with no
@@ -365,6 +378,59 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.recordedNostrEventIDs == [event.id])
         #expect(context.recordedParticipants.isEmpty)
         #expect(context.handledPublicMessages.isEmpty)
+    }
+
+    /// The size bound counts bytes: one character can hold thousands of
+    /// combining marks, so a character count lets a huge message through.
+    @Test(arguments: [false, true]) @MainActor
+    func handleNostrEvent_dropsContentOverTheByteLimit(isHistoryReplay: Bool) async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let stacked = "a" + String(repeating: "\u{0301}", count: 8_000)
+        #expect(stacked.count == 1)
+        #expect(stacked.utf8.count == String.maxFeedContentUTF8Bytes + 1)
+        let tooManyBytes = try geohashEvent(content: stacked)
+        let atLimit = try geohashEvent(content: String(repeating: "x", count: String.maxFeedContentUTF8Bytes))
+
+        coordinator.inbound.handleNostrEvent(tooManyBytes, isHistoryReplay: isHistoryReplay)
+        coordinator.inbound.handleNostrEvent(atLimit, isHistoryReplay: isHistoryReplay)
+        await drainMainQueue()
+
+        #expect(context.handledPublicMessages.map(\.id) == [atLimit.id])
+        // As on the sampled path, the author still counts as present.
+        #expect(context.recordedParticipants == [tooManyBytes.pubkey, atLimit.pubkey])
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func handleNostrEvent_limitsStackedCombiningMarks(isHistoryReplay: Bool) async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let event = try geohashEvent(content: "a" + String(repeating: "\u{0301}", count: 1_000) + "b")
+        coordinator.inbound.handleNostrEvent(event, isHistoryReplay: isHistoryReplay)
+        await drainMainQueue()
+
+        let delivered = try #require(context.handledPublicMessages.first)
+        let kept = "a" + String(repeating: "\u{0301}", count: String.maxCombiningMarksPerCluster) + "b"
+        #expect(Array(delivered.content.unicodeScalars) == Array(kept.unicodeScalars))
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func handleNostrEvent_deliversMultilingualTextUnchanged(isHistoryReplay: Bool) async throws {
+        let context = MockChatNostrContext()
+        let coordinator = ChatNostrCoordinator(context: context)
+
+        let sample = "漢字仮名 नमस्ते ที่นี่ שָׁלוֹם مُحَمَّد Vie\u{0323}\u{0302}t 👩‍👩‍👧‍👦 1️⃣ "
+        let text = String(repeating: sample, count: 100).trimmed
+        #expect(text.utf8.count > 10_000)
+        #expect(text.utf8.count <= String.maxFeedContentUTF8Bytes)
+        let event = try geohashEvent(content: text)
+        coordinator.inbound.handleNostrEvent(event, isHistoryReplay: isHistoryReplay)
+        await drainMainQueue()
+
+        let delivered = try #require(context.handledPublicMessages.first)
+        #expect(Array(delivered.content.unicodeScalars) == Array(text.unicodeScalars))
     }
 
     /// A newcomer's nickname is known before they're recorded, so they enter
