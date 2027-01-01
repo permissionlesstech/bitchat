@@ -398,7 +398,8 @@ final class ChatLifecycleCoordinator {
             // Only record the receipt as sent when it actually left via a
             // reachable transport; a dropped receipt stays unmarked so the
             // next read scan retries it instead of burning it forever.
-            if context.routeReadReceipt(receipt, to: recipientPeerID) {
+            if context.routeReadReceipt(receipt, to: recipientPeerID)
+                || (accountMode != nil && recipientPeerID != peerID && context.routeReadReceipt(receipt, to: peerID)) {
                 context.markReadReceiptSent(message.id, in: readThread)
             }
         }

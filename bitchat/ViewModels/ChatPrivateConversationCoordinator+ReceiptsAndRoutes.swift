@@ -32,7 +32,16 @@ extension ChatPrivateConversationCoordinator {
         let isOutgoingMessage = context.isOutgoingPrivateMessage(messageID, toAny: Set(aliases))
         let label = isRead ? "READ" : "DELIVERED"
         if isOutgoingMessage {
-            let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
+            let conversationPeerID: PeerID
+            if let accountAlias = aliases.first(where: \.isGeoDM),
+               let stablePeerID = aliases.first(where: { $0.noiseKey != nil }),
+               !context.hasDirectNostrRoute(for: stablePeerID) {
+                conversationPeerID = context.isOutgoingPrivateMessage(messageID, toAny: [accountAlias])
+                    ? accountAlias
+                    : consolidateAccountConversationAliases(for: convKey, accountPubkey: nil)
+            } else {
+                conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
+            }
             let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
             let status: DeliveryStatus = isRead
                 ? .read(by: displayName, at: Date())
@@ -514,14 +523,17 @@ extension ChatPrivateConversationCoordinator {
 
         let myNoiseKey = context.myNoisePublicKey()
         var resolvedNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        let signedInvite = isFavorite
+            ? FriendInvite.parseFavoriteAcceptancePayload(
+                content,
+                expectedSenderPubkeyHex: isAuthenticatedNostrSender ? expectedSenderHex : nil,
+                nickname: senderNickname
+            )
+            : nil
+        var registeredSignedInvite = false
         if resolvedNoiseKey == nil,
-           isFavorite,
-           let expectedHex = expectedSenderHex, !expectedHex.isEmpty,
-           let verifiedInvite = FriendInvite.parseFavoriteAcceptancePayload(
-               content,
-               expectedSenderPubkeyHex: expectedHex,
-               nickname: senderNickname
-           ) {
+           isAuthenticatedNostrSender,
+           let verifiedInvite = signedInvite {
             guard verifiedInvite.noisePublicKey != myNoiseKey,
                   !context.isPeerBlocked(verifiedInvite.stablePeerID) else {
                 SecureLogger.debug("🚫 Ignoring invite acceptance from self or blocked peer", category: .security)
@@ -549,6 +561,7 @@ extension ChatPrivateConversationCoordinator {
             )
             resolvedNoiseKey = verifiedInvite.noisePublicKey
             nostrPubkey = verifiedInvite.nostrNpub
+            registeredSignedInvite = true
         }
 
         guard let finalNoiseKey = resolvedNoiseKey,
@@ -568,11 +581,7 @@ extension ChatPrivateConversationCoordinator {
         // unauthenticated npub — a mesh peer could claim a victim's unbound
         // npub. Require a valid Schnorr binding proof matching `finalNoiseKey`.
         if !isAuthenticatedNostrSender, isFavorite {
-            if let verifiedInvite = FriendInvite.parseFavoriteAcceptancePayload(
-                content,
-                expectedSenderPubkeyHex: nil,
-                nickname: senderNickname
-            ) {
+            if let verifiedInvite = signedInvite {
                 if verifiedInvite.noisePublicKey == finalNoiseKey {
                     nostrPubkey = verifiedInvite.nostrNpub
                     SecureLogger.info("📝 Verified signed Nostr npub over mesh: \(verifiedInvite.nostrNpub.prefix(16))…", category: .session)
@@ -612,6 +621,24 @@ extension ChatPrivateConversationCoordinator {
             nostrPubkey = nil
         }
 
+        let verifiedResolvedSignedInvite = !registeredSignedInvite
+            && isAuthenticatedNostrSender
+            && (signedInvite.map { invite in
+                invite.noisePublicKey == finalNoiseKey
+                    && invite.hasVerifiedEd25519Binding
+                    && context.canBindNostrIdentityFromUnauthenticatedChannel(
+                        noiseKey: invite.noisePublicKey,
+                        signingKey: invite.signingPublicKey,
+                        nostrNpub: invite.nostrNpub,
+                        hasVerifiedEd25519Binding: invite.hasVerifiedEd25519Binding
+                    )
+            } ?? false)
+        let canStoreRoute = !isAuthenticatedNostrSender
+            || registeredSignedInvite
+            || verifiedResolvedSignedInvite
+            || context.favoriteRelationship(forNoiseKey: finalNoiseKey)?.isFavorite == true
+            || context.hasStoredNostrPeerRoute(forNoiseKey: finalNoiseKey)
+
         context.updatePeerFavoritedUs(
             noiseKey: finalNoiseKey,
             favorited: isFavorite,
@@ -619,7 +646,7 @@ extension ChatPrivateConversationCoordinator {
             nostrPublicKey: nostrPubkey
         )
 
-        if isFavorite, let nostrPubkey {
+        if isFavorite, let nostrPubkey, canStoreRoute {
             context.storeNostrPeerRoute(
                 noiseKey: finalNoiseKey,
                 nostrPubkey: nostrPubkey,

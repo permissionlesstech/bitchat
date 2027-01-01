@@ -335,8 +335,10 @@ final class AppRouteCoordinator {
     ) -> (peerID: PeerID, messageID: String?)? {
         guard handoff.isGroupMessage != true else { return nil }
         let senderHex = handoff.senderPubkeyHex.lowercased()
-        chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
         guard let content = handoff.decryptedContent, !content.isEmpty else {
+            if targetPeerID.noiseKey == nil {
+                chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+            }
             return (targetPeerID, handoff.preferredMessageID)
         }
         let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()

@@ -195,6 +195,59 @@ struct StoredNostrBindingTests {
         }
     }
 
+    @Test("Remote one-way favorite controls preserve accepted DM routes while mutual favorites take ownership")
+    func favoriteOwnershipAndOneWayControlsForAcceptedAccountDMRoutes() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = try makeViewModel()
+            let bob = try NostrIdentity.generate()
+            let bobNoise = makeNoiseKey()
+            let bobPeer = PeerID(hexData: bobNoise)
+            defer { removeContact(bobNoise) }
+
+            viewModel.recordAcceptedDirectNostrNoisePeer(bobPeer, pubkey: bob.publicKeyHex)
+            #expect(viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+
+            // Remote-only [FAVORITED] and [UNFAVORITED] must not kill an independent accepted DM route.
+            try await deliverAccountDM("[FAVORITED]", from: bob, to: viewModel)
+            viewModel.handleFavoriteStatusChanged()
+            #expect(viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+            #expect(viewModel.computedDirectNostrRoutes()[bobPeer] == bob.publicKeyHex.lowercased())
+
+            try await deliverAccountDM("[UNFAVORITED]", from: bob, to: viewModel)
+            viewModel.handleFavoriteStatusChanged()
+            #expect(viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+
+            // A conflicting pubkey must not overwrite a one-way or mutual favorite's mapping or grant acceptance.
+            let stranger = try NostrIdentity.generate()
+            let oneWayNostr = try NostrIdentity.generate()
+            let oneWayNoise = makeNoiseKey()
+            let oneWayPeer = PeerID(hexData: oneWayNoise)
+            defer { removeContact(oneWayNoise) }
+            let store = FavoritesPersistenceService.shared
+            store.addFavorite(peerNoisePublicKey: oneWayNoise, peerNostrPublicKey: oneWayNostr.npub, peerNickname: "OneWay")
+            viewModel.recordAcceptedDirectNostrNoisePeer(oneWayPeer, pubkey: stranger.publicKeyHex)
+            #expect(viewModel.nostrKeyMapping[oneWayPeer] == nil)
+            #expect(!viewModel.acceptedDirectNostrNoisePeerIDs.contains(oneWayPeer))
+
+            // Becoming a mutual favorite hands off ownership so a subsequent unfavorite revokes cleanly.
+            store.addFavorite(peerNoisePublicKey: bobNoise, peerNostrPublicKey: bob.npub, peerNickname: "Bob")
+            store.updatePeerFavoritedUs(peerNoisePublicKey: bobNoise, favorited: true, peerNickname: "Bob", peerNostrPublicKey: bob.npub)
+            viewModel.handleFavoriteStatusChanged()
+            #expect(!viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+            try await deliverAccountDM("mutual dm", from: bob, to: viewModel)
+            #expect(!viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+            #expect(viewModel.nostrKeyMapping[bobPeer] == bob.publicKeyHex.lowercased())
+
+            viewModel.recordAcceptedDirectNostrNoisePeer(bobPeer, pubkey: stranger.publicKeyHex)
+            #expect(viewModel.nostrKeyMapping[bobPeer] == bob.publicKeyHex.lowercased())
+            #expect(!viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+
+            store.removeFavorite(peerNoisePublicKey: bobNoise)
+            viewModel.handleFavoriteStatusChanged()
+            #expect(viewModel.computedDirectNostrRoutes()[bobPeer] == nil)
+        }
+    }
+
     @Test("Control: a Nostr invite acceptance binds a Noise key that has no stored npub")
     func nostrBundleBindsNoiseKeyWithNoStoredNpub() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
@@ -453,6 +506,33 @@ struct StoredNostrBindingTests {
             #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == bob.publicKeyHex)
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise) == nil)
             #expect(viewModel.findNoiseKey(for: dave.publicKeyHex) == nil)
+        }
+    }
+
+    @Test("A staged learned route preserves accepted DM routing until the route store finishes loading")
+    func pendingLearnedRoutePreservesAcceptedDMRouteUntilPublished() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let bob = try NostrIdentity.generate()
+            let bobNoise = makeNoiseKey()
+            let bobPeer = PeerID(hexData: bobNoise)
+            let loading = try makeLoadingRouteStore(seeds: [])
+            defer { try? FileManager.default.removeItem(at: loading.directory) }
+            let (viewModel, _) = try makeViewModel(nostrPeerRouteStore: loading.store)
+
+            viewModel.recordAcceptedDirectNostrNoisePeer(bobPeer, pubkey: bob.publicKeyHex)
+            viewModel.storeNostrPeerRoute(
+                noiseKey: bobNoise, nostrPubkey: bob.npub, nickname: "Bob", authenticatedOverNoise: true
+            )
+            #expect(viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer))
+            #expect(viewModel.computedDirectNostrRoutes()[bobPeer] == bob.publicKeyHex.lowercased())
+
+            loading.finishLoad()
+            let reconciled = await TestHelpers.waitUntil({
+                viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == bob.publicKeyHex
+                    && !viewModel.acceptedDirectNostrNoisePeerIDs.contains(bobPeer)
+            }, timeout: TestConstants.longTimeout)
+            #expect(reconciled)
+            #expect(viewModel.computedDirectNostrRoutes()[bobPeer] == bob.publicKeyHex.lowercased())
         }
     }
 

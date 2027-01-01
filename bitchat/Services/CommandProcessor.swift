@@ -1317,6 +1317,7 @@ extension ChatViewModel {
         _ = unifiedPeerService.setBlocked(peerID, blocked: true)
         (meshService as? MeshPublicArchiving)?.purgeArchivedPublicMessages(from: peerID)
         nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+        removeAcceptedDirectNostrNoisePeers(forFingerprint: fingerprint)
         syncDirectNostrRoutes()
         unifiedPeerService.refreshPeers()
         handleTriBandPeerBlocked(peerID)

@@ -305,7 +305,17 @@ extension ChatViewModelBootstrapper {
         ObservationToken.observe { [weak viewModel] in
             _ = viewModel?.nostrPeerRouteStore.routes
         } onChange: { [weak viewModel] in
-            viewModel?.syncDirectNostrRoutes()
+            guard let viewModel else { return }
+            let previousCount = viewModel.acceptedDirectNostrNoisePeerIDs.count
+            if previousCount > 0 {
+                viewModel.acceptedDirectNostrNoisePeerIDs.subtract(
+                    viewModel.nostrPeerRouteStore.routes.keys.map { PeerID(hexData: $0) }
+                )
+                if viewModel.acceptedDirectNostrNoisePeerIDs.count != previousCount {
+                    viewModel.schedulePersistPrivateHistory()
+                }
+            }
+            viewModel.syncDirectNostrRoutes()
         }
         .store(in: &viewModel.observations)
 
