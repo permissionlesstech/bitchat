@@ -180,34 +180,43 @@ struct BLERouteForwardingPolicyTests {
     @Test("oversized routes suppress relay while valid max-hop routes forward")
     func oversizedRouteSuppressesRelayAndMaxValidRouteForwards() {
         let origin = peer("1111111111111111")
-        let hops = (2...7).map { peer(String(repeating: "\($0)", count: 16)) }
-        let offRoute = peer("8888888888888888")
+        let hops = (2...8).map { peer(String(repeating: "\($0)", count: 16)) }
         let destination = peer("9999999999999999")
-        let maxHops = Int(TransportConfig.messageTTLDefault) - 1
+        let offRoute = peer("aaaaaaaaaaaaaaaa")
+        let maxHops = Int(TransportConfig.messageTTLDefault)
 
-        // Boundary: 7-hop route exceeds maxForwardingIntermediateHops (6).
-        let sevenHops = hops.map { routeData($0) } + [routeData(offRoute)]
-        #expect(sevenHops.count == maxHops + 1)
+        // Boundary: 8-hop route exceeds maxForwardingIntermediateHops (7).
+        let eightHops = hops.map { routeData($0) } + [routeData(offRoute)]
+        #expect(eightHops.count == maxHops + 1)
         assertSuppressed(forwardingPlan(
-            makePacket(sender: origin, recipient: destination, route: sevenHops),
+            makePacket(sender: origin, recipient: destination, route: eightHops),
             local: hops[0],
             connected: [hops[1]]
         ))
 
-        // Valid 6-hop route forwards from first hop (ttl 7 -> 6) and last hop (ttl 2 -> 1).
-        let sixHopRoute = hops.map { routeData($0) }
+        // Valid 7-hop route forwards at hop 1 (ttl 7 -> 6), hop 6 (ttl 2 -> 1), and last hop when TTL > 1.
+        let sevenHopRoute = hops.map { routeData($0) }
         let firstHopPlan = forwardingPlan(
-            makePacket(sender: origin, recipient: destination, ttl: TransportConfig.messageTTLDefault, route: sixHopRoute),
+            makePacket(sender: origin, recipient: destination, ttl: TransportConfig.messageTTLDefault, route: sevenHopRoute),
             local: hops[0],
             connected: [hops[1]]
         )
         #expect(firstHopPlan.shouldSuppressFloodRelay)
         #expect(firstHopPlan.nextHop == hops[1])
-        #expect(firstHopPlan.forwardPacket?.ttl == UInt8(maxHops))
+        #expect(firstHopPlan.forwardPacket?.ttl == TransportConfig.messageTTLDefault - 1)
+
+        let sixthHopPlan = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: 2, route: sevenHopRoute),
+            local: hops[5],
+            connected: [hops[6]]
+        )
+        #expect(sixthHopPlan.shouldSuppressFloodRelay)
+        #expect(sixthHopPlan.nextHop == hops[6])
+        #expect(sixthHopPlan.forwardPacket?.ttl == 1)
 
         let lastHopPlan = forwardingPlan(
-            makePacket(sender: origin, recipient: destination, ttl: 2, route: sixHopRoute),
-            local: hops[5],
+            makePacket(sender: origin, recipient: destination, ttl: 2, route: sevenHopRoute),
+            local: hops[6],
             connected: [destination]
         )
         #expect(lastHopPlan.shouldSuppressFloodRelay)
@@ -215,7 +224,7 @@ struct BLERouteForwardingPolicyTests {
         #expect(lastHopPlan.forwardPacket?.ttl == 1)
 
         let fallback = forwardingPlan(
-            makePacket(sender: origin, recipient: destination, ttl: 4, route: sixHopRoute),
+            makePacket(sender: origin, recipient: destination, ttl: 4, route: sevenHopRoute),
             local: offRoute,
             connected: [destination]
         )

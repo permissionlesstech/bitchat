@@ -137,7 +137,7 @@ When a node receives a packet **not** addressed to itself:
     *   Is `HAS_ROUTE` flag set?
     *   Is the route list non-empty?
 2.  **If YES (Source Routed):**
-    *   **iOS relay validation:** Suppress both unicast and flood relay, including on off-route nodes, if TTL is 1 or less, the recipient is missing, malformed, broadcast, or equal to the sender, or the route contains more than 6 intermediate hops, duplicate hops, malformed IDs, the broadcast ID, or either endpoint. The 4-hop limit in §8 applies only to iOS origination.
+    *   **iOS relay validation:** Suppress both unicast and flood relay, including on off-route nodes, if TTL is 1 or less, the recipient is missing, malformed, broadcast, or equal to the sender, or the route contains more than 7 intermediate hops, duplicate hops, malformed IDs, the broadcast ID, or either endpoint. The 4-hop limit in §8 applies only to iOS origination.
     *   **iOS forwarding TTL:** For routed unicast, set the outgoing TTL to `min(incoming TTL, 7) - 1`.
     *   Find local Peer ID in the route list at index `i`.
     *   **Next Hop:** The peer at `i + 1`.

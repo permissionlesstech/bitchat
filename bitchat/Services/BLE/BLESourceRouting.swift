@@ -129,7 +129,7 @@ struct BLERouteForwardingPlan {
 }
 
 struct BLERouteForwardingPolicy {
-    private static let maxForwardingIntermediateHops = Int(TransportConfig.messageTTLDefault) - 1
+    private static let maxForwardingIntermediateHops = Int(TransportConfig.messageTTLDefault)
 
     static func plan(
         for packet: BitchatPacket,
