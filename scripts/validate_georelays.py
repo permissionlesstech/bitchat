@@ -53,10 +53,41 @@ def _has_disallowed_control(value: str) -> bool:
     )
 
 
+def _is_ipv4_literal(labels: list[str]) -> bool:
+    """Whether a resolver reads the name as an IPv4 address: up to four parts,
+    each a decimal, octal (leading 0) or hexadecimal (leading 0x) number, as
+    in 0x7f.1 for 127.0.0.1. Follows parseLegacyIPv4 in the client."""
+    if not 1 <= len(labels) <= 4:
+        return False
+    values = []
+    for label in labels:
+        if label.startswith("0x"):
+            digits, base = label[2:], 16
+        elif len(label) > 1 and label.startswith("0"):
+            digits, base = label[1:], 8
+        else:
+            digits, base = label, 10
+        if not digits or any(character not in "0123456789abcdef"[:base] for character in digits):
+            return False
+        values.append(int(digits, base))
+    limits = {
+        1: [0xFFFF_FFFF],
+        2: [0xFF, 0xFF_FFFF],
+        3: [0xFF, 0xFF, 0xFFFF],
+        4: [0xFF, 0xFF, 0xFF, 0xFF],
+    }[len(values)]
+    return all(value <= limit for value, limit in zip(values, limits))
+
+
 def normalize_relay_address(raw_value: str) -> str:
     value = raw_value.strip()
     if not value or _has_disallowed_control(value):
         raise ValidationError("relay address is empty or contains control characters")
+    # The client takes the list whole or not at all, so an address it refuses
+    # must not pass here. It refuses anything outside printable ASCII and any
+    # space. urlsplit would drop a tab inside the address before parsing it.
+    if any(not "!" <= character <= "~" for character in value):
+        raise ValidationError(f"relay address must be printable ASCII without spaces: {value!r}")
     # urlsplit cannot distinguish an absent query/fragment from an explicitly
     # empty one. Reject the delimiters themselves so this validator matches
     # URLComponents in the client and reviewed data cannot fail closed there.
@@ -72,6 +103,9 @@ def normalize_relay_address(raw_value: str) -> str:
 
     if parsed.scheme.lower() not in {"wss", "https"}:
         raise ValidationError(f"relay must use wss/https or a bare hostname: {value}")
+    # urlsplit reads "host:" as a host with no port. The client refuses it.
+    if parsed.netloc.endswith(":"):
+        raise ValidationError(f"relay port is empty: {value}")
     if parsed.username is not None or parsed.password is not None:
         raise ValidationError(f"relay credentials are not allowed: {value}")
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
@@ -80,11 +114,19 @@ def normalize_relay_address(raw_value: str) -> str:
     host = (parsed.hostname or "").lower()
     if not host or len(host) > 253 or not host.isascii():
         raise ValidationError(f"relay hostname is missing or non-ASCII: {value}")
-    if host.endswith(".") or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+    if (
+        host.endswith(".")
+        or host in {"localhost", "home.arpa"}
+        or host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+    ):
         raise ValidationError(f"local or absolute relay hostname is not allowed: {value}")
+    # The client takes a .onion name only while Tor is in use, so a list with
+    # one in it would be refused wherever Tor is off.
+    if host.endswith(".onion"):
+        raise ValidationError(f"onion relay hostname is not allowed: {value}")
 
     labels = host.split(".")
-    if len(labels) < 2 or all(label.isdigit() for label in labels):
+    if len(labels) < 2 or all(label.isdigit() for label in labels) or _is_ipv4_literal(labels):
         raise ValidationError(f"relay must use a public DNS hostname: {value}")
     for label in labels:
         if not 1 <= len(label) <= 63:

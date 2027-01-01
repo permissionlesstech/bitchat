@@ -50,6 +50,47 @@ class ValidateGeoRelaysTests(unittest.TestCase):
                         minimum_unique_relays=1,
                     )
 
+    def test_rejects_addresses_that_the_client_refuses(self) -> None:
+        # GeoRelayDirectory takes the list whole or not at all: one address it
+        # refuses and every client keeps its old list.
+        bad_addresses = [
+            "rel\tay.example.com",
+            "relay.example.com:",
+            "wss://relay.example.com:/",
+            "home.arpa",
+            "router.home.arpa",
+            "abcdefghijklmnop.onion",
+            "0x7f.1",
+            "0x7f.0.0.1",
+            "10.0.0.0x1",
+            "0xc0.0xa8.1.1",
+        ]
+
+        for address in bad_addresses:
+            with self.subTest(address=address):
+                with self.assertRaises(validator.ValidationError):
+                    validator.validate_bytes(
+                        csv_bytes([f"{address},10,20"]),
+                        minimum_unique_relays=1,
+                    )
+
+    def test_accepts_names_that_only_resemble_refused_ones(self) -> None:
+        summary = validator.validate_bytes(
+            csv_bytes(
+                [
+                    "0x7f.example.com,1,1",
+                    "1.2.3.example.com,2,2",
+                    "onion.example.com,3,3",
+                    "home.arpa.example.com,4,4",
+                    "relay.example.com:8443,5,5",
+                    "\trelay.example.org\t,6,6",
+                ]
+            ),
+            minimum_unique_relays=6,
+        )
+
+        self.assertEqual(summary.unique_relays, 6)
+
     def test_rejects_malformed_rows_and_unsafe_coordinates(self) -> None:
         bad_rows = [
             "relay.example.com,10",
