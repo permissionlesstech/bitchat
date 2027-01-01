@@ -63,8 +63,8 @@ struct GossipArchivePrivacyTests {
         defer { h.cleanUp(engines) }
         GossipMessageArchive(fileURL: h.fileURL).save([try #require(try h.makePacket(sender: sender).toBinaryData(padding: false))])
         if keychainFails { h.keychain.simulatedReadError = .accessDenied }
-        if stealth { PrivacyModeSettings.setMode(.stealth, in: h.defaults, notificationCenter: h.center) }
-        else { PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: h.center) }
+        if stealth { h.defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey) }
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: h.center)
 
         let engine = h.launch()
         engines.append(engine)
@@ -92,7 +92,8 @@ struct GossipArchivePrivacyTests {
         GossipMessageArchive(fileURL: h.fileURL).save([try #require(try h.makePacket(sender: sender).toBinaryData(padding: false))])
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: h.dir.path)
 
-        PrivacyModeSettings.setMode(.stealth, in: h.defaults, notificationCenter: h.center)
+        h.defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: h.center)
         let first = h.launch()
         engines.append(first)
         let firstManager = try #require(first.gossipSyncManager)
@@ -154,14 +155,30 @@ struct GossipArchivePrivacyTests {
         #expect(!FileManager.default.fileExists(atPath: h.fileURL.path))
         #expect(manager._messageCount(for: sender) == 0)
 
-        // Pre-unlock traffic is also wiped when deferred unlock finishes the pending gossip reset.
+        // Pre-retry traffic stays off disk even across an off-then-on toggle once Keychain reads succeed.
+        h.keychain.simulatedReadError = nil
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: h.center)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: h.defaults, notificationCenter: h.center)
         manager.onPublicPacketSeen(try h.makePacket(sender: sender))
         #expect(await TestHelpers.waitUntil { manager._messageCount(for: sender) == 1 })
-        h.keychain.simulatedReadError = nil
+        manager._performMaintenanceSynchronously()
+        #expect(!FileManager.default.fileExists(atPath: h.fileURL.path))
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: h.center)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: h.defaults, notificationCenter: h.center)
+        manager.onPublicPacketSeen(try h.makePacket(sender: sender))
+        manager.persistNow()
         engine.retryPendingIdentityReloadIfNeeded()
         #expect(await TestHelpers.waitUntil { manager._messageCount(for: sender) == 0 })
         #expect(engine.gossipSyncManager === manager)
         #expect(!FileManager.default.fileExists(atPath: h.fileURL.path))
+
+        // After deferred reset completes, newly heard traffic persists again without lockout.
+        engine.onEngine {}
+        manager._drainSyncQueue()
+        manager.onPublicPacketSeen(try h.makePacket(sender: sender))
+        #expect(await TestHelpers.waitUntil { manager._messageCount(for: sender) == 1 })
+        manager._performMaintenanceSynchronously()
+        #expect(FileManager.default.fileExists(atPath: h.fileURL.path))
     }
 
     @Test func stoppedEngineNeverCreatesManagerOnPrivacyOrUnlockRetryButStillWipesArchive() async throws {
@@ -175,7 +192,8 @@ struct GossipArchivePrivacyTests {
         #expect(engine.gossipSyncManager == nil)
 
         GossipMessageArchive(fileURL: h.fileURL).save([try #require(try h.makePacket(sender: sender).toBinaryData(padding: false))])
-        PrivacyModeSettings.setMode(.stealth, in: h.defaults, notificationCenter: h.center)
+        h.defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: h.defaults, notificationCenter: h.center)
         #expect(await TestHelpers.waitUntil { !FileManager.default.fileExists(atPath: h.fileURL.path) })
         #expect(engine.gossipSyncManager == nil)
 

@@ -215,7 +215,7 @@ final class BLEMeshEngine: @unchecked Sendable {
     /// by a transient Keychain error so unlock/activation observers can
     /// short-circuit on the main thread without blocking on `messageQueue`.
     private let pendingIdentityReloadState = Mutex(false)
-    private var pendingGossipReset = false
+    private let pendingGossipResetState = Mutex(false)
 
     private var hasPendingIdentityReload: Bool {
         pendingIdentityReloadState.withLock { $0 }
@@ -223,6 +223,14 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     private func setPendingIdentityReload(_ pending: Bool) {
         pendingIdentityReloadState.withLock { $0 = pending }
+    }
+
+    private var hasPendingGossipReset: Bool {
+        pendingGossipResetState.withLock { $0 }
+    }
+
+    private func setPendingGossipReset(_ pending: Bool) {
+        pendingGossipResetState.withLock { $0 = pending }
     }
 
     // MARK: - Serial Engine Queue & Scheduler
@@ -467,6 +475,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             return current
         }
         guard shouldPersist else { return .disabled }
+        guard !hasPendingGossipReset else { return .unknown }
         #if os(iOS)
         switch keychain.getIdentityKeyWithResult(forKey: "noiseStaticKey") {
         case .success, .itemNotFound:
@@ -480,7 +489,8 @@ final class BLEMeshEngine: @unchecked Sendable {
             state = value
             return value
         }
-        return current ? .enabled : .disabled
+        guard current else { return .disabled }
+        return hasPendingGossipReset ? .unknown : .enabled
     }
 
     /// Clearing the mesh timeline erases the archive behind it, so the cleared
@@ -541,11 +551,15 @@ final class BLEMeshEngine: @unchecked Sendable {
     private func refreshGossipArchiveAsync() {
         guard gossipArchive != nil, !isPanicSuspended else { return }
         if let manager = gossipSyncManager {
-            manager.refreshArchiveAccess { [weak self] in
-                guard let self, !self.isPanicSuspended else { return nil }
-                let resolved = self.evaluateArchiveAccess()
-                self.gossipArchiveAccessUnknown.withLock { $0 = (resolved == .unknown) }
-                return resolved
+            pendingGossipResetState.withLock { pendingReset in
+                let resetWasPending = pendingReset
+                manager.refreshArchiveAccess { [weak self] in
+                    guard let self, !self.isPanicSuspended else { return nil }
+                    let evaluated = self.evaluateArchiveAccess()
+                    let resolved = (resetWasPending && evaluated == .enabled) ? .unknown : evaluated
+                    self.gossipArchiveAccessUnknown.withLock { $0 = (resolved == .unknown) }
+                    return resolved
+                }
             }
             return
         }
@@ -651,7 +665,7 @@ final class BLEMeshEngine: @unchecked Sendable {
         stopServicesImmediatelyForPanic()
         onEngine {
             setPendingIdentityReload(false)
-            pendingGossipReset = false
+            setPendingGossipReset(false)
             noisePacketHandler.resetForPanic()
         }
         clearEmergencySessionState()
@@ -673,23 +687,21 @@ final class BLEMeshEngine: @unchecked Sendable {
         onEngine { noiseService.usesEphemeralSigningKey }
     }
 
-    private func resetGossipForIdentityChangeLocked(peerID: PeerID) {
+    private func resetGossipForIdentityChangeLocked(peerID: PeerID, deferArchiveAccess: Bool) {
         if gossipArchive != nil {
             userDefaults.set(true, forKey: GossipSyncManager.pendingArchiveDeletionKey)
         }
-        gossipSyncManager?.resetForIdentityChange(newPeerID: peerID)
+        gossipSyncManager?.resetForIdentityChange(newPeerID: peerID, deferArchiveAccess: deferArchiveAccess)
     }
 
     func reloadIdentityFromKeychain(onlyIfPending: Bool = false, resetGossip: Bool = false) {
-        let didReload: Bool = onEngine {
-            guard !isPanicSuspended else { return false }
+        let outcome: (didReload: Bool, didCompleteDeferredGossipReset: Bool) = onEngine {
+            guard !isPanicSuspended else { return (false, false) }
             if onlyIfPending {
-                guard hasPendingIdentityReload else { return false }
+                guard hasPendingIdentityReload else { return (false, false) }
             }
-            let shouldResetGossip = resetGossip || pendingGossipReset
-            if shouldResetGossip {
-                pendingGossipReset = true
-            }
+            let hadPendingGossipReset = hasPendingGossipReset
+            let shouldResetGossip = resetGossip || hadPendingGossipReset
             for account in ["noiseStaticKey", "ed25519SigningKey"] {
                 switch keychain.getIdentityKeyWithResult(forKey: account) {
                 case .success, .itemNotFound:
@@ -698,9 +710,10 @@ final class BLEMeshEngine: @unchecked Sendable {
                     setPendingIdentityReload(true)
                     SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
                     if shouldResetGossip {
-                        resetGossipForIdentityChangeLocked(peerID: myPeerID)
+                        setPendingGossipReset(true)
+                        resetGossipForIdentityChangeLocked(peerID: myPeerID, deferArchiveAccess: true)
                     }
-                    return false
+                    return (false, false)
                 }
             }
             noisePacketHandler.resetForPanic()
@@ -725,27 +738,31 @@ final class BLEMeshEngine: @unchecked Sendable {
             let fellBackToEphemeral = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
             setPendingIdentityReload(fellBackToEphemeral)
 
+            let didCompleteDeferredGossipReset = hadPendingGossipReset && !fellBackToEphemeral
             if shouldResetGossip {
-                if !fellBackToEphemeral {
-                    pendingGossipReset = false
+                if fellBackToEphemeral {
+                    setPendingGossipReset(true)
+                    resetGossipForIdentityChangeLocked(peerID: myPeerID, deferArchiveAccess: true)
+                } else {
+                    resetGossipForIdentityChangeLocked(peerID: myPeerID, deferArchiveAccess: false)
+                    setPendingGossipReset(false)
                 }
-                resetGossipForIdentityChangeLocked(peerID: myPeerID)
             } else {
                 // Enqueued before sendAnnounce so the new announce and prekey use the updated sender ID.
                 gossipSyncManager?.updateLocalIdentity(myPeerID)
             }
-            return true
+            return (true, didCompleteDeferredGossipReset)
         }
         if !isPanicSuspended, gossipArchive != nil {
             if gossipSyncManager == nil, userDefaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey) {
                 stoppedArchiveLock.withLock {
                     if gossipSyncManager == nil { wipeStoppedArchiveLocked() }
                 }
-            } else if needsGossipArchiveRefresh {
+            } else if outcome.didCompleteDeferredGossipReset || needsGossipArchiveRefresh {
                 refreshGossipArchiveAsync()
             }
         }
-        guard didReload, !isPanicSuspended else { return }
+        guard outcome.didReload, !isPanicSuspended else { return }
         requestPeerDataPublish()
         sendAnnounce(forceSend: true)
         if Thread.isMainThread {
@@ -819,7 +836,7 @@ final class BLEMeshEngine: @unchecked Sendable {
 
         onEngine {
             setPendingIdentityReload(false)
-            pendingGossipReset = false
+            setPendingGossipReset(false)
             noiseService.clearEphemeralStateForPanic()
             noiseService.clearPersistentIdentity()
 

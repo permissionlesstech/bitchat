@@ -415,11 +415,14 @@ final class GossipSyncManager: @unchecked Sendable {
         }
     }
 
-    func resetForIdentityChange(newPeerID: PeerID) {
+    func resetForIdentityChange(newPeerID: PeerID, deferArchiveAccess: Bool) {
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
             self.clearAllStoresLocked()
             self.mySenderIDData = Data(hexString: newPeerID.id) ?? Data()
+            if deferArchiveAccess, self.archiveAccess != .disabled {
+                self.archiveAccess = .unknown
+            }
             _ = self.wipeArchiveLocked()
         }
     }
