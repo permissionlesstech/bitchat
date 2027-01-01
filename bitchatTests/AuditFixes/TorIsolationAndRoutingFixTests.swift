@@ -340,13 +340,21 @@ struct TorIsolationAndRoutingFixTests {
 
         // Cross-pool injection guard: a hostile event claiming `chat-messages`
         // arriving on the `.nostrGeo("9q8yy")` socket is dropped before handler delivery.
-        let forgedCrossPoolEvent = try makeSignedTextEvent(content: "cross-pool spoof")
+        let forgedCrossPoolEvent = try makeSignedTextEvent(
+            content: "cross-pool spoof",
+            kind: .giftWrap,
+            tags: [["p", accountIdentity.publicKeyHex]]
+        )
         try geoConn.emitEvent(subscriptionID: "chat-messages", event: forgedCrossPoolEvent)
         try? await Task.sleep(nanoseconds: 40_000_000)
         #expect(dmReceived.withLock { $0.isEmpty })
 
         // Genuine event arriving on `.nostrDM` delivers to `chat-messages`.
-        let genuineDMEvent = try makeSignedTextEvent(content: "genuine dm")
+        let genuineDMEvent = try makeSignedTextEvent(
+            content: "genuine dm",
+            kind: .giftWrap,
+            tags: [["p", accountIdentity.publicKeyHex]]
+        )
         try dmConn.emitEvent(subscriptionID: "chat-messages", event: genuineDMEvent)
         let dmDelivered = await TestHelpers.waitUntil(
             { dmReceived.withLock { $0 == [genuineDMEvent.id] } },
@@ -1157,13 +1165,17 @@ struct TorIsolationAndRoutingFixTests {
 
 // MARK: - Test Doubles & Harnesses
 
-private func makeSignedTextEvent(content: String) throws -> NostrEvent {
+private func makeSignedTextEvent(
+    content: String,
+    kind: NostrProtocol.EventKind = .textNote,
+    tags: [[String]] = []
+) throws -> NostrEvent {
     let identity = try NostrIdentity.generate()
     let event = NostrEvent(
         pubkey: identity.publicKeyHex,
         createdAt: Date(),
-        kind: .textNote,
-        tags: [],
+        kind: kind,
+        tags: tags,
         content: content
     )
     return try event.sign(with: identity.schnorrSigningKey())

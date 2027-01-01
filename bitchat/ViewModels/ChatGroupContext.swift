@@ -270,7 +270,8 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func myNostrPubkeyHex() -> String? {
-        try? idBridge.getCurrentNostrIdentity()?.publicKeyHex
+        guard !isStealthMode else { return nil }
+        return try? idBridge.getCurrentNostrIdentity()?.publicKeyHex
     }
 
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? {

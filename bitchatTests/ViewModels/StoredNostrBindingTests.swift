@@ -366,6 +366,13 @@ struct StoredNostrBindingTests {
             )
             #expect(viewModel.groupStore.upsert(group, key: Data(repeating: 0x42, count: 32)))
             defer { viewModel.groupStore.removeGroup(withID: group.groupID) }
+            viewModel.groupStore.markLocallyParticipated(groupID: group.groupID)
+            viewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: member.fingerprint,
+                noisePublicKey: memberNoise,
+                signingPublicKey: memberSigning,
+                claimedNickname: "Bob"
+            )
             #expect(!viewModel.storedNostrPubkeyDiffers(forNoiseKey: memberNoise, from: dave.npub))
             #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
                 groupID: group.groupID,
@@ -538,5 +545,72 @@ struct StoredNostrBindingTests {
         ))
         #expect(store.routes.count == 256)
         #expect(store.nostrPubkeyHex(forNoiseKey: oldestNoise) == nil)
+    }
+
+    @Test("Unsolicited groups and mismatched signing keys cannot poison storedNostrPubkeyDiffers or isNoiseKeyLocallyKnown")
+    @MainActor
+    func unsolicitedGroupsAndMismatchedKeysDoNotPoisonBindings() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (viewModel, _) = try makeViewModel()
+            let bob = try NostrIdentity.generate()
+            let attackerNostr = try NostrIdentity.generate()
+            let bobNoise = makeNoiseKey()
+            let bobRealSigning = makeSigningKey()
+            let attackerForgedSigning = makeSigningKey()
+
+            // 1. Unsolicited group naming Bob's Noise fingerprint with a bogus verified binding
+            //    must NOT block Bob's real FriendInvite or poison storedNostrPubkeyDiffers / isNoiseKeyLocallyKnown.
+            let stranger = GroupMember(fingerprint: makeNoiseKey().sha256Fingerprint(), signingKey: makeSigningKey(), nickname: "stranger")
+            let forgedBob = GroupMember(fingerprint: bobNoise.sha256Fingerprint(), signingKey: attackerForgedSigning, nickname: "Bob")
+            let unsolicitedGroup = BitchatGroup(
+                groupID: Data((0..<BitchatGroup.groupIDLength).map { _ in UInt8.random(in: 0...255) }),
+                name: "spam",
+                epoch: 1,
+                members: [stranger, forgedBob],
+                creatorFingerprint: stranger.fingerprint
+            )
+            #expect(viewModel.groupStore.upsert(unsolicitedGroup, key: Data(repeating: 0x33, count: 32), isUnsolicitedInvite: true))
+            defer { viewModel.groupStore.removeGroup(withID: unsolicitedGroup.groupID) }
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: unsolicitedGroup.groupID,
+                memberFingerprint: forgedBob.fingerprint,
+                signingKey: attackerForgedSigning,
+                nostrPubkeyHex: attackerNostr.publicKeyHex
+            ))
+
+            #expect(!viewModel.storedNostrPubkeyDiffers(forNoiseKey: bobNoise, from: bob.npub))
+            #expect(!viewModel.isNoiseKeyLocallyKnown(bobNoise))
+
+            // 2. Even in a participated group, a member whose roster signing key does not match
+            //    our locally authenticated signing key for Bob cannot poison storedNostrPubkeyDiffers.
+            viewModel.groupStore.markLocallyParticipated(groupID: unsolicitedGroup.groupID)
+            viewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: bobNoise.sha256Fingerprint(),
+                noisePublicKey: bobNoise,
+                signingPublicKey: bobRealSigning,
+                claimedNickname: "Bob"
+            )
+            #expect(!viewModel.storedNostrPubkeyDiffers(forNoiseKey: bobNoise, from: bob.npub))
+
+            // 3. A vouched-only signing key (not session-bound via Noise) cannot satisfy
+            //    canBindNostrIdentityFromUnauthenticatedChannel for a locally known BLE peer.
+            let carolNoise = makeNoiseKey()
+            let carolFP = carolNoise.sha256Fingerprint()
+            let voucherFP = makeNoiseKey().sha256Fingerprint()
+            let vouchedSigningKey = makeSigningKey()
+            viewModel.identityManager.setVerified(fingerprint: voucherFP, verified: true)
+            _ = viewModel.identityManager.recordVouchesAndBindSigningKeys(
+                [(voucheeFingerprint: carolFP, signingKey: vouchedSigningKey, timestamp: Date())],
+                voucherFingerprint: voucherFP,
+                now: Date()
+            )
+            #expect(viewModel.identityManager.sessionBoundSigningPublicKey(forFingerprint: carolFP) == nil)
+            #expect(!viewModel.canBindNostrIdentityFromUnauthenticatedChannel(
+                noiseKey: carolNoise,
+                signingKey: vouchedSigningKey,
+                nostrNpub: attackerNostr.npub,
+                hasVerifiedEd25519Binding: true
+            ))
+        }
     }
 }

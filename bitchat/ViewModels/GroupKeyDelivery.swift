@@ -11,7 +11,7 @@ final class GroupKeyDelivery {
     enum Change {
         case roles
         case invite(GroupMember, meshPeerID: PeerID?)
-        case remove(GroupMember)
+        case remove(GroupMember, verifiedNostrPubkeyHex: String? = nil)
     }
 
     private struct GroupRecipient: Hashable {
@@ -124,8 +124,8 @@ final class GroupKeyDelivery {
             }
             context.groupStore.clearPendingKeyDeliveries(groupID: group.groupID, memberFingerprints: confirmedMeshFingerprints)
         }
-        if case .remove(let removed) = change {
-            notifyRemovedMember(removed, rotated: group)
+        if case let .remove(removed, verifiedNostrPubkeyHex) = change {
+            notifyRemovedMember(removed, rotated: group, verifiedNostrPubkeyHex: verifiedNostrPubkeyHex)
         }
         return true
     }
@@ -378,21 +378,20 @@ private extension GroupKeyDelivery {
         }
     }
 
-    func notifyRemovedMember(_ removed: GroupMember, rotated: BitchatGroup) {
+    func notifyRemovedMember(
+        _ removed: GroupMember,
+        rotated: BitchatGroup,
+        verifiedNostrPubkeyHex: String? = nil
+    ) {
         guard let context else { return }
-        var throwawayKey = Data(count: BitchatGroup.keyLength)
-        let randomStatus = throwawayKey.withUnsafeMutableBytes { buf -> OSStatus in
-            guard let base = buf.baseAddress else { return errSecParam }
-            return SecRandomCopyBytes(kSecRandomDefault, BitchatGroup.keyLength, base)
-        }
-        guard randomStatus == errSecSuccess else { return }
-        guard let payload = signedStatePayload(for: rotated, key: throwawayKey) else { return }
+        guard let payload = signedStatePayload(for: rotated, key: GroupStatePayload.removalNoticeKey) else { return }
         if let peerID = context.connectedPeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdatePayload(payload, to: peerID)
         }
         if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdateViaNostr(payload, to: nostrPeerID)
-        } else if let pubkeyHex = context.resolvedNostrPubkeyHex(for: removed) {
+        } else if let pubkeyHex = verifiedNostrPubkeyHex
+                    ?? context.keyDeliveryNostrPubkeyHex(for: removed, inGroup: rotated.groupID) {
             context.sendGroupKeyUpdateViaNostr(payload, toPubkeyHex: pubkeyHex)
         }
     }

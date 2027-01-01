@@ -390,22 +390,24 @@ struct GroupKeyDeliveryDestinationTests {
 
         func provenKey(forEntryWithSigningKey entrySigningKey: Data, nostrKey: String) -> String? {
             let entry = GroupMember(fingerprint: fingerprint, signingKey: entrySigningKey, nickname: member.nickname)
+            let caseGroupID = Data((0..<BitchatGroup.groupIDLength).map { _ in UInt8.random(in: 0...255) })
             let group = BitchatGroup(
-                groupID: groupID,
+                groupID: caseGroupID,
                 name: "trail crew",
                 epoch: createdEpoch,
                 members: [me.member, entry],
                 creatorFingerprint: me.fingerprint
             )
             #expect(viewModel.groupStore.upsert(group, key: createdKey))
+            defer { viewModel.groupStore.removeGroup(withID: caseGroupID) }
             viewModel.groupStore.recordVerifiedMemberNostrPubkey(
-                groupID: groupID,
+                groupID: caseGroupID,
                 memberFingerprint: fingerprint,
                 signingKey: entrySigningKey,
                 nostrPubkeyHex: nostrKey
             )
-            #expect(viewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: entry) == nostrKey)
-            return viewModel.keyDeliveryNostrPubkeyHex(for: entry, inGroup: groupID)
+            #expect(viewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: caseGroupID, member: entry) == nostrKey)
+            return viewModel.keyDeliveryNostrPubkeyHex(for: entry, inGroup: caseGroupID)
         }
 
         let memberNostrKey = String(repeating: "b3", count: 32)
