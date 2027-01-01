@@ -91,6 +91,13 @@ extension ChatViewModelBootstrapper {
         bridge.isMessageSeenLocally = { [weak viewModel] messageID in
             viewModel?.publicConversationContainsMessage(withID: messageID, in: .mesh) ?? false
         }
+        bridge.sentRadioCopyTag = { [weak bleService] messageID, completion in
+            guard let bleService else {
+                completion(nil)
+                return
+            }
+            bleService.radioCopyTag(forSentPublicMessageID: messageID, completion: completion)
+        }
         bridge.deriveIdentity = { cell in
             try idBridge.deriveIdentity(forBridgeRendezvous: cell)
         }

@@ -147,6 +147,63 @@ struct ChatViewModelBootstrapperTests {
         #expect(tracker.visiblePeople.isEmpty)
     }
 
+    // MARK: - Bridge Radio-Copy Tags
+
+    /// A bridged copy is paired with its radio packet by a tag only the
+    /// mesh transport can derive. Without this wiring the bridge would
+    /// publish copies no receiver can pair. (The tag of a message this
+    /// device hears needs no wiring: it comes with the message.)
+    @Test func bridgeReadsTheRadioCopyTagOfASentMessageFromTheMeshTransport() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = try makeBridgeWiringHarness()
+            defer { harness.cleanup() }
+            let tag = "5a619f7ce4b4f3ac3fd57046f0ff44a9"
+            harness.stubBLE.radioCopyTagsByMessageID = ["on the radio": tag]
+
+            let askForTagOfSentMessage = try #require(harness.bridge.sentRadioCopyTag)
+            let sentTag: String? = await withCheckedContinuation { continuation in
+                askForTagOfSentMessage("on the radio") { continuation.resume(returning: $0) }
+            }
+            #expect(sentTag == tag)
+            let tagOfNothing: String? = await withCheckedContinuation { continuation in
+                askForTagOfSentMessage("never on the radio") { continuation.resume(returning: $0) }
+            }
+            #expect(tagOfNothing == nil)
+        }
+    }
+
+    /// The bridge keeps the tag of a radio message for as long as the
+    /// message has a row, and asks the view model whether it has one. A row
+    /// counts while it waits in the batch that commits rows to the timeline
+    /// and while it is in the timeline, and no longer once it is gone.
+    @Test func bridgeAsksTheViewModelWhetherARadioMessageStillHasARow() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = try makeBridgeWiringHarness()
+            defer { harness.cleanup() }
+            let rowIsPresent = try #require(harness.bridge.isInjectedInboundPresent)
+            let heard = BitchatMessage(
+                id: "heard on the radio",
+                sender: "alice",
+                content: "meet at the fountain",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: PeerID(str: "0011223344556677")
+            )
+            #expect(!rowIsPresent(heard.id))
+
+            harness.viewModel.publicMessagePipeline.enqueue(heard, to: .mesh)
+            #expect(rowIsPresent(heard.id))
+            #expect(!harness.viewModel.publicConversationContainsMessage(withID: heard.id, in: .mesh))
+
+            harness.viewModel.publicMessagePipeline.flushIfNeeded()
+            #expect(harness.viewModel.publicConversationContainsMessage(withID: heard.id, in: .mesh))
+            #expect(rowIsPresent(heard.id))
+
+            harness.viewModel.clearPublicConversation(.mesh)
+            #expect(!rowIsPresent(heard.id))
+        }
+    }
+
     // MARK: - Bridge Rendezvous No-Default-DM-Relay Fallback
 
     @Test func bridgeRendezvousDoesNotFallBackToDefaultDMRelaysWhenGeoRelaysEmpty() async throws {
@@ -429,7 +486,10 @@ struct ChatViewModelBootstrapperTests {
                 senderPeerID: PeerID(str: "0011223344556677"),
                 timestamp: Date()
             )
-            #expect(harness.relayManager.debugPendingMessageQueueCount == 1)
+            // The copy goes to the relays once the mesh transport has given
+            // its radio-copy tag, which takes a turn of the main actor.
+            let queued = await TestHelpers.waitUntil { harness.relayManager.debugPendingMessageQueueCount == 1 }
+            #expect(queued)
 
             switch step {
             case .bridgeStaysOn: break
@@ -774,6 +834,7 @@ struct ChatViewModelBootstrapperTests {
 
 private final class StubMeshBridgingTransport: MeshBridgingTransport {
     private(set) var advertisedCell: String?
+    var radioCopyTagsByMessageID: [String: String] = [:]
     var onNostrCarrierPacket: (@MainActor (Data, PeerID, Bool) -> Void)?
     var onVerifiedPeerAnnounce: (@Sendable (PeerID) -> Void)?
 
@@ -784,6 +845,13 @@ private final class StubMeshBridgingTransport: MeshBridgingTransport {
     func reachableBridgePeers() -> [PeerID] { [] }
     func sendNostrCarrier(_ payload: Data, to gatewayPeer: PeerID) -> Bool { false }
     func broadcastNostrCarrier(_ payload: Data) {}
+    func radioCopyTag(
+        forSentPublicMessageID messageID: String,
+        completion: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        let tag = radioCopyTagsByMessageID[messageID]
+        Task { @MainActor in completion(tag) }
+    }
     func sealBridgeCourierEnvelope(_ content: String, messageID: String, recipientNoiseKey: Data) -> CourierEnvelope? { nil }
     func openBridgedCourierEnvelope(_ envelope: CourierEnvelope) -> Bool { false }
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool { false }

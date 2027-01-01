@@ -189,6 +189,16 @@ protocol MeshBridgingTransport: AnyObject {
     @discardableResult
     func sendNostrCarrier(_ payload: Data, to gatewayPeer: PeerID) -> Bool
     func broadcastNostrCarrier(_ payload: Data)
+
+    // Pairing a bridged copy of a public message with its radio packet
+    /// The radio-copy tag (`MeshMessageIdentity.radioCopyTag`) of a public
+    /// message this device has just sent. Answers on the main actor once the
+    /// packet is signed; nil when no packet went out. A message this device
+    /// hears brings its tag in `TransportEvent.publicMessageReceived`.
+    func radioCopyTag(
+        forSentPublicMessageID messageID: String,
+        completion: @escaping @MainActor @Sendable (String?) -> Void
+    )
     /// Sink for received carrier packets (set once by app wiring; called on
     /// the main actor after transport-level checks).
     var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)? { get set }

@@ -473,7 +473,8 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
             nickname: nickname,
             content: content,
             timestamp: timestamp,
-            messageID: messageID
+            messageID: messageID,
+            radioCopyTag: nil
         ))
     }
 

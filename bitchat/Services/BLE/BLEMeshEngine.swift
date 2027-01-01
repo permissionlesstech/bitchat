@@ -156,6 +156,10 @@ final class BLEMeshEngine: @unchecked Sendable {
     // MARK: - Protocol State (`messageQueue`-Confined + Lock-Backed)
 
     var selfBroadcastTracker = BLESelfBroadcastTracker()
+    /// The tags of the public messages this device sent. The mesh bridge
+    /// puts one on each bridged copy, so that a device which also heard the
+    /// radio packet shows the message once without the copy naming the sender.
+    let radioCopyTags = BLERadioCopyTagStore()
     let meshTopology = MeshTopologyTracker()
     var sourceRouteFailures = BLESourceRouteFailureCache()
     var meshPings = BLEMeshPingTracker()
@@ -520,6 +524,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
+            radioCopyTags.removeAll()
             announceThrottle.reset()
             setPendingIdentityReload(reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey)
             return true
@@ -607,6 +612,7 @@ final class BLEMeshEngine: @unchecked Sendable {
             configureNoiseServiceCallbacks(for: newNoise)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
+            radioCopyTags.removeAll()
         }
         localIdentityState.setNickname(currentNickname)
         messageDeduplicator.reset()
@@ -662,6 +668,16 @@ final class BLEMeshEngine: @unchecked Sendable {
         if let messageID {
             selfBroadcastTracker.record(messageID: messageID, packet: signedPacket, sentAt: sendDate)
         }
+        // Keyed like a receiver keys the same packet, whatever ID the caller
+        // gave its local row.
+        radioCopyTags.record(
+            tagOf: signedPacket,
+            messageID: MeshMessageIdentity.stableID(
+                senderIDHex: signedPacket.senderID.hexEncodedString(),
+                timestampMs: signedPacket.timestamp,
+                content: content
+            )
+        )
         broadcastPacket(signedPacket)
         gossipSyncManager?.onPublicPacketSeen(signedPacket)
     }

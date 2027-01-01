@@ -24,8 +24,10 @@ protocol ChatTransportEventContext: ChatAccountConversationMigrationContext {
     // MARK: Inbound message handling
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
     func handlePrivateMessage(_ message: BitchatMessage)
+    /// `radioCopyTag` is the tag of the authenticated radio packet that
+    /// carried `message`, when the transport delivered one with it.
     @discardableResult
-    func handlePublicMessage(_ message: BitchatMessage) -> Bool
+    func handlePublicMessage(_ message: BitchatMessage, radioCopyTag: String?) -> Bool
     func checkForMentions(_ message: BitchatMessage)
     func sendHapticFeedback(for message: BitchatMessage)
     func parseMentions(from content: String) -> [String]
@@ -210,7 +212,8 @@ final class ChatTransportEventCoordinator {
         nickname: String,
         content: String,
         timestamp: Date,
-        messageID: String?
+        messageID: String?,
+        radioCopyTag: String?
     ) {
         guard let context else { return }
         handlePublicMessage(
@@ -219,6 +222,7 @@ final class ChatTransportEventCoordinator {
             content: content,
             timestamp: timestamp,
             messageID: messageID,
+            radioCopyTag: radioCopyTag,
             in: context
         )
     }
@@ -324,6 +328,7 @@ private extension ChatTransportEventCoordinator {
         content: String,
         timestamp: Date,
         messageID: String?,
+        radioCopyTag: String?,
         in context: any ChatTransportEventContext
     ) {
         let normalized = content.trimmed
@@ -341,7 +346,7 @@ private extension ChatTransportEventCoordinator {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        if context.handlePublicMessage(message) {
+        if context.handlePublicMessage(message, radioCopyTag: radioCopyTag) {
             context.checkForMentions(message)
             context.sendHapticFeedback(for: message)
         }
@@ -359,7 +364,7 @@ private extension ChatTransportEventCoordinator {
         if message.isPrivate {
             context.handlePrivateMessage(message)
             context.sendHapticFeedback(for: message)
-        } else if context.handlePublicMessage(message) {
+        } else if context.handlePublicMessage(message, radioCopyTag: nil) {
             context.checkForMentions(message)
             context.sendHapticFeedback(for: message)
         }

@@ -163,7 +163,14 @@ struct ChatCoordinatorWeakContextTests {
         #expect(publicConversation.actionHapticKind(for: sampleMessage) == nil)
 
         #expect(!transportEvent.didReceiveMessageSynchronously(sampleMessage))
-        transportEvent.didReceivePublicMessageSynchronously(from: peer, nickname: "alice", content: "hi", timestamp: Date(), messageID: "m1")
+        transportEvent.didReceivePublicMessageSynchronously(
+            from: peer,
+            nickname: "alice",
+            content: "hi",
+            timestamp: Date(),
+            messageID: "m1",
+            radioCopyTag: nil
+        )
         transportEvent.didReceiveNoisePayloadSynchronously(from: peer, type: .privateMessage, payload: Data(), timestamp: Date())
         transportEvent.didConnectToPeerSynchronously(peer)
         transportEvent.didDisconnectFromPeerSynchronously(peer)

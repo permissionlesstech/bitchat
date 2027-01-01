@@ -16,7 +16,14 @@ struct BLEPublicMessageHandlerTests {
         var signedNameQueries: [PeerID] = []
         var trackedPackets: [BitchatPacket] = []
         var selfBroadcastTakes: [BitchatPacket] = []
-        var deliveries: [(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)] = []
+        var deliveries: [(
+            peerID: PeerID,
+            nickname: String,
+            content: String,
+            timestamp: Date,
+            messageID: String?,
+            radioCopyTag: String?
+        )] = []
     }
 
     private let localPeerID = PeerID(str: "0102030405060708")
@@ -53,8 +60,8 @@ struct BLEPublicMessageHandlerTests {
                 recorder.selfBroadcastTakes.append(packet)
                 return recorder.selfBroadcastMessageID
             },
-            deliverPublicMessage: { peerID, nickname, content, timestamp, messageID in
-                recorder.deliveries.append((peerID, nickname, content, timestamp, messageID))
+            deliverPublicMessage: { peerID, nickname, content, timestamp, messageID, radioCopyTag in
+                recorder.deliveries.append((peerID, nickname, content, timestamp, messageID, radioCopyTag))
             }
         )
         return BLEPublicMessageHandler(environment: environment)
@@ -90,6 +97,34 @@ struct BLEPublicMessageHandlerTests {
             timestampMs: timestamp(now),
             content: "hello mesh"
         ))
+    }
+
+    @Test
+    func authenticatedBroadcastIsDeliveredWithTheRadioCopyTagOfItsPacket() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let recorder = Recorder()
+        let handler = makeHandler(recorder: recorder, now: now)
+        let signature = Data(repeating: 0xAB, count: 64)
+        let packet = makeMessagePacket(
+            sender: remotePeerID,
+            content: "hello mesh",
+            timestamp: timestamp(now),
+            signature: signature
+        )
+
+        // Nobody has shown that the claimed sender signed this packet, so
+        // nothing is delivered and no bridged copy can be paired with it.
+        handler.handle(packet, from: remotePeerID)
+        #expect(recorder.deliveries.isEmpty)
+
+        recorder.signedName = "SignedAlice"
+        handler.handle(packet, from: remotePeerID)
+
+        // The tag comes with the message. Whoever takes the delivery, however
+        // much later, does not have to ask for it.
+        #expect(recorder.deliveries.count == 1)
+        #expect(recorder.deliveries.first?.radioCopyTag == "5a619f7ce4b4f3ac3fd57046f0ff44a9")
+        #expect(recorder.deliveries.first?.radioCopyTag == MeshMessageIdentity.radioCopyTag(signature: signature))
     }
 
     @Test
@@ -268,7 +303,14 @@ struct BLEPublicMessageHandlerTests {
         recorder.selfBroadcastMessageID = "original-id"
         let handler = makeHandler(recorder: recorder, now: now)
         // RSR + TTL 0 marks a sync replay of our own broadcast, not a self echo.
-        var packet = makeMessagePacket(sender: localPeerID, content: "mine", timestamp: timestamp(now), ttl: 0)
+        let signature = Data(repeating: 0x5E, count: 64)
+        var packet = makeMessagePacket(
+            sender: localPeerID,
+            content: "mine",
+            timestamp: timestamp(now),
+            ttl: 0,
+            signature: signature
+        )
         packet.isRSR = true
 
         handler.handle(packet, from: localPeerID)
@@ -279,6 +321,9 @@ struct BLEPublicMessageHandlerTests {
         #expect(recorder.deliveries.first?.peerID == localPeerID)
         #expect(recorder.deliveries.first?.nickname == recorder.localNickname)
         #expect(recorder.deliveries.first?.messageID == "original-id")
+        // It is an authenticated radio packet like any other, so it brings
+        // its tag too.
+        #expect(recorder.deliveries.first?.radioCopyTag == MeshMessageIdentity.radioCopyTag(signature: signature))
     }
 
     @Test
@@ -350,7 +395,8 @@ struct BLEPublicMessageHandlerTests {
         payload: Data? = nil,
         timestamp: UInt64,
         ttl: UInt8 = TransportConfig.messageTTLDefault,
-        recipientID: Data? = nil
+        recipientID: Data? = nil,
+        signature: Data? = nil
     ) -> BitchatPacket {
         BitchatPacket(
             type: MessageType.message.rawValue,
@@ -358,7 +404,7 @@ struct BLEPublicMessageHandlerTests {
             recipientID: recipientID,
             timestamp: timestamp,
             payload: payload ?? Data((content ?? "").utf8),
-            signature: nil,
+            signature: signature,
             ttl: ttl
         )
     }

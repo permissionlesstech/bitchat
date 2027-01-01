@@ -16,31 +16,34 @@ extension NostrProtocol {
     /// Create a mesh-bridge public message (kind 20000) for a geohash-cell
     /// rendezvous. The distinct `r` tag keeps bridge traffic out of geohash
     /// channel subscriptions (which filter on `#g`); `m` is
-    /// `[stable ID, mesh sender ID, wire timestamp in ms]`. Element 1 is the
-    /// content-stable mesh message ID (`MeshMessageIdentity`) for v1.7.0
-    /// parsers, which key their dedup on `m[1]` unconditionally and need it
-    /// per-message-unique. Current parsers key bridge rows by the authenticated
-    /// event ID and recompute elements 2-3 only as a radio-copy hint; the mesh
-    /// coordinates are public and cannot authenticate the Nostr signer.
+    /// `[radio-copy tag]` (`MeshMessageIdentity.radioCopyTag`), which lets a
+    /// device that also heard the message over radio show it once.
+    ///
+    /// Nothing in the event names the mesh sender. The mesh peer ID is the
+    /// stable Noise fingerprint prefix: next to the cell it would tie this
+    /// device's per-cell identities to each other and to its radio identity
+    /// for anyone who reads the relay. A hash of it over fields the event
+    /// shows would do the same for anyone holding a list of peer IDs.
+    ///
+    /// Earlier releases and the Android app publish
+    /// `[stable ID, mesh sender ID, wire timestamp in ms]` and recompute the
+    /// radio copy's message ID from elements 2-3. They find no hint in this
+    /// event, so on the sender's own island they show the bridged copy as a
+    /// second row. v1.7.0 parsers key their row on `m[1]` unconditionally and
+    /// need it per-message-unique, which the tag is.
     static func createBridgeMeshEvent(
         content: String,
         cell: String,
         senderIdentity: NostrIdentity,
         nickname: String? = nil,
-        meshSenderID: String? = nil,
-        meshTimestampMs: UInt64? = nil
+        radioCopyTag: String? = nil
     ) throws -> NostrEvent {
         var tags = [["r", cell]]
         if let nickname = nickname?.trimmedOrNilIfEmpty {
             tags.append(["n", nickname])
         }
-        if let meshSenderID = meshSenderID?.trimmedOrNilIfEmpty, let meshTimestampMs {
-            let stableID = MeshMessageIdentity.stableID(
-                senderIDHex: meshSenderID,
-                timestampMs: meshTimestampMs,
-                content: content
-            )
-            tags.append(["m", stableID, meshSenderID, String(meshTimestampMs)])
+        if let radioCopyTag = radioCopyTag.flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
+            tags.append(["m", radioCopyTag])
         }
         let event = NostrEvent(
             pubkey: senderIdentity.publicKeyHex,

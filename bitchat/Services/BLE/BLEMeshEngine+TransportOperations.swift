@@ -402,6 +402,19 @@ extension BLEMeshEngine {
         sendAnnounce(forceSend: true)
     }
 
+    /// The radio-copy tag of a public message just handed to `sendMessage`.
+    /// That packet is signed on the message queue, so the tag is read behind
+    /// it and handed over on the main actor; nil when no packet was signed.
+    func radioCopyTag(
+        forSentPublicMessageID messageID: String,
+        completion: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        messageQueue.async { [radioCopyTags] in
+            let tag = radioCopyTags.tag(forMessageID: messageID)
+            Task { @MainActor in completion(tag) }
+        }
+    }
+
     func getPeerNicknames() -> [PeerID: String] {
         peerRegistry.displayNicknames(selfNickname: myNickname)
     }

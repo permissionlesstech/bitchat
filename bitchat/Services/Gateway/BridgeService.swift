@@ -49,9 +49,13 @@ import Observation
 ///    mesh message ID) — remote islands' traffic is the only thing worth
 ///    airtime.
 /// Receivers key bridge rows by the signed Nostr event ID. The event's `m` tag
-/// is only a radio-copy hint: its mesh sender/timestamp fields are public and
-/// cannot authenticate the event signer, so letting them own the timeline ID
-/// would allow a different signer to front-run the genuine event's dedup slot.
+/// is only a radio-copy hint: anyone can copy it into an event of their own,
+/// so it cannot authenticate the event signer, and letting it own the timeline
+/// ID would allow a different signer to front-run the genuine event's dedup
+/// slot. The hint is a tag derived from the radio packet's signature
+/// (`MeshMessageIdentity.radioCopyTag`), which names no device; events from
+/// earlier releases and from Android carry the mesh sender ID and wire
+/// timestamp instead, and those are still read.
 /// When the radio copy is already present the hint avoids duplicate rendering
 /// and downlink airtime. If the bridge copy wins the race, a later
 /// authenticated radio copy replaces every bridge row that claimed the same
@@ -105,8 +109,11 @@ final class BridgeService {
     /// A validated rendezvous message ready for the timeline.
     struct InboundBridgeMessage {
         let messageID: String
-        /// Unauthenticated mesh coordinates can only be used to notice that a
-        /// verified radio copy is already present; they never own bridge dedup.
+        /// The radio copy this event claims to duplicate: the key of a
+        /// radio-copy tag, or the mesh message ID that an older sender's
+        /// coordinates derive. Unauthenticated, so it can only be used to
+        /// notice that a verified radio copy is already present; it never
+        /// owns bridge dedup.
         let radioMessageIDHint: String?
         let senderNickname: String
         let participantNickname: String?
@@ -185,13 +192,20 @@ final class BridgeService {
     /// Removes a previously injected bridge row when an authenticated radio
     /// copy arrives later. The UI hook also discards a not-yet-flushed row.
     @ObservationIgnored var removeInjectedInbound: (@MainActor (String) -> Void)?
-    /// Exact liveness check for a bridge row in either the pending UI pipeline
-    /// or bounded conversation store. Alias pruning may discard proof only
-    /// after the corresponding row is already gone.
+    /// Exact liveness check for a mesh timeline row, by message ID, in either
+    /// the pending UI pipeline or bounded conversation store: a bridge row
+    /// this service injected, or the row of a radio message it was told
+    /// about. Alias pruning may discard proof only after the corresponding
+    /// row is already gone, and the radio-copy tag of a radio row is kept
+    /// until then.
     @ObservationIgnored var isInjectedInboundPresent: (@MainActor (String) -> Bool)?
     /// True when the mesh timeline already holds this message ID (the radio
     /// copy) — used to skip pointless downlink airtime.
     @ObservationIgnored var isMessageSeenLocally: (@MainActor (String) -> Bool)?
+    /// The radio-copy tag of a public mesh message this device has just sent,
+    /// by message ID. The transport signs the packet off the main actor, so
+    /// the tag (nil when no packet was signed) comes back in a callback.
+    @ObservationIgnored var sentRadioCopyTag: (@MainActor (String, @escaping @MainActor @Sendable (String?) -> Void) -> Void)?
     /// Derives the unlinkable per-cell rendezvous identity.
     @ObservationIgnored var deriveIdentity: (@MainActor (String) throws -> NostrIdentity)?
     /// Local nickname for the `n` tag.
@@ -217,6 +231,25 @@ final class BridgeService {
     /// Authenticated radio IDs observed this session. These close the
     /// bridge-first race even before the UI pipeline flushes its radio row.
     @ObservationIgnored private var observedRadioMessageIDs: BoundedIDSet
+    /// The radio-copy tags of those messages, as hints: the latest arrivals,
+    /// as many as the timeline has rows, whether or not the message became
+    /// a row.
+    @ObservationIgnored private var observedRadioCopyTags: BoundedIDSet
+    /// hint -> the message ID of the radio row its packet became. The
+    /// timeline lookup knows message IDs only, and the timeline does not let
+    /// rows go in the order they arrived, so the set above can forget the
+    /// tag of a row that is still shown. A row that is in the timeline, or
+    /// on its way there, keeps its tag here. In memory only: a tag is never
+    /// logged or stored.
+    @ObservationIgnored private var rowRadioCopyTags: [String: String] = [:]
+    /// The same hints, first heard first.
+    @ObservationIgnored private var rowRadioCopyTagOrder: [String] = []
+    @ObservationIgnored private var nextRowRadioCopyTagPruneThreshold: Int = BridgeService.rowRadioCopyTagPruneThreshold(keeping: 0)
+    /// How many radio-copy tags are held for rows: a count, so that the
+    /// bound can be checked without handing out a tag.
+    var rowRadioCopyTagCount: Int {
+        rowRadioCopyTags.count
+    }
     /// event ID -> untrusted radio hint. Event IDs own bridge
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
@@ -247,6 +280,12 @@ final class BridgeService {
     @ObservationIgnored private var presenceTimerArmed = false
     @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var lastPresenceAt = Date.distantPast
+    /// Raised each time the bridge goes off (switched off, Stealth Mode, a
+    /// panic reset) and each time it loses the cell of this device's own
+    /// location. An outgoing copy that still waits for its radio-copy tag
+    /// then stays unsent, also when the bridge or the location is back by the
+    /// time the tag arrives.
+    @ObservationIgnored private var outgoingGeneration: UInt64 = 0
 
     /// pubkey -> (lastSeen, last known nickname).
     @ObservationIgnored private var participants: [String: (lastSeen: Date, nickname: String?)] = [:]
@@ -294,6 +333,7 @@ final class BridgeService {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        self.observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
         self.privacyModeCancellable = Self.subscribePrivacyModeChanges(
             center: notificationCenter,
             service: self
@@ -343,6 +383,7 @@ final class BridgeService {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
         if !enabled {
+            outgoingGeneration &+= 1
             presenceTimerTask?.cancel()
             presenceTimerTask = nil
             presenceTimerArmed = false
@@ -367,6 +408,7 @@ final class BridgeService {
             closeSubscription?()
         }
         isEnabled = false
+        outgoingGeneration &+= 1
         nearbyOnly = false
         defaults.removeObject(forKey: Self.enabledKey)
         activeCell = nil
@@ -388,6 +430,10 @@ final class BridgeService {
         injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
+        rowRadioCopyTags.removeAll(keepingCapacity: false)
+        rowRadioCopyTagOrder.removeAll(keepingCapacity: false)
+        nextRowRadioCopyTagPruneThreshold = Self.rowRadioCopyTagPruneThreshold(keeping: 0)
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
@@ -402,6 +448,11 @@ final class BridgeService {
         let resolved = isEnabled ? resolveCell() : nil
         let cell = resolved?.cell
         let fromOwnLocation = resolved?.fromOwnLocation ?? false
+        // Location access ended, or the last fix is gone: a copy that still
+        // waits for its tag stays unsent, also when the location comes back.
+        if activeCellFromOwnLocation, !fromOwnLocation {
+            outgoingGeneration &+= 1
+        }
         // No cell yet: ask for a fix — the availableChannels change re-enters
         // here once it lands.
         if isEnabled, cell == nil {
@@ -515,20 +566,56 @@ final class BridgeService {
     /// message. Call after the radio send; no-op when the bridge is off,
     /// no cell is known, or the message was flagged nearby-only upstream.
     /// `senderPeerID`/`timestamp` are the origin coordinates of the radio
-    /// send — they (with the content) derive the cross-device-stable mesh
-    /// message ID that receivers dedup on.
+    /// send. They (with the content) derive the mesh message ID, which is
+    /// used here only to ask the transport for the radio packet's tag: the
+    /// copy carries that tag, and neither the coordinates nor the ID.
     func bridgeOutgoing(content: String, senderPeerID: PeerID, timestamp: Date) {
         guard isEnabled, !nearbyOnly, let cell = activeCell ?? resolveCell()?.cell else { return }
         guard content.utf8.count <= Limits.maxContentBytes else { return }
-        let timestampMs = MeshMessageIdentity.millisecondTimestamp(timestamp)
+        // Where the cell came from when the user sent the message. A nearby
+        // bridge can advertise the same cell, so that can change while the
+        // cell stays the same.
+        let cellFromOwnLocation = isCurrentCellFromOwnLocation
+        guard let sentRadioCopyTag else {
+            publishOutgoing(content: content, cell: cell, cellFromOwnLocation: cellFromOwnLocation, radioCopyTag: nil)
+            return
+        }
+        let radioMessageID = MeshMessageIdentity.stableID(
+            senderIDHex: senderPeerID.toShort().id,
+            timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
+            content: content
+        )
+        // The tag comes on a later main-actor turn. A copy from before the
+        // bridge went off is not published once it is on again, and is not
+        // signed with the identity of after a panic reset.
+        let generation = outgoingGeneration
+        sentRadioCopyTag(radioMessageID) { [weak self] tag in
+            guard let self, self.outgoingGeneration == generation else { return }
+            self.publishOutgoing(content: content, cell: cell, cellFromOwnLocation: cellFromOwnLocation, radioCopyTag: tag)
+        }
+    }
+
+    /// Second half of `bridgeOutgoing`, once the radio packet's tag is known.
+    /// The bridge can have been switched off, or have lost or changed its
+    /// cell, while the transport signed the packet; the copy then stays
+    /// unsent. So does a copy for the cell of this device's own location once
+    /// that location is no longer available, as after location access is
+    /// revoked, even when a nearby bridge advertises the same cell.
+    private func publishOutgoing(
+        content: String,
+        cell: String,
+        cellFromOwnLocation: Bool,
+        radioCopyTag tag: String?
+    ) {
+        guard isEnabled, (activeCell ?? resolveCell()?.cell) == cell else { return }
+        guard !cellFromOwnLocation || resolveCell()?.fromOwnLocation == true else { return }
         guard let identity = try? deriveIdentity?(cell),
               let event = try? NostrProtocol.createBridgeMeshEvent(
                 content: content,
                 cell: cell,
                 senderIdentity: identity,
                 nickname: myNickname?(),
-                meshSenderID: senderPeerID.id,
-                meshTimestampMs: timestampMs
+                radioCopyTag: tag
               ) else {
             SecureLogger.error("🌉 Bridge: failed to compose rendezvous event", category: .courier)
             return
@@ -536,7 +623,7 @@ final class BridgeService {
         relayEngine.publishedEventIDs.insert(event.id)
         injectedMessageIDs.insert(event.id) // our own timeline already has it
         if relaysConnected?() ?? false {
-            publishToRelays?(event, cell, isCurrentCellFromOwnLocation)
+            publishToRelays?(event, cell, cellFromOwnLocation)
         } else if let carrier = NostrCarrierPacket(direction: .toBridge, geohash: cell, event: event),
                   let payload = carrier.encode(),
                   let gateway = availableBridgePeers?().first {
@@ -670,11 +757,35 @@ final class BridgeService {
     /// the radio row wins and any earlier bridge aliases are removed, which
     /// gives both arrival orders one timeline row without restoring the
     /// origin-spoof vulnerability.
-    func handleAuthenticatedRadioMessage(messageID: String) {
+    ///
+    /// `radioCopyTag` is the tag of that packet, as the transport delivered
+    /// it with the message; nil when the message came without one. It is
+    /// taken here and not asked for afterwards: the transport authenticates
+    /// packets faster than the main actor takes them, and holds no tag for a
+    /// message it has already handed over.
+    func handleAuthenticatedRadioMessage(messageID: String, radioCopyTag: String?) {
         guard !messageID.isEmpty else { return }
         observedRadioMessageIDs.insert(messageID)
+        removeBridgedCopies(claiming: messageID)
+        // A current sender's bridged copy names the radio packet by its tag,
+        // not by the coordinates that derive `messageID`.
+        if let tag = radioCopyTag.flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
+            let hint = Self.radioCopyHint(forTag: tag)
+            observedRadioCopyTags.insert(hint)
+            recordRowRadioCopyTag(hint: hint, radioMessageID: messageID)
+            removeBridgedCopies(claiming: hint)
+        }
+    }
 
-        guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: messageID),
+    /// The hint under which a radio-copy tag is tracked. No mesh message ID
+    /// contains a colon, so a tag can only ever match a tag: an event cannot
+    /// claim a radio copy by quoting an ID derived from public coordinates.
+    private static func radioCopyHint(forTag tag: String) -> String {
+        "tag:" + tag
+    }
+
+    private func removeBridgedCopies(claiming hint: String) {
+        guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: hint),
               !eventIDs.isEmpty else { return }
         for eventID in eventIDs {
             removeInjectedInbound?(eventID)
@@ -688,7 +799,7 @@ final class BridgeService {
         // authenticated radio packet proved this island already has a copy.
         relayEngine.removePendingDownlinks { item in
             guard case .message(let message)? = classify(item.event, cell: item.scope) else { return false }
-            return message.radioMessageIDHint == messageID
+            return message.radioMessageIDHint == hint
         }
     }
 
@@ -881,8 +992,59 @@ final class BridgeService {
         return true
     }
 
-    private func radioCopyAlreadyPresent(_ messageID: String) -> Bool {
-        observedRadioMessageIDs.contains(messageID) || (isMessageSeenLocally?(messageID) ?? false)
+    private func radioCopyAlreadyPresent(_ hint: String) -> Bool {
+        observedRadioMessageIDs.contains(hint)
+            || observedRadioCopyTags.contains(hint)
+            || rowRadioCopyTags[hint] != nil
+            || (isMessageSeenLocally?(hint) ?? false)
+    }
+
+    private func recordRowRadioCopyTag(hint: String, radioMessageID: String) {
+        guard rowRadioCopyTags[hint] == nil else { return }
+        // Prune before the new tag goes in: the row of every tag already
+        // here has been decided, and the caller enqueues this one's next.
+        if rowRadioCopyTagOrder.count >= nextRowRadioCopyTagPruneThreshold {
+            pruneRowRadioCopyTags()
+        }
+        rowRadioCopyTags[hint] = radioMessageID
+        rowRadioCopyTagOrder.append(hint)
+    }
+
+    private func pruneRowRadioCopyTags() {
+        // Arrival order and message timestamps are independent, and the
+        // conversation cap trims by timestamp: a sync replay delivers older
+        // messages after newer ones, and a message the app hides never
+        // becomes a row. A cache that evicts the oldest arrival therefore
+        // forgets the tag of a row that is still visible, and the bridged
+        // copy of that row is then shown again and sent back to the mesh.
+        // So this keeps the tag of every row that is present and releases
+        // the others, which `observedRadioCopyTags` remembers as before. A
+        // row keeps one tag, the first heard: a sender can sign the same
+        // message any number of times, and every packet has its own tag.
+        // The scan is amortized by a high-water threshold that grows with
+        // what is kept, so a burst stays O(1) amortized per message.
+        var retained: [String] = []
+        retained.reserveCapacity(rowRadioCopyTagOrder.count)
+        var rowsWithTag = Set<String>()
+        for hint in rowRadioCopyTagOrder {
+            if let radioMessageID = rowRadioCopyTags[hint],
+               !rowsWithTag.contains(radioMessageID),
+               isInjectedInboundPresent?(radioMessageID) ?? false {
+                rowsWithTag.insert(radioMessageID)
+                retained.append(hint)
+            } else {
+                rowRadioCopyTags.removeValue(forKey: hint)
+            }
+        }
+        rowRadioCopyTagOrder = retained
+        nextRowRadioCopyTagPruneThreshold = Self.rowRadioCopyTagPruneThreshold(keeping: retained.count)
+    }
+
+    /// The count of row tags at which the next pruning pass runs: a quarter
+    /// above what the last pass kept, and no less than a quarter of a
+    /// timeline above it.
+    private nonisolated static func rowRadioCopyTagPruneThreshold(keeping kept: Int) -> Int {
+        kept + max(1, TransportConfig.meshTimelineCap / 4, kept / 4)
     }
 
     private func recordRadioAlias(
@@ -1010,12 +1172,15 @@ final class BridgeService {
             let content = event.content
             guard !content.trimmed.isEmpty, content.utf8.count <= Limits.maxContentBytes else { return nil }
             let nickname = event.tags.first(where: { $0.count >= 2 && $0[0] == "n" })?[1]
-            // The `m` tag is `[stable ID, sender ID, wire timestamp ms]` for
-            // radio/bridge duplicate detection. Those coordinates are public
-            // and not cryptographically bound to this Nostr signer, so they
-            // are never allowed to own bridge dedup. A copied tag can at most
-            // make the attacker's own event look like a radio duplicate; it
-            // cannot reserve the genuine signed event's timeline ID.
+            // The `m` tag is for radio/bridge duplicate detection. From a
+            // current sender it is `[radio-copy tag]`. Earlier releases and
+            // Android send `[stable ID, sender ID, wire timestamp ms]`, from
+            // which the radio copy's message ID is recomputed. Either
+            // form is public and not cryptographically bound to this Nostr
+            // signer, so it is never allowed to own bridge dedup. A copied
+            // tag can at most make the attacker's own event look like a radio
+            // duplicate; it cannot reserve the genuine signed event's
+            // timeline ID.
             let m = event.tags.first(where: { $0.count >= 2 && $0[0] == "m" })
             let radioMessageIDHint: String?
             if let m, m.count >= 4, m[2].count == 16, m[2].allSatisfy(\.isHexDigit),
@@ -1025,6 +1190,8 @@ final class BridgeService {
                     timestampMs: timestampMs,
                     content: content
                 )
+            } else if let m, let tag = MeshMessageIdentity.normalizedRadioCopyTag(m[1]) {
+                radioMessageIDHint = Self.radioCopyHint(forTag: tag)
             } else {
                 radioMessageIDHint = nil
             }

@@ -407,6 +407,13 @@ extension BLEService {
         engine.setLocalBridgeGeohash(cell)
     }
 
+    func radioCopyTag(
+        forSentPublicMessageID messageID: String,
+        completion: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        engine.radioCopyTag(forSentPublicMessageID: messageID, completion: completion)
+    }
+
     func advertisedBridgeGeohash() -> String? {
         engine.advertisedBridgeGeohash()
     }

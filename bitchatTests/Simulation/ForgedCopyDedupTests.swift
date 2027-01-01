@@ -230,7 +230,7 @@ private final class PublicMessageCapture: TransportEventDelegate, @unchecked Sen
     private var contents: [String] = []
 
     func didReceiveTransportEvent(_ event: TransportEvent) {
-        guard case let .publicMessageReceived(_, _, content, _, _) = event else { return }
+        guard case let .publicMessageReceived(_, _, content, _, _, _) = event else { return }
         lock.withLock { contents.append(content) }
     }
 

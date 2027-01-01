@@ -138,7 +138,8 @@ struct ChatViewModelRefactoringTests {
             nickname: "charlie",
             content: "Public Hi",
             timestamp: Date(),
-            messageID: "msg_2"
+            messageID: "msg_2",
+            radioCopyTag: nil
         ))
 
         // Wait for async processing with proper timeout
