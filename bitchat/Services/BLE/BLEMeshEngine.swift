@@ -215,6 +215,7 @@ final class BLEMeshEngine: @unchecked Sendable {
     /// by a transient Keychain error so unlock/activation observers can
     /// short-circuit on the main thread without blocking on `messageQueue`.
     private let pendingIdentityReloadState = Mutex(false)
+    private var pendingGossipReset = false
 
     private var hasPendingIdentityReload: Bool {
         pendingIdentityReloadState.withLock { $0 }
@@ -305,6 +306,14 @@ final class BLEMeshEngine: @unchecked Sendable {
     }
     let requestSyncManager = RequestSyncManager()
     let meshBackgroundEnabled: Bool
+    private let gossipArchive: GossipMessageArchive?
+    private let userDefaults: UserDefaults
+    private let notificationCenter: NotificationCenter
+    private var privacyModeObserver: NSObjectProtocol?
+    private let lastShouldPersistHistory: Mutex<Bool>
+    private let gossipArchiveAccessUnknown = Mutex<Bool>(false)
+    // Serializes stopped-engine archive wipes and manager installation (stoppedArchiveLock -> serviceRefsLock).
+    private let stoppedArchiveLock = NSLock()
 
     // MARK: - Peer Publish Coalescing
 
@@ -368,7 +377,10 @@ final class BLEMeshEngine: @unchecked Sendable {
         startSuspendedForPanicRecovery: Bool,
         noiseHandshakeTimeout: TimeInterval,
         noiseResponderHandshakeTimeout: TimeInterval,
-        engineScheduler: BLEEngineScheduling
+        engineScheduler: BLEEngineScheduling,
+        gossipArchive: GossipMessageArchive? = nil,
+        userDefaults: UserDefaults = TestEnvironment.appUserDefaults,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.linkLayer = linkLayer
         self.recentTrafficTracker = recentTrafficTracker
@@ -378,6 +390,10 @@ final class BLEMeshEngine: @unchecked Sendable {
         self.idBridge = idBridge
         self.identityManager = identityManager
         self.meshBackgroundEnabled = meshBackgroundEnabled
+        self.gossipArchive = gossipArchive ?? (meshBackgroundEnabled ? GossipMessageArchive() : nil)
+        self.userDefaults = userDefaults
+        self.notificationCenter = notificationCenter
+        self.lastShouldPersistHistory = Mutex(PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults))
         self.incomingFileStore = incomingFileStore
         self._isPanicSuspended = startSuspendedForPanicRecovery
         self.noiseHandshakeTimeout = noiseHandshakeTimeout
@@ -393,6 +409,21 @@ final class BLEMeshEngine: @unchecked Sendable {
 
         messageQueue.setSpecific(key: messageQueueKey, value: ())
         engineScheduler.activate(engineQueue: messageQueue)
+        if self.gossipArchive != nil {
+            privacyModeObserver = notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.handlePrivacyModeChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
     }
 
     // MARK: - Panic Lifecycle Gate
@@ -426,26 +457,182 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     // MARK: - Gossip Sync Lifecycle
 
+    private func evaluateArchiveAccess() -> GossipSyncManager.ArchiveAccess {
+        guard gossipArchive != nil else { return .unknown }
+        let shouldPersist = lastShouldPersistHistory.withLock { state -> Bool in
+            let current = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            if !current {
+                state = false
+            }
+            return current
+        }
+        guard shouldPersist else { return .disabled }
+        #if os(iOS)
+        switch keychain.getIdentityKeyWithResult(forKey: "noiseStaticKey") {
+        case .success, .itemNotFound:
+            break
+        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+            return .unknown
+        }
+        #endif
+        let current = lastShouldPersistHistory.withLock { state -> Bool in
+            let value = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            state = value
+            return value
+        }
+        return current ? .enabled : .disabled
+    }
+
+    /// Clearing the mesh timeline erases the archive behind it, so the cleared
+    /// history is gone from disk rather than merely hidden from the timeline.
+    func purgeAllArchivedPublicMessages() {
+        let activeManager = stoppedArchiveLock.withLock { () -> GossipSyncManager? in
+            if let manager = gossipSyncManager { return manager }
+            wipeStoppedArchiveLocked()
+            return nil
+        }
+        activeManager?.removeAllPublicMessages()
+    }
+
+    private func wipeStoppedArchiveLocked() {
+        let deleted = gossipArchive?.wipe() ?? true
+        if deleted {
+            userDefaults.removeObject(forKey: GossipSyncManager.pendingArchiveDeletionKey)
+        } else {
+            userDefaults.set(true, forKey: GossipSyncManager.pendingArchiveDeletionKey)
+        }
+    }
+
+    private var needsGossipArchiveRefresh: Bool {
+        gossipArchiveAccessUnknown.withLock({ $0 })
+            || userDefaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey)
+    }
+
+    private func handlePrivacyModeChanged() {
+        guard gossipArchive != nil, !isPanicSuspended else { return }
+        let (shouldPersist, previousShouldPersist) = lastShouldPersistHistory.withLock { state -> (Bool, Bool) in
+            let current = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            let previous = state
+            state = current
+            return (current, previous)
+        }
+        guard previousShouldPersist != shouldPersist || needsGossipArchiveRefresh else { return }
+        if !shouldPersist {
+            let needsStoppedWipe = stoppedArchiveLock.withLock { () -> Bool in
+                guard !isPanicSuspended else { return false }
+                // Persist deletion intent before branching so a concurrent restart
+                // or crash before mesh.sync drains never restores stale disk data.
+                userDefaults.set(true, forKey: GossipSyncManager.pendingArchiveDeletionKey)
+                gossipArchiveAccessUnknown.withLock { $0 = false }
+                if let manager = gossipSyncManager {
+                    manager.disableArchive()
+                    return false
+                }
+                return true
+            }
+            if needsStoppedWipe {
+                refreshGossipArchiveAsync()
+            }
+            return
+        }
+        refreshGossipArchiveAsync()
+    }
+
+    private func refreshGossipArchiveAsync() {
+        guard gossipArchive != nil, !isPanicSuspended else { return }
+        if let manager = gossipSyncManager {
+            manager.refreshArchiveAccess { [weak self] in
+                guard let self, !self.isPanicSuspended else { return nil }
+                let resolved = self.evaluateArchiveAccess()
+                self.gossipArchiveAccessUnknown.withLock { $0 = (resolved == .unknown) }
+                return resolved
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.stoppedArchiveLock.withLock {
+                guard !self.isPanicSuspended, self.gossipSyncManager == nil else { return }
+                if !PrivacyModeSettings.shouldPersistPrivateHistory(in: self.userDefaults)
+                    || self.userDefaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey) {
+                    self.wipeStoppedArchiveLocked()
+                }
+            }
+        }
+    }
+
+    private func stopAndWipeGossipArchive() {
+        // Take and clear _gossipSyncManager under stoppedArchiveLock -> serviceRefsLock
+        // so a concurrent restartGossipManager() cannot install a live manager past panic.
+        let manager = stoppedArchiveLock.withLock { () -> GossipSyncManager? in
+            gossipArchiveAccessUnknown.withLock { $0 = false }
+            let current = serviceRefsLock.withLock { () -> GossipSyncManager? in
+                let previous = _gossipSyncManager
+                _gossipSyncManager = nil
+                return previous
+            }
+            if current == nil {
+                wipeStoppedArchiveLocked()
+            }
+            return current
+        }
+        manager?.stopAndWipeSynchronously()
+    }
+
     func restartGossipManager() {
         guard !isPanicSuspended else { return }
         gossipSyncManager?.stop()
 
-        let config = GossipSyncManager.Config()
-        let archive = meshBackgroundEnabled ? GossipMessageArchive() : nil
-        let manager = GossipSyncManager(
-            myPeerID: myPeerID,
-            config: config,
-            requestSyncManager: requestSyncManager,
-            archive: archive
-        )
-        manager.delegate = self
-        if meshBackgroundEnabled {
-            manager.boardPacketsProvider = { [weak self] in
-                self?.boardStore.syncCandidates() ?? []
+        let initialShouldPersist = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+        let initialAccess = evaluateArchiveAccess()
+        let installed = stoppedArchiveLock.withLock { () -> GossipSyncManager? in
+            guard !isPanicSuspended else { return nil }
+            let manager = GossipSyncManager(
+                myPeerID: myPeerID,
+                config: GossipSyncManager.Config(),
+                requestSyncManager: requestSyncManager,
+                archive: gossipArchive,
+                initialArchiveAccess: initialAccess,
+                archiveDefaults: gossipArchive != nil ? userDefaults : nil,
+                isSenderBlocked: { [weak self] senderID in
+                    guard let self else { return false }
+                    let peerID = PeerID(hexData: senderID)
+                    if self.identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
+                        .contains(where: { self.identityManager.isBlocked(fingerprint: $0.fingerprint) }) {
+                        return true
+                    }
+                    return peerID.isShort && self.identityManager.getBlockedSocialIdentities()
+                        .contains { $0.fingerprint.prefix(16).caseInsensitiveCompare(peerID.bare) == .orderedSame }
+                }
+            )
+            manager.delegate = self
+            if meshBackgroundEnabled {
+                manager.boardPacketsProvider = { [weak self] in
+                    self?.boardStore.syncCandidates() ?? []
+                }
+                manager.start()
             }
-            manager.start()
+            gossipArchiveAccessUnknown.withLock { $0 = (initialAccess == .unknown) }
+            gossipSyncManager = manager
+            return manager
         }
-        gossipSyncManager = manager
+        guard let manager = installed, !isPanicSuspended else { return }
+        let currentShouldPersist = lastShouldPersistHistory.withLock { state -> Bool in
+            let current = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            state = current
+            return current
+        }
+        guard currentShouldPersist != initialShouldPersist else { return }
+        if currentShouldPersist {
+            refreshGossipArchiveAsync()
+        } else {
+            stoppedArchiveLock.withLock {
+                guard !isPanicSuspended, gossipSyncManager === manager else { return }
+                userDefaults.set(true, forKey: GossipSyncManager.pendingArchiveDeletionKey)
+                gossipArchiveAccessUnknown.withLock { $0 = false }
+                manager.disableArchive()
+            }
+        }
     }
 
     #if os(iOS)
@@ -460,11 +647,11 @@ final class BLEMeshEngine: @unchecked Sendable {
         setPanicSuspended(true)
         linkLayer.endBackgroundWakeWindow()
         noisePacketHandler.resetForPanic()
-        gossipSyncManager?.stopAndWipeSynchronously()
-        gossipSyncManager = nil
+        stopAndWipeGossipArchive()
         stopServicesImmediatelyForPanic()
         onEngine {
             setPendingIdentityReload(false)
+            pendingGossipReset = false
             noisePacketHandler.resetForPanic()
         }
         clearEmergencySessionState()
@@ -486,11 +673,22 @@ final class BLEMeshEngine: @unchecked Sendable {
         onEngine { noiseService.usesEphemeralSigningKey }
     }
 
-    func reloadIdentityFromKeychain(onlyIfPending: Bool = false) {
+    private func resetGossipForIdentityChangeLocked(peerID: PeerID) {
+        if gossipArchive != nil {
+            userDefaults.set(true, forKey: GossipSyncManager.pendingArchiveDeletionKey)
+        }
+        gossipSyncManager?.resetForIdentityChange(newPeerID: peerID)
+    }
+
+    func reloadIdentityFromKeychain(onlyIfPending: Bool = false, resetGossip: Bool = false) {
         let didReload: Bool = onEngine {
             guard !isPanicSuspended else { return false }
             if onlyIfPending {
                 guard hasPendingIdentityReload else { return false }
+            }
+            let shouldResetGossip = resetGossip || pendingGossipReset
+            if shouldResetGossip {
+                pendingGossipReset = true
             }
             for account in ["noiseStaticKey", "ed25519SigningKey"] {
                 switch keychain.getIdentityKeyWithResult(forKey: account) {
@@ -499,6 +697,9 @@ final class BLEMeshEngine: @unchecked Sendable {
                 case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
                     setPendingIdentityReload(true)
                     SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
+                    if shouldResetGossip {
+                        resetGossipForIdentityChangeLocked(peerID: myPeerID)
+                    }
                     return false
                 }
             }
@@ -521,11 +722,30 @@ final class BLEMeshEngine: @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
-            setPendingIdentityReload(reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey)
+            let fellBackToEphemeral = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
+            setPendingIdentityReload(fellBackToEphemeral)
+
+            if shouldResetGossip {
+                if !fellBackToEphemeral {
+                    pendingGossipReset = false
+                }
+                resetGossipForIdentityChangeLocked(peerID: myPeerID)
+            } else {
+                // Enqueued before sendAnnounce so the new announce and prekey use the updated sender ID.
+                gossipSyncManager?.updateLocalIdentity(myPeerID)
+            }
             return true
         }
+        if !isPanicSuspended, gossipArchive != nil {
+            if gossipSyncManager == nil, userDefaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey) {
+                stoppedArchiveLock.withLock {
+                    if gossipSyncManager == nil { wipeStoppedArchiveLocked() }
+                }
+            } else if needsGossipArchiveRefresh {
+                refreshGossipArchiveAsync()
+            }
+        }
         guard didReload, !isPanicSuspended else { return }
-        restartGossipManager()
         requestPeerDataPublish()
         sendAnnounce(forceSend: true)
         if Thread.isMainThread {
@@ -542,9 +762,14 @@ final class BLEMeshEngine: @unchecked Sendable {
     func retryPendingIdentityReloadIfNeeded() {
         // Called from main-thread unlock/foreground notifications: never block
         // on `messageQueue` (fast-return when idle; run actual retries async).
-        guard hasPendingIdentityReload, !isPanicSuspended else { return }
-        messageQueue.async { [weak self] in
-            self?.reloadIdentityFromKeychain(onlyIfPending: true)
+        guard !isPanicSuspended else { return }
+        if hasPendingIdentityReload {
+            messageQueue.async { [weak self] in
+                self?.reloadIdentityFromKeychain(onlyIfPending: true)
+            }
+        }
+        if gossipArchive != nil, needsGossipArchiveRefresh {
+            refreshGossipArchiveAsync()
         }
     }
 
@@ -552,8 +777,7 @@ final class BLEMeshEngine: @unchecked Sendable {
         currentNickname: String,
         restartServices: Bool = true
     ) {
-        gossipSyncManager?.stopAndWipeSynchronously()
-        gossipSyncManager = nil
+        stopAndWipeGossipArchive()
         let panicReset = onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
@@ -595,6 +819,7 @@ final class BLEMeshEngine: @unchecked Sendable {
 
         onEngine {
             setPendingIdentityReload(false)
+            pendingGossipReset = false
             noiseService.clearEphemeralStateForPanic()
             noiseService.clearPersistentIdentity()
 

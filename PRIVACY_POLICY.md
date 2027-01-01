@@ -46,7 +46,7 @@ bitchat is designed for private, account-free communication. This policy describ
    - A panic wipe deletes all outbox and courier stores.
 
 6. **Recent public mesh messages and notices**
-   - Signed public mesh messages may be kept in a protected local gossip archive for up to 6 hours so they can cross mesh partitions and survive a relaunch.
+   - Signed public mesh messages may be kept in a protected local gossip archive for up to 6 hours so they can cross mesh partitions and survive a relaunch. In Stealth Mode, or when local history is turned off, they stay in RAM only and any saved archive file is deleted (retrying automatically if deletion fails, including across relaunches; if the app starts before first unlock when the saved setting cannot be read, they stay in RAM only and keeping or deleting any saved file waits until unlock).
    - Public bulletin-board posts and deletion tombstones persist until the post's author-selected expiry, at most seven days. Both stores are bounded and panic-wipeable.
    - These items are public to the mesh or board where they are posted; they are not confidential messages.
 
@@ -194,7 +194,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
 - **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first (for queued group relay deliveries, RAM-only in Stealth Mode or when local history is off, with any saved file removed and its keychain key scrubbed—or retried once the keychain becomes available; for a conversation set to RAM-only, held in memory only and gone when the app closes).
 - **Opaque courier envelopes:** until handed off, evicted by bounded policy, or 24 hours, whichever comes first.
-- **Recent public mesh gossip:** up to 6 hours.
+- **Recent public mesh gossip:** up to 6 hours (RAM-only in Stealth Mode or when local history is turned off, with any saved archive deleted once the saved setting can be read after unlock, retrying if deletion fails).
 - **Public board posts and tombstones:** until expiry, at most seven days.
 - **Media:** seven days, or sooner by quota eviction, panic wipe, or app removal.
 - **Groups, favorites, preferences, identity keys, linked-device records, Cashu wallet proofs, and bookmarks:** until removed by the feature, panic wipe, or app removal (for private group state and group keys, also removed from disk and scrubbed from the keychain—retrying once the keychain becomes available if locked—when switching to Stealth Mode or turning local history off).

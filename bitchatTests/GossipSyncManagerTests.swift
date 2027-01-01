@@ -1611,6 +1611,160 @@ struct GossipSyncManagerTests {
         #expect(!sent.contains { $0.senderID == requesterBytes })
     }
 
+    @Test func offThenOnPreservesGroupPacketsAndSkipsPersistingRamOnlyPackets() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gossip-privacy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("public-messages.json")
+        let (publicPacket, groupPacket) = try makeArchiveTestPackets(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+        let ramOnly = BitchatPacket(type: MessageType.message.rawValue, senderID: publicPacket.senderID, recipientID: nil, timestamp: publicPacket.timestamp + 2, payload: Data("ram".utf8), signature: nil, ttl: 1)
+        let fresh = BitchatPacket(type: MessageType.message.rawValue, senderID: publicPacket.senderID, recipientID: nil, timestamp: publicPacket.timestamp + 3, payload: Data("fresh".utf8), signature: nil, ttl: 1)
+
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: silentSyncConfig(), requestSyncManager: RequestSyncManager(), archive: GossipMessageArchive(fileURL: fileURL))
+        manager.onPublicPacketSeen(publicPacket)
+        manager.onPublicPacketSeen(groupPacket)
+        manager._performMaintenanceSynchronously()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Rapid off -> on wipes disk, preserves group packets, and keeps RAM-only packets off disk.
+        manager.disableArchive()
+        manager.onPublicPacketSeen(ramOnly)
+        manager.refreshArchiveAccess { .enabled }
+        manager._drainSyncQueue()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(servesGroupPacket(manager, groupPacket, requester: "DDDDDDDDDDDDDDDD"))
+
+        // Re-hearing the RAM-only packet must not dirty or recreate the archive.
+        manager.onPublicPacketSeen(ramOnly)
+        manager._performMaintenanceSynchronously()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Fresh traffic heard after re-enabling persists normally.
+        manager.onPublicPacketSeen(fresh)
+        manager._performMaintenanceSynchronously()
+        let saved = GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0) }
+        #expect(saved.map(\.payload) == [fresh.payload])
+    }
+
+    @Test func maintenanceAndPersistNowRetryFailedPendingDeletion() throws {
+        let suiteName = "gossip-retry-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let fileURL = dir.appendingPathComponent("public-messages.json")
+        let (publicPacket, _) = try makeArchiveTestPackets(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: silentSyncConfig(), requestSyncManager: RequestSyncManager(), archive: GossipMessageArchive(fileURL: fileURL), archiveDefaults: defaults)
+        manager.onPublicPacketSeen(publicPacket)
+        manager._performMaintenanceSynchronously()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Fail wipe on removeAllPublicMessages so pendingArchiveDeletion latches true.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        manager.removeAllPublicMessages()
+        manager._drainSyncQueue()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(defaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey))
+
+        // Periodic maintenance retries and clears the latch once writable again.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        manager._performMaintenanceSynchronously()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(defaults.object(forKey: GossipSyncManager.pendingArchiveDeletionKey) == nil)
+
+        // Inaccessible directory (0o000) must report wipe failure rather than treating failed fileExists as absent.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: dir.path)
+        let inaccessibleWiped = GossipMessageArchive(fileURL: fileURL).wipe()
+        manager.removeAllPublicMessages()
+        manager._drainSyncQueue()
+        let stayedPending = defaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        #expect(!inaccessibleWiped)
+        #expect(stayedPending)
+        manager._performMaintenanceSynchronously()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(defaults.object(forKey: GossipSyncManager.pendingArchiveDeletionKey) == nil)
+
+        // Fail again and confirm persistNow() also clears the latch and resumes archiving.
+        manager.onPublicPacketSeen(publicPacket)
+        manager._performMaintenanceSynchronously()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        manager.removeAllPublicMessages()
+        manager._drainSyncQueue()
+        #expect(defaults.bool(forKey: GossipSyncManager.pendingArchiveDeletionKey))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        manager.persistNow()
+        manager._drainSyncQueue()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(defaults.object(forKey: GossipSyncManager.pendingArchiveDeletionKey) == nil)
+    }
+
+    @Test func lockedAccessDefersRestoreFiltersBlockedAndRespectsLiveDeletionKey() throws {
+        let suiteName = "gossip-bfu-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let fileURL = dir.appendingPathComponent("public-messages.json")
+        let (keptPacket, _) = try makeArchiveTestPackets(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+        let blockedSender = PeerID(str: "99aabbccddeeff00")
+        let leftSender = PeerID(str: "2233445566778899")
+        let relaunchBlocked = PeerID(str: "aa11bb22cc33dd44")
+        let blockedPacket = BitchatPacket(type: MessageType.message.rawValue, senderID: try #require(Data(hexString: blockedSender.id)), recipientID: nil, timestamp: keptPacket.timestamp + 1, payload: Data("blocked".utf8), signature: nil, ttl: 1)
+        let leftPacket = BitchatPacket(type: MessageType.message.rawValue, senderID: try #require(Data(hexString: leftSender.id)), recipientID: nil, timestamp: keptPacket.timestamp + 2, payload: Data("left".utf8), signature: nil, ttl: 1)
+        let relaunchBlockedPacket = BitchatPacket(type: MessageType.message.rawValue, senderID: try #require(Data(hexString: relaunchBlocked.id)), recipientID: nil, timestamp: keptPacket.timestamp + 3, payload: Data("relaunch".utf8), signature: nil, ttl: 1)
+        GossipMessageArchive(fileURL: fileURL).save([
+            try #require(keptPacket.toBinaryData(padding: false)),
+            try #require(blockedPacket.toBinaryData(padding: false)),
+            try #require(leftPacket.toBinaryData(padding: false)),
+            try #require(relaunchBlockedPacket.toBinaryData(padding: false))
+        ])
+
+        let manager = GossipSyncManager(myPeerID: myPeerID, config: silentSyncConfig(), requestSyncManager: RequestSyncManager(), archive: GossipMessageArchive(fileURL: fileURL), initialArchiveAccess: .unknown, archiveDefaults: defaults, isSenderBlocked: { PeerID(hexData: $0) == relaunchBlocked })
+        manager.removePublicMessages(from: blockedSender)
+        manager.removeAnnouncementForPeer(leftSender)
+        manager.refreshArchiveAccess { .enabled }
+        manager._drainSyncQueue()
+        let restored = GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0) }
+        #expect(restored.map(\.senderID) == [keptPacket.senderID])
+
+        // Clearing a failed pending deletion while transitioning to .unknown stays RAM-only until unlock.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        manager.removeAllPublicMessages()
+        manager._drainSyncQueue()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        manager.refreshArchiveAccess { .unknown }
+        manager._drainSyncQueue()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(defaults.object(forKey: GossipSyncManager.pendingArchiveDeletionKey) == nil)
+        manager.onPublicPacketSeen(keptPacket)
+        manager._performMaintenanceSynchronously()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Unlock restores persistence; live pendingArchiveDeletionKey set before unlock aborts restore.
+        manager.refreshArchiveAccess { .enabled }
+        manager.onPublicPacketSeen(blockedPacket)
+        manager._performMaintenanceSynchronously()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        GossipMessageArchive(fileURL: fileURL).save([try #require(keptPacket.toBinaryData(padding: false))])
+        let deferred = GossipSyncManager(myPeerID: myPeerID, config: silentSyncConfig(), requestSyncManager: RequestSyncManager(), archive: GossipMessageArchive(fileURL: fileURL), initialArchiveAccess: .unknown, archiveDefaults: defaults)
+        defaults.set(true, forKey: GossipSyncManager.pendingArchiveDeletionKey)
+        deferred.refreshArchiveAccess { .enabled }
+        deferred._drainSyncQueue()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(deferred._messageCount(for: PeerID(hexData: keptPacket.senderID)) == 0)
+        #expect(defaults.object(forKey: GossipSyncManager.pendingArchiveDeletionKey) == nil)
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {
