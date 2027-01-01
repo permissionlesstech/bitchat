@@ -372,6 +372,7 @@ extension ContactDetailSheet {
         ThemedCard {
             VStack(spacing: 0) {
                 if hasDirectConversation, convPeerID != nil {
+                    let canClearHistory = privateConversationModel.canClearHistory
                     Button(role: .destructive) {
                         showClearConfirm = true
                     } label: {
@@ -383,11 +384,12 @@ extension ContactDetailSheet {
                                 .bitchatFont(size: 14, weight: .medium)
                             Spacer()
                         }
-                        .foregroundColor(.red)
+                        .foregroundColor(canClearHistory ? .red : .secondary)
                         .padding(.vertical, 6)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(!canClearHistory)
 
                     if canBlock {
                         Divider().background(palette.divider).padding(.vertical, 6)

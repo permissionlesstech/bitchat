@@ -271,7 +271,8 @@ private final class DiagnosticsMockContext: CommandContextProvider {
     func startPrivateChat(with peerID: PeerID) {}
     func sendPrivateMessage(_ content: String, to peerID: PeerID) {}
     func clearCurrentPublicTimeline() {}
-    func clearPrivateChat(_ peerID: PeerID) {}
+    @discardableResult
+    func clearPrivateChat(_ peerID: PeerID) -> Bool { true }
     func sendPublicRaw(_ content: String) {}
     func sendPublicMessage(_ content: String) {}
     func groupCreate(named name: String) -> CommandResult { .handled }

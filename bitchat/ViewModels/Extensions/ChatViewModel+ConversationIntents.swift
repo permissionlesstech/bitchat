@@ -22,6 +22,7 @@ struct PendingPrivateChatClear {
     let localPeerID: PeerID
     let nickname: String
     let outgoingMedia: [BitchatMessage]
+    let flushSynchronously: Bool
 }
 
 extension ChatViewModel {
@@ -106,18 +107,20 @@ extension ChatViewModel {
         }
     }
 
-    /// Stops the delivery of cleared messages that still wait in the outbox,
-    /// under any ID that the peer's queue can have.
-    @MainActor
-    func discardQueuedDMs(_ messages: [BitchatMessage], to peerID: PeerID) {
-        let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
-        let peerIDs = [peerID, aliases.noiseKeyPeerID, aliases.nostrPeerID].compactMap { $0 }
-        messageRouter.markDelivered(messages.map(\.id), for: peerIDs + peerIDs.map { $0.toShort() })
-    }
-
     /// Empties the peer's chat but keeps the conversation alive (`/clear`).
     @MainActor
-    func clearPrivateChat(_ peerID: PeerID) {
+    @discardableResult
+    func clearPrivateChat(_ peerID: PeerID) -> Bool {
+        clearPrivateChat(peerID, flushSynchronously: false)
+    }
+
+    @MainActor
+    @discardableResult
+    func clearPrivateChat(_ peerID: PeerID, flushSynchronously: Bool) -> Bool {
+        guard !encryptedHistoryStore.isLoadInFlight,
+              !encryptedHistoryStore.isLoadUnavailable else {
+            return false
+        }
         privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let sourceConversationID = ConversationID.directPeer(peerID)
         // An active live-voice row owns an open FileHandle and may be
@@ -151,9 +154,11 @@ extension ChatViewModel {
             ),
             localPeerID: localPeerID,
             nickname: currentNickname,
-            outgoingMedia: outgoingMedia
+            outgoingMedia: outgoingMedia,
+            flushSynchronously: flushSynchronously
         ))
         startNextPrivateChatClearIfNeeded()
+        return true
     }
 
     @MainActor
@@ -302,66 +307,65 @@ extension ChatViewModel {
                 return
             }
 
-            // A stable receiver tombstone is global for that message ID.
-            // Remove any alias that arrived while journal I/O was in flight.
-            if !durableStableIDs.isEmpty {
-                let directConversationIDs = conversations
-                    .conversationsByID.keys.filter {
-                        if case .direct = $0 { return true }
-                        return false
-                    }
-                for conversationID in directConversationIDs {
-                    conversations.removeMessages(from: conversationID) {
-                        durableStableIDs.contains($0.id)
-                    }
+            // Combine command-time removals with every current direct copy of
+            // durably tombstoned incoming IDs so each affected conversation is
+            // pruned in one pass without wiping concurrent arrivals.
+            var finalPlan = plan
+            for messageID in durableStableIDs {
+                for conversationID in conversations.conversationIDs(forMessageID: messageID) {
+                    guard case .direct = conversationID else { continue }
+                    finalPlan[conversationID, default: []].insert(messageID)
                 }
             }
 
-            // Outgoing media mirrors the incoming alias protection: an ID
-            // whose copy survives in a conversation this clear does not
-            // touch (identity-alias handoff) keeps that bubble and its local
-            // file. Only IDs with no surviving copy are removed from every
-            // direct conversation and have their payload unlinked.
-            let outgoingPlan = currentRemovalPlan()
-            discardQueuedDMs(messagesToClear, to: peerID)
-            let removableOutgoingMedia = outgoingMedia.filter {
-                !hasRemainingCopy(of: $0.id, after: outgoingPlan)
+            for message in outgoingMedia where !hasRemainingCopy(of: message.id, after: finalPlan) {
+                mediaTransferCoordinator.cleanupOutgoingLocalFile(forMessage: message)
             }
-            for message in removableOutgoingMedia {
-                mediaTransferCoordinator.cleanupOutgoingLocalFile(
-                    forMessage: message
-                )
-            }
-            let removableOutgoingIDs = Set(
-                removableOutgoingMedia.map(\.id)
-            )
-            if !removableOutgoingIDs.isEmpty {
-                let directConversationIDs = conversations
-                    .conversationsByID.keys.filter {
-                        if case .direct = $0 { return true }
-                        return false
-                    }
-                for conversationID in directConversationIDs {
-                    conversations.removeMessages(from: conversationID) {
-                        removableOutgoingIDs.contains($0.id)
-                    }
-                }
-            }
-
-            // Stable payload cleanup belongs entirely to the durable receiver
-            // journal. Legacy/raw incoming payloads have no durable identity,
-            // so once their bubbles are gone the transport's gated cleanup
-            // decides per basename: unlink when unreferenced, or leave any
-            // pending/reserved path for bounded quota cleanup.
-            let finalPlan = currentRemovalPlan()
 
             for (conversationID, messageIDs) in finalPlan {
-                conversations.removeMessages(from: conversationID) {
-                    messageIDs.contains($0.id)
+                if conversationID == selectedConversationID,
+                   geoDMGeohashByPeerID[peerID] == nil,
+                   conversations.conversationsByID[conversationID]?.messages.count == messageIDs.count {
+                    conversations.clear(conversationID)
+                } else {
+                    conversations.removeMessages(from: conversationID) {
+                        messageIDs.contains($0.id)
+                    }
+                }
+            }
+
+            // Retire cleared outgoing messages from the peer's authenticated
+            // aliases (including rows evicted during deferred journal I/O),
+            // keeping any alias with a surviving copy. Incoming tombstone
+            // destinations alone never establish outbox ownership.
+            let outgoingIDs = messagesToClear
+                .filter(isFromMe)
+                .map(\.id)
+            if !outgoingIDs.isEmpty {
+                var outboxAliases: Set<PeerID> = [peerID]
+                if geoDMGeohashByPeerID[peerID] == nil, !peerID.isGroup {
+                    outboxAliases.formUnion(privatePrivacyAliases(for: peerID, ephemeralCandidates: []))
+                }
+                for case .direct(let handle) in plan.keys {
+                    outboxAliases.insert(handle.routingPeerID)
+                }
+                for alias in outboxAliases {
+                    let idsForAlias = outgoingIDs.filter {
+                        !conversations.conversationIDs(forMessageID: $0).contains(.directPeer(alias))
+                    }
+                    if !idsForAlias.isEmpty {
+                        _ = messageRouter.markDelivered(idsForAlias, for: [alias])
+                    }
                 }
             }
             cleanupLegacyIncomingMediaPayloads(for: capturedIncomingMedia)
             cleanupRemoteEncryptedMediaPayloads(for: messagesToClear)
+            if !finalPlan.isEmpty,
+               request.flushSynchronously,
+               !encryptedHistoryStore.isLoadInFlight,
+               !encryptedHistoryStore.isLoadUnavailable {
+                flushPersistedPrivateHistorySynchronously()
+            }
             completion()
         }
 

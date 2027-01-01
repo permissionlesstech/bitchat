@@ -109074,6 +109074,378 @@
         }
       }
     },
+    "content.clear.history_unavailable": {
+      "comment": "Error shown when /clear cannot run because saved encrypted history is still loading or unavailable",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የተቀመጠው ታሪክ በመጫን ላይ እያለ ወይም ሊገኝ በማይችልበት ጊዜ ውይይት ማጽዳት አይቻልም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا يمكن مسح الدردشة أثناء تحميل السجل المحفوظ أو عندما يكون غير متاح."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saxlanılmış tarixçə yüklənərkən və ya əlçatan olmadıqda çatı təmizləmək mümkün deyil."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Немагчыма ачысціць чат, пакуль захаваная гісторыя загружаецца або недаступная."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Чатът не може да бъде изчистен, докато запазената история се зарежда или не е налична."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "সংরক্ষিত ইতিহাস লোড হওয়ার সময় বা অনুপলব্ধ থাকলে চ্যাট মুছে ফেলা যাবে না।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ناتوانرێت چاتەکە بسڕدرێتەوە لەکاتێکدا مێژووی پاشەکەوتکراو باردەبێت یان بەردەست نییە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat nelze vymazat, dokud se uložená historie načítá nebo není dostupná."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chatten kan ikke ryddes, mens gemt historik indlæses eller er utilgængelig."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Chat kann nicht geleert werden, solange der gespeicherte Verlauf geladen wird oder nicht verfügbar ist."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν είναι δυνατή η εκκαθάριση της συνομιλίας όσο το αποθηκευμένο ιστορικό φορτώνεται ή δεν είναι διαθέσιμο."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot clear chat while saved history is loading or unavailable."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se puede borrar el chat mientras el historial guardado se está cargando o no está disponible."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se puede borrar el chat mientras el historial guardado se está cargando o no está disponible."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تا زمانی که تاریخچه ذخیره‌شده در حال بارگیری است یا در دسترس نیست، نمی‌توان گفتگو را پاک کرد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keskustelua ei voi tyhjentää, kun tallennettu historia latautuu tai ei ole käytettävissä."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hindi maaaring burahin ang chat habang naglo-load o hindi magagamit ang naka-save na history."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible d'effacer la discussion pendant que l'historique enregistré charge ou est indisponible."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "સાચવેલો ઇતિહાસ લોડ થઈ રહ્યો હોય અથવા અનુપલબ્ધ હોય ત્યારે ચેટ સાફ કરી શકાતી નથી."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ba za a iya share hira ba yayin da ake loda tarihin da aka ajiye ko kuma ba ya samuwa."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לא ניתן לנקות את הצ'אט בזמן שההיסטוריה השמורה נטענת או אינה זמינה."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सहेजा गया इतिहास लोड होते समय या अनुपलब्ध होने पर चैट साफ़ नहीं की जा सकती।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Razgovor nije moguće očistiti dok se spremljena povijest učitava ili nije dostupna."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A csevegés nem törölhető, amíg a mentett előzmények betöltődnek vagy nem érhetők el."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat menghapus obrolan saat riwayat tersimpan sedang dimuat atau tidak tersedia."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile svuotare la chat mentre la cronologia salvata è in caricamento o non è disponibile."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存された履歴を読み込み中または利用できない間は、チャットを消去できません。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "შენახული ისტორიის ჩატვირთვისას ან მიუწვდომლობისას ჩატის გასუფთავება შეუძლებელია."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сақталған тарих жүктеліп жатқанда немесе қолжетімсіз болғанда чатты тазалау мүмкін емес."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនអាចសម្អាតការជជែកបានទេ ខណៈពេលដែលប្រវត្តិដែលបានរក្សាទុកកំពុងផ្ទុក ឬមិនអាចប្រើបាន។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಉಳಿಸಿದ ಇತಿಹಾಸ ಲೋಡ್ ಆಗುತ್ತಿರುವಾಗ ಅಥವಾ ಲಭ್ಯವಿಲ್ಲದಿರುವಾಗ ಚಾಟ್ ತೆರವುಗೊಳಿಸಲು ಸಾಧ್ಯವಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장된 기록을 불러오는 중이거나 사용할 수 없을 때는 대화를 지울 수 없습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "സംരക്ഷിച്ച ചരിത്രം ലോഡ് ചെയ്യുമ്പോഴോ ലഭ്യമല്ലാത്തപ്പോഴോ ചാറ്റ് മായ്ക്കാനാകില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "जतन केलेला इतिहास लोड होत असताना किंवा अनुपलब्ध असताना चॅट साफ करता येत नाही."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat mengosongkan sembang semasa sejarah yang disimpan sedang dimuatkan atau tidak tersedia."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "သိမ်းဆည်းထားသော မှတ်တမ်းကို ဖွင့်နေစဉ် သို့မဟုတ် မရနိုင်သေးချိန်တွင် ချက်ကို ရှင်းလင်း၍မရပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan ikke tømme chatten mens lagret historikk lastes inn eller er utilgjengelig."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सुरक्षित इतिहास लोड हुँदा वा उपलब्ध नहुँदा च्याट खाली गर्न सकिँदैन।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan chat niet wissen terwijl de opgeslagen geschiedenis wordt geladen of niet beschikbaar is."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸੰਭਾਲਿਆ ਇਤਿਹਾਸ ਲੋਡ ਹੋਣ ਦੌਰਾਨ ਜਾਂ ਉਪਲਬਧ ਨਾ ਹੋਣ 'ਤੇ ਚੈਟ ਸਾਫ਼ ਨਹੀਂ ਕੀਤੀ ਜਾ ਸਕਦੀ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można wyczyścić czatu, gdy zapisana historia jest ładowana lub niedostępna."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د خوندي شوي تاریخ د بارېدو یا نه شتون پر مهال چټ نشي پاکېدای."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não é possível limpar o chat enquanto o histórico salvo estiver carregando ou indisponível."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não é possível limpar a conversa enquanto o histórico guardado estiver a carregar ou indisponível."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversația nu poate fi golită cât timp istoricul salvat se încarcă sau nu este disponibil."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Невозможно очистить чат, пока сохранённая история загружается или недоступна."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "සුරැකි ඉතිහාසය පූරණය වන අතරතුර හෝ නොමැති විට කතාබහ හිස් කළ නොහැක."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не може се очистити ћаскање док се сачувана историја учитава или није доступна."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Det går inte att rensa chatten medan sparad historik läses in eller inte är tillgänglig."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haiwezekani kufuta gumzo wakati historia iliyohifadhiwa inapakia au haipatikani."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "சேமித்த வரலாறு ஏற்றப்படும்போது அல்லது கிடைக்காதபோது அரட்டையை அழிக்க முடியாது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "సేవ్ చేసిన చరిత్ర లోడ్ అవుతున్నప్పుడు లేదా అందుబాటులో లేనప్పుడు చాట్‌ను క్లియర్ చేయలేరు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่สามารถล้างแชตได้ขณะที่กำลังโหลดประวัติที่บันทึกไว้หรือไม่พร้อมใช้งาน"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kayıtlı geçmiş yüklenirken veya kullanılamıyorken sohbet temizlenemez."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Неможливо очистити чат, доки збережена історія завантажується або недоступна."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "محفوظ کردہ سرگزشت لوڈ ہوتے وقت یا دستیاب نہ ہونے پر چیٹ صاف نہیں کی جا سکتی۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saqlangan tarix yuklanayotganda yoki mavjud boʻlmaganda chatni tozalab boʻlmaydi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không thể xóa cuộc trò chuyện khi lịch sử đã lưu đang tải hoặc không khả dụng."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已儲存的紀錄正在載入或無法使用時，無法清除對話。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的历史记录正在加载或不可用时，无法清除聊天。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已儲存的歷史紀錄正在載入或無法使用時，無法清除聊天。"
+          }
+        }
+      }
+    },
     "content.commands.block": {
       "extractionState": "manual",
       "localizations": {
