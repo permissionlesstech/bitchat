@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -32,11 +33,12 @@ struct FavoritesInboundOnlyBoundTests {
         _ index: Int,
         isFavorite: Bool,
         theyFavoritedUs: Bool,
-        updatedAt seconds: TimeInterval
+        updatedAt seconds: TimeInterval,
+        npub: String? = nil
     ) -> Relationship {
         Relationship(
             peerNoisePublicKey: noiseKey(index),
-            peerNostrPublicKey: nil,
+            peerNostrPublicKey: npub,
             peerNickname: "peer\(index)",
             isFavorite: isFavorite,
             theyFavoritedUs: theyFavoritedUs,
@@ -92,6 +94,90 @@ struct FavoritesInboundOnlyBoundTests {
         // The saved copy is cut too, so the next launch and the next backup are small.
         let stored = try #require(keychain.load(key: Self.storageKey, service: Self.storageKey))
         #expect(try JSONDecoder().decode([Relationship].self, from: stored).count == Self.limit + 2)
+    }
+
+    /// What the device queued, while it was locked, before the user blocked.
+    enum QueuedBefore: CaseIterable, Sendable {
+        case nothing, noticeFromAnotherPeer, removedMutualFavorite
+    }
+
+    @Test(
+        "A block from while the device was locked finds the Nostr key of a record over the bound",
+        arguments: QueuedBefore.allCases
+    )
+    func blockWhileLockedFindsTheNostrKeyOfARecordOverTheBound(queuedBefore: QueuedBefore) throws {
+        let npub = try NostrIdentity.generate().npub
+        let blocked = noiseKey(0)
+        let mutual = noiseKey(10_001)
+        // Without anything queued the saved records are over the bound. Else
+        // they fill it, and what is queued puts one more on top.
+        let savedCount = queuedBefore == .nothing ? Self.limit + 1 : Self.limit
+        var saved = (0..<savedCount).map {
+            relationship(
+                $0,
+                isFavorite: false,
+                theyFavoritedUs: true,
+                updatedAt: 1_000 + TimeInterval($0),
+                npub: $0 == 0 ? npub : nil
+            )
+        }
+        saved.append(relationship(10_001, isFavorite: true, theyFavoritedUs: true, updatedAt: 2))
+        let keychain = MockKeychain()
+        keychain.save(
+            key: Self.storageKey,
+            data: try JSONEncoder().encode(saved),
+            service: Self.storageKey,
+            accessible: nil
+        )
+        keychain.simulatedGenericReadError = .deviceLocked
+        let service = FavoritesPersistenceService(keychain: keychain)
+        var cleared: [Relationship] = []
+        let subscription = service.deferredRelationshipCleared.sink { cleared.append($0) }
+        defer { subscription.cancel() }
+
+        switch queuedBefore {
+        case .nothing:
+            break
+        case .noticeFromAnotherPeer:
+            service.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey(9_000), favorited: true, peerNickname: "anon")
+        case .removedMutualFavorite:
+            service.removeFavorite(peerNoisePublicKey: mutual)
+        }
+        service.clearFavoriteRelationship(peerNoisePublicKey: blocked)
+        keychain.simulatedGenericReadError = nil
+        service.retryDeferredLoad()
+
+        #expect(cleared.map(\.peerNoisePublicKey) == [blocked])
+        #expect(cleared.first?.peerNostrPublicKey == npub)
+        #expect(service.getFavoriteStatus(for: blocked) == nil)
+        // The bound took no other record, as the block had made the room.
+        #expect(inboundOnly(service).count == Self.limit)
+        #expect(service.getFavoriteStatus(for: noiseKey(1)) != nil)
+        let stored = try #require(keychain.load(key: Self.storageKey, service: Self.storageKey))
+        #expect(try JSONDecoder().decode([Relationship].self, from: stored).count == service.favorites.count)
+    }
+
+    @Test("Records that an earlier build saved are cut to the bound also when the device was locked at launch")
+    func savedRecordsAreCutToTheBoundAfterTheUnlock() throws {
+        let keychain = MockKeychain()
+        let saved = (0..<(Self.limit + 10)).map {
+            relationship($0, isFavorite: false, theyFavoritedUs: true, updatedAt: 1_000 + TimeInterval($0))
+        }
+        keychain.save(
+            key: Self.storageKey,
+            data: try JSONEncoder().encode(saved),
+            service: Self.storageKey,
+            accessible: nil
+        )
+        keychain.simulatedGenericReadError = .deviceLocked
+        let service = FavoritesPersistenceService(keychain: keychain)
+        #expect(service.favorites.isEmpty)
+        keychain.simulatedGenericReadError = nil
+        service.retryDeferredLoad()
+
+        #expect(Set(inboundOnly(service).map(\.peerNoisePublicKey)) == Set((10..<(Self.limit + 10)).map(noiseKey)))
+        let stored = try #require(keychain.load(key: Self.storageKey, service: Self.storageKey))
+        #expect(try JSONDecoder().decode([Relationship].self, from: stored).count == Self.limit)
     }
 
     @Test("Restoring a backup keeps the bound")

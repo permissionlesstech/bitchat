@@ -300,6 +300,7 @@ final class FavoritesPersistenceService {
                 )
             }
         }
+        Self.dropExcessInboundOnly(from: &merged)
         favorites = merged
         saveFavorites()
         postFavoriteStatusChanged()
@@ -395,7 +396,10 @@ final class FavoritesPersistenceService {
         guard let existing = favorites[peerNoisePublicKey] else { return }
         SecureLogger.info("⭐️ Removing favorite: \(existing.peerNickname) (\(peerNoisePublicKey.hexEncodedString()))", category: .session)
         
-        Self.applyRemoveFavorite(to: &favorites, peerNoisePublicKey: peerNoisePublicKey, at: now)
+        var relationships = favorites
+        Self.applyRemoveFavorite(to: &relationships, peerNoisePublicKey: peerNoisePublicKey, at: now)
+        Self.dropExcessInboundOnly(from: &relationships)
+        favorites = relationships
         saveFavorites()
         
         // Notify observers
@@ -448,14 +452,17 @@ final class FavoritesPersistenceService {
         )
         SecureLogger.info("📨 Received favorite notification: \(displayName) \(favorited ? "favorited" : "unfavorited") us", category: .session)
         
+        var relationships = favorites
         let updated = Self.applyUpdatePeerFavoritedUs(
-            to: &favorites,
+            to: &relationships,
             peerNoisePublicKey: peerNoisePublicKey,
             favorited: favorited,
             peerNickname: peerNickname,
             peerNostrPublicKey: peerNostrPublicKey,
             at: now
         )
+        Self.dropExcessInboundOnly(from: &relationships)
+        favorites = relationships
         if updated?.isMutual == true {
             SecureLogger.info("💕 Mutual favorite relationship established with \(displayName)!", category: .session)
         }
@@ -530,7 +537,6 @@ final class FavoritesPersistenceService {
                 favoritedAt: existing.favoritedAt,
                 lastUpdated: now
             )
-            dropExcessInboundOnly(from: &map)
         } else {
             map.removeValue(forKey: peerNoisePublicKey)
         }
@@ -563,13 +569,14 @@ final class FavoritesPersistenceService {
             return nil
         }
         map[peerNoisePublicKey] = relationship
-        dropExcessInboundOnly(from: &map)
         return relationship
     }
 
     /// Removes the least recently updated records of peers the user has not
     /// favorited until `maxInboundOnlyRelationships` of them remain.
-    /// Returns `true` when it removed any.
+    /// Returns `true` when it removed any. Every change to `favorites` that
+    /// can add such a record ends with this, once, after its last step: a
+    /// later step may need a record that is over the bound.
     @discardableResult
     private static func dropExcessInboundOnly(from map: inout [Data: FavoriteRelationship]) -> Bool {
         let inboundOnly = map.values.filter { $0.theyFavoritedUs && !$0.isFavorite }
@@ -695,6 +702,10 @@ final class FavoritesPersistenceService {
                 )
             }
         }
+        // Only now: a relationship that the user cleared by a block while the
+        // device was locked can be one of those over the bound, and the block
+        // needs the Nostr key in it.
+        let droppedExcess = Self.dropExcessInboundOnly(from: &merged)
 
         // Notify subscribers before persisting the deletion so any recovered
         // Nostr block and identity metadata are recorded first.
@@ -705,7 +716,7 @@ final class FavoritesPersistenceService {
         loadUnavailable = false
         deferredMutations.removeAll()
         favorites = merged
-        if needsCleanup || !pendingMutations.isEmpty {
+        if needsCleanup || droppedExcess || !pendingMutations.isEmpty {
             saveFavorites()
         }
         postFavoriteStatusChanged()
@@ -758,8 +769,12 @@ final class FavoritesPersistenceService {
             return
         }
         
-        guard let (loaded, needsCleanup) = decodeAndDeduplicate(data) else {
+        guard var (loaded, needsCleanup) = decodeAndDeduplicate(data) else {
             return
+        }
+        // A build without the bound may have saved more.
+        if Self.dropExcessInboundOnly(from: &loaded) {
+            needsCleanup = true
         }
 
         favorites = loaded
@@ -810,10 +825,8 @@ final class FavoritesPersistenceService {
                     loaded[cleaned.peerNoisePublicKey] = cleaned
                 }
             }
-            // A build without the bound may have saved more.
-            let droppedExcess = Self.dropExcessInboundOnly(from: &loaded)
 
-            return (loaded, droppedInvalid || hadDuplicates || droppedExcess)
+            return (loaded, droppedInvalid || hadDuplicates)
         } catch {
             SecureLogger.error("Failed to load favorites: \(error)", category: .session)
             return nil

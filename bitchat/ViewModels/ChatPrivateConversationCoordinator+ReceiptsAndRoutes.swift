@@ -330,6 +330,14 @@ extension ChatPrivateConversationCoordinator {
             nickname: senderNickname,
             authenticatedOverNoise: true
         )
+        // A held notice from before still says that its sender favorited the
+        // user. The Nostr key in it is older than this one, so it goes.
+        for index in heldFavoriteNotices.indices
+        where heldFavoriteNotices[index].noiseKey == peerNoiseKey
+            && heldFavoriteNotices[index].senderNostrPubkeyHex == nil {
+            heldFavoriteNotices[index].content = "[FAVORITED]"
+            heldFavoriteNotices[index].signedNostrPubkeyHex = nostrHex
+        }
         SecureLogger.info("🌐 Learned verified Nostr DM route over Noise for \(peerID.id.prefix(8))…", category: .session)
 
         // Reciprocate when bilateral 1:1 DM or mutual contact consent exists.
@@ -652,6 +660,14 @@ extension ChatPrivateConversationCoordinator {
                 favoritesClearGeneration: context.favoritesClearGeneration
             ))
             return
+        }
+
+        // The sender signed a Nostr key in this notice and sent it over their
+        // own Noise session. That outdates what they sent before, and a held
+        // notice would put the earlier Nostr key back. A notice without such
+        // a key leaves the stored one alone, in whichever order they apply.
+        if isFavorite, !isAuthenticatedNostrSender, nostrPubkey != nil {
+            heldFavoriteNotices.removeAll { $0.noiseKey == finalNoiseKey }
         }
 
         context.updatePeerFavoritedUs(

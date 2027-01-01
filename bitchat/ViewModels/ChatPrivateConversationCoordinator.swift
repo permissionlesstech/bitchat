@@ -59,13 +59,13 @@ final class ChatPrivateConversationCoordinator {
     /// user has not favorited its sender.
     struct HeldFavoriteNotice {
         let noiseKey: Data
-        let content: String
+        var content: String
         let peerID: PeerID
         /// The Nostr key that sent the notice, or nil over the mesh.
         let senderNostrPubkeyHex: String?
         /// Over the mesh, the Nostr key whose signature inside the notice
         /// names the sender's Noise key. The two keys belong to one person.
-        let signedNostrPubkeyHex: String?
+        var signedNostrPubkeyHex: String?
         /// False when only the invite inside the notice names the Noise key.
         /// Anyone can sign such an invite with a new Nostr key.
         let isFromKnownPeer: Bool

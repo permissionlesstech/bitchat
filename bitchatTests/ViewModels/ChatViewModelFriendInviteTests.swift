@@ -764,6 +764,101 @@ struct ChatViewModelFriendInviteTests {
         }
     }
 
+    /// How a person in mesh range tells the user their new Nostr key.
+    enum NewerNostrKey: CaseIterable, Sendable {
+        case favoriteNotice, routeExchange
+    }
+
+    @Test(
+        "A favorite notice held in Stealth Mode does not put its Nostr key in place of a newer one",
+        arguments: NewerNostrKey.allCases
+    )
+    func heldNoticeDoesNotReplaceANewerNostrKey(newerKeyCameIn: NewerNostrKey) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let sender = Device(nickname: "Sender", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer { favorites.clearFavoriteRelationship(peerNoisePublicKey: sender.noiseKey) }
+            let (vm, identities) = launch(device)
+            #expect(await vm.waitForNostrBindingStores())
+            let earlierNostr = try await receiveFavoriteNotice(
+                from: sender, on: device, vm: vm, identities: identities, overMesh: true
+            )
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey])
+
+            // The user leaves Stealth Mode, and the sender has a new Nostr key.
+            PrivacyModeSettings.setMode(.everyday, in: vm.userDefaults, notificationCenter: NotificationCenter())
+            let newerNostr = try NostrIdentity.generate()
+            let newer = try #require(FriendInvite.makeSigned(
+                nickname: sender.nickname,
+                noisePublicKey: sender.noiseKey,
+                signingPublicKey: sender.signingKey,
+                nostrIdentity: newerNostr
+            ))
+            switch newerKeyCameIn {
+            case .favoriteNotice:
+                deliverOverMesh(newer, to: vm)
+            case .routeExchange:
+                // The app takes a route from a person it already has one for.
+                vm.storeNostrPeerRoute(
+                    noiseKey: sender.noiseKey,
+                    nostrPubkey: earlierNostr.npub,
+                    nickname: sender.nickname,
+                    authenticatedOverNoise: true
+                )
+                vm.privateConversationCoordinator.handleNostrRouteExchangePayload(
+                    from: newer.stablePeerID,
+                    payload: Data(newer.favoriteAcceptancePayload(includeEd25519Binding: false).utf8)
+                )
+            }
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: sender.noiseKey) == newerNostr.publicKeyHex)
+
+            addAsACrewLinkDoes(sender, nostr: newerNostr)
+            #expect(heldNoticeKeys(vm).isEmpty)
+            let contact = try #require(favorites.getFavoriteStatus(for: sender.noiseKey))
+            #expect(contact.isMutual)
+            #expect(contact.peerNostrPublicKey == newerNostr.npub)
+            #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: sender.noiseKey) == newerNostr.publicKeyHex)
+        }
+    }
+
+    @Test("A favorite notice held from the mesh is taken back over Nostr with the newer key its sender sent since")
+    func heldNoticeIsTakenBackWithTheNewerNostrKey() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let device = Device(nickname: "Local", mode: .stealth)
+            let sender = Device(nickname: "Sender", mode: .everyday)
+            let favorites = FavoritesPersistenceService.shared
+            defer { favorites.clearFavoriteRelationship(peerNoisePublicKey: sender.noiseKey) }
+            let (vm, identities) = launch(device)
+            #expect(await vm.waitForNostrBindingStores())
+            let earlierNostr = try await receiveFavoriteNotice(
+                from: sender, on: device, vm: vm, identities: identities, overMesh: true
+            )
+            PrivacyModeSettings.setMode(.everyday, in: vm.userDefaults, notificationCenter: NotificationCenter())
+            vm.storeNostrPeerRoute(
+                noiseKey: sender.noiseKey,
+                nostrPubkey: earlierNostr.npub,
+                nickname: sender.nickname,
+                authenticatedOverNoise: true
+            )
+            let newerNostr = try NostrIdentity.generate()
+            let newer = try #require(FriendInvite.makeSigned(
+                nickname: sender.nickname,
+                noisePublicKey: sender.noiseKey,
+                signingPublicKey: sender.signingKey,
+                nostrIdentity: newerNostr
+            ))
+            vm.privateConversationCoordinator.handleNostrRouteExchangePayload(
+                from: newer.stablePeerID,
+                payload: Data(newer.favoriteAcceptancePayload(includeEd25519Binding: false).utf8)
+            )
+            #expect(heldNoticeKeys(vm) == [sender.noiseKey])
+
+            try await deliverUnfavoriteOverNostr(from: newerNostr, to: vm)
+            #expect(heldNoticeKeys(vm).isEmpty)
+        }
+    }
+
     /// The ways in which the user blocks someone, and unblocks them again.
     enum BlockAction: CaseIterable, CustomTestStringConvertible {
         /// The people list or a message row: by the peer's Noise identity.
