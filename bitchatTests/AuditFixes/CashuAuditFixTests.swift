@@ -778,6 +778,77 @@ struct CashuAuditFixTests {
         }
     }
 
+    @Test("An altered copy of a token this wallet sent never replaces the sent proof")
+    @MainActor
+    func alteredCopyOfASentTokenKeepsTheSentProofReclaimable() async throws {
+        let mint = try AuditTestMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-altered-sent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        func token(_ proofs: [CashuProof], unit: String = "sat") throws -> String {
+            try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: unit, memo: nil, proofs: proofs))
+        }
+
+        _ = try await store.claimToken(try token([try mint.mintProof(amount: 32)]), attemptOnlineSwap: true, allowUntrustedMint: true)
+        let sentToken = try await store.prepareSendToken(amount: 32, unit: "sat", allowOnlineSplit: false)
+        let sentID = try #require(store.transactions.first { $0.direction == .sent }?.id)
+        let sent = try #require(try CashuProtocol.decodeTokens(from: sentToken).first?.proofs.first)
+        let otherPoint = try #require(mint.keysetPublicKeys()[64])
+
+        // Someone who has the token sends back its secret with a made-up amount, signature or unit.
+        let altered = [
+            try token([CashuProof(id: sent.id, amount: 1_000_000, secret: sent.secret, C: otherPoint)]),
+            try token([CashuProof(id: sent.id, amount: 1_000_000, secret: sent.secret, C: sent.C)]),
+            try token([CashuProof(id: sent.id, amount: 32, secret: sent.secret, C: otherPoint)]),
+            try token([sent], unit: "usd")
+        ]
+        mint.isOffline = true
+        for copy in altered {
+            await #expect(throws: CashuWalletError.mintSwapFailed("Token has already been spent.")) {
+                _ = try await store.claimToken(copy, attemptOnlineSwap: true)
+            }
+            #expect(!store.isTokenClaimed(copy))
+        }
+
+        // Beside a new proof, only the new proof is saved.
+        let fresh = try mint.mintProof(amount: 4)
+        let mixed = try token([CashuProof(id: sent.id, amount: 1_000_000, secret: sent.secret, C: otherPoint), fresh])
+        _ = try await store.claimToken(mixed, attemptOnlineSwap: true)
+        #expect(store.pendingClaimBalancesByUnit == ["sat": 4])
+
+        // The sent proof is untouched, so the send can still be taken back.
+        #expect(store.proofs.contains { $0.proof.secret == sent.secret && $0.proof.amount == 32 && $0.status == .pendingSend })
+        #expect(store.transactions.first { $0.id == sentID }?.state == .pendingRecipient)
+        mint.isOffline = false
+        #expect(try await store.reclaimSentTransaction(id: sentID) == 32)
+        #expect(store.spendableBalance(unit: "sat") == 32)
+    }
+
+    @Test("Pasting back the unaltered sent token offline still takes it back")
+    @MainActor
+    func unalteredSentTokenPastedBackOfflineIsTakenBack() async throws {
+        let mint = try AuditTestMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unaltered-sent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        let incoming = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 32)]
+        ))
+        _ = try await store.claimToken(incoming, attemptOnlineSwap: true, allowUntrustedMint: true)
+        let sentToken = try await store.prepareSendToken(amount: 32, unit: "sat", allowOnlineSplit: false)
+
+        mint.isOffline = true
+        _ = try await store.claimToken(sentToken, attemptOnlineSwap: true)
+        #expect(store.pendingClaimBalancesByUnit == ["sat": 32])
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 32)
+    }
+
     // MARK: - 6. [M18 — #10-M4] encodeV4Token CBOR Map Header Count Invariants
 
     @Test("M18: encodeV4Token emits matching CBOR map counts when memo is empty or DLEQ scalars are non-hex")
