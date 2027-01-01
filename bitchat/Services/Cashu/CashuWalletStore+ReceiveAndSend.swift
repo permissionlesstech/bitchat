@@ -75,6 +75,12 @@ extension CashuWalletStore {
                 seenSecrets.insert("\(intent.mintURL)|\(input.secret)")
             }
         }
+        // Sent proofs the user can still take back. Everyone who has the token knows their
+        // secrets, so only the same amount, unit and signature may take a sent proof's place.
+        let sentProofsBySecret = Dictionary(
+            proofs.filter { $0.status == .pendingSend }.map { ("\($0.mintURL)|\($0.proof.secret)", $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var entriesToClaim: [(token: CashuToken, newProofs: [CashuProof], amount: Int)] = []
         var totalClaimAmount = 0
         var sawKnownSpentUnclaimed = false
@@ -89,6 +95,14 @@ extension CashuWalletStore {
             var newProofs: [CashuProof] = []
             for proof in token.proofs {
                 let proofID = StoredCashuProof.makeID(canonicalMintURL: canonicalMint, keysetID: proof.id, secret: proof.secret)
+                if let sent = sentProofsBySecret["\(canonicalMint)|\(proof.secret)"],
+                   sent.proof.amount != proof.amount
+                    || sent.unit.lowercased() != token.unit.lowercased()
+                    || sent.proof.C.lowercased() != proof.C.lowercased() {
+                    // Not the proof this wallet sent, whatever it declares. Refused like a spent one.
+                    sawKnownSpentUnclaimed = true
+                    continue
+                }
                 if knownSpentUnclaimedIDs.contains(proofID) {
                     sawKnownSpentUnclaimed = true
                     continue
