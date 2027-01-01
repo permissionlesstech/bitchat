@@ -2007,6 +2007,52 @@ extension ChatGroupCoordinatorContextTests {
         expectCreatorsState(context, epoch: joinedEpoch + 1)
     }
 
+    @Test("An admin drops the key deliveries it owed for a state that the creator overrules")
+    func overruledStateLeavesNoPendingDeliveries() throws {
+        let (context, coordinator) = try makeGroupWithAdmins(alsoAdmin: [me])
+        context.dmRelayConnected = false
+        let peerID = PeerID(groupID: groupID)
+        #expect(coordinator.demoteCoAdmin(fingerprint: coAdmin.fingerprint, in: peerID))
+        #expect(coordinator.promoteCoAdmin(fingerprint: coAdmin.fingerprint, in: peerID))
+        func isOwed() -> Bool {
+            context.groupStore.pendingKeyDelivery(groupID: groupID, memberFingerprint: coAdmin.fingerprint) != nil
+        }
+        coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: try state(
+            epoch: joinedEpoch + 3, key: groupKey, members: [creator, member, coAdmin, me].map(\.member),
+            admins: [creator, member, coAdmin, me], signedBy: member
+        ))
+        #expect(isOwed())
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch + 1, key: largestKey, members: [creator, coAdmin, me].map(\.member),
+            admins: [creator, coAdmin, me], signedBy: creator
+        ))
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+        #expect(!isOwed())
+    }
+
+    @Test("A member that goes back behind a promotion catches up from the admin who made it")
+    func memberBehindAPromotionCatchesUp() throws {
+        let (context, coordinator) = try makeGroupWithAdmins()
+        // The creator's change arrives after the co-admin promoted someone and
+        // that admin changed the group too.
+        let members = [creator, member, coAdmin, me, attacker].map(\.member)
+        func change(ahead: UInt32, key: Data, promoted: Bool, signedBy signer: TestIdentity) throws {
+            coordinator.handleGroupKeyUpdatePayload(from: signer.peerID, payload: try state(
+                epoch: joinedEpoch + ahead, key: key, members: members,
+                admins: [creator, member, coAdmin] + (promoted ? [attacker] : []), signedBy: signer
+            ))
+        }
+        try change(ahead: 2, key: groupKey, promoted: true, signedBy: coAdmin)
+        try change(ahead: 3, key: groupKey, promoted: true, signedBy: attacker)
+        try change(ahead: 1, key: largestKey, promoted: false, signedBy: creator)
+        expectCreatorsState(context, epoch: joinedEpoch + 1)
+
+        try change(ahead: 3, key: groupKey, promoted: true, signedBy: coAdmin)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
     @Test("A removal that takes me out too drops the group, and the creator can invite me again")
     func removalOfBothLetsTheCreatorInviteAgain() throws {
         let (context, coordinator) = try makeGroupWithAdmins()

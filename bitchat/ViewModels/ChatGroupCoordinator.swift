@@ -783,7 +783,10 @@ private extension ChatGroupCoordinator {
             messages.discardSupersededMessages(forGroupID: state.groupID)
         }
 
-        if !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
+        // Deliveries owed for an overruled state carry a higher epoch than the
+        // group has now, so they would never complete. The creator sends its
+        // own state to everyone.
+        if overrulesStoredState || !sanitizedGroup.isAdmin(fingerprint: myFingerprint) {
             context.groupStore.clearAllPendingKeyDeliveries(forGroupID: state.groupID)
         } else {
             keyDelivery.clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)
