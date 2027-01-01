@@ -55,6 +55,27 @@ final class ChatPrivateConversationCoordinator {
         let messageTimestamp: Date?
         let isGeohashDM: Bool
     }
+    /// A `[FAVORITED]` notice that Stealth Mode did not record, because the
+    /// user has not favorited its sender.
+    struct HeldFavoriteNotice {
+        let noiseKey: Data
+        var content: String
+        let peerID: PeerID
+        /// The Nostr key that sent the notice, or nil over the mesh.
+        let senderNostrPubkeyHex: String?
+        /// Over the mesh, the Nostr key whose signature inside the notice
+        /// names the sender's Noise key. The two keys belong to one person.
+        var signedNostrPubkeyHex: String?
+        /// False when only the invite inside the notice names the Noise key.
+        /// Anyone can sign such an invite with a new Nostr key.
+        let isFromKnownPeer: Bool
+        /// The favorites store's clear count when the notice arrived. The
+        /// notice is consent to the identity that the device had then, and
+        /// the contacts of another identity come with a new count.
+        let favoritesClearGeneration: UInt64
+    }
+    static let heldFavoriteNoticeCap = 64
+    static let heldFavoriteNoticeMaxBytes = 1024
     static let pendingDeliveryAckCap = 256
     static let maxDeliveryAckRetryAttempts = 4
     private var pendingGeohashDMs: [PendingGeoDM] = []
@@ -70,6 +91,8 @@ final class ChatPrivateConversationCoordinator {
     var sentNostrRouteExchanges: Set<Data> = []
     var routeRefreshPeers: Set<Data> = []
     var lastRouteRefreshReply: [Data: Date] = [:]
+    /// Notices that wait in memory only, oldest first.
+    var heldFavoriteNotices: [HeldFavoriteNotice] = []
     static let routeRefreshRequest = ":route-refresh-v1"
     static let routeRefreshReplyInterval: TimeInterval = 10
 
@@ -96,6 +119,7 @@ final class ChatPrivateConversationCoordinator {
         sentNostrRouteExchanges.removeAll()
         routeRefreshPeers.removeAll()
         lastRouteRefreshReply.removeAll()
+        heldFavoriteNotices.removeAll()
         seenInboundGeoDMs.removeAll()
     }
 

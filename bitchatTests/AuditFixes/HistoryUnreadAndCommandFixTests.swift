@@ -1251,6 +1251,7 @@ struct HistoryUnreadAndCommandFixTests {
             func sendGeohashReadReceipt(_: String, toRecipientHex _: String, from _: NostrIdentity) {}
             func addLocalPrivateSystemMessage(_: String, to _: PeerID) {}
             func favoriteRelationship(forNoiseKey _: Data) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
+            var favoritesClearGeneration: UInt64 { 0 }
             func favoriteRelationship(forPeerID _: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
             func favoriteNoiseKey(forNostrPubkey _: String) -> Data? { nil }
             func storedNostrPubkeyDiffers(forNoiseKey _: Data, from _: String) -> Bool { false }

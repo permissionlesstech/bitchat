@@ -230,6 +230,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+            privateConversationCoordinator.discardHeldFavoriteNoticesOfBlockedPeers()
             handleTriBandPeerBlocked(peerID)
         }
         syncDirectNostrRoutes()
@@ -331,6 +332,7 @@ extension ChatViewModel {
     @MainActor
     func handleFavoriteStatusChanged() {
         peerIdentityCoordinator.handleFavoriteStatusChanged()
+        privateConversationCoordinator.applyHeldFavoriteNotices()
         groupCoordinator.refreshMemberNostrRoutingFromFavorites()
         syncDirectNostrRoutes()
     }

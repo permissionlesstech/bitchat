@@ -899,6 +899,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.dropQueuedDMsToBlockedPeers()
+                self?.privateConversationCoordinator.discardHeldFavoriteNoticesOfBlockedPeers()
             }
             .store(in: &cancellables)
 
