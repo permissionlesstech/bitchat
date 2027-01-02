@@ -25,7 +25,7 @@ enum WalkieFeedback {
         let generator = UIImpactFeedbackGenerator(style: isLive ? .medium : .light)
         generator.prepare()
         generator.impactOccurred()
-        if isLive && PTTSettings.toneCuesEnabled {
+        if isLive && PTTSettings.toneCuesEnabled(in: .standard) {
             // Standard subtle iOS begin-record cue; respects the hardware silent switch.
             AudioServicesPlaySystemSound(1113)
         }
@@ -39,7 +39,7 @@ enum WalkieFeedback {
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.prepare()
         generator.impactOccurred()
-        if isLive && PTTSettings.toneCuesEnabled {
+        if isLive && PTTSettings.toneCuesEnabled(in: .standard) {
             // Standard subtle iOS end-record / roger cue; respects silent switch.
             AudioServicesPlaySystemSound(1114)
         }

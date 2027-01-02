@@ -784,7 +784,7 @@ struct ChatViewModelFormattingTests {
         let (viewModel, _) = makeTestableViewModel()
         let senders: [(PeerID, String)] = [
             (PeerID(str: "00000000000000b4"), "bitchat://user/00000000000000b4"),
-            (PeerID(nostr: "a1b2c3d4" + String(repeating: "0", count: 56)), "bitchat://user/nostr%3Aa1b2c3d4")
+            (PeerID(nostr: "a1b2c3d4" + String(repeating: "0", count: 56)), "bitchat://user/nostr%3Aa1b2c3d4" + String(repeating: "0", count: 56))
         ]
         for (index, (peerID, expected)) in senders.enumerated() {
             let message = BitchatMessage(
@@ -2713,6 +2713,62 @@ struct ChatViewModelPrivateMediaDeletionTests {
             #expect(viewModel.privateChats[firstPeerID]?.map(\.id) == [firstID])
             #expect(viewModel.privateChats[secondPeerID]?.map(\.id) == [secondID])
         }
+    }
+
+    @Test @MainActor
+    func failedCleanupOfExpiredMediaIsRetriedWithTheNextCleanup() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let peerID = PeerID(str: String(repeating: "4", count: 64))
+        let firstID = "media-\(String(repeating: "1", count: 32))"
+        let secondID = "media-\(String(repeating: "2", count: 32))"
+        // Rows that a timer has already removed from the chat: the receipt
+        // ledger is the only way left to reach their files.
+        let expired = [firstID, secondID].map { id in
+            privateMediaMessage(
+                id: id,
+                sender: "Peer",
+                senderPeerID: peerID,
+                recipient: viewModel.nickname,
+                filename: "\(id).jpg"
+            )
+        }
+
+        transport.persistDeletedPrivateMediaResult = false
+        viewModel.cleanupLocalBLEMedia(in: [expired[0]])
+        #expect(transport.deletedPrivateMediaMessageIDBatches == [[firstID]])
+
+        // The next cleanup carries the deletion that was not committed.
+        transport.persistDeletedPrivateMediaResult = true
+        viewModel.cleanupLocalBLEMedia(in: [expired[1]])
+        #expect(transport.deletedPrivateMediaMessageIDBatches == [[firstID], [firstID, secondID]])
+
+        // Once committed, it is not sent again.
+        viewModel.cleanupUnpersistedEphemeralBLEMedia()
+        #expect(transport.deletedPrivateMediaMessageIDBatches == [[firstID], [firstID, secondID]])
+    }
+
+    @Test @MainActor
+    func failedCleanupOfExpiredMediaIsRetriedWhenNoOtherMediaIsCleanedUp() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let peerID = PeerID(str: String(repeating: "4", count: 64))
+        let expiredID = "media-\(String(repeating: "3", count: 32))"
+        let expired = privateMediaMessage(
+            id: expiredID,
+            sender: "Peer",
+            senderPeerID: peerID,
+            recipient: viewModel.nickname,
+            filename: "expired.jpg"
+        )
+
+        transport.persistDeletedPrivateMediaResult = false
+        viewModel.cleanupLocalBLEMedia(in: [expired])
+        #expect(transport.deletedPrivateMediaMessageIDBatches == [[expiredID]])
+
+        // The cleanup that runs when the app goes to the background retries
+        // it, even with no chat left to clean up.
+        transport.persistDeletedPrivateMediaResult = true
+        viewModel.cleanupUnpersistedEphemeralBLEMedia()
+        #expect(transport.deletedPrivateMediaMessageIDBatches == [[expiredID], [expiredID]])
     }
 
     private func privateMediaMessage(

@@ -10,6 +10,7 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Observation
 
 /// Outcome of feeding a board packet into the store, so the transport can
 /// decide whether the packet is still worth relaying.
@@ -33,6 +34,7 @@ enum BoardIngestResult {
 /// The on-disk format is the raw signed packets themselves (like
 /// `GossipMessageArchive`); state is rebuilt by re-verifying and re-ingesting
 /// them on launch. Wiped on panic.
+@Observable
 final class BoardStore: @unchecked Sendable {
     enum Limits {
         static let maxPosts = 200
@@ -75,32 +77,32 @@ final class BoardStore: @unchecked Sendable {
 
     static let shared = BoardStore()
 
-    /// Live posts, published on the main thread for the board UI.
-    @Published private(set) var postsSnapshot: [BoardPostPacket] = []
+    /// Live posts, updated on the main thread for the board UI.
+    private(set) var postsSnapshot: [BoardPostPacket] = []
 
     /// Fires on the main thread for each post newly accepted from the wire
     /// (radio, sync, or local echo) — not for disk restores. Drives the
     /// local new-pin chat alerts; duplicates never fire twice because the
     /// store rejects them.
-    let postArrivals = PassthroughSubject<BoardPostPacket, Never>()
+    @ObservationIgnored let postArrivals = PassthroughSubject<BoardPostPacket, Never>()
 
     /// Fires on the main thread after a panic wipe so derived state (pending
     /// alerts, unseen badges) is dropped along with the posts themselves.
-    let didWipe = PassthroughSubject<Void, Never>()
+    @ObservationIgnored let didWipe = PassthroughSubject<Void, Never>()
 
-    private var posts: [StoredPost] = []
-    private var tombstones: [StoredTombstone] = []
-    private let queue = DispatchQueue(label: "chat.bitchat.board.store")
-    private let fileStore: AppSupportFileStore
-    private let now: () -> Date
-    private let readData: (URL) throws -> Data
-    private let notificationCenter: NotificationCenter
-    private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private var posts: [StoredPost] = []
+    @ObservationIgnored private var tombstones: [StoredTombstone] = []
+    @ObservationIgnored private let queue = DispatchQueue(label: "chat.bitchat.board.store")
+    @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let readData: (URL) throws -> Data
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
     /// A protected file can be present but unreadable during an iOS background
     /// wake before first unlock. Keep that distinct from an absent file so
     /// in-memory mutations never overwrite the unread durable snapshot.
-    private var diskLoadDeferred = false
-    private var needsPersistAfterDeferredLoad = false
+    @ObservationIgnored private var diskLoadDeferred = false
+    @ObservationIgnored private var needsPersistAfterDeferredLoad = false
 
     /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
     ///   when `persistsToDisk` is false.
@@ -134,7 +136,7 @@ final class BoardStore: @unchecked Sendable {
             // Restore off the calling thread (cold launch on MainActor) on the
             // serial store queue. Every synchronous accessor (`posts`,
             // `syncCandidates`, `ingest`, `wipe`) serializes on `queue` after
-            // restore without blocking `init()`, while `@Published postsSnapshot`
+            // restore without blocking `init()`, while `postsSnapshot`
             // updates asynchronously once restore completes.
             queue.async { [self] in
                 loadFromDiskLocked()

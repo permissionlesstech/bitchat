@@ -135,9 +135,9 @@ final class GeoPresenceTracker {
         // Only Kind 20000 ephemeral chat events can carry chat content; reject
         // crafted Kind 20001 presence heartbeats with non-empty payloads.
         guard event.kind == NostrProtocol.EventKind.ephemeralEvent.rawValue else { return }
-        guard event.content.count <= 16_000,
+        guard event.content.utf8.count <= String.maxFeedContentUTF8Bytes,
               let rawContent = event.content.trimmedOrNilIfEmpty else { return }
-        let content = rawContent
+        let content = rawContent.clampedCombiningMarks
         // Spam neither hints at a lively nearby chat nor notifies. Pass the
         // untrimmed payload so the cached `event.id` verdict matches the open
         // channel's check in `ChatPublicConversationCoordinator.handlePublicMessage`.

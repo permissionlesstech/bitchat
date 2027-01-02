@@ -156,6 +156,57 @@ struct MeshMessageIdentityTests {
         #expect(MeshMessageIdentity.millisecondTimestamp(Date(timeIntervalSince1970: 1_000.9996)) == 1_000_999)
         #expect(MeshMessageIdentity.millisecondTimestamp(Date(timeIntervalSince1970: 1_000)) == 1_000_000)
     }
+
+    @Test func millisecondTimestampClampsADateOutsideTheUnsignedRange() {
+        let cases: [(seconds: TimeInterval, expected: UInt64)] = [
+            (-1, 0),
+            (-0.0004, 0),
+            (0, 0),
+            (-.greatestFiniteMagnitude, 0),
+            (.nan, 0),
+            (.greatestFiniteMagnitude, .max),
+            (.infinity, .max)
+        ]
+        for (seconds, expected) in cases {
+            let date = Date(timeIntervalSince1970: seconds)
+            #expect(MeshMessageIdentity.millisecondTimestamp(date) == expected, "seconds: \(seconds)")
+        }
+        #expect(MeshMessageIdentity.millisecondTimestamp(.distantPast) == 0)
+    }
+
+    /// The message list builds its reaction index on every render. A reaction
+    /// that matches no message makes the index derive a stable ID for every
+    /// other message in the timeline, whatever date that message carries.
+    @Test func reactionIndexCopesWithAMessageDatedBefore1970() {
+        let senderKey = String(repeating: "ab", count: 32)
+        let preEpoch = BitchatMessage(
+            id: String(repeating: "11", count: 32),
+            sender: "anon#abab",
+            content: "hello",
+            timestamp: Date(timeIntervalSince1970: -1),
+            isRelay: false,
+            senderPeerID: PeerID(nostr: senderKey),
+            mentions: nil
+        )
+        let unmatchedReaction = BitchatMessage(
+            id: String(repeating: "22", count: 32),
+            sender: "anon#abab",
+            content: "[react:zzzzzzzz:👍]",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(nostr: senderKey),
+            mentions: nil
+        )
+        #expect(MessageInteractionCodec.parseReaction(from: unmatchedReaction.content) != nil)
+
+        let summary = MessageReactionSummaryCache().summary(
+            contextKey: "geohash:u2edk8",
+            messages: [preEpoch, unmatchedReaction],
+            isCurrentUser: { _ in false }
+        )
+
+        #expect(summary.reactionsByMessageID.isEmpty)
+    }
 }
 
 @Suite("Courier store bridge publish")

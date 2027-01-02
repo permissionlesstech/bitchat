@@ -1,40 +1,49 @@
 import Foundation
+import Synchronization
 
 /// QR verification scaffolding: schema, signing, and basic challenge/response helpers.
-final class VerificationService: @unchecked Sendable {
+final class VerificationService: Sendable {
     static let shared = VerificationService()
+
+    private struct TransportBox: @unchecked Sendable {
+        let transport: Transport
+    }
+
+    private struct State {
+        var transport: TransportBox?
+        var cachedQR: (nick: String, npub: String?, builtAt: Date, value: String)?
+        var cacheGeneration: UInt64 = 0
+    }
 
     // Injected running transport (do NOT create new BLEService). Noise
     // identity operations go through the transport's narrow noise* wrappers
     // so the raw NoiseEncryptionService is never exposed.
-    private let stateLock = NSLock()
-    private var _transport: Transport?
-    private var cachedQR: (nick: String, npub: String?, builtAt: Date, value: String)?
-    private var cacheGeneration: UInt64 = 0
+    private let state = Mutex(State())
 
     func configure(with transport: Transport) {
-        let previous: Transport? = stateLock.withLock {
-            guard _transport !== transport else { return nil }
-            let old = _transport
-            _transport = transport
-            cachedQR = nil
-            cacheGeneration &+= 1
+        let box = TransportBox(transport: transport)
+        let previous: TransportBox? = state.withLock { state in
+            guard state.transport?.transport !== box.transport else { return nil }
+            let old = state.transport
+            state.transport = box
+            state.cachedQR = nil
+            state.cacheGeneration &+= 1
             return old
         }
         withExtendedLifetime(previous) {}
     }
 
     private func currentTransport() -> Transport? {
-        stateLock.withLock { _transport }
+        state.withLock { $0.transport }?.transport
     }
 
     /// Panic-wipe hook: drop the cached signed verification QR immediately so
     /// pre-panic Noise/Ed25519/npub keys cannot be re-served during the 60s
     /// cache window.
     func resetForPanic() {
-        stateLock.withLock {
-            cachedQR = nil
-            cacheGeneration &+= 1
+        state.withLock { state in
+            state.cachedQR = nil
+            state.cacheGeneration &+= 1
         }
     }
 
@@ -103,17 +112,17 @@ final class VerificationService: @unchecked Sendable {
     /// Build a signed QR string for the current identity
     func buildMyQRString(nickname: String, npub: String?) -> String? {
         // Simple short-lived cache to speed up sheet opening
-        let (cached, transport, generation): (
+        let (cached, transportBox, generation): (
             (nick: String, npub: String?, builtAt: Date, value: String)?,
-            Transport?,
+            TransportBox?,
             UInt64
-        ) = stateLock.withLock {
-            (cachedQR, _transport, cacheGeneration)
+        ) = state.withLock {
+            ($0.cachedQR, $0.transport, $0.cacheGeneration)
         }
         if let c = cached, c.nick == nickname, c.npub == npub, Date().timeIntervalSince(c.builtAt) < 60 {
             return c.value
         }
-        guard let transport else { return nil }
+        guard let transport = transportBox?.transport else { return nil }
         let noiseKey = transport.noiseStaticPublicKeyData().hexEncodedString()
         let signKey = transport.noiseSigningPublicKeyData().hexEncodedString()
         let ts = Int64(Date().timeIntervalSince1970)
@@ -133,9 +142,9 @@ final class VerificationService: @unchecked Sendable {
                                     nonceB64: payload.nonceB64,
                                     sigHex: sig.hexEncodedString())
         let out = signed.toURLString()
-        stateLock.withLock {
-            guard cacheGeneration == generation else { return }
-            cachedQR = (nickname, npub, Date(), out)
+        state.withLock { state in
+            guard state.cacheGeneration == generation else { return }
+            state.cachedQR = (nickname, npub, Date(), out)
         }
         return out
     }

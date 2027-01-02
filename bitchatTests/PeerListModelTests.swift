@@ -44,7 +44,7 @@ struct PeerListModelTests {
             }
             let roster = viewModel.allPeers
             for _ in 0..<5 {
-                NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+                NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
                 // Every mesh snapshot republishes the roster, usually unchanged.
                 viewModel.allPeers = roster
             }

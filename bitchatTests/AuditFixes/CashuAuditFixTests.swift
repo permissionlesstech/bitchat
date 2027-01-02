@@ -43,10 +43,15 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
     private var _isOffline = false
     private var _dropNextSwapResponse = false
     private var _restoreError: CashuMintError?
+    private var _inputFeePPK = 0
 
     var isOffline: Bool {
         get { lock.withLock { _isOffline } }
         set { lock.withLock { _isOffline = newValue } }
+    }
+    var inputFeePPK: Int {
+        get { lock.withLock { _inputFeePPK } }
+        set { lock.withLock { _inputFeePPK = newValue } }
     }
     var dropNextSwapResponse: Bool {
         get { lock.withLock { _dropNextSwapResponse } }
@@ -136,7 +141,7 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
     func fetchKeysets(mintURL _: String) async throws -> [CashuKeysetInfo] {
         lock.withLock { _fetchKeysetsCallCount += 1 }
         if isOffline { throw CashuMintError.torUnavailable }
-        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: 0)]
+        return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: inputFeePPK)]
     }
 
     func fetchKeys(mintURL _: String, keysetID requestedID: String) async throws -> [Int: String] {
@@ -158,8 +163,10 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
         if isOffline { throw CashuMintError.torUnavailable }
         lock.withLock { _swapCallCount += 1 }
         let inputTotal = inputs.reduce(0) { $0 + $1.amount }
+        let feePPK = inputFeePPK
+        let expectedFee = feePPK == 0 ? 0 : ((inputs.count * feePPK) + 999) / 1000
         let outputTotal = outputs.reduce(0) { $0 + $1.amount }
-        guard inputTotal == outputTotal else {
+        guard inputTotal - expectedFee == outputTotal else {
             throw CashuMintError.mintRejected("Inputs do not match outputs")
         }
         try lock.withLock {
@@ -369,7 +376,7 @@ struct CashuAuditFixTests {
         let walletURL = try #require(fileStore.fileURL)
 
         // Seed encrypted wallet on disk with 64 sat.
-        let initialStore = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let initialStore = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
         let seedToken = try CashuProtocol.encodeV4Token(CashuToken(
             mintURL: "https://mint.example.com",
             unit: "sat",
@@ -382,7 +389,7 @@ struct CashuAuditFixTests {
 
         // Simulate locked-screen background BLE/push launch hitting `.completeFileProtection` EPERM.
         let fileGate = ProtectedFileGate(isLocked: true)
-        let lockedLaunchStore = CashuWalletStore(
+        let lockedLaunchStore = CashuWalletStore.makeForTesting(
             keychain: keychain,
             fileStore: fileStore,
             mintClient: mint,
@@ -420,7 +427,7 @@ struct CashuAuditFixTests {
         let fileStore = makeFileStore(in: tempDir)
 
         // 1. Existing wallet launched with locked Keychain, then resumed via foreground syncPendingWithMints()
-        let writer = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let writer = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
         _ = try await writer.claimToken(
             try CashuProtocol.encodeV4Token(CashuToken(
                 mintURL: "https://mint.example.com",
@@ -434,7 +441,7 @@ struct CashuAuditFixTests {
         #expect(writer.spendableBalance(unit: "sat") == 32)
 
         keychain.isDeviceLocked = true
-        let coldBootStore = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let coldBootStore = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
         #expect(coldBootStore.loadUnavailable)
 
         // Unlock without posting notification (simulating process suspended while unlocking, then foregrounded).
@@ -448,7 +455,7 @@ struct CashuAuditFixTests {
         freshKeychain.isDeviceLocked = true
         let freshDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-h3-fresh-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: freshDir) }
-        let freshStore = CashuWalletStore(keychain: freshKeychain, fileStore: makeFileStore(in: freshDir), mintClient: mint)
+        let freshStore = CashuWalletStore.makeForTesting(keychain: freshKeychain, fileStore: makeFileStore(in: freshDir), mintClient: mint)
         #expect(freshStore.loadUnavailable)
 
         freshKeychain.isDeviceLocked = false
@@ -476,7 +483,7 @@ struct CashuAuditFixTests {
         let keychain = LockableKeychainMock()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-h5-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let store = CashuWalletStore(keychain: keychain, fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: makeFileStore(in: tempDir), mintClient: mint)
 
         let mintURL = "https://mint.example.com"
         // Fund wallet with a legitimate 32-sat `.unspent` proof.
@@ -622,7 +629,7 @@ struct CashuAuditFixTests {
         let mint = try AuditTestMint()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-m1-keys-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let store = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
 
         let mintURL = "https://mint.example.com"
         let fullKeys = mint.keysetPublicKeys()
@@ -698,8 +705,8 @@ struct CashuAuditFixTests {
             try? FileManager.default.removeItem(at: senderDir)
             try? FileManager.default.removeItem(at: recipientDir)
         }
-        let sender = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: senderDir), mintClient: mint)
-        let recipient = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: recipientDir), mintClient: mint)
+        let sender = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: senderDir), mintClient: mint)
+        let recipient = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: recipientDir), mintClient: mint)
         recipient.cacheKeyset(mintURL: "https://mint.example.com", keysetID: mint.keysetID, keys: mint.keysetPublicKeys())
 
         for p in realProofs {
@@ -726,7 +733,7 @@ struct CashuAuditFixTests {
         let mint = try AuditTestMint()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-m17-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let store = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
 
         _ = try await store.claimToken(
             try CashuProtocol.encodeV4Token(CashuToken(
@@ -834,7 +841,7 @@ struct CashuAuditFixTests {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-m19-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fileStore = makeFileStore(in: tempDir)
-        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
 
         // 1. Offline deduplication across raw V3 URL variants ("https://mint.example.com" vs "HTTPS://Mint.Example.COM///")
         let sharedOfflineProof = try mint.mintProof(amount: 16, secret: "shared-offline-secret")
@@ -928,7 +935,7 @@ struct CashuAuditFixTests {
         let sealed = try ChaChaPoly.seal(plaintext, using: symKey)
         try legacyFileStore.writeRaw(sealed.combined)
 
-        let migratedStore = CashuWalletStore(keychain: legacyKeychain, fileStore: legacyFileStore, mintClient: mint)
+        let migratedStore = CashuWalletStore.makeForTesting(keychain: legacyKeychain, fileStore: legacyFileStore, mintClient: mint)
         #expect(migratedStore.spendableBalance(unit: "sat") == 12)
         #expect(migratedStore.spendableBalance(unit: "sat", mintURL: "https://mint.example.com") == 12)
         #expect(migratedStore.cachedKeysets["https://mint.example.com"]?[mint.keysetID]?[8] != nil)
@@ -953,7 +960,7 @@ struct CashuAuditFixTests {
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-codex1-split-\(transientCode)-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: tempDir) }
             let fileStore = makeFileStore(in: tempDir)
-            let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
 
             // 1. Fund wallet with an 8-sat `.unspent` proof.
             _ = try await store.claimToken(
@@ -985,7 +992,7 @@ struct CashuAuditFixTests {
             #expect(store.pendingSwaps.first?.drafts.count == expectedDraftCount)
 
             // 4. Restart wallet from disk while `/v1/restore` still fails -> intent survives on disk!
-            let restartedWhileBroken = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let restartedWhileBroken = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
             #expect(restartedWhileBroken.pendingSwaps.count == 1)
             await restartedWhileBroken.syncPendingWithMints()
             #expect(restartedWhileBroken.pendingSwaps.count == 1)
@@ -993,7 +1000,7 @@ struct CashuAuditFixTests {
             // 5. Restart wallet from disk again, restore healthy `/v1/restore`, and call `syncPendingWithMints()`.
             //    Full 8-unit balance MUST be recovered, and the intent is removed ONLY after recovery!
             mint.restoreError = nil
-            let recoveredStore = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let recoveredStore = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
             #expect(recoveredStore.pendingSwaps.count == 1)
             await recoveredStore.syncPendingWithMints()
 
@@ -1001,7 +1008,7 @@ struct CashuAuditFixTests {
             #expect(recoveredStore.pendingSwaps.isEmpty)
 
             // Persisted recovered state survives subsequent cold restarts cleanly.
-            let verifiedReload = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let verifiedReload = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
             #expect(verifiedReload.spendableBalance(unit: "sat") == 8)
             #expect(verifiedReload.pendingSwaps.isEmpty)
         }
@@ -1013,7 +1020,7 @@ struct CashuAuditFixTests {
             let claimDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-codex1-claim-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: claimDir) }
             let fileStore = makeFileStore(in: claimDir)
-            let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
 
             let inboundToken = try CashuProtocol.encodeV4Token(CashuToken(
                 mintURL: mintURL,
@@ -1034,13 +1041,13 @@ struct CashuAuditFixTests {
             await store.syncPendingWithMints()
             #expect(store.pendingSwaps.count == 1)
 
-            let restarted501 = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let restarted501 = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
             mint.restoreError = .httpError(501)
             await restarted501.syncPendingWithMints()
             #expect(restarted501.pendingSwaps.count == 1)
 
             mint.restoreError = nil
-            let restartedHealthy = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+            let restartedHealthy = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
             await restartedHealthy.syncPendingWithMints()
             #expect(restartedHealthy.spendableBalance(unit: "sat") == 8)
             #expect(restartedHealthy.pendingSwaps.isEmpty)
@@ -1058,7 +1065,7 @@ struct CashuAuditFixTests {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-codex1-mixed-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fileStore = makeFileStore(in: tempDir)
-        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
 
         // Seed 32-sat `.unspent` proof in wallet.
         _ = try await store.claimToken(
@@ -1400,7 +1407,7 @@ struct CashuAuditFixTests {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-untrusted-mint-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fileStore = makeFileStore(in: tempDir)
-        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
 
         let evilMint = "https://untrusted-attacker.example.com"
         let token16 = try CashuProtocol.encodeV4Token(CashuToken(
@@ -1464,7 +1471,7 @@ struct CashuAuditFixTests {
         #expect(store.isMintTrusted(evilMint))
         #expect(mint.totalNetworkCalls > 0)
 
-        let restarted = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let restarted = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
         #expect(restarted.isMintTrusted(evilMint))
         #expect(restarted.isMintTrusted(trustedMint))
         let secondTokenFromApprovedMint = try CashuProtocol.encodeV4Token(CashuToken(
@@ -1590,7 +1597,7 @@ struct CashuAuditFixTests {
         let mint = try AuditTestMint()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-overflow-bal-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let store = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
         let dummyC = "02" + String(repeating: "11", count: 32)
         store.proofs = [
             StoredCashuProof(
@@ -1700,7 +1707,7 @@ struct CashuAuditFixTests {
         let keychain = LockableKeychainMock()
         let fileStore = makeFileStore(in: tempDir)
         let walletURL = try #require(fileStore.fileURL)
-        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+        let store = CashuWalletStore.makeForTesting(keychain: keychain, fileStore: fileStore, mintClient: mint)
         let token = try CashuProtocol.encodeV4Token(CashuToken(
             mintURL: "https://mint.example.com",
             unit: "sat",
@@ -1743,7 +1750,7 @@ struct CashuAuditFixTests {
         let legacySealed = try ChaChaPoly.seal(legacyPlaintext, using: legacyKey) // empty AAD
         try legacyFileStore.writeRaw(legacySealed.combined)
 
-        let migratedStore = CashuWalletStore(keychain: legacyKeychain, fileStore: legacyFileStore, mintClient: mint)
+        let migratedStore = CashuWalletStore.makeForTesting(keychain: legacyKeychain, fileStore: legacyFileStore, mintClient: mint)
         #expect(!migratedStore.loadUnavailable)
         #expect(migratedStore.spendableBalance(unit: "sat") == 32)
         // Next write upgrades disk file to explicit AAD.
@@ -1764,5 +1771,162 @@ struct CashuAuditFixTests {
         var secretBytes = [UInt8](repeating: 0xBB, count: 32)
         CashuProtocol.zeroize(&secretBytes)
         #expect(secretBytes.isEmpty)
+    }
+
+    // MARK: - 13. Security Audit Hardening: Keyset Unit Binding, NUT-10 Rejection, Fee Safety
+
+    @Test("Relabeled sat proof cannot pass offline DLEQ, cannot fall back to pendingClaim online, and quarantines on sync")
+    @MainActor
+    func keysetUnitBindingBlocksUnitRelabelingOfflineOnlineAndOnSync() async throws {
+        let mint = try AuditTestMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unit-bind-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+
+        // 1. Seed wallet online with a real sat proof so `cachedKeysets` AND `cachedKeysetUnits` populate.
+        let legitToken = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 16, withDLEQ: true)]
+        ))
+        let legitOutcome = try await store.claimToken(legitToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+        #expect(legitOutcome == .claimedOnline(amount: 16, unit: "sat", mintHost: "mint.example.com"))
+        #expect(store.cachedKeysetUnits[mintURL]?[mint.keysetID] == "sat")
+
+        // 2. Attacker relabels a valid DLEQ-bearing sat proof as "usd", "USD", and "btc".
+        for forgedUnit in ["usd", "USD", "btc"] {
+            let relabeled = try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: mintURL,
+                unit: forgedUnit,
+                memo: nil,
+                proofs: [try mint.mintProof(amount: 16, withDLEQ: true)]
+            ))
+            await #expect(throws: CashuWalletError.self) {
+                _ = try await store.claimToken(relabeled, attemptOnlineSwap: false)
+            }
+            await #expect(throws: CashuWalletError.self) {
+                _ = try await store.claimToken(relabeled, attemptOnlineSwap: true)
+            }
+        }
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+
+        // 3. Even on a brand-new wallet without cached keysets, online claim of an unsupported unit
+        //    throws definitively instead of falling back to `.pendingClaim` with `dleqVerified = true`.
+        let freshDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unit-fresh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: freshDir) }
+        let freshStore = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: freshDir), mintClient: mint)
+        let onlineForged = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "USD",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 16, withDLEQ: true)]
+        ))
+        await #expect(throws: CashuWalletError.self) {
+            _ = try await freshStore.claimToken(onlineForged, attemptOnlineSwap: true, allowUntrustedMint: true)
+        }
+        #expect(freshStore.pendingClaimBalancesByUnit.isEmpty)
+
+        // 4. Legacy cache without `cachedKeysetUnits` fails closed on offline DLEQ (`dleqVerified == false`),
+        //    and online sync quarantines the relabeled pending claim once `/v1/keysets` exposes the true unit.
+        freshStore.cachedKeysets[mintURL] = [mint.keysetID: mint.keysetPublicKeys()]
+        freshStore.cachedKeysetUnits.removeAll()
+        let offlineOutcome = try await freshStore.claimToken(onlineForged, attemptOnlineSwap: false, allowUntrustedMint: true)
+        #expect(offlineOutcome == .savedOfflinePendingSwap(amount: 16, unit: "USD", mintHost: "mint.example.com", dleqVerified: false))
+        await freshStore.syncPendingWithMints()
+        #expect(freshStore.pendingClaimBalancesByUnit.isEmpty)
+        #expect(freshStore.transactions.first?.state == .failed)
+    }
+
+    @Test("NUT-10 spending-condition secrets (P2PK / HTLC) and witness fields are rejected in V3, V4, DLEQ, and claimToken")
+    @MainActor
+    func nut10SpendingConditionProofsAreRejected() async throws {
+        let mint = try AuditTestMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-nut10-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        store.cacheKeyset(mintURL: mintURL, keysetID: mint.keysetID, keys: mint.keysetPublicKeys(), unit: "sat")
+
+        let p2pkSecret = #"["P2PK",{"nonce":"0123456789abcdef","data":"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}]"#
+        let htlcSecret = #"["HTLC",{"nonce":"fedcba9876543210","data":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#
+        let mintPubHex = try #require(mint.keysetPublicKeys()[16])
+        let mintPub = try #require(Data(hexString: mintPubHex))
+
+        for lockedSecret in [p2pkSecret, htlcSecret] {
+            let lockedProof = try mint.mintProof(amount: 16, secret: lockedSecret, withDLEQ: true)
+            #expect(CashuProtocol.isNUT10SpendingConditionSecret(lockedSecret))
+            #expect(!CashuProtocol.verifyDLEQ(proof: lockedProof, mintPublicKey: mintPub))
+
+            let token = CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [lockedProof])
+            let v4 = try CashuProtocol.encodeV4Token(token)
+            let v3 = try CashuProtocol.encodeV3Token(token)
+
+            #expect(throws: CashuProtocolError.unsupportedSpendingCondition) {
+                _ = try CashuProtocol.decodeTokens(from: v4)
+            }
+            #expect(throws: CashuProtocolError.unsupportedSpendingCondition) {
+                _ = try CashuProtocol.decodeTokens(from: v3)
+            }
+            await #expect(throws: CashuWalletError.unsupportedSpendingCondition) {
+                _ = try await store.claimToken(v4, attemptOnlineSwap: false)
+            }
+            await #expect(throws: CashuWalletError.unsupportedSpendingCondition) {
+                _ = try await store.claimToken(v3, attemptOnlineSwap: true)
+            }
+        }
+        #expect(store.pendingClaimBalancesByUnit.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+    }
+
+    @Test("Mint fee cap and 10% safety limit block predatory fee drains while allowing normal 1-sat fees and net tx amounts")
+    @MainActor
+    func mintFeeCeilingAndSafetyRatioBlockPredatoryDrain() async throws {
+        #expect(CashuKeysetInfo.maxInputFeePPK == 10_000)
+
+        let mint = try AuditTestMint(amounts: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-fee-cap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore.makeForTesting(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+
+        // Seed 1024 sat with 0 fee.
+        let seedToken = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 1024, withDLEQ: true)]
+        ))
+        _ = try await store.claimToken(seedToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+        #expect(store.spendableBalance(unit: "sat") == 1024)
+
+        // Mint spikes fee to 10,000 ppk (10 sat/proof). Sending 10 sat would burn 100% of send amount -> rejected!
+        mint.inputFeePPK = 10_000
+        await #expect(throws: CashuWalletError.self) {
+            _ = try await store.prepareSendToken(amount: 10, unit: "sat", allowOnlineSplit: true)
+        }
+        #expect(store.spendableBalance(unit: "sat") == 1024)
+
+        // Syncing a 64-sat pending claim at 10,000 ppk (10 sat = 15.6% > 10%) refuses to burn funds and keeps proof pending.
+        let smallPending = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 64, withDLEQ: true)]
+        ))
+        _ = try await store.claimToken(smallPending, attemptOnlineSwap: false)
+        await store.syncPendingWithMints()
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 64)
+        #expect(store.lastSyncError != nil)
+
+        // Normal 100 ppk (1 sat) fee settles cleanly and updates confirmed tx history to net 63 sat.
+        mint.inputFeePPK = 100
+        await store.syncPendingWithMints()
+        #expect(store.lastSyncError == nil)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
+        #expect(store.spendableBalance(unit: "sat") == 1087)
+        let settledTx = try #require(store.transactions.first(where: { $0.direction == .received && $0.amount == 63 }))
+        #expect(settledTx.state == .confirmed)
     }
 }

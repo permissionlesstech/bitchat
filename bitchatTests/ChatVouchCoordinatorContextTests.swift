@@ -24,6 +24,7 @@ private final class MockChatVouchContext: ChatVouchContext {
     // Identity & trust state
     var fingerprintsByPeerID: [PeerID: String] = [:]
     var verifiedFingerprints: Set<String> = []
+    var blockedFingerprints: Set<String> = []
     var signingKeysByFingerprint: [String: Data] = [:]
     var recentVerified: [String] = []
     private(set) var recentVerifiedRequests: [(limit: Int, excluding: String)] = []
@@ -34,6 +35,7 @@ private final class MockChatVouchContext: ChatVouchContext {
 
     func getFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { verifiedFingerprints.contains(fingerprint) }
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
     func signingKey(forFingerprint fingerprint: String) -> Data? { signingKeysByFingerprint[fingerprint] }
 
     func recentlyVerifiedFingerprints(limit: Int, excluding fingerprint: String) -> [String] {
@@ -349,5 +351,35 @@ struct ChatVouchCoordinatorContextTests {
         let (context, coordinator) = makeVerifiedCapablePeer()
         coordinator.setupNoiseCallbacks()
         #expect(context.installedObservers.count == 1)
+    }
+
+    @Test @MainActor
+    func blockedPreviouslyVerifiedPeer_neitherReceivesNorInjectsVouches() throws {
+        let (context, coordinator) = makeVerifiedCapablePeer()
+        let senderKey = Curve25519.Signing.PrivateKey()
+        context.signingKeysByFingerprint[peerFingerprint] = senderKey.publicKey.rawRepresentation
+        let friendFP = String(repeating: "01", count: 32)
+        let blockedCandidateFP = String(repeating: "02", count: 32)
+        context.recentVerified = [friendFP, blockedCandidateFP]
+        context.signingKeysByFingerprint[friendFP] = Data(repeating: 0x33, count: 32)
+        context.signingKeysByFingerprint[blockedCandidateFP] = Data(repeating: 0x44, count: 32)
+
+        // Block the previously-verified peer while leaving `verifiedFingerprints` intact.
+        context.blockedFingerprints.insert(peerFingerprint)
+        coordinator.peerAuthenticated(peerID, fingerprint: peerFingerprint)
+        #expect(context.sentVouchPayloads.isEmpty)
+
+        // Inbound vouch from blocked peer is dropped even with a valid signature.
+        let payload = try makeInboundBatch(signedBy: senderKey)
+        coordinator.handleVouchPayload(from: peerID, payload: payload)
+        #expect(context.recordedVouches.isEmpty)
+        #expect(context.trustChangedCount == 0)
+
+        // Unblock recipient, block one candidate: blocked candidate is omitted from outgoing batch.
+        context.blockedFingerprints = [blockedCandidateFP]
+        coordinator.peerAuthenticated(peerID, fingerprint: peerFingerprint)
+        #expect(context.sentVouchPayloads.count == 1)
+        let sent = VouchAttestation.decodeList(from: context.sentVouchPayloads[0].payload)
+        #expect(sent.map(\.voucheeFingerprintHex) == [friendFP])
     }
 }

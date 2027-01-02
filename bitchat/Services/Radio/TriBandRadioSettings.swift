@@ -20,8 +20,6 @@
 import Foundation
 
 enum TriBandRadioSettings {
-    static let didChangeNotification = Notification.Name("TriBandRadioSettingsDidChange")
-
     static let uwbEnabledKey = "triBandRadio.uwbEnabled"
     static let wifiBulkEnabledKey = "triBandRadio.wifiBulkEnabled"
     static let loraBridgeEnabledKey = "triBandRadio.loraBridgeEnabled"
@@ -42,7 +40,6 @@ enum TriBandRadioSettings {
 
     static func setUWBEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: uwbEnabledKey)
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     // MARK: - P2P Wi-Fi Bulk Burst (Band 2)
@@ -61,7 +58,6 @@ enum TriBandRadioSettings {
 
     static func setWiFiBulkEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: wifiBulkEnabledKey)
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     // MARK: - LoRa Long-Range Bridge (Band 3)
@@ -79,7 +75,6 @@ enum TriBandRadioSettings {
 
     static func setLoRaBridgeEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: loraBridgeEnabledKey)
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     static func loraRegionPreset(in defaults: UserDefaults = .standard) -> LoRaRegionPreset {
@@ -92,7 +87,6 @@ enum TriBandRadioSettings {
 
     static func setLoRaRegionPreset(_ preset: LoRaRegionPreset, in defaults: UserDefaults = .standard) {
         defaults.set(preset.rawValue, forKey: loraRegionPresetKey)
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     // MARK: - Panic Wipe
@@ -102,6 +96,5 @@ enum TriBandRadioSettings {
         defaults.removeObject(forKey: wifiBulkEnabledKey)
         defaults.removeObject(forKey: loraBridgeEnabledKey)
         defaults.removeObject(forKey: loraRegionPresetKey)
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 }

@@ -9,6 +9,7 @@
 // `ChatPrivateConversationCoordinatorContextTests` exemplars.
 //
 
+import BitNostrCore
 import Testing
 import Combine
 import Foundation

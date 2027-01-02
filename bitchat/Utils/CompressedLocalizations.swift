@@ -1,5 +1,5 @@
 import Foundation
-import os
+import Synchronization
 
 /// Loads non-plural UI localizations on demand from `Localizations.zlib`
 /// (generated from `Localizable.xcstrings` at Xcode build time), keeping only
@@ -11,7 +11,7 @@ import os
 ///   `keys` + per-locale string tables, so cold launch decompresses & parses
 ///   only 1–2 locales (~55–85 KB) instead of all 61 (~3.13 MB).
 /// - **Legacy single-blob JSON** (transparent fallback for older fixtures/builds).
-final class CompressedLocalizations: @unchecked Sendable {
+final class CompressedLocalizations: Sendable {
     static let shared = CompressedLocalizations(bundle: .main)
 
     private static let containerMagic: UInt32 = 0x424C_3130 // "BL10"
@@ -33,7 +33,7 @@ final class CompressedLocalizations: @unchecked Sendable {
 
     private let activeTable: [String: String]?
     private let fallbackTable: [String: String]?
-    private let resolvedFallbackCache = OSAllocatedUnfairLock(initialState: [String: String]())
+    private let resolvedFallbackCache = Mutex<[String: String]>([:])
 
     convenience init(
         bundle: Bundle,

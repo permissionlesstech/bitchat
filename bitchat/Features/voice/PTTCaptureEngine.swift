@@ -10,36 +10,36 @@ import Accelerate
 @preconcurrency import AVFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Monotonic capture identity shared by main-actor lifecycle code and queued
 /// engine callbacks. Removing a notification observer does not cancel a block
 /// already enqueued on the main queue, so every callback must also prove it
 /// still belongs to the current hold before mutating capture state.
-final class PTTCaptureGeneration: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: UInt = 0
+final class PTTCaptureGeneration: Sendable {
+    private let value = Mutex<UInt>(0)
 
     func begin() -> UInt {
-        lock.withLock {
-            value &+= 1
-            return value
+        value.withLock { current in
+            current &+= 1
+            return current
         }
     }
 
     func invalidate() {
-        lock.withLock { value &+= 1 }
+        value.withLock { $0 &+= 1 }
     }
 
     func invalidate(ifCurrent generation: UInt) -> Bool {
-        lock.withLock {
-            guard value == generation else { return false }
-            value &+= 1
+        value.withLock { current in
+            guard current == generation else { return false }
+            current &+= 1
             return true
         }
     }
 
     func isCurrent(_ generation: UInt) -> Bool {
-        lock.withLock { value == generation }
+        value.withLock { $0 == generation }
     }
 }
 
@@ -78,9 +78,12 @@ final class PTTCaptureEngine: @unchecked Sendable {
     private var captureStart = Date()
     /// Whether `engine.start()` succeeded for the current capture
     /// (see `stopEngineIfStarted`).
+    private struct ObserverBox: @unchecked Sendable {
+        let value: NSObjectProtocol
+    }
+
     @MainActor private var engineStarted = false
-    private let configObserverLock = NSLock()
-    private var configChangeObserver: NSObjectProtocol?
+    private let configChangeObserver = Mutex<ObserverBox?>(nil)
     /// Called on the capture queue with each batch of encoded AAC frames.
     var onFrames: (([Data]) -> Void)?
     /// Called on the capture queue with normalized input loudness in `0...1`
@@ -98,13 +101,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     }
 
     deinit {
-        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let current = configChangeObserver
-            configChangeObserver = nil
-            return current
+        let observer = configChangeObserver.withLock { current -> ObserverBox? in
+            let existing = current
+            current = nil
+            return existing
         }
         if let observer {
-            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(observer.value)
         }
     }
 
@@ -149,20 +152,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
         let file = try Self.makeCaptureOutputFile(at: outputURL, pcmFormat: pcmFormat)
 
-        queue.sync {
-            self.resampler = resampler
-            self.encoder = encoder
-            self.file = file
-            self.fileURL = outputURL
-            self.encodedFrameCount = 0
-            self.captureStart = Date()
-            self.running = true
-        }
-
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            guard let copied = Self.copyPCMBuffer(buffer) else { return }
-            self?.queue.async { [weak self] in self?.process(copied, generation: generation) }
-        }
+        startCaptureStateOnQueue(
+            resampler: resampler,
+            encoder: encoder,
+            file: file,
+            outputURL: outputURL
+        )
+        installInputTap(on: engine.inputNode, format: inputFormat, generation: generation)
         // Route/category changes reconfigure the engine underneath the tap;
         // stop and finalize cleanly — the .m4a captured so far still sends.
         // Registered before start() so no reconfigure lands unobserved
@@ -176,25 +172,30 @@ final class PTTCaptureEngine: @unchecked Sendable {
                 self?.handleInterruption(for: generation)
             }
         }
-        let previousObserver = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let previous = configChangeObserver
-            configChangeObserver = observer
+        let observerBox = ObserverBox(value: observer)
+        let previousObserver = configChangeObserver.withLock { current -> ObserverBox? in
+            let previous = current
+            current = observerBox
             return previous
         }
         if let previousObserver {
-            NotificationCenter.default.removeObserver(previousObserver)
+            NotificationCenter.default.removeObserver(previousObserver.value)
         }
         engine.prepare()
         do {
             try engine.start()
         } catch {
             SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .voice)
-            if let observer = configChangeObserver {
-                NotificationCenter.default.removeObserver(observer)
-                configChangeObserver = nil
+            let failedObserver = configChangeObserver.withLock { current -> ObserverBox? in
+                let existing = current
+                current = nil
+                return existing
+            }
+            if let failedObserver {
+                NotificationCenter.default.removeObserver(failedObserver.value)
             }
             engine.inputNode.removeTap(onBus: 0)
-            queue.sync { self.teardown(deleteFile: true) }
+            teardownOnQueue(deleteFile: true)
             throw error
         }
         engineStarted = true
@@ -207,15 +208,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
     func stop() -> (url: URL?, encodedFrames: Int) {
         captureGeneration.invalidate()
         stopEngineIfStarted()
-        let result: (URL?, Int) = queue.sync {
-            let url = fileURL
-            let frames = encodedFrameCount
-            teardown(deleteFile: false)
-            if let url {
-                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
-            }
-            return (url, frames)
-        }
+        let result = finalizeCaptureOnQueue()
         releaseSessionToken()
         return result
     }
@@ -224,7 +217,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
     func cancel() {
         captureGeneration.invalidate()
         stopEngineIfStarted()
-        queue.sync { teardown(deleteFile: true) }
+        teardownOnQueue(deleteFile: true)
         releaseSessionToken()
     }
 
@@ -244,16 +237,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             return
         }
         stopEngineIfStarted()
-        queue.sync {
-            running = false
-            // Releasing the AVAudioFile finalizes the .m4a container.
-            file = nil
-            encoder = nil
-            resampler = nil
-            if let url = fileURL {
-                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
-            }
-        }
+        finalizeInterruptedCaptureOnQueue()
         releaseSessionToken()
         SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
     }
@@ -263,13 +247,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// errors — a canceled-before-start hold must not touch the engine.
     @MainActor
     private func stopEngineIfStarted() {
-        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let current = configChangeObserver
-            configChangeObserver = nil
-            return current
+        let observer = configChangeObserver.withLock { current -> ObserverBox? in
+            let existing = current
+            current = nil
+            return existing
         }
         if let observer {
-            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(observer.value)
         }
         guard engineStarted else { return }
         engineStarted = false
@@ -285,6 +269,80 @@ final class PTTCaptureEngine: @unchecked Sendable {
     }
 
     // MARK: - Capture queue
+
+    /// Builds the `AVAudioInputNode` tap closure from a `nonisolated` context
+    /// so Swift 6 does not infer `@MainActor` isolation on the non-`@Sendable`
+    /// Objective-C `AVAudioNodeTapBlock` (which CoreAudio invokes on its
+    /// real-time audio render thread).
+    nonisolated func makeInputTapBlock(generation: UInt) -> AVAudioNodeTapBlock {
+        { [weak self] buffer, _ in
+            guard let copied = Self.copyPCMBuffer(buffer) else { return }
+            self?.queue.async { [weak self] in
+                self?.process(copied, generation: generation)
+            }
+        }
+    }
+
+    private nonisolated func installInputTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        generation: UInt
+    ) {
+        inputNode.installTap(
+            onBus: 0,
+            bufferSize: 4096,
+            format: format,
+            block: makeInputTapBlock(generation: generation)
+        )
+    }
+
+    private nonisolated func startCaptureStateOnQueue(
+        resampler: PTTInputResampler,
+        encoder: PTTFrameEncoder,
+        file: AVAudioFile,
+        outputURL: URL
+    ) {
+        queue.sync {
+            self.resampler = resampler
+            self.encoder = encoder
+            self.file = file
+            self.fileURL = outputURL
+            self.encodedFrameCount = 0
+            self.captureStart = Date()
+            self.running = true
+        }
+    }
+
+    private nonisolated func finalizeCaptureOnQueue() -> (url: URL?, encodedFrames: Int) {
+        queue.sync {
+            let url = fileURL
+            let frames = encodedFrameCount
+            teardown(deleteFile: false)
+            if let url {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
+            return (url, frames)
+        }
+    }
+
+    private nonisolated func teardownOnQueue(deleteFile: Bool) {
+        queue.sync {
+            teardown(deleteFile: deleteFile)
+        }
+    }
+
+    private nonisolated func finalizeInterruptedCaptureOnQueue() {
+        queue.sync {
+            running = false
+            // Releasing the AVAudioFile finalizes the .m4a container.
+            file = nil
+            encoder = nil
+            resampler = nil
+            if let url = fileURL {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
+        }
+    }
 
     private func process(_ buffer: AVAudioPCMBuffer, generation: UInt) {
         guard captureGeneration.isCurrent(generation),

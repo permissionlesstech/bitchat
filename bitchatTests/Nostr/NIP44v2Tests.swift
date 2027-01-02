@@ -5,6 +5,7 @@
 // Spec test vectors and interoperability tests for NIP-44 v2 & NIP-17/NIP-59.
 //
 
+import BitNostrCore
 import BitSecp256k1
 import Foundation
 import Testing

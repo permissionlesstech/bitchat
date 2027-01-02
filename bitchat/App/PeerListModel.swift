@@ -484,7 +484,7 @@ final class PeerListModel {
 
         observePeerIdentityStore()
 
-        NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
+        NotificationCenter.default.publisher(for: .peerStatusUpdated)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.cachedGroupInviteCandidates = nil

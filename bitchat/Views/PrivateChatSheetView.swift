@@ -11,8 +11,10 @@ struct ContentPrivateChatSheetView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.contentFlexLayout) private var flexLayout
-    private let pttPreferences = PTTPreferences.shared
+
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel

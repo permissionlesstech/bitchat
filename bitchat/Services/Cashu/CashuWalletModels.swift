@@ -90,7 +90,7 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
 
     let id: String
     let direction: Direction
-    let amount: Int
+    var amount: Int
     let unit: String
     let mintURL: String
     let memo: String?
@@ -163,6 +163,7 @@ enum CashuClaimOutcome: Equatable, Sendable {
 
 enum CashuWalletError: Error, Equatable, LocalizedError {
     case invalidToken
+    case unsupportedSpendingCondition
     case insufficientBalance(available: Int, requested: Int)
     case exactOfflineChangeUnavailable(availableOfflineAmounts: [Int])
     case tokenExceedsMessageLimit(bytes: Int, limit: Int)
@@ -175,6 +176,8 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
         switch self {
         case .invalidToken:
             return "That doesn't look like a valid Cashu token."
+        case .unsupportedSpendingCondition:
+            return "Locked Cashu tokens (P2PK/HTLC) are not supported."
         case .insufficientBalance(let available, let requested):
             return "Insufficient balance (\(available) available, \(requested) requested)."
         case .exactOfflineChangeUnavailable(let amounts):

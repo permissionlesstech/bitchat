@@ -12,6 +12,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import SwiftUI
 
@@ -28,16 +29,21 @@ struct FeedAuthorProfileSheet: View {
     let target: FeedAuthorProfileTarget
     var onBlock: (() -> Void)? = nil
 
-    private let followsStore = NostrFollowsStore.shared
-    private let profileStore = NostrProfileStore.shared
-
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
 
     @State private var copiedNpub = false
     @State private var showBlockConfirm = false
-    @State private var isBlocked = false
+
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
+
+    private var isBlocked: Bool {
+        webOfTrust.blockedNostrPubkeys().contains(normalizedHex)
+    }
 
     private var normalizedHex: String {
         NostrProtocol.normalizePubkeyHex(target.pubkeyHex) ?? target.pubkeyHex.lowercased()
@@ -52,7 +58,7 @@ struct FeedAuthorProfileSheet: View {
     }
 
     private var trust: FeedAuthorTrust {
-        LocalWebOfTrustService.shared.trust(forNostrPubkey: normalizedHex)
+        webOfTrust.trust(forNostrPubkey: normalizedHex)
     }
 
     private var authorSuffix: String {
@@ -110,16 +116,12 @@ struct FeedAuthorProfileSheet: View {
         .themedSheetBackground()
         .foregroundColor(palette.primary)
         .onAppear {
-            isBlocked = LocalWebOfTrustService.shared.blockedNostrPubkeys().contains(normalizedHex)
             if isExplicitlyFollowing, let gh = normalizedSourceGeohash {
                 followsStore.recordSourceGeohash(gh, for: normalizedHex)
             }
             if isFollowing || normalizedSourceGeohash == nil {
                 profileStore.ensureProfiles(for: [normalizedHex])
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
-            isBlocked = LocalWebOfTrustService.shared.blockedNostrPubkeys().contains(normalizedHex)
         }
         .alert(
             String(
@@ -133,9 +135,8 @@ struct FeedAuthorProfileSheet: View {
                 String(localized: "content.actions.block", defaultValue: "Block", comment: "Destructive action to block an author"),
                 role: .destructive
             ) {
-                LocalWebOfTrustService.shared.blockNostrAuthor(normalizedHex)
+                webOfTrust.blockNostrAuthor(normalizedHex)
                 followsStore.unfollow(normalizedHex)
-                isBlocked = true
                 onBlock?()
                 dismiss()
             }
@@ -324,8 +325,7 @@ struct FeedAuthorProfileSheet: View {
         ThemedCard {
             Button(role: isBlocked ? nil : .destructive) {
                 if isBlocked {
-                    LocalWebOfTrustService.shared.unblockNostrAuthor(normalizedHex)
-                    isBlocked = false
+                    webOfTrust.unblockNostrAuthor(normalizedHex)
                 } else {
                     showBlockConfirm = true
                 }

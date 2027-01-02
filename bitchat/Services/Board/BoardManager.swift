@@ -35,7 +35,7 @@ final class BoardManager {
     /// after a relaunch `deletePost` looks for the Nostr copy among the
     /// loaded notes instead.
     @ObservationIgnored private var bridgedEventIDs: [Data: String] = [:]
-    @ObservationIgnored private var cancellable: AnyCancellable?
+    @ObservationIgnored private var postsObservation: ObservationToken?
     @ObservationIgnored private var wipeCancellable: AnyCancellable?
 
     init(
@@ -50,11 +50,12 @@ final class BoardManager {
         self.now = now
         self.publishToNostr = publishToNostr ?? Self.livePublishToNostr
         self.deleteFromNostr = deleteFromNostr ?? Self.liveDeleteFromNostr
-        cancellable = store.$postsSnapshot
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] snapshot in
-                self?.posts = snapshot
-            }
+        self.posts = store.postsSnapshot
+        postsObservation = ObservationToken.observe({ [weak store] in
+            store?.postsSnapshot ?? []
+        }) { [weak self] snapshot in
+            self?.posts = snapshot
+        }
         wipeCancellable = store.didWipe
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in

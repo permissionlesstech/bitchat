@@ -16,6 +16,7 @@
 // - Phase 6: BLEIncomingFileStore.enforceQuota under-cap fast path
 //
 
+import BitNostrCore
 import XCTest
 import BitFoundation
 import CryptoKit

@@ -19,7 +19,11 @@ struct MeshEmptyStateView: View {
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
-    private let activityTracker = GeohashChatActivityTracker.shared
+    @Environment(\.appViewServices) private var viewServices
+
+    private var activityTracker: GeohashChatActivityTracker {
+        viewServices.geohashChatActivityTracker
+    }
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme

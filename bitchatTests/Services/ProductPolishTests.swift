@@ -207,6 +207,45 @@ struct ProductPolishTests {
         #expect(summary.consumedControlMessageIDs == [fireOnOldest.id, myThumbs.id])
     }
 
+    @Test @MainActor func reactionCacheEnforcesDistinctEmojiCapAndUniqueOrderAcrossToggleCycles() {
+        let target = parityLine("5555eeee-capped", from: "alice", "hello")
+        var timeline: [BitchatMessage] = [
+            target,
+            parityLine("toggle-1", from: "bob", reactionText("🔥", to: target)),
+            parityLine("toggle-2", from: "bob", reactionText("🔥", to: target)),
+            parityLine("toggle-3", from: "bob", reactionText("🔥", to: target))
+        ]
+        let toggleSummary = expectReactionCacheParity(growingPrefixes(of: timeline))
+        #expect(toggleSummary.reactionsByMessageID[target.id] == [
+            AggregatedReaction(emoji: "🔥", count: 1, includesCurrentUser: false)
+        ])
+
+        let emojis = (0..<40).map { String(UnicodeScalar(0x1F600 + $0)!) }
+        for (index, emoji) in emojis.enumerated() {
+            timeline.append(parityLine("cap-\(index)", from: "remote-\(index)", reactionText(emoji, to: target)))
+        }
+        let cappedSummary = expectReactionCacheParity([timeline])
+        let cappedItems = cappedSummary.reactionsByMessageID[target.id] ?? []
+        #expect(cappedItems.count == MessageInteractionCodec.maxDistinctEmojisPerMessage)
+        #expect(cappedItems.first?.emoji == "🔥")
+        #expect(cappedItems.dropFirst().map(\.emoji) == Array(emojis.prefix(MessageInteractionCodec.maxDistinctEmojisPerMessage - 1)))
+
+        timeline.append(parityLine("cap-me", from: "me", reactionText("🎉", to: target)))
+        let withOwnSummary = expectReactionCacheParity([timeline])
+        #expect(withOwnSummary.reactionsByMessageID[target.id]?.count == MessageInteractionCodec.maxDistinctEmojisPerMessage + 1)
+        #expect(withOwnSummary.reactionsByMessageID[target.id]?.last == AggregatedReaction(
+            emoji: "🎉",
+            count: 1,
+            includesCurrentUser: true
+        ))
+
+        let bloatedEmoji = "👍" + String(repeating: "\u{0301}", count: 90)
+        let bloatedMsg = parityLine("cap-bloat", from: "spammer", reactionText(bloatedEmoji, to: target))
+        let bloatedSummary = expectReactionCacheParity([[target, bloatedMsg]])
+        #expect(bloatedSummary.consumedControlMessageIDs.contains(bloatedMsg.id))
+        #expect(bloatedSummary.reactionsByMessageID[target.id] == nil)
+    }
+
     /// Gives the snapshots to one cache in order, as MessageListView does on each render.
     /// Each result must equal aggregateReactions on the same messages.
     private func expectReactionCacheParity(

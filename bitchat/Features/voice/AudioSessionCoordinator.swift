@@ -9,6 +9,7 @@
 import AVFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// The raw audio-session calls the coordinator makes, abstracted so the
 /// state machine is unit-testable with a mock (and compiles on the macOS
@@ -113,18 +114,21 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             case released
         }
 
+        private struct State: Sendable {
+            var lifecycle = Lifecycle.acquiring
+            var lifecycleEpoch: UInt64 = 0
+            /// A terminal event invalidates both session acquisition and any
+            /// player still preparing while the main-actor callback is in transit.
+            var hasTerminalEvent = false
+        }
+
         private weak var coordinator: AudioSessionCoordinator?
         fileprivate let onInterrupted: @MainActor () -> Void
         fileprivate let onCategoryEscalated: (@MainActor () -> Void)?
-        private let stateLock = NSLock()
-        private var lifecycle = Lifecycle.acquiring
-        private var lifecycleEpoch: UInt64 = 0
-        /// A terminal event invalidates both session acquisition and any
-        /// player still preparing while the main-actor callback is in transit.
-        private var hasTerminalEvent = false
+        private let state = Mutex(State())
 
         fileprivate var canStartPlayback: Bool {
-            stateLock.withLock { lifecycle == .ready && !hasTerminalEvent }
+            state.withLock { $0.lifecycle == .ready && !$0.hasTerminalEvent }
         }
 
         fileprivate init(
@@ -149,21 +153,22 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         /// while category escalation needs no callback because its engine will
         /// start against the already-escalated configuration.
         fileprivate func record(_ kind: CallbackKind) -> CallbackTicket? {
-            stateLock.withLock {
-                switch lifecycle {
+            let hasCategoryEscalationHandler = onCategoryEscalated != nil
+            return state.withLock { state in
+                switch state.lifecycle {
                 case .acquiring:
                     switch kind {
                     case .interrupted:
-                        hasTerminalEvent = true
+                        state.hasTerminalEvent = true
                     case .categoryEscalated:
                         break
                     }
                     return nil
                 case .ready:
-                    if kind == .interrupted || onCategoryEscalated == nil {
-                        hasTerminalEvent = true
+                    if kind == .interrupted || !hasCategoryEscalationHandler {
+                        state.hasTerminalEvent = true
                     }
-                    return CallbackTicket(token: self, kind: kind, lifecycleEpoch: lifecycleEpoch)
+                    return CallbackTicket(token: self, kind: kind, lifecycleEpoch: state.lifecycleEpoch)
                 case .released:
                     return nil
                 }
@@ -176,11 +181,11 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         /// actor hop; no callback can interleave before the caller stores the
         /// returned token.
         fileprivate func completeHandoff() -> Bool {
-            stateLock.withLock {
-                guard lifecycle == .acquiring,
-                      !hasTerminalEvent
+            state.withLock { state in
+                guard state.lifecycle == .acquiring,
+                      !state.hasTerminalEvent
                 else { return false }
-                lifecycle = .ready
+                state.lifecycle = .ready
                 return true
             }
         }
@@ -188,11 +193,11 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         /// Marks the token dead synchronously, before the asynchronous holder
         /// removal. Returns false for an already-released token.
         fileprivate func markReleased() -> Bool {
-            stateLock.withLock {
-                guard lifecycle != .released else { return false }
-                lifecycle = .released
-                lifecycleEpoch &+= 1
-                hasTerminalEvent = false
+            state.withLock { state in
+                guard state.lifecycle != .released else { return false }
+                state.lifecycle = .released
+                state.lifecycleEpoch &+= 1
+                state.hasTerminalEvent = false
                 return true
             }
         }
@@ -202,8 +207,8 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         /// callbacks commonly call `release` on this same token.
         @MainActor
         fileprivate func deliver(_ ticket: CallbackTicket) {
-            let isLive = stateLock.withLock {
-                lifecycle == .ready && lifecycleEpoch == ticket.lifecycleEpoch
+            let isLive = state.withLock { state in
+                state.lifecycle == .ready && state.lifecycleEpoch == ticket.lifecycleEpoch
             }
             guard isLive else { return }
             switch ticket.kind {

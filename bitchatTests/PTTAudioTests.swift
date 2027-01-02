@@ -232,6 +232,28 @@ struct PTTAudioTests {
         #endif
     }
 
+    @Test func inputTapBlockRunsSafelyOffMainThread() throws {
+        // CoreAudio invokes AVAudioInputNode.installTap on its real-time audio
+        // render thread. Under Swift 6, the tap block must be nonisolated so
+        // invoking it off the main thread never trips _dispatch_assert_queue_fail.
+        let engine = PTTCaptureEngine()
+        let tapBlock = engine.makeInputTapBlock(generation: 1)
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64))
+        buffer.frameLength = 64
+        let timestamp = AVAudioTime(sampleTime: 0, atRate: PTTAudioFormat.sampleRate)
+        nonisolated(unsafe) let boxedTap = tapBlock
+        nonisolated(unsafe) let boxedBuffer = buffer
+        nonisolated(unsafe) let boxedTime = timestamp
+
+        let completed = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            boxedTap(boxedBuffer, boxedTime)
+            completed.signal()
+        }
+        #expect(completed.wait(timeout: .now() + 5) == .success)
+    }
+
     // MARK: - Helpers
 
     private func encodeSineFrames(seconds: Double) throws -> [Data] {

@@ -1,6 +1,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Narrow environment for `BLEFileTransferHandler`.
 ///
@@ -72,6 +73,11 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     var commitPrivateMediaFileForGeneration: (
         (_ messageID: String, _ storedURL: URL, _ expectedWipeGeneration: UInt64) -> Bool
     )? = nil
+    /// The signing key bound to the peer's Noise identity, which a Noise
+    /// session with the peer establishes, or `nil` when there is none. A key
+    /// known only from the peer's announce is never returned. Without this
+    /// wiring every directed raw file is refused.
+    var authenticatedSigningPublicKey: (_ peerID: PeerID) -> Data? = { _ in nil }
 }
 
 /// Process-lifetime reservation cache for stable private-media IDs.
@@ -80,8 +86,8 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
 /// arrivals remain coalesced in memory, while accepted state is resolved from
 /// the durable ID-to-file ledger so it survives relaunch and becomes retryable
 /// if quota cleanup removed the file.
-private final class PrivateMediaArrivalDeduplicator {
-    enum Reservation {
+private final class PrivateMediaArrivalDeduplicator: Sendable {
+    enum Reservation: Sendable {
         case reserved
         case pending
         case accepted(URL)
@@ -89,38 +95,35 @@ private final class PrivateMediaArrivalDeduplicator {
         case unavailable
     }
 
-    private let lock = NSLock()
-    private var pending: Set<String> = []
+    private let pending = Mutex<Set<String>>([])
 
     func reserve(
         _ messageID: String,
         receiptState: () -> BLEPrivateMediaReceiptState
     ) -> Reservation {
-        lock.lock()
-        defer { lock.unlock() }
-        if pending.contains(messageID) {
-            return .pending
-        }
+        pending.withLock { pending in
+            if pending.contains(messageID) {
+                return .pending
+            }
 
-        switch receiptState() {
-        case .accepted(let existingURL):
-            return .accepted(existingURL)
-        case .tombstoned:
-            return .tombstoned
-        case .unavailable:
-            return .unavailable
-        case .absent:
-            break
-        }
+            switch receiptState() {
+            case .accepted(let existingURL):
+                return .accepted(existingURL)
+            case .tombstoned:
+                return .tombstoned
+            case .unavailable:
+                return .unavailable
+            case .absent:
+                break
+            }
 
-        pending.insert(messageID)
-        return .reserved
+            pending.insert(messageID)
+            return .reserved
+        }
     }
 
     func finish(_ messageID: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        pending.remove(messageID)
+        pending.withLock { _ = $0.remove(messageID) }
     }
 }
 
@@ -182,6 +185,18 @@ final class BLEFileTransferHandler {
 
         guard let deliveryPlan = BLEFileTransferPolicy.deliveryPlan(packet: packet, localPeerID: localPeerID) else {
             return true
+        }
+
+        // The check above accepts the signing key from the sender's announce.
+        // That is enough to relay a packet or to show a public file, but an
+        // announce is signed with that key alone and can name any Noise key.
+        // A private chat names a Noise identity, so a file is filed there
+        // only when it is signed with the key bound to that identity, which
+        // a Noise session with the sender establishes.
+        if deliveryPlan.isPrivateMessage,
+           !isSignedWithAuthenticatedKey(packet, from: peerID, env: env) {
+            SecureLogger.warning("🚫 Dropping directed raw file transfer from \(peerID.id.prefix(8))…: its signing key is not bound to the sender's Noise identity", category: .security)
+            return false
         }
 
         // Once authenticated, a local decode/quota/save failure is not proof
@@ -558,5 +573,18 @@ final class BLEFileTransferHandler {
             // connected-but-unsigned leniency is not involved.
             allowConnectedUnverified: true
         ) ?? signedDisplayName ?? BLEPeerSenderDisplayName.anonymousNickname(for: peerID)
+    }
+
+    /// Whether the packet verifies under the signing key bound to the
+    /// sender's Noise identity.
+    private func isSignedWithAuthenticatedKey(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        env: BLEFileTransferHandlerEnvironment
+    ) -> Bool {
+        guard let signingPublicKey = env.authenticatedSigningPublicKey(peerID) else {
+            return false
+        }
+        return env.verifyPacketSignature(packet, signingPublicKey)
     }
 }

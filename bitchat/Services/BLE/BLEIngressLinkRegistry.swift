@@ -178,9 +178,18 @@ struct BLEIngressLinkRegistry {
         ))
     }
 
+    /// The identity shared by duplicate suppression, ingress tracking and
+    /// relay scheduling, all of which run before a packet is authenticated.
+    /// The digest covers every field a relay leaves unchanged, which
+    /// includes all that a signature or a Noise session authenticates. A
+    /// copy with a stripped signature, another recipient or another route is
+    /// therefore a different packet here: it is judged on its own, and the
+    /// real packet is still accepted and relayed when it arrives. Eight
+    /// digest bytes put a matching forgery out of reach while the packet is
+    /// still in flight.
     static func messageID(for packet: BitchatPacket) -> String {
         let senderID = packet.senderID.hexEncodedString()
-        let digestPrefix = packet.payload.sha256PrefixHex(bytes: 4)
+        let digestPrefix = packet.relayInvariantDigestHex(bytes: 8)
         return "\(senderID)-\(packet.timestamp)-\(packet.type)-\(digestPrefix)"
     }
 

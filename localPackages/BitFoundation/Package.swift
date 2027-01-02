@@ -25,7 +25,6 @@ let package = Package(
             ],
             path: "Sources",
             swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency"),
                 .unsafeFlags(["-Osize"], .when(configuration: .release))
             ]
         ),
@@ -34,5 +33,5 @@ let package = Package(
             dependencies: ["BitFoundation"],
         )
     ],
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )

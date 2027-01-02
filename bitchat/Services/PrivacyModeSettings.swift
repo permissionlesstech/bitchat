@@ -308,11 +308,17 @@ enum PrivacyModeSettings {
     /// Stealth Mode (so wiping never unexpectedly turns disk persistence on or
     /// disarms triple-tap wipe) and keeping the v2 migration marker set so
     /// relaunch does not misclassify the wiped container.
+    ///
+    /// The same holds in Everyday Mode for the two switches whose default is
+    /// the looser setting: local history or read receipts that were stored as
+    /// off stay off, because with the key gone they would default to on.
     static func resetForPanic(
         in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         let wasStealth = currentMode(in: defaults) == .stealth
+        let hadHistoryOff = (defaults.object(forKey: persistHistoryKey) as? Bool) == false
+        let hadReadReceiptsOff = (defaults.object(forKey: sendReadReceiptsKey) as? Bool) == false
         defaults.removeObject(forKey: modeKey)
         defaults.removeObject(forKey: persistHistoryKey)
         defaults.removeObject(forKey: sendReadReceiptsKey)
@@ -321,7 +327,12 @@ enum PrivacyModeSettings {
         defaults.set(true, forKey: migrationCompletedKey)
         if wasStealth {
             defaults.set(PrivacyMode.stealth.rawValue, forKey: modeKey)
+        }
+        if wasStealth || hadHistoryOff {
             defaults.set(false, forKey: persistHistoryKey)
+        }
+        if hadReadReceiptsOff {
+            defaults.set(false, forKey: sendReadReceiptsKey)
         }
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
