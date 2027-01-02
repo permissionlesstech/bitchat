@@ -16,6 +16,11 @@ import Foundation
 extension CashuWalletStore {
     // MARK: - Internal Swap Pipeline & Recovery
 
+    struct PendingClaimRetry: Error {
+        let active: CashuKeysetInfo
+        let keys: [Int: String]
+    }
+
     /// Attempts to swap a set of `.pendingClaim` entries into fresh `.unspent` proofs.
     /// Returns `true` if the swap succeeded or hit a transient/non-definitive error
     /// (meaning individual fallback would not help); returns `false` on a definitive
@@ -27,23 +32,25 @@ extension CashuWalletStore {
         generation gen: UInt64,
         quarantineOnDefinitiveRejection: Bool = false
     ) async -> Bool {
-        let inputProofs = entries.map(\.proof)
-        guard let total = Self.checkedSum(inputProofs.map(\.amount)) else {
-            lastSyncError = "Pending proof amounts exceed maximum representable balance."
-            return true
-        }
-        let uniqueClaimTxIDs = Set(entries.compactMap(\.claimTransactionID))
-        let singleClaimTxID = (uniqueClaimTxIDs.count == 1 && entries.allSatisfy { $0.claimTransactionID != nil })
-            ? uniqueClaimTxIDs.first
-            : nil
-        do {
+        func settle(_ entries: [StoredCashuProof], using retry: PendingClaimRetry? = nil) async throws {
+            let inputProofs = entries.map(\.proof)
+            guard let total = Self.checkedSum(inputProofs.map(\.amount)) else {
+                lastSyncError = "Pending proof amounts exceed maximum representable balance."
+                return
+            }
+            let uniqueClaimTxIDs = Set(entries.compactMap(\.claimTransactionID))
+            let singleClaimTxID = (uniqueClaimTxIDs.count == 1 && entries.allSatisfy { $0.claimTransactionID != nil })
+                ? uniqueClaimTxIDs.first
+                : nil
             let swapped = try await swapProofsWithMint(
                 mintURL: mintURL,
                 unit: unit,
                 inputProofs: inputProofs,
                 generation: gen,
                 origin: .claim,
-                claimTransactionID: singleClaimTxID
+                claimTransactionID: singleClaimTxID,
+                allowPartialClaim: retry == nil && entries.count > 1,
+                retryKeyset: retry
             ) { fee in
                 guard total > fee else {
                     throw CashuWalletError.mintSwapFailed(
@@ -57,7 +64,7 @@ extension CashuWalletStore {
                 }
                 return CashuProtocol.splitAmountToDenominations(total - fee)
             }
-            guard wipeGeneration == gen else { return true }
+            guard wipeGeneration == gen else { return }
             let consumedIDs = Set(entries.map(\.id))
             proofs.removeAll { consumedIDs.contains($0.id) }
             recordClaimedInputProofs(inputProofs, mintURL: mintURL)
@@ -85,6 +92,24 @@ extension CashuWalletStore {
             if !persistToDisk() {
                 SecureLogger.warning("CashuWallet: failed to persist settled pending claim swap", category: .session)
             }
+        }
+
+        do {
+            try await settle(entries)
+            return true
+        } catch let retry as PendingClaimRetry {
+            guard wipeGeneration == gen else { return true }
+            // Select by face value. A 1-sat input still contributes to a batch with a 1-sat fee.
+            let eligible = entries.filter { retry.keys[$0.proof.amount] != nil }
+            lastSyncError = CashuMintError.unsupportedAmount.localizedDescription
+            guard !eligible.isEmpty, eligible.count < entries.count else { return true }
+            do {
+                try await settle(eligible, using: retry)
+            } catch {
+                guard wipeGeneration == gen else { return true }
+                lastSyncError = error.localizedDescription
+            }
+            // Never turn a rejected partial batch into separately charged single swaps.
             return true
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
             guard wipeGeneration == gen else { return true }
@@ -481,12 +506,12 @@ extension CashuWalletStore {
                         ) else {
                             throw CashuMintError.invalidResponse
                         }
+                        guard Self.hasCompleteValidKeys(merged, for: neededAmounts) else {
+                            throw CashuMintError.invalidResponse
+                        }
                         if !merged.isEmpty {
                             cachedKeysets[canonicalMint, default: [:]][intent.keysetID] = merged
                             cachedKeysetUnits[canonicalMint, default: [:]][intent.keysetID] = fetchedKeyset.unit ?? expectedIntentUnit
-                        }
-                        guard Self.hasCompleteValidKeys(merged, for: neededAmounts) else {
-                            throw CashuMintError.invalidResponse
                         }
                         keys = merged
                         guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
@@ -848,6 +873,8 @@ extension CashuWalletStore {
         origin: SwapOrigin,
         claimTransactionID: String? = nil,
         reclaimTransactionID: String? = nil,
+        allowPartialClaim: Bool = false,
+        retryKeyset: PendingClaimRetry? = nil,
         outputAmountsForFee: (_ inputFee: Int) throws -> [Int]
     ) async throws -> [CashuProof] {
         guard wipeGeneration == gen, !loadUnavailable else {
@@ -879,24 +906,33 @@ extension CashuWalletStore {
         }
         // Resolve active keyset for unit, refresh NUT-02 keyset fee schedule, and ensure pubkeys
         let keysets: [CashuKeysetInfo]
-        do {
-            keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
-        } catch let error as CashuMintError where isDefinitiveRejection(error) {
-            // A 400/422 from /v1/keysets is a mint metadata error, never proof that
-            // our inputs are spent — do not let callers quarantine inputs on it.
-            throw CashuWalletError.mintSwapFailed(error.localizedDescription)
-        }
-        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-        var feeMap = cachedKeysetFees[mintURL] ?? [:]
+        var feeMap: [String: Int]
         var unitMap = cachedKeysetUnits[mintURL] ?? [:]
-        for ks in keysets {
-            feeMap[ks.id] = ks.inputFeePPK
-            if let normalizedKeysetUnit = ks.unit.trimmedOrNilIfEmpty?.lowercased() {
-                unitMap[ks.id] = normalizedKeysetUnit
+        if let retryKeyset {
+            keysets = [retryKeyset.active]
+            feeMap = [retryKeyset.active.id: retryKeyset.active.inputFeePPK]
+            if let normalizedKeysetUnit = retryKeyset.active.unit.trimmedOrNilIfEmpty?.lowercased() {
+                unitMap[retryKeyset.active.id] = normalizedKeysetUnit
             }
+        } else {
+            do {
+                keysets = try await mintClient.fetchKeysets(mintURL: mintURL)
+            } catch let error as CashuMintError where isDefinitiveRejection(error) {
+                // A 400/422 from /v1/keysets is a mint metadata error, never proof that
+                // our inputs are spent — do not let callers quarantine inputs on it.
+                throw CashuWalletError.mintSwapFailed(error.localizedDescription)
+            }
+            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+            feeMap = cachedKeysetFees[mintURL] ?? [:]
+            for ks in keysets {
+                feeMap[ks.id] = ks.inputFeePPK
+                if let normalizedKeysetUnit = ks.unit.trimmedOrNilIfEmpty?.lowercased() {
+                    unitMap[ks.id] = normalizedKeysetUnit
+                }
+            }
+            cachedKeysetFees[mintURL] = feeMap
+            cachedKeysetUnits[mintURL] = unitMap
         }
-        cachedKeysetFees[mintURL] = feeMap
-        cachedKeysetUnits[mintURL] = unitMap
 
         let normalizedUnit = unit.lowercased()
         for proof in inputProofs {
@@ -931,7 +967,15 @@ extension CashuWalletStore {
         // compressed secp256k1 public key) BEFORE persisting a swap intent or calling `/v1/swap`.
         let requiredDenominations = Set(outputAmounts)
         let keys: [Int: String]
-        if let cached = cachedKeysets[mintURL]?[activeKeyset.id],
+        if let retryKeyset {
+            guard Self.hasCompleteValidKeys(retryKeyset.keys, for: requiredDenominations) else {
+                throw CashuMintError.invalidResponse
+            }
+            // Persist the verified output keys with the intent so restore survives keyset retirement.
+            keys = retryKeyset.keys
+            cachedKeysets[mintURL, default: [:]][activeKeyset.id] = keys
+            cachedKeysetUnits[mintURL, default: [:]][activeKeyset.id] = normalizedUnit
+        } else if let cached = cachedKeysets[mintURL]?[activeKeyset.id],
            Self.hasCompleteValidKeys(cached, for: requiredDenominations) {
             cachedKeysetUnits[mintURL, default: [:]][activeKeyset.id] = normalizedUnit
             keys = cached
@@ -952,8 +996,21 @@ extension CashuWalletStore {
             ) else {
                 throw CashuMintError.invalidResponse
             }
-            guard Self.hasCompleteValidKeys(merged, for: requiredDenominations) else {
+            if allowPartialClaim, fetchedKeyset.verifiedV2 != nil, merged != fetchedKeyset.keys {
+                // Cached extra denominations cannot supply missing coverage for a fresh V2 list.
                 throw CashuMintError.invalidResponse
+            }
+            guard Self.hasCompleteValidKeys(merged, for: requiredDenominations) else {
+                // V1 binds key order only. A missing label may be a transient mint error.
+                guard allowPartialClaim, let verified = fetchedKeyset.verifiedV2,
+                      verified.id == activeKeyset.id.lowercased(), verified.unit == normalizedUnit,
+                      verified.inputFeePPK == activeKeyset.inputFeePPK,
+                      inputProofs.allSatisfy({ $0.id == activeKeyset.id }),
+                      keysets.allSatisfy({ $0.id.lowercased() != verified.id || $0.inputFeePPK == verified.inputFeePPK }),
+                      fetchedKeyset.keys.keys.sorted().enumerated().allSatisfy({ $0.element == 1 << $0.offset }) else {
+                    throw CashuMintError.invalidResponse
+                }
+                throw PendingClaimRetry(active: activeKeyset, keys: fetchedKeyset.keys)
             }
             cachedKeysets[mintURL, default: [:]][activeKeyset.id] = merged
             cachedKeysetUnits[mintURL, default: [:]][activeKeyset.id] = fetchedKeyset.unit ?? normalizedUnit

@@ -119,8 +119,9 @@ struct CashuMintClientTests {
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
 
-        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: validID.uppercased())
-        #expect(keys == [1: validPub])
+        let keys = try await client.fetchKeysetKeys(mintURL: "https://mint.example.com", keysetID: validID.uppercased())
+        #expect(keys.keys == [1: validPub])
+        #expect(keys.verifiedV2 == nil)
 
         // Forged pubkey under the same keyset ID must fail NUT-02 commitment check
         let altPub = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
@@ -211,8 +212,15 @@ struct CashuMintClientTests {
                 let body = #"{"keysets":[{"id":"\#(keyset.id)"\#(keyset.extraFields),"keys":\#(NUT02SpecVectors.keysJSON(allKeys))}]}"#
                 return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
             }
-            let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: keyset.id)
-            #expect(keys == usableKeys)
+            let keys = try await client.fetchKeysetKeys(mintURL: "https://mint.example.com", keysetID: keyset.id)
+            #expect(keys.keys == usableKeys)
+            if keyset.id.hasPrefix("01") {
+                #expect(keys.verifiedV2?.id == keyset.id)
+                #expect(keys.verifiedV2?.unit == "sat")
+                #expect(keys.verifiedV2?.inputFeePPK == 0)
+            } else {
+                #expect(keys.verifiedV2 == nil)
+            }
 
             // The ID commits to all 64 keys, so an answer without the 2^63 key is refused.
             let truncatedClient = makeClient { req in

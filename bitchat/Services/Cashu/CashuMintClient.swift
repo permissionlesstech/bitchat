@@ -74,6 +74,8 @@ enum CashuMintError: Error, Equatable, LocalizedError {
     case invalidMintURL
     case httpError(Int)
     case invalidResponse
+    /// The mint's keyset has no key for an amount the swap has to produce.
+    case unsupportedAmount
     case responseTooLarge
     case mintRejected(String)
 
@@ -84,15 +86,35 @@ enum CashuMintError: Error, Equatable, LocalizedError {
         case .invalidMintURL: return "Invalid or disallowed mint URL."
         case .httpError(let code): return "Mint returned HTTP \(code)."
         case .invalidResponse: return "Mint returned an unreadable response."
+        case .unsupportedAmount: return "Mint does not support this amount."
         case .responseTooLarge: return "Mint response exceeded safety limit."
         case .mintRejected(let detail): return detail
         }
     }
 }
 
+/// Metadata cryptographically committed into a complete NUT-02 v2 keyset ID.
+struct CashuVerifiedV2Keyset: Equatable, Sendable {
+    let id: String
+    let unit: String
+    let inputFeePPK: Int
+}
+
 struct CashuFetchedKeyset: Equatable, Sendable {
     let keys: [Int: String]
     let unit: String?
+    /// V1 authenticates the order of the keys but omits their amount labels.
+    let verifiedV2: CashuVerifiedV2Keyset?
+
+    init(
+        keys: [Int: String],
+        unit: String? = nil,
+        verifiedV2: CashuVerifiedV2Keyset? = nil
+    ) {
+        self.keys = keys
+        self.unit = unit
+        self.verifiedV2 = verifiedV2
+    }
 }
 
 protocol CashuMintClientProtocol: Sendable {
@@ -359,14 +381,17 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
         // cryptographically to `keysetID` so a malicious mint cannot serve unique
         // user-tagging pubkeys under a shared keyset ID.
         let normalizedUnit: String?
+        let verifiedV2: CashuVerifiedV2Keyset?
         if normalizedID.hasPrefix("00") {
             guard normalizedID.count == 16,
                   Self.deriveNUT02V1KeysetID(from: committedKeys) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
             normalizedUnit = entry.unit?.trimmedOrNilIfEmpty?.lowercased()
+            verifiedV2 = nil
         } else if normalizedID.hasPrefix("01") {
-            if let fee = entry.inputFeePPK, fee > CashuKeysetInfo.maxInputFeePPK {
+            let fee = entry.inputFeePPK ?? 0
+            if let explicitFee = entry.inputFeePPK, explicitFee > CashuKeysetInfo.maxInputFeePPK {
                 throw CashuMintError.invalidResponse
             }
             guard normalizedID.count == 66,
@@ -380,10 +405,15 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
                 throw CashuMintError.invalidResponse
             }
             normalizedUnit = unit.lowercased()
+            // Keep existing full-coverage decoding. Only a complete response can authorize a subset.
+            let complete = fee >= 0 && committedKeys.count == entry.keys.count
+            verifiedV2 = complete
+                ? CashuVerifiedV2Keyset(id: normalizedID, unit: unit.lowercased(), inputFeePPK: fee)
+                : nil
         } else {
             throw CashuMintError.invalidResponse
         }
-        return CashuFetchedKeyset(keys: result, unit: normalizedUnit)
+        return CashuFetchedKeyset(keys: result, unit: normalizedUnit, verifiedV2: verifiedV2)
     }
 
     /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields
