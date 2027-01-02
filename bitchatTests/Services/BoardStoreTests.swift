@@ -585,12 +585,19 @@ struct BoardStoreTests {
         #expect(store.ingest(victimPost.wire, packet: victimPost.packet) == .rejected)
 
         // Pre-planted colliding post before victim's tombstone arrives must not
-        // block victim's out-of-order deletion.
-        let prePlantStore = makeStore(clock: clock)
+        // block victim's out-of-order deletion, including across restart.
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let prePlantStore = makeStore(clock: clock, fileURL: fileURL)
         #expect(prePlantStore.ingest(attackerPost.wire, packet: attackerPost.packet) == .accepted)
         #expect(prePlantStore.ingest(victimTombstone.wire, packet: victimTombstone.packet) == .accepted)
         #expect(prePlantStore.ingest(victimPost.wire, packet: victimPost.packet) == .rejected)
         #expect(prePlantStore.posts(forGeohash: "9q8yy").map(\.authorSigningKey) == [attacker.publicKey.rawRepresentation])
+
+        let restarted = makeStore(clock: clock, fileURL: fileURL)
+        #expect(restarted.posts(forGeohash: "9q8yy").map(\.authorSigningKey) == [attacker.publicKey.rawRepresentation])
+        #expect(restarted.ingest(victimPost.wire, packet: victimPost.packet) == .rejected)
+        #expect(restarted.syncCandidates().count == 2)
     }
 
     @Test func evictingCollidingPostFromAnotherAuthorLeavesVictimPostIntact() throws {

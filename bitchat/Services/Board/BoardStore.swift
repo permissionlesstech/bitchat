@@ -365,8 +365,12 @@ final class BoardStore: @unchecked Sendable {
         let isOrphan: Bool
         // Match strictly on (postID, authorSigningKey): the tombstone
         // signature was already verified against its embedded key, so a
-        // delete applies only to that author's post and never removes
-        // another author's tombstone.
+        // delete applies only to that author's post and never directly
+        // clears another author's tombstone. A wrong-key delete for a live
+        // post falls through to the orphan path (stored, synced, and
+        // relayed under the same per-author and global orphan caps as
+        // deletes for unknown IDs; the global cap can still evict older
+        // orphan tombstones).
         if let index = posts.firstIndex(where: { $0.key == key }) {
             let target = posts[index].post
             retainUntil = target.expiresAt

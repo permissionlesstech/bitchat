@@ -52,7 +52,7 @@ final class BoardAlertsModel {
 
     /// Posts already handled this session, so store eviction/re-sync churn
     /// can't re-alert. Bounded by session wire volume.
-    @ObservationIgnored private var handledPostIDs = Set<String>()
+    @ObservationIgnored private var handledPostKeys = Set<String>()
     @ObservationIgnored private var pendingUrgent: [String: [BoardPostPacket]] = [:]
     @ObservationIgnored private var flushScheduled = false
     @ObservationIgnored private let dependencies: Dependencies
@@ -111,15 +111,14 @@ final class BoardAlertsModel {
     /// urgent lines still waiting on the collapse flush.
     func reset() {
         pendingUrgent.removeAll()
-        handledPostIDs.removeAll()
+        handledPostKeys.removeAll()
         guard !unseenPostScopes.isEmpty else { return }
         unseenPostScopes.removeAll()
     }
 
     func handleArrival(_ post: BoardPostPacket) {
         let postKey = "\(post.postID.hexEncodedString()):\(post.authorSigningKey.hexEncodedString())"
-        guard !handledPostIDs.contains(postKey) else { return }
-        handledPostIDs.insert(postKey)
+        guard handledPostKeys.insert(postKey).inserted else { return }
         guard !dependencies.isOwnPost(post) else { return }
 
         unseenPostScopes[postKey] = post.geohash
