@@ -321168,6 +321168,12 @@
             "value": "이 상대방과는 안전한 Ultra Wideband 인증을 할 수 없습니다. 상대방에게 bitchat 업데이트를 요청하거나 QR 코드로 인증하세요."
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eng sécher Verifizéierung iwwer Ultra Wideband ass mat dësem Peer net méiglech. Fro en, bitchat z'aktualiséieren, oder benotz e QR-Code."
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
