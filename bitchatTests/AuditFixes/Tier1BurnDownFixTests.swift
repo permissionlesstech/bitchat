@@ -244,6 +244,72 @@ struct Tier1BurnDownFixTests {
         }
     }
 
+    @Test("Group Nostr lookup rejects blocked keys and blockMeshPeer prunes the group outbox")
+    func groupNostrLookupRejectsBlockedKeysAndBlockPrunesOutbox() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let transport = MockTransport()
+            let (viewModel, identityManager, _, suiteName) = try makeViewModel(transport: transport)
+            defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let bobFP = bobNoise.sha256Fingerprint()
+            let bobShort = PeerID(str: String(bobFP.prefix(16)))
+            let blockedNostr = try NostrIdentity.generate()
+            let blockedRouteNostr = try NostrIdentity.generate()
+            let groupID = Data(repeating: 0x42, count: 16)
+            let bobMember = GroupMember(
+                fingerprint: bobFP,
+                signingKey: bobSigning,
+                nickname: "Bob",
+                nostrPubkeyHex: blockedNostr.publicKeyHex
+            )
+
+            _ = FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: bobNoise,
+                peerNostrPublicKey: blockedNostr.npub,
+                peerNickname: "Bob"
+            )
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoise)
+            }
+            viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: bobNoise,
+                nostrPubkey: blockedRouteNostr.publicKeyHex,
+                nickname: "Bob",
+                authenticatedOverNoise: true
+            )
+            identityManager.setNostrBlocked(blockedNostr.publicKeyHex, isBlocked: true)
+            identityManager.setNostrBlocked(blockedRouteNostr.publicKeyHex, isBlocked: true)
+
+            #expect(viewModel.nostrReachablePeerID(forFingerprint: bobFP) == nil)
+            #expect(viewModel.nostrPubkeyHex(forFingerprint: bobFP) == nil)
+            #expect(viewModel.resolvedNostrPubkeyHex(for: bobMember) == nil)
+
+            // Real blockMeshPeer prunes GroupOutboxStore immediately.
+            let meMember = GroupMember(
+                fingerprint: viewModel.myNoiseFingerprint(),
+                signingKey: viewModel.mySigningPublicKey(),
+                nickname: viewModel.nickname
+            )
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "trail",
+                epoch: 1,
+                members: [meMember, bobMember],
+                creatorFingerprint: meMember.fingerprint
+            )
+            #expect(viewModel.groupStore.upsert(group, key: Data(repeating: 0x09, count: 32)))
+            let outbox = try #require(viewModel.groupOutboxStore)
+            viewModel.groupCoordinator.sendGroupMessage("queued bob", to: group.peerID)
+            try #require(outbox.entries.first?.pendingMemberFingerprints == [bobFP])
+            try #require(outbox.entries.first?.epoch == group.epoch)
+            transport.peerFingerprints[bobShort] = bobFP
+            viewModel.blockMeshPeer(peerID: bobShort, displayName: "Bob")
+            #expect(outbox.entries.isEmpty)
+        }
+    }
+
     // MARK: - #2: Indeterminate Panic-Recovery Lookup Must Not Wipe User Data
 
     @Test("#2: Throwing panic-recovery check suspends services without wiping Keychain or history, and retry unblocks when readable")

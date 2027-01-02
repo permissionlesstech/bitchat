@@ -131,6 +131,7 @@ struct GroupKeyRotationAndLinkingTests {
             return PeerID(str: String(fingerprint.prefix(16)))
         }
         func isFingerprintBlocked(_ fingerprint: String) -> Bool { false }
+        func isNostrBlocked(pubkeyHexLowercased: String) -> Bool { false }
         func isNostrDMRelayConnected() -> Bool { dmRelayConnected }
 
         func hasEstablishedNoiseSession(with peerID: PeerID) -> Bool {

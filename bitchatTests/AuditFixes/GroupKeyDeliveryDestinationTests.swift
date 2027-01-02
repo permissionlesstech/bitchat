@@ -86,6 +86,7 @@ struct GroupKeyDeliveryDestinationTests {
         func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { ownNostrMappings[fingerprint] }
         func knownSigningKey(forFingerprint fingerprint: String) -> Data? { verifiedSigningKeys[fingerprint] }
         func isFingerprintBlocked(_ fingerprint: String) -> Bool { false }
+        func isNostrBlocked(pubkeyHexLowercased: String) -> Bool { false }
         func isNostrDMRelayConnected() -> Bool { true }
 
         func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) {}

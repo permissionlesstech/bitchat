@@ -49,6 +49,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     var connectedPeers: Set<PeerID> = []
     var ownNostrIdentity: NostrIdentity?
     var blockedFingerprints: Set<String> = []
+    var blockedNostrPubkeys: Set<String> = []
     var dmRelayConnected = true
     /// Members with a direct mesh link (what `connectedPeerID(forFingerprint:)` reports).
     var connectedFingerprints: Set<String> = []
@@ -66,6 +67,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     func currentNostrIdentity() -> NostrIdentity? { ownNostrIdentity }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nostrPubkeyHexByFingerprint[fingerprint] }
     func isFingerprintBlocked(_ fingerprint: String) -> Bool { blockedFingerprints.contains(fingerprint) }
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool { blockedNostrPubkeys.contains(pubkeyHexLowercased.lowercased()) }
     func isNostrDMRelayConnected() -> Bool { dmRelayConnected }
 
     // Transport
@@ -1843,5 +1845,199 @@ struct ChatGroupCoordinatorContextTests {
 
         // Direct GroupStore.upsert also refuses mutated member signing keys.
         #expect(!ctx.groupStore.upsert(tamperedGroup, key: rotatedKey))
+    }
+
+    // MARK: Blocked Member Fanout
+
+    private func makeOutboxContext() -> (MockChatGroupContext, GroupOutboxStore) {
+        let context = MockChatGroupContext(identity: me)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        return (context, outbox)
+    }
+
+    private func isFailed(_ status: DeliveryStatus) -> Bool {
+        if case .failed = status { return true }
+        return false
+    }
+
+    @Test
+    func groupMessageAndCrewSendsSkipBlockedMembers() throws {
+        let (context, outbox) = makeOutboxContext()
+        let group = myGroup(in: context, others: [creator, member], withNostrKey: true)
+        let allowedPubkey = try #require(context.nostrPubkeyHexByFingerprint[creator.fingerprint])
+        let blockedPubkey = try #require(context.nostrPubkeyHexByFingerprint[member.fingerprint])
+        context.blockedFingerprints.insert(member.fingerprint)
+        context.connectedFingerprints.insert(member.fingerprint)
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        let beacon = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194)
+
+        coordinator.sendGroupMessage("camp moved", to: group.peerID)
+        #expect(context.appendedMessages.last?.message.deliveryStatus == .sending)
+        #expect(context.broadcastedGroupPayloads.count == 1)
+        #expect(context.confirmedNostrSends.map(\.pubkeyHex) == [allowedPubkey])
+        #expect(!context.confirmedNostrSends.contains { $0.pubkeyHex == blockedPubkey })
+
+        outbox.enqueue(GroupOutboxStore.Entry(
+            groupID: group.groupID,
+            messageID: "pending-mesh-blocked",
+            payload: try #require(context.broadcastedGroupPayloads.last),
+            pendingMemberFingerprints: [member.fingerprint],
+            hadMeshDeliveryAtSend: false,
+            createdAt: Date()
+        ))
+        coordinator.flushPendingMeshDeliveries()
+        #expect(context.broadcastedGroupPayloads.count == 1)
+        #expect(outbox.entries.first { $0.messageID == "pending-mesh-blocked" }?.hadMeshDelivery == false)
+        #expect(!context.deliveryStatusUpdates.contains { $0.messageID == "pending-mesh-blocked" })
+
+        coordinator.sendCrewLocationBeacon(beacon, to: group.peerID)
+        #expect(context.broadcastedGroupPayloads.count == 2)
+        #expect(context.confirmedNostrSends.map(\.pubkeyHex) == [allowedPubkey, allowedPubkey])
+
+        coordinator.sendCrewCheckIn(.sos, location: beacon, to: group.peerID)
+        #expect(context.appendedMessages.last?.message.deliveryStatus == .sending)
+        #expect(context.broadcastedGroupPayloads.count == 3)
+        #expect(context.confirmedNostrSends.map(\.pubkeyHex) == [allowedPubkey, allowedPubkey, allowedPubkey])
+    }
+
+    @Test
+    func allOthersBlockedSkipsBroadcastAndFailsWhileSoloStaysSent() throws {
+        let (context, outbox) = makeOutboxContext()
+        let blockedGroup = myGroup(in: context, others: [member], withNostrKey: true)
+        context.blockedFingerprints.insert(member.fingerprint)
+        context.connectedFingerprints.insert(member.fingerprint)
+
+        let coordinator = ChatGroupCoordinator(context: context)
+        let beacon = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194)
+
+        coordinator.sendGroupMessage("blocked only", to: blockedGroup.peerID)
+        #expect(isFailed(try #require(context.appendedMessages.last?.message.deliveryStatus)))
+        coordinator.sendCrewLocationBeacon(beacon, to: blockedGroup.peerID)
+        coordinator.sendCrewCheckIn(.safe, location: beacon, to: blockedGroup.peerID)
+        #expect(isFailed(try #require(context.appendedMessages.last?.message.deliveryStatus)))
+        #expect(context.broadcastedGroupPayloads.isEmpty)
+        #expect(context.confirmedNostrSends.isEmpty)
+        #expect(outbox.entries.isEmpty)
+
+        let (soloContext, _) = makeOutboxContext()
+        let soloGroup = myGroup(in: soloContext, others: [], withNostrKey: false)
+        let soloCoordinator = ChatGroupCoordinator(context: soloContext)
+        soloCoordinator.sendGroupMessage("note to self", to: soloGroup.peerID)
+        #expect(soloContext.appendedMessages.last?.message.deliveryStatus == .sent)
+        soloCoordinator.sendCrewCheckIn(.safe, location: nil, to: soloGroup.peerID)
+        #expect(soloContext.appendedMessages.last?.message.deliveryStatus == .sent)
+    }
+
+    @Test
+    func midFlightBlockLetsAcceptedSettleAndPrunesRejectedWithoutRetrying() throws {
+        for relayAccepted in [true, false] {
+            let (context, outbox) = makeOutboxContext()
+            let group = myGroup(in: context, others: [member], withNostrKey: true)
+            let clock = GroupRetryClock()
+            let coordinator = ChatGroupCoordinator(context: context, now: { clock.date }, scheduleRetry: clock.schedule)
+            var pendingReplies: [@MainActor (Bool) -> Void] = []
+            context.confirmedNostrHandler = { _, _, reply in pendingReplies.append(reply) }
+
+            coordinator.sendGroupMessage("queued before block", to: group.peerID)
+            let message = try #require(context.appendedMessages.last?.message)
+            try #require(pendingReplies.count == 1)
+
+            // Blocking mid-flight must not prematurely fail an in-flight publish.
+            context.blockedFingerprints.insert(member.fingerprint)
+            coordinator.pruneBlockedPendingDeliveries()
+            #expect(outbox.entries.contains { $0.messageID == message.id })
+            #expect(!context.deliveryStatusUpdates.contains { $0.messageID == message.id && isFailed($0.status) })
+
+            pendingReplies.removeFirst()(relayAccepted)
+            #expect(outbox.entries.isEmpty)
+            if relayAccepted {
+                #expect(context.deliveryStatusUpdates.contains { $0.messageID == message.id && $0.status == .sent })
+                #expect(!context.deliveryStatusUpdates.contains { $0.messageID == message.id && isFailed($0.status) })
+            } else {
+                #expect(!context.deliveryStatusUpdates.contains { $0.messageID == message.id && $0.status == .sent })
+                #expect(context.deliveryStatusUpdates.contains { $0.messageID == message.id && isFailed($0.status) })
+            }
+            clock.advance(by: 60)
+            #expect(context.confirmedNostrSends.count == 1)
+        }
+
+        // Per-message protection: in-flight B must not shield rejected A for the same blocked member.
+        let (context, outbox) = makeOutboxContext()
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        var pendingReplies: [@MainActor (Bool) -> Void] = []
+        context.confirmedNostrHandler = { _, _, reply in pendingReplies.append(reply) }
+        let coordinator = ChatGroupCoordinator(context: context)
+
+        coordinator.sendGroupMessage("message A", to: group.peerID)
+        let msgA = try #require(context.appendedMessages.last?.message)
+        coordinator.sendGroupMessage("message B", to: group.peerID)
+        let msgB = try #require(context.appendedMessages.last?.message)
+        try #require(pendingReplies.count == 2)
+
+        context.blockedFingerprints.insert(member.fingerprint)
+        pendingReplies.removeFirst()(false)
+        #expect(!outbox.entries.contains { $0.messageID == msgA.id })
+        #expect(outbox.entries.contains { $0.messageID == msgB.id })
+        #expect(context.deliveryStatusUpdates.contains { $0.messageID == msgA.id && isFailed($0.status) })
+
+        context.blockedFingerprints.remove(member.fingerprint)
+        coordinator.flushPendingNostrDeliveries()
+        #expect(context.confirmedNostrSends.count == 2)
+        pendingReplies.removeFirst()(true)
+        #expect(outbox.entries.isEmpty)
+        #expect(context.deliveryStatusUpdates.contains { $0.messageID == msgB.id && $0.status == .sent })
+    }
+
+    @Test
+    func blockTimePrunePreventsBlockThenUnblockReplay() throws {
+        let (context, outbox) = makeOutboxContext()
+        context.dmRelayConnected = false
+        let group = myGroup(in: context, others: [creator, member], withNostrKey: true)
+        let allowedPubkey = try #require(context.nostrPubkeyHexByFingerprint[creator.fingerprint])
+        let coordinator = ChatGroupCoordinator(context: context)
+
+        coordinator.sendGroupMessage("before block", to: group.peerID)
+        let message = try #require(context.appendedMessages.last?.message)
+        #expect(outbox.entries.first?.pendingMemberFingerprints == [creator.fingerprint, member.fingerprint])
+
+        context.blockedFingerprints.insert(member.fingerprint)
+        coordinator.pruneBlockedPendingDeliveries()
+        #expect(outbox.entries.first?.pendingMemberFingerprints == [creator.fingerprint])
+
+        context.blockedFingerprints.remove(member.fingerprint)
+        context.dmRelayConnected = true
+        coordinator.flushPendingNostrDeliveries()
+        #expect(context.confirmedNostrSends.map(\.pubkeyHex) == [allowedPubkey])
+        #expect(outbox.entries.isEmpty)
+        #expect(context.deliveryStatusUpdates.contains { $0.messageID == message.id && $0.status == .sent })
+    }
+
+    @Test
+    func nostrOnlyBlockSkipsNostrWithoutBlockingBLE() throws {
+        let (context, outbox) = makeOutboxContext()
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        let memberPubkey = try #require(context.nostrPubkeyHexByFingerprint[member.fingerprint])
+        let coordinator = ChatGroupCoordinator(context: context)
+        let beacon = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194)
+
+        context.blockedNostrPubkeys.insert(memberPubkey)
+        #expect(context.resolvedNostrPubkeyHex(for: try #require(group.members.first { $0.fingerprint == member.fingerprint })) == nil)
+        coordinator.sendGroupMessage("ble still reaches member", to: group.peerID)
+        let textMsg = try #require(context.appendedMessages.last?.message)
+        #expect(textMsg.deliveryStatus == .sending)
+        #expect(context.broadcastedGroupPayloads.count == 1)
+        #expect(context.confirmedNostrSends.isEmpty)
+        #expect(outbox.entries.first?.pendingMemberFingerprints == [member.fingerprint])
+
+        coordinator.sendCrewCheckIn(.safe, location: beacon, to: group.peerID)
+        #expect(isFailed(try #require(context.appendedMessages.last?.message.deliveryStatus)))
+        #expect(context.confirmedNostrSends.isEmpty)
+
+        context.connectedFingerprints.insert(member.fingerprint)
+        coordinator.flushPendingMeshDeliveries()
+        #expect(context.broadcastedGroupPayloads.count == 3)
+        #expect(context.deliveryStatusUpdates.contains { $0.messageID == textMsg.id && $0.status == .sent })
     }
 }
