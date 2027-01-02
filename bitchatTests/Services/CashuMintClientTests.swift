@@ -119,7 +119,7 @@ struct CashuMintClientTests {
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
 
-        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: validID.uppercased())
+        let keys = try await client.fetchKeysetKeys(mintURL: "https://mint.example.com", keysetID: validID.uppercased())
         #expect(keys.keys == [1: validPub])
         #expect(keys.verifiedV2 == nil)
 
@@ -212,7 +212,7 @@ struct CashuMintClientTests {
                 let body = #"{"keysets":[{"id":"\#(keyset.id)"\#(keyset.extraFields),"keys":\#(NUT02SpecVectors.keysJSON(allKeys))}]}"#
                 return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
             }
-            let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: keyset.id)
+            let keys = try await client.fetchKeysetKeys(mintURL: "https://mint.example.com", keysetID: keyset.id)
             #expect(keys.keys == usableKeys)
             if keyset.id.hasPrefix("01") {
                 #expect(keys.verifiedV2?.id == keyset.id)

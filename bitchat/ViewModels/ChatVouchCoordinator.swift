@@ -14,6 +14,7 @@ protocol ChatVouchContext: AnyObject {
     // MARK: Identity & trust state
     func getFingerprint(for peerID: PeerID) -> String?
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool
     /// The peer's announce-bound Ed25519 signing key, if known this session.
     func signingKey(forFingerprint fingerprint: String) -> Data?
     /// Ed25519 signing key cryptographically bound to `fingerprint` via an
@@ -56,6 +57,10 @@ protocol ChatVouchContext: AnyObject {
 }
 
 extension ChatVouchContext {
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool {
+        false
+    }
+
     func authenticatedSigningKey(forFingerprint fingerprint: String) -> Data? {
         signingKey(forFingerprint: fingerprint)
     }
@@ -98,6 +103,10 @@ extension ChatViewModel: ChatVouchContext {
     // requirements with the verification context and satisfied by existing
     // `ChatViewModel` members. The members below flatten nested service
     // accesses into intent-named calls.
+
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool {
+        identityManager.isBlocked(fingerprint: fingerprint)
+    }
 
     func signingKey(forFingerprint fingerprint: String) -> Data? {
         identityManager.signingPublicKey(forFingerprint: fingerprint)
@@ -249,7 +258,9 @@ final class ChatVouchCoordinator {
     /// `batchInterval`. Returns whether a batch was actually sent.
     @discardableResult
     func attemptVouch(to peerID: PeerID, fingerprint: String, now: Date = Date()) -> Bool {
-        guard let context, context.isVerifiedFingerprint(fingerprint) else { return false }
+        guard let context,
+              !context.isBlockedFingerprint(fingerprint),
+              context.isVerifiedFingerprint(fingerprint) else { return false }
 
         // Capability gate, race-tolerant: a peer's `.vouch` bit is carried on
         // its announce, processed independently of the Noise handshake, so at
@@ -273,6 +284,7 @@ final class ChatVouchCoordinator {
         )
         var attestations: [VouchAttestation] = []
         for candidate in candidates {
+            guard !context.isBlockedFingerprint(candidate) else { continue }
             // Only fingerprints whose announce-bound signing key we know can
             // be anchored to a concrete identity; skip the rest.
             guard let fingerprintData = Data(hexString: candidate),
@@ -310,9 +322,10 @@ final class ChatVouchCoordinator {
     func handleVouchPayload(from peerID: PeerID, payload: Data, now: Date = Date()) {
         guard let context else { return }
         guard let senderFingerprint = context.getFingerprint(for: peerID),
+              !context.isBlockedFingerprint(senderFingerprint),
               context.isVerifiedFingerprint(senderFingerprint) else {
             SecureLogger.debug(
-                "🪪 Ignoring vouch payload from unverified peer \(peerID.id.prefix(8))…",
+                "🪪 Ignoring vouch payload from unverified or blocked peer \(peerID.id.prefix(8))…",
                 category: .security
             )
             return

@@ -135,19 +135,27 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         return [CashuKeysetInfo(id: keysetID, unit: unit, active: true, inputFeePPK: inputFeePPK)]
     }
 
-    func fetchKeys(mintURL _: String, keysetID _: String) async throws -> CashuMintKeys {
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
+        try await fetchKeysetKeys(mintURL: mintURL, keysetID: keysetID).keys
+    }
+
+    func fetchKeysetKeys(mintURL _: String, keysetID _: String) async throws -> CashuFetchedKeyset {
         let (overrideError, omitted) = lock.withLock { () -> (CashuMintError?, Set<Int>) in
             _fetchKeysCallCount += 1
             return (fetchKeysOverrideError, omittedFetchKeyAmounts)
         }
         if isOffline { throw CashuMintError.torUnavailable }
         if let overrideError { throw overrideError }
+        let normalizedUnit = unit.lowercased()
         if keyLabelsShifted {
             let shifted = Dictionary(uniqueKeysWithValues: pubKeysByAmount.map { ($0 < 8 ? $0 : $0 * 2, $1) })
-            return CashuMintKeys(keys: shifted, verifiedV2: nil)
+            return CashuFetchedKeyset(keys: shifted, unit: normalizedUnit, verifiedV2: nil)
         }
         let keys = pubKeysByAmount.filter { !omitted.contains($0.key) }
-        return CashuMintKeys(keys: keys, verifiedV2: keysetID.hasPrefix("01") ? (keysetID, unit, inputFeePPK) : nil)
+        let verifiedV2 = keysetID.hasPrefix("01")
+            ? CashuVerifiedV2Keyset(id: keysetID.lowercased(), unit: normalizedUnit, inputFeePPK: inputFeePPK)
+            : nil
+        return CashuFetchedKeyset(keys: keys, unit: normalizedUnit, verifiedV2: verifiedV2)
     }
 
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {

@@ -433,9 +433,11 @@ private extension ChatTransportEventCoordinator {
             }
 
         case .verifyChallenge:
+            guard !context.isPeerBlocked(peerID) else { return }
             context.handleVerifyChallengePayload(from: peerID, payload: payload)
 
         case .verifyResponse:
+            guard !context.isPeerBlocked(peerID) else { return }
             context.handleVerifyResponsePayload(from: peerID, payload: payload)
 
         case .groupInvite:
@@ -445,6 +447,7 @@ private extension ChatTransportEventCoordinator {
             context.handleGroupKeyUpdatePayload(from: peerID, payload: payload)
 
         case .vouch:
+            guard !context.isPeerBlocked(peerID) else { return }
             context.handleVouchPayload(from: peerID, payload: payload)
 
         case .voiceFrame:

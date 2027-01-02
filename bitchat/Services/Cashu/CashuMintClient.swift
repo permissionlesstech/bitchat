@@ -23,9 +23,9 @@ import Tor
 
 struct CashuKeysetInfo: Codable, Equatable, Sendable {
     /// Upper bound on NUT-02 `input_fee_ppk` (parts per thousand per input proof:
-    /// 1_000_000 ppk = 1_000 base units per proof). Rejects malicious mints that
-    /// advertise absurd fee rates (e.g. `Int.max`) to trigger overflow traps.
-    static let maxInputFeePPK = 1_000_000
+    /// 10_000 ppk = 10 base units per proof). Rejects misconfigured or predatory
+    /// mints that advertise extreme per-proof fee rates or overflow traps.
+    static let maxInputFeePPK = 10_000
 
     let id: String
     let unit: String
@@ -93,21 +93,44 @@ enum CashuMintError: Error, Equatable, LocalizedError {
     }
 }
 
-/// V1 authenticates the order of the keys but omits their amount labels.
-struct CashuMintKeys: Sendable {
+/// Metadata cryptographically committed into a complete NUT-02 v2 keyset ID.
+struct CashuVerifiedV2Keyset: Equatable, Sendable {
+    let id: String
+    let unit: String
+    let inputFeePPK: Int
+}
+
+struct CashuFetchedKeyset: Equatable, Sendable {
     let keys: [Int: String]
-    let verifiedV2: (id: String, unit: String, inputFeePPK: Int)?
+    let unit: String?
+    /// V1 authenticates the order of the keys but omits their amount labels.
+    let verifiedV2: CashuVerifiedV2Keyset?
+
+    init(
+        keys: [Int: String],
+        unit: String? = nil,
+        verifiedV2: CashuVerifiedV2Keyset? = nil
+    ) {
+        self.keys = keys
+        self.unit = unit
+        self.verifiedV2 = verifiedV2
+    }
 }
 
 protocol CashuMintClientProtocol: Sendable {
     func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo]
-    func fetchKeys(mintURL: String, keysetID: String) async throws -> CashuMintKeys
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
+    func fetchKeysetKeys(mintURL: String, keysetID: String) async throws -> CashuFetchedKeyset
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
 }
 
 extension CashuMintClientProtocol {
+    func fetchKeysetKeys(mintURL: String, keysetID: String) async throws -> CashuFetchedKeyset {
+        CashuFetchedKeyset(keys: try await fetchKeys(mintURL: mintURL, keysetID: keysetID), unit: nil)
+    }
+
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
         []
     }
@@ -300,7 +323,11 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
         return idBytes.hexEncodedString()
     }
 
-    func fetchKeys(mintURL: String, keysetID: String) async throws -> CashuMintKeys {
+    func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
+        try await fetchKeysetKeys(mintURL: mintURL, keysetID: keysetID).keys
+    }
+
+    func fetchKeysetKeys(mintURL: String, keysetID: String) async throws -> CashuFetchedKeyset {
         let trimmedID = keysetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty,
               trimmedID.count <= 128,
@@ -353,16 +380,22 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
         // NUT-02 keyset ID commitment verification: bind returned denomination pubkeys
         // cryptographically to `keysetID` so a malicious mint cannot serve unique
         // user-tagging pubkeys under a shared keyset ID.
+        let normalizedUnit: String?
+        let verifiedV2: CashuVerifiedV2Keyset?
         if normalizedID.hasPrefix("00") {
             guard normalizedID.count == 16,
                   Self.deriveNUT02V1KeysetID(from: committedKeys) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
-            return CashuMintKeys(keys: result, verifiedV2: nil)
+            normalizedUnit = entry.unit?.trimmedOrNilIfEmpty?.lowercased()
+            verifiedV2 = nil
         } else if normalizedID.hasPrefix("01") {
             let fee = entry.inputFeePPK ?? 0
-            guard normalizedID.count == 66, fee <= CashuKeysetInfo.maxInputFeePPK,
-                  let unit = entry.unit,
+            if let explicitFee = entry.inputFeePPK, explicitFee > CashuKeysetInfo.maxInputFeePPK {
+                throw CashuMintError.invalidResponse
+            }
+            guard normalizedID.count == 66,
+                  let unit = entry.unit?.trimmedOrNilIfEmpty,
                   Self.deriveNUT02V2KeysetID(
                       from: committedKeys,
                       unit: unit,
@@ -371,11 +404,16 @@ final class CashuMintClient: CashuMintClientProtocol, Sendable {
                   ) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
+            normalizedUnit = unit.lowercased()
             // Keep existing full-coverage decoding. Only a complete response can authorize a subset.
             let complete = fee >= 0 && committedKeys.count == entry.keys.count
-            return CashuMintKeys(keys: result, verifiedV2: complete ? (normalizedID, unit, fee) : nil)
+            verifiedV2 = complete
+                ? CashuVerifiedV2Keyset(id: normalizedID, unit: unit.lowercased(), inputFeePPK: fee)
+                : nil
+        } else {
+            throw CashuMintError.invalidResponse
         }
-        throw CashuMintError.invalidResponse
+        return CashuFetchedKeyset(keys: result, unit: normalizedUnit, verifiedV2: verifiedV2)
     }
 
     /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields

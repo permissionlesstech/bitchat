@@ -29,6 +29,8 @@ private final class MockChatVerificationContext: ChatVerificationContext {
     // Fingerprints & verification state
     var fingerprintsByPeerID: [PeerID: String] = [:]
     var verifiedFingerprints: Set<String> = []
+    var blockedPeerIDs: Set<PeerID> = []
+    var blockedFingerprints: Set<String> = []
     var persistedFingerprints: Set<String> = []
     private(set) var identityVerifiedCalls: [(fingerprint: String, verified: Bool)] = []
     private(set) var storedVerifiedCalls: [(fingerprint: String, verified: Bool)] = []
@@ -47,6 +49,14 @@ private final class MockChatVerificationContext: ChatVerificationContext {
 
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool {
         verifiedFingerprints.contains(fingerprint)
+    }
+
+    func isPeerBlocked(_ peerID: PeerID) -> Bool {
+        blockedPeerIDs.contains(peerID)
+    }
+
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool {
+        blockedFingerprints.contains(fingerprint)
     }
 
     func saveIdentityState() { saveIdentityStateCount += 1 }
@@ -389,6 +399,36 @@ struct ChatVerificationCoordinatorContextTests {
         #expect(context.saveIdentityStateCount == 1)
         #expect(context.updatedEncryptionStatusPeers == [peerID])
         #expect(context.vouchToConnectedVerifiedPeersCount == 1)
+    }
+
+    @Test @MainActor
+    func blockedPeer_verifyChallengeSendsNoResponseAndNoNotification() {
+        let context = MockChatVerificationContext()
+        let coordinator = ChatVerificationCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        let fp = String(repeating: "aa", count: 32)
+        context.fingerprintsByPeerID[peerID] = fp
+        context.verifiedFingerprints.insert(fp)
+        context.blockedFingerprints.insert(fp)
+
+        let challenge = makeVerifyChallengeTLV(
+            noiseKeyHex: context.myNoiseStaticKey.hexEncodedString(),
+            nonceA: Data(repeating: 0x55, count: 16)
+        )
+        coordinator.handleVerifyChallengePayload(from: peerID, payload: challenge)
+        #expect(context.sentResponses.isEmpty)
+        #expect(context.postedLocalNotifications.isEmpty)
+
+        // Also blocked by peerID directly even if unverified.
+        context.blockedFingerprints.removeAll()
+        context.blockedPeerIDs.insert(peerID)
+        let challenge2 = makeVerifyChallengeTLV(
+            noiseKeyHex: context.myNoiseStaticKey.hexEncodedString(),
+            nonceA: Data(repeating: 0x66, count: 16)
+        )
+        coordinator.handleVerifyChallengePayload(from: peerID, payload: challenge2)
+        #expect(context.sentResponses.isEmpty)
+        #expect(context.postedLocalNotifications.isEmpty)
     }
 }
 
