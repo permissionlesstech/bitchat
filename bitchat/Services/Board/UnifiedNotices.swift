@@ -69,7 +69,7 @@ struct NoticeItem: Identifiable, Equatable {
     }
 
     init(post: BoardPostPacket) {
-        id = post.postID.hexEncodedString()
+        id = "\(post.postID.hexEncodedString()):\(post.authorSigningKey.hexEncodedString())"
         author = post.authorNickname.trimmedOrNilIfEmpty ?? "anon"
         content = post.content
         createdAt = Date(timeIntervalSince1970: TimeInterval(post.createdAt) / 1000)

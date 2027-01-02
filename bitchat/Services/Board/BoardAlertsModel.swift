@@ -46,13 +46,13 @@ final class BoardAlertsModel {
     static let collapseDelaySeconds: TimeInterval = 4
     private static let alertContentMaxChars = 120
 
-    /// Unseen new pins by postID (hex) → geohash scope, cleared when the
-    /// notices sheet opens.
+    /// Unseen new pins by post key (postID:authorSigningKey hex) → geohash
+    /// scope, cleared when the notices sheet opens.
     private(set) var unseenPostScopes: [String: String] = [:]
 
-    /// PostIDs already handled this session, so store eviction/re-sync churn
-    /// can't re-alert. Bounded by session wire volume (32-byte strings).
-    @ObservationIgnored private var handledPostIDs = Set<String>()
+    /// Posts already handled this session, so store eviction/re-sync churn
+    /// can't re-alert. Bounded by session wire volume.
+    @ObservationIgnored private var handledPostKeys = Set<String>()
     @ObservationIgnored private var pendingUrgent: [String: [BoardPostPacket]] = [:]
     @ObservationIgnored private var flushScheduled = false
     @ObservationIgnored private let dependencies: Dependencies
@@ -111,18 +111,17 @@ final class BoardAlertsModel {
     /// urgent lines still waiting on the collapse flush.
     func reset() {
         pendingUrgent.removeAll()
-        handledPostIDs.removeAll()
+        handledPostKeys.removeAll()
         guard !unseenPostScopes.isEmpty else { return }
         unseenPostScopes.removeAll()
     }
 
     func handleArrival(_ post: BoardPostPacket) {
-        let postID = post.postID.hexEncodedString()
-        guard !handledPostIDs.contains(postID) else { return }
-        handledPostIDs.insert(postID)
+        let postKey = "\(post.postID.hexEncodedString()):\(post.authorSigningKey.hexEncodedString())"
+        guard handledPostKeys.insert(postKey).inserted else { return }
         guard !dependencies.isOwnPost(post) else { return }
 
-        unseenPostScopes[postID] = post.geohash
+        unseenPostScopes[postKey] = post.geohash
 
         let createdAt = Date(timeIntervalSince1970: TimeInterval(post.createdAt) / 1000)
         guard post.isUrgent,
