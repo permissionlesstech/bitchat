@@ -943,6 +943,34 @@
             }
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rendezvous-Zell: %1$@ · %2$#@people@"
+          },
+          "substitutions": {
+            "people": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun iwwert d'Bréck"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit iwwert d'Bréck"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -2709,6 +2737,34 @@
                     "stringUnit": {
                       "state": "translated",
                       "value": "%d명"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@people@"
+          },
+          "substitutions": {
+            "people": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit"
                     }
                   }
                 }
@@ -4489,6 +4545,34 @@
                     "stringUnit": {
                       "state": "needs_review",
                       "value": "%d명"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bestätegt vu(n) %#@people@, déi s de verifizéiert hues"
+          },
+          "substitutions": {
+            "people": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit"
                     }
                   }
                 }
