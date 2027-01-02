@@ -142,6 +142,129 @@ struct BLERouteForwardingPolicyTests {
         #expect(plan.nextHop == nil)
     }
 
+    @Test("cyclic, endpoint-in-route, and non-directed routed packets suppress relay")
+    func malformedAndCyclicRoutesSuppressRelay() {
+        let sender = peer("1111111111111111")
+        let local = peer("2222222222222222")
+        let other = peer("3333333333333333")
+        let offRoute = peer("4444444444444444")
+        let destination = peer("5555555555555555")
+        let broadcast = Data(repeating: 0xFF, count: BinaryProtocol.recipientIDSize)
+        let shortBroadcast = Data(repeating: 0xFF, count: 4)
+        let shortRecipient = PeerID(hexData: shortBroadcast)
+
+        let pingPong = makePacket(
+            sender: sender,
+            recipient: destination,
+            route: [routeData(local), routeData(other), routeData(local), routeData(other)]
+        )
+        assertSuppressed(forwardingPlan(pingPong, local: local, connected: [other]))
+        assertSuppressed(forwardingPlan(pingPong, local: offRoute, connected: [local, other]))
+
+        let invalidPackets: [BitchatPacket] = [
+            makePacket(sender: sender, recipient: destination, route: [routeData(local), routeData(local)]),
+            makePacket(sender: sender, recipient: destination, route: [routeData(local), routeData(sender)]),
+            makePacket(sender: sender, recipient: destination, route: [routeData(local), routeData(destination), routeData(other)]),
+            makePacket(sender: sender, recipient: destination, route: [routeData(local), broadcast]),
+            makePacket(sender: sender, recipient: destination, route: [routeData(local), shortBroadcast]),
+            makePacket(sender: sender, recipient: sender, route: [routeData(local)]),
+            makePacket(sender: sender, recipient: nil, route: [routeData(local)]),
+            makePacket(sender: sender, recipient: PeerID(hexData: broadcast), route: [routeData(local)]),
+            makePacket(sender: sender, recipient: shortRecipient, route: [routeData(local)])
+        ]
+        for packet in invalidPackets {
+            assertSuppressed(forwardingPlan(packet, local: local, connected: [sender, local, other, destination, shortRecipient]))
+        }
+    }
+
+    @Test("oversized routes suppress relay while valid max-hop routes forward")
+    func oversizedRouteSuppressesRelayAndMaxValidRouteForwards() {
+        let origin = peer("1111111111111111")
+        let hops = (2...8).map { peer(String(repeating: "\($0)", count: 16)) }
+        let destination = peer("9999999999999999")
+        let offRoute = peer("aaaaaaaaaaaaaaaa")
+        let maxHops = Int(TransportConfig.messageTTLDefault)
+
+        // Boundary: 8-hop route exceeds maxForwardingIntermediateHops (7).
+        let eightHops = hops.map { routeData($0) } + [routeData(offRoute)]
+        #expect(eightHops.count == maxHops + 1)
+        assertSuppressed(forwardingPlan(
+            makePacket(sender: origin, recipient: destination, route: eightHops),
+            local: hops[0],
+            connected: [hops[1]]
+        ))
+
+        // Valid 7-hop route forwards at hop 1 (ttl 7 -> 6), hop 6 (ttl 2 -> 1), and last hop when TTL > 1.
+        let sevenHopRoute = hops.map { routeData($0) }
+        let firstHopPlan = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: TransportConfig.messageTTLDefault, route: sevenHopRoute),
+            local: hops[0],
+            connected: [hops[1]]
+        )
+        #expect(firstHopPlan.shouldSuppressFloodRelay)
+        #expect(firstHopPlan.nextHop == hops[1])
+        #expect(firstHopPlan.forwardPacket?.ttl == TransportConfig.messageTTLDefault - 1)
+
+        let sixthHopPlan = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: 2, route: sevenHopRoute),
+            local: hops[5],
+            connected: [hops[6]]
+        )
+        #expect(sixthHopPlan.shouldSuppressFloodRelay)
+        #expect(sixthHopPlan.nextHop == hops[6])
+        #expect(sixthHopPlan.forwardPacket?.ttl == 1)
+
+        let lastHopPlan = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: 2, route: sevenHopRoute),
+            local: hops[6],
+            connected: [destination]
+        )
+        #expect(lastHopPlan.shouldSuppressFloodRelay)
+        #expect(lastHopPlan.nextHop == destination)
+        #expect(lastHopPlan.forwardPacket?.ttl == 1)
+
+        let fallback = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: 4, route: sevenHopRoute),
+            local: offRoute,
+            connected: [destination]
+        )
+        #expect(!fallback.shouldSuppressFloodRelay)
+    }
+
+    @Test("inflated wire TTL is clamped to default max before decrementing")
+    func inflatedTTLIsClampedBeforeDecrement() {
+        let origin = peer("1111111111111111")
+        let h1 = peer("2222222222222222")
+        let h2 = peer("3333333333333333")
+        let destination = peer("4444444444444444")
+        let expectedTTL = TransportConfig.messageTTLDefault - 1
+
+        let intermediate = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: UInt8.max, route: [routeData(h1), routeData(h2)]),
+            local: h1,
+            connected: [h2]
+        )
+        #expect(intermediate.nextHop == h2)
+        #expect(intermediate.forwardPacket?.ttl == expectedTTL)
+
+        let lastHop = forwardingPlan(
+            makePacket(sender: origin, recipient: destination, ttl: UInt8.max, route: [routeData(h1)]),
+            local: h1,
+            connected: [destination]
+        )
+        #expect(lastHop.nextHop == destination)
+        #expect(lastHop.forwardPacket?.ttl == expectedTTL)
+    }
+
+    private func assertSuppressed(
+        _ plan: BLERouteForwardingPlan,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(plan.shouldSuppressFloodRelay, sourceLocation: sourceLocation)
+        #expect(plan.forwardPacket == nil, sourceLocation: sourceLocation)
+        #expect(plan.nextHop == nil, sourceLocation: sourceLocation)
+    }
+
     private func forwardingPlan(
         _ packet: BitchatPacket,
         local: PeerID,
@@ -170,6 +293,7 @@ struct BLERouteForwardingPolicyTests {
             payload: Data([0x01, 0x02]),
             signature: nil,
             ttl: ttl,
+            version: route?.isEmpty == false ? 2 : 1,
             route: route
         )
     }

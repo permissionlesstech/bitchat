@@ -129,6 +129,8 @@ struct BLERouteForwardingPlan {
 }
 
 struct BLERouteForwardingPolicy {
+    private static let maxForwardingIntermediateHops = Int(TransportConfig.messageTTLDefault)
+
     static func plan(
         for packet: BitchatPacket,
         localPeerID: PeerID,
@@ -148,6 +150,14 @@ struct BLERouteForwardingPolicy {
             return .allowFloodRelay
         }
 
+        guard let recipientData = packet.recipientID,
+              recipientData.count == BinaryProtocol.recipientIDSize,
+              !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientData),
+              recipientData != packet.senderID,
+              isValidForwardingRoute(route, senderID: packet.senderID, recipientData: recipientData) else {
+            return .suppressFloodRelay
+        }
+
         guard packet.ttl > 1 else {
             return .suppressFloodRelay
         }
@@ -163,20 +173,33 @@ struct BLERouteForwardingPolicy {
             return forward(packet, toRouteData: route[0], routingPeer: routingPeer, isPeerConnected: isPeerConnected)
         }
 
-        if localIndex == route.count - 1 {
-            guard let destinationPeer = PeerID(hexData: packet.recipientID),
-                  isPeerConnected(destinationPeer) else {
-                return .allowFloodRelay
-            }
-            return .forward(relayed(packet), to: destinationPeer)
-        }
-
         return forward(
             packet,
-            toRouteData: route[localIndex + 1],
+            toRouteData: localIndex == route.count - 1 ? recipientData : route[localIndex + 1],
             routingPeer: routingPeer,
             isPeerConnected: isPeerConnected
         )
+    }
+
+    private static func isValidForwardingRoute(
+        _ route: [Data],
+        senderID: Data,
+        recipientData: Data
+    ) -> Bool {
+        guard route.count <= maxForwardingIntermediateHops else {
+            return false
+        }
+
+        for (index, hop) in route.enumerated() {
+            guard hop.count == BinaryProtocol.senderIDSize,
+                  !BLEPacketFreshnessPolicy.isBroadcastRecipient(hop),
+                  hop != senderID,
+                  hop != recipientData,
+                  !route[..<index].contains(hop) else {
+                return false
+            }
+        }
+        return true
     }
 
     private static func forward(
@@ -195,7 +218,7 @@ struct BLERouteForwardingPolicy {
 
     private static func relayed(_ packet: BitchatPacket) -> BitchatPacket {
         var relayPacket = packet
-        relayPacket.ttl = packet.ttl - 1
+        relayPacket.ttl = min(packet.ttl, TransportConfig.messageTTLDefault) - 1
         return relayPacket
     }
 }

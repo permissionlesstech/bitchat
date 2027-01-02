@@ -137,12 +137,14 @@ When a node receives a packet **not** addressed to itself:
     *   Is `HAS_ROUTE` flag set?
     *   Is the route list non-empty?
 2.  **If YES (Source Routed):**
+    *   **iOS relay validation:** Suppress both unicast and flood relay, including on off-route nodes, if TTL is 1 or less, the recipient is missing, malformed, broadcast, or equal to the sender, or the route contains more than 7 intermediate hops, duplicate hops, malformed IDs, the broadcast ID, or either endpoint. The 4-hop limit in §8 applies only to iOS origination.
+    *   **iOS forwarding TTL:** For routed unicast, set the outgoing TTL to `min(incoming TTL, 7) - 1`.
     *   Find local Peer ID in the route list at index `i`.
     *   **Next Hop:** The peer at `i + 1`.
     *   **Last Hop:** If `i` is the last index, the Next Hop is the `RecipientID`.
     *   **Action:** Attempt to unicast (`sendToPeer`) to the Next Hop.
     *   **Fallback:** If the Next Hop is unreachable, **fall back to broadcast/flood** to ensure delivery.
-    *   **Off-Route Nodes:** Because healthy source-routed hops travel over point-to-point GATT unicast and the signed `route` cannot be stripped without invalidating the sender's Ed25519 signature, an off-route node (neither `SenderID` nor in `route`) only sees a source-routed packet after an upstream hop falls back to flooding. Off-route nodes **allow normal flood relay** (they do not suppress relay and do not route backward to `route[0]`), letting flood fallback heal around multi-hop breaks.
+    *   **Off-Route Nodes:** Because healthy source-routed hops travel over point-to-point GATT unicast and the signed `route` cannot be stripped without invalidating the sender's Ed25519 signature, an off-route node (neither `SenderID` nor in `route`) only sees a source-routed packet after an upstream hop falls back to flooding. For packets that pass relay validation, off-route nodes **allow normal flood relay** (they do not suppress relay and do not route backward to `route[0]`), letting flood fallback heal around multi-hop breaks.
 3.  **If NO (Standard):**
     *   Flood the packet to all connected neighbors (subject to TTL and probability rules).
 
