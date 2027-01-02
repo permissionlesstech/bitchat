@@ -54,6 +54,8 @@ protocol ChatGroupContext: AnyObject {
     func knownSigningKey(forFingerprint fingerprint: String) -> Data?
     /// Whether the user has blocked the identity with this Noise fingerprint.
     func isFingerprintBlocked(_ fingerprint: String) -> Bool
+    /// Whether the user has blocked this lowercase 64-hex Nostr public key.
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
 
     // MARK: Transport
     func isNostrDMRelayConnected() -> Bool
@@ -107,10 +109,15 @@ extension ChatGroupContext {
     /// sealed group messages only: the group key goes to
     /// `keyDeliveryNostrPubkeyHex(for:inGroup:)`.
     func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
+        guard !isFingerprintBlocked(member.fingerprint) else { return nil }
         if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
-            return known
+            return isNostrBlocked(pubkeyHexLowercased: known.lowercased()) ? nil : known
         }
-        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+        guard let fallback = FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex),
+              !isNostrBlocked(pubkeyHexLowercased: fallback.lowercased()) else {
+            return nil
+        }
+        return fallback
     }
 
     /// The Nostr key that may be sent the group key for `member`. Any admin
@@ -257,13 +264,16 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
+        guard !identityManager.isBlocked(fingerprint: fingerprint) else { return nil }
+        let blockedNostr = identityManager.getBlockedNostrPubkeys()
         if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
-           entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey {
+           entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey,
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey),
+           !blockedNostr.contains(hex) {
             return PeerID(hexData: entry.noiseKey)
         }
         if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
-           !identityManager.isBlocked(fingerprint: fingerprint),
-           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+           !blockedNostr.contains(route.nostrPubkeyHex.lowercased()) {
             return PeerID(hexData: route.peerNoisePublicKey)
         }
         return nil
@@ -278,12 +288,15 @@ extension ChatViewModel: ChatGroupContext {
         if fingerprint == myNoiseFingerprint() {
             return myNostrPubkeyHex()
         }
+        guard !identityManager.isBlocked(fingerprint: fingerprint) else { return nil }
+        let blockedNostr = identityManager.getBlockedNostrPubkeys()
         // Prefer mutual favorites, then verified mutual-DM contact routes, then
         // explicitly added favorites (`isFavorite == true`, never unsolicited
         // one-sided `theyFavoritedUs` entries).
         var fallbackHex: String?
         if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
-           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey) {
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey),
+           !blockedNostr.contains(hex) {
             if entry.relationship.isMutual {
                 return hex
             }
@@ -292,8 +305,7 @@ extension ChatViewModel: ChatGroupContext {
             }
         }
         if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
-           !identityManager.isBlocked(fingerprint: fingerprint),
-           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
+           !blockedNostr.contains(route.nostrPubkeyHex.lowercased()) {
             return route.nostrPubkeyHex
         }
         return fallbackHex

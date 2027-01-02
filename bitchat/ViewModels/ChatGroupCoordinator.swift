@@ -202,6 +202,10 @@ final class ChatGroupCoordinator {
         messages.flushPendingMeshDeliveries(now: now)
     }
 
+    func pruneBlockedPendingDeliveries() {
+        messages.prunePendingDeliveries(now: now())
+    }
+
     /// Replaying invitations may teach us new routes. Offer current keys before
     /// retrying chat so a returning member can open the queued messages.
     func flushPendingNostrDeliveries(now: Date = Date()) {

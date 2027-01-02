@@ -342,7 +342,8 @@ final class GroupOutboxStore {
     func prune(
         now: Date,
         validMembersByGroupID: [Data: Set<String>],
-        currentEpochs: [Data: UInt32] = [:]
+        currentEpochs: [Data: UInt32] = [:],
+        keepPendingMember: (Data, String, String) -> Bool = { _, _, _ in false }
     ) -> [Entry] {
         var failedEntries: [Entry] = []
         var changed = false
@@ -364,7 +365,9 @@ final class GroupOutboxStore {
                 }
                 continue
             }
-            let filteredMembers = entry.pendingMemberFingerprints.intersection(validMembers)
+            let filteredMembers = entry.pendingMemberFingerprints.filter { memberFP in
+                validMembers.contains(memberFP) || keepPendingMember(entry.groupID, entry.messageID, memberFP)
+            }
             if filteredMembers.count != entry.pendingMemberFingerprints.count {
                 changed = true
                 entry.pendingMemberFingerprints = filteredMembers

@@ -79,8 +79,29 @@ final class GroupMessageDelivery {
             return
         }
 
+        let myFingerprint = context.myNoiseFingerprint()
+        let hasOtherRosterMembers = group.members.contains { $0.fingerprint != myFingerprint }
+        let otherMembers = deliverableMembers(in: group, context: context, myFingerprint: myFingerprint)
         let messageID = UUID().uuidString
         let timestamp = Date()
+        if hasOtherRosterMembers && otherMembers.isEmpty {
+            let message = BitchatMessage(
+                id: messageID,
+                sender: context.nickname,
+                content: content,
+                timestamp: timestamp,
+                isRelay: false,
+                originalSender: nil,
+                isPrivate: true,
+                recipientNickname: group.name,
+                senderPeerID: context.myPeerID,
+                mentions: nil,
+                deliveryStatus: .failed(reason: String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked"))
+            )
+            context.appendPrivateMessage(message, to: groupPeerID)
+            return
+        }
+
         let payload: Data
         do {
             payload = try GroupCrypto.sealMessage(
@@ -104,8 +125,6 @@ final class GroupMessageDelivery {
             return
         }
 
-        let myFingerprint = context.myNoiseFingerprint()
-        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
         let hasDurableOutbox = context.groupOutboxStore != nil
         // When nobody is on BLE mesh right now, start in `.sending`: the
@@ -151,6 +170,11 @@ final class GroupMessageDelivery {
               let key = context.groupStore.key(forGroupID: group.groupID) else {
             return
         }
+        let myFingerprint = context.myNoiseFingerprint()
+        let hasOtherRosterMembers = group.members.contains { $0.fingerprint != myFingerprint }
+        let otherMembers = deliverableMembers(in: group, context: context, myFingerprint: myFingerprint)
+        guard !(hasOtherRosterMembers && otherMembers.isEmpty) else { return }
+
         let messageID = UUID().uuidString
         let timestamp = Date()
         let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
@@ -174,8 +198,6 @@ final class GroupMessageDelivery {
             return
         }
 
-        let myFingerprint = context.myNoiseFingerprint()
-
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
         crewRadarStore.recordTelemetry(
             groupID: group.groupID,
@@ -188,7 +210,7 @@ final class GroupMessageDelivery {
         context.broadcastGroupMessagePayload(sealed)
         // Privacy invariant: exact GPS coordinates are RAM-only and must never
         // be persisted in `GroupOutboxStore` on disk or retried hours past TTL.
-        sendDirectNostrFanout(sealed: sealed, group: group)
+        sendDirectNostrFanout(sealed: sealed, otherMembers: otherMembers)
     }
 
     /// Broadcasts a structured Crew Check-In (e.g. Safe / Moving / Meetup / SOS)
@@ -214,6 +236,24 @@ final class GroupMessageDelivery {
         if let battery = checkIn.batteryPercent {
             text += " · \(battery)%"
         }
+        let myFingerprint = context.myNoiseFingerprint()
+        let hasOtherRosterMembers = group.members.contains { $0.fingerprint != myFingerprint }
+        let otherMembers = deliverableMembers(in: group, context: context, myFingerprint: myFingerprint)
+        if hasOtherRosterMembers && otherMembers.isEmpty {
+            let localMessage = BitchatMessage(
+                id: messageID,
+                sender: context.nickname,
+                content: text,
+                timestamp: timestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: group.name,
+                senderPeerID: context.myPeerID,
+                deliveryStatus: .failed(reason: String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked"))
+            )
+            _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
+            return
+        }
 
         guard let sealed = try? GroupCrypto.sealMessage(
             content: text,
@@ -232,8 +272,6 @@ final class GroupMessageDelivery {
             return
         }
 
-        let myFingerprint = context.myNoiseFingerprint()
-        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
         let nostrTargetPubkeys = otherMembers.compactMap { context.resolvedNostrPubkeyHex(for: $0) }
         let anyNostrRoute = !nostrTargetPubkeys.isEmpty
@@ -306,15 +344,18 @@ final class GroupMessageDelivery {
     /// range. Gossip can also backfill them using the same signed message ID.
     func flushPendingMeshDeliveries(now: Date) {
         guard let context, let outbox = context.groupOutboxStore, !outbox.entries.isEmpty else { return }
+        let myFingerprint = context.myNoiseFingerprint()
         var connectedMembersByGroup: [Data: Set<String>] = [:]
         var sentIDsByGroup: [Data: Set<String>] = [:]
         for entry in outbox.entries where !entry.hadMeshDelivery {
             guard now.timeIntervalSince(entry.createdAt) <= GroupOutboxStore.messageTTLSeconds,
                   let group = context.groupStore.group(withID: entry.groupID) else { continue }
             if connectedMembersByGroup[group.groupID] == nil {
-                connectedMembersByGroup[group.groupID] = Set(group.members.compactMap { member in
-                    context.connectedPeerID(forFingerprint: member.fingerprint) == nil ? nil : member.fingerprint
-                })
+                connectedMembersByGroup[group.groupID] = Set(
+                    deliverableMembers(in: group, context: context, myFingerprint: myFingerprint).compactMap { member in
+                        context.connectedPeerID(forFingerprint: member.fingerprint) == nil ? nil : member.fingerprint
+                    }
+                )
             }
             guard let connected = connectedMembersByGroup[group.groupID],
                   !entry.pendingMemberFingerprints.isDisjoint(with: connected),
@@ -328,34 +369,46 @@ final class GroupMessageDelivery {
         outbox.markMeshDeliveries(sentIDsByGroup)
     }
 
+    func prunePendingDeliveries(now: Date) {
+        guard let context,
+              let outboxStore = context.groupOutboxStore,
+              !outboxStore.entries.isEmpty,
+              context.groupStore.hasCompleteRosterState else { return }
+        let myFingerprint = context.myNoiseFingerprint()
+        var validMembersByGroupID: [Data: Set<String>] = [:]
+        var currentEpochs: [Data: UInt32] = [:]
+        for group in context.groupStore.groups {
+            currentEpochs[group.groupID] = group.epoch
+            validMembersByGroupID[group.groupID] = Set(
+                deliverableMembers(in: group, context: context, myFingerprint: myFingerprint).map(\.fingerprint)
+            )
+        }
+        // Keep only the specific `(groupID, messageID, fingerprint)` with an
+        // in-flight relay publish until settlement (matching `MessageRouter`).
+        let expiredFailures = outboxStore.prune(
+            now: now,
+            validMembersByGroupID: validMembersByGroupID,
+            currentEpochs: currentEpochs,
+            keepPendingMember: { [inFlightDeliveries] groupID, messageID, fingerprint in
+                inFlightDeliveries.contains(DeliveryID(groupID: groupID, messageID: messageID, fingerprint: fingerprint))
+            }
+        )
+        for dropped in expiredFailures {
+            markGroupMessageFailed(dropped.messageID)
+        }
+    }
+
     /// Flushes any queued group Nostr deliveries over currently connected DM
     /// relays. Safe to call on launch, relay reconnect, foreground resume,
     /// periodic sweep, or after learning a member's Nostr pubkey.
     func flushPendingNostrDeliveries(now: Date) {
         guard let context, let outboxStore = context.groupOutboxStore, !outboxStore.entries.isEmpty else { return }
-
-        if context.groupStore.hasCompleteRosterState {
-            let myFingerprint = context.myNoiseFingerprint()
-            var validMembersByGroupID: [Data: Set<String>] = [:]
-            var currentEpochs: [Data: UInt32] = [:]
-            for group in context.groupStore.groups {
-                currentEpochs[group.groupID] = group.epoch
-                validMembersByGroupID[group.groupID] = Set(
-                    group.members.filter { $0.fingerprint != myFingerprint }.map(\.fingerprint)
-                )
-            }
-            let expiredFailures = outboxStore.prune(
-                now: now, validMembersByGroupID: validMembersByGroupID, currentEpochs: currentEpochs
-            )
-            for dropped in expiredFailures {
-                markGroupMessageFailed(dropped.messageID)
-            }
-        }
-
+        prunePendingDeliveries(now: now)
         flushPendingMeshDeliveries(now: now)
         guard context.isNostrDMRelayConnected() else { return }
 
         let generation = wipeGeneration
+        let myFingerprint = context.myNoiseFingerprint()
         let snapshot = outboxStore.entries
         // Resolve each (group, memberFingerprint) -> Nostr pubkey ONCE per flush
         // instead of scanning `group.members` and querying Keychain/favorites per message.
@@ -377,9 +430,10 @@ final class GroupMessageDelivery {
             if let cachedMap = memberPubkeysByGroupID[entry.groupID] {
                 pubkeysByFP = cachedMap
             } else {
+                let deliverable = deliverableMembers(in: group, context: context, myFingerprint: myFingerprint)
                 var built: [String: String?] = [:]
-                built.reserveCapacity(group.members.count)
-                for member in group.members {
+                built.reserveCapacity(deliverable.count)
+                for member in deliverable {
                     built[member.fingerprint] = context.resolvedNostrPubkeyHex(for: member)
                 }
                 memberPubkeysByGroupID[entry.groupID] = built
@@ -396,6 +450,15 @@ final class GroupMessageDelivery {
                 context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self, epoch = entry.epoch] succeeded in
                     guard let self, let context = self.context, self.wipeGeneration == generation else { return }
                     self.inFlightDeliveries.remove(deliveryKey)
+                    if !succeeded {
+                        if context.isFingerprintBlocked(deliveryKey.fingerprint) {
+                            self.prunePendingDeliveries(now: Date())
+                            return
+                        }
+                        if context.isNostrBlocked(pubkeyHexLowercased: pubkeyHex.lowercased()) {
+                            return
+                        }
+                    }
                     guard let outboxStore = context.groupOutboxStore,
                           let current = context.groupStore.group(withID: deliveryKey.groupID),
                           current.epoch == epoch, current.isMember(fingerprint: deliveryKey.fingerprint) else { return }
@@ -407,6 +470,9 @@ final class GroupMessageDelivery {
                         )
                         if shouldMarkSent {
                             context.setPrivateMessageDeliveryStatus(.sent, forMessageID: deliveryKey.messageID)
+                        }
+                        if context.isFingerprintBlocked(deliveryKey.fingerprint) {
+                            self.prunePendingDeliveries(now: Date())
                         }
                     } else if context.isNostrDMRelayConnected() {
                         // Only burn retry budget when a DM relay was still up
@@ -474,12 +540,20 @@ private extension GroupMessageDelivery {
         }
     }
 
+    func deliverableMembers(
+        in group: BitchatGroup,
+        context: any ChatGroupContext,
+        myFingerprint: String
+    ) -> [GroupMember] {
+        group.members.filter {
+            $0.fingerprint != myFingerprint && !context.isFingerprintBlocked($0.fingerprint)
+        }
+    }
+
     // MARK: - Ephemeral delivery
 
-    func sendDirectNostrFanout(sealed: Data, group: BitchatGroup) {
+    func sendDirectNostrFanout(sealed: Data, otherMembers: [GroupMember]) {
         guard let context, context.isNostrDMRelayConnected() else { return }
-        let myFP = context.myNoiseFingerprint()
-        let otherMembers = group.members.filter { $0.fingerprint != myFP }
         for member in otherMembers {
             if let pubkeyHex = context.resolvedNostrPubkeyHex(for: member) {
                 context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { _ in }

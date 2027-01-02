@@ -74,6 +74,7 @@ extension ChatViewModel {
     func dropQueuedDMsToBlockedPeers() {
         privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
         messageRouter.dropMessagesToBlockedPeers()
+        groupCoordinator.pruneBlockedPendingDeliveries()
     }
 
     // Helper method to update selectedPrivateChatPeer if fingerprint matches
@@ -231,6 +232,7 @@ extension ChatViewModel {
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
             handleTriBandPeerBlocked(peerID)
+            groupCoordinator.pruneBlockedPendingDeliveries()
         }
         syncDirectNostrRoutes()
         addCommandOutput(

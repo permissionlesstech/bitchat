@@ -1466,6 +1466,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
             nostrPubkeyByFingerprint[fingerprint]
         }
         func isFingerprintBlocked(_ fingerprint: String) -> Bool { false }
+        func isNostrBlocked(pubkeyHexLowercased: String) -> Bool { false }
         func sendGroupInvitePayload(_ payload: Data, to peerID: PeerID) { bleInvites.append((payload, peerID)) }
         func sendGroupKeyUpdatePayload(_ payload: Data, to peerID: PeerID) {}
         func broadcastGroupMessagePayload(_ payload: Data) { bleGroupBroadcasts.append(payload) }

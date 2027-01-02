@@ -1320,6 +1320,7 @@ extension ChatViewModel {
         syncDirectNostrRoutes()
         unifiedPeerService.refreshPeers()
         handleTriBandPeerBlocked(peerID)
+        groupCoordinator.pruneBlockedPendingDeliveries()
         return fingerprint
     }
 
