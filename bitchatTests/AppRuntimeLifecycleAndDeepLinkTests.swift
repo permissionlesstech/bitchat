@@ -177,10 +177,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].2 == "Alice")
     }
 
-    private func crewLinkURL(noiseKey: Data, nickname: String, nostr: NostrIdentity) throws -> URL {
+    private func crewLinkURL(noiseKey: Data, signingKey: Data? = nil, nickname: String, nostr: NostrIdentity) throws -> URL {
         let member = GroupMember(
             fingerprint: noiseKey.sha256Fingerprint(),
-            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            signingKey: signingKey ?? Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
             nickname: nickname
         )
         let group = BitchatGroup(
@@ -267,6 +267,13 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             )
             #expect(groupStore.upsert(group, key: Data(repeating: 0x42, count: 32)))
             defer { groupStore.removeGroup(withID: group.groupID) }
+            groupStore.markLocallyParticipated(groupID: group.groupID)
+            runtime.chatViewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: bobMember.fingerprint,
+                noisePublicKey: bobNoise,
+                signingPublicKey: bobSigning,
+                claimedNickname: "Bob"
+            )
             #expect(groupStore.recordVerifiedMemberNostrPubkey(
                 groupID: group.groupID,
                 memberFingerprint: bobMember.fingerprint,
@@ -282,7 +289,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             #expect(crewInvites.withLock { $0 }.isEmpty)
 
             // Control: Bob's own crew link still adds him after confirmation.
-            let bobURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob)
+            let bobURL = try crewLinkURL(noiseKey: bobNoise, signingKey: bobSigning, nickname: "Bob", nostr: bob)
             runtime.handleOpenURL(bobURL)
             _ = runtime.appChromeModel.acceptFriendInvite(from: bobURL.absoluteString)
             #expect(crewInvites.withLock { $0 }.count == 1)

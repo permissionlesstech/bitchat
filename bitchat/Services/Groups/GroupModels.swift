@@ -150,6 +150,23 @@ struct BitchatGroup: Codable, Equatable {
         return creator.fingerprint == otherCreator.fingerprint
             && creator.signingKey == otherCreator.signingKey
     }
+
+    /// Whether every member present in both `self` and `other` (matched by Noise
+    /// fingerprint) preserves the exact same Ed25519 signing key. Prevents a rogue
+    /// co-admin from mutating another member's or co-admin's signing key to forge
+    /// messages/Crew Radar SOS pins or retain admin control after removal.
+    func preservesExistingMemberSigningKeys(in other: BitchatGroup) -> Bool {
+        let existingByFingerprint = Dictionary(
+            uniqueKeysWithValues: members.map { ($0.fingerprint, $0.signingKey) }
+        )
+        for member in other.members {
+            if let pinnedKey = existingByFingerprint[member.fingerprint],
+               pinnedKey != member.signingKey {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 /// Compact 15-byte encrypted Crew Radar location beacon carried inside
